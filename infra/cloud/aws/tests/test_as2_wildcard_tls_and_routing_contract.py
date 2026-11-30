@@ -266,19 +266,26 @@ def test_infra_seedwork_network_contains_zero_bounded_context_leakage() -> None:
 
 
 def test_platform_stack_provisions_as2_wildcard_sni_certificate() -> None:
-    """Verify platform stack provisions *.as2.<domain> SNI certificate via typed bundle."""
+    """Verify platform stack provisions both *.as2.<domain> and *.test.as2.<domain> SNI certs."""
     platform_source = (AWS_ROOT / "platform" / "__main__.py").read_text(encoding="utf-8")
     assert "as2_sni_cert = provision_dns_validated_sni_certificate(" in platform_source
+    assert "as2_test_sni_cert = provision_dns_validated_sni_certificate(" in platform_source
     assert 'as2_base_domain = f"as2.{staging_domain}"' in platform_source
     assert 'as2_wildcard_domain = f"*.{as2_base_domain}"' in platform_source
+    assert 'as2_test_wildcard_domain = f"*.test.{as2_base_domain}"' in platform_source
 
 
 def test_platform_stack_exports_as2_wildcard_outputs() -> None:
-    """Verify platform stack exports as2_base_domain, as2_wildcard_domain, and as2_wildcard_cert_arn."""
+    """Verify platform stack exports prod and test AS2 wildcard domain and cert ARN outputs."""
     platform_source = (AWS_ROOT / "platform" / "__main__.py").read_text(encoding="utf-8")
     assert 'pulumi.export("as2_base_domain", as2_base_domain)' in platform_source
     assert 'pulumi.export("as2_wildcard_domain", as2_wildcard_domain)' in platform_source
     assert 'pulumi.export("as2_wildcard_cert_arn", as2_sni_cert.certificate_arn)' in platform_source
+    assert 'pulumi.export("as2_test_wildcard_domain", as2_test_wildcard_domain)' in platform_source
+    assert (
+        'pulumi.export("as2_test_wildcard_cert_arn", as2_test_sni_cert.certificate_arn)'
+        in platform_source
+    )
 
 
 def test_platform_stack_exports_http_listener_arn_for_legacy_http_as2_partners() -> None:
@@ -350,12 +357,51 @@ def test_attach_listener_rule_forwards_matching_traffic_directly() -> None:
     _run_pulumi_test(_verify)
 
 
+def test_attach_listener_rule_accepts_multiple_host_headers() -> None:
+    """Verify attach_listener_rule attaches all host patterns in a single host_header condition."""
+    mocks = _NetworkTlsMocks()
+
+    def _verify() -> pulumi.Output[None]:
+        set_mocks(mocks, project="edi-as2", stack="staging", preview=False)
+        rule = attach_listener_rule(
+            name="staging-edi-as2-multi-host-rule",
+            listener_arn="arn:aws:elasticloadbalancing:us-east-1:634680389104:listener/app/main/https",
+            target_group_arn="arn:aws:elasticloadbalancing:us-east-1:634680389104:targetgroup/as2/123",
+            priority=405,
+            host_header=["*.as2.staging.flowwolf.io", "*.test.as2.staging.flowwolf.io"],
+            path_pattern="/inbox",
+            tags={"Environment": "staging"},
+        )
+
+        def _assert(priority: int) -> None:
+            assert priority == 405
+            typ, _res_name, inputs = mocks.created_resources[0]
+            assert typ == "aws:lb/listenerRule:ListenerRule"
+            conditions = inputs["conditions"]
+            assert isinstance(conditions, list)
+            host_cond = next(c for c in conditions if "hostHeader" in c)
+            assert host_cond["hostHeader"]["values"] == [
+                "*.as2.staging.flowwolf.io",
+                "*.test.as2.staging.flowwolf.io",
+            ]
+
+        output: pulumi.Output[None] = rule.priority.apply(_assert)
+        return output
+
+    _run_pulumi_test(_verify)
+
+
 def test_routing_stack_provisions_wildcard_as2_alias() -> None:
-    """Verify routing stack provisions *.as2.<domain> alias record via reusable primitive."""
+    """Verify routing stack provisions both *.as2.<domain> and *.test.as2.<domain> alias records."""
     routing_source = (AWS_ROOT / "apps" / "routing" / "__main__.py").read_text(encoding="utf-8")
     assert "provision_route53_alias_record" in routing_source
     assert '"*.as2."' in routing_source
+    assert '"*.test.as2."' in routing_source
     assert 'pulumi.export("as2_wildcard_domain", as2_wildcard_dns_record.name)' in routing_source
+    assert (
+        'pulumi.export("as2_test_wildcard_domain", as2_test_wildcard_dns_record.name)'
+        in routing_source
+    )
 
 
 def test_routing_stack_retires_legacy_edi_subdomain() -> None:

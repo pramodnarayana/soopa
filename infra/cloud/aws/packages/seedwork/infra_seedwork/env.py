@@ -25,7 +25,7 @@ def queue_env_vars_to_ecs_format(
     static_vars: dict[str, str],
 ) -> list[EnvironmentVariable]:
     """
-    Merges topology-driven queue/topic env vars with static platform env vars
+    Merges topology-driven queue/topic env vars with static service env vars
     and converts the result into the ECS task definition ``environment`` format:
     ``[{"name": "KEY", "value": "VALUE"}, ...]``.
 

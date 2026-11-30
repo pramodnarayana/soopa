@@ -72,10 +72,19 @@ obs_listener = alb_resources.observability_listener
 hosted_zone = aws.route53.get_zone_output(name=staging_domain)
 as2_base_domain = f"as2.{staging_domain}"
 as2_wildcard_domain = f"*.{as2_base_domain}"
+as2_test_wildcard_domain = f"*.test.{as2_base_domain}"
 
 as2_sni_cert = provision_dns_validated_sni_certificate(
     name=f"{_prefix}as2-wildcard",
     domain_name=as2_wildcard_domain,
+    hosted_zone_id=hosted_zone.id,
+    listener_arn=main_listener.arn,
+    tags=_TAGS,
+)
+
+as2_test_sni_cert = provision_dns_validated_sni_certificate(
+    name=f"{_prefix}as2-test-wildcard",
+    domain_name=as2_test_wildcard_domain,
     hosted_zone_id=hosted_zone.id,
     listener_arn=main_listener.arn,
     tags=_TAGS,
@@ -249,6 +258,8 @@ pulumi.export("staging_domain", staging_domain)
 pulumi.export("as2_base_domain", as2_base_domain)
 pulumi.export("as2_wildcard_domain", as2_wildcard_domain)
 pulumi.export("as2_wildcard_cert_arn", as2_sni_cert.certificate_arn)
+pulumi.export("as2_test_wildcard_domain", as2_test_wildcard_domain)
+pulumi.export("as2_test_wildcard_cert_arn", as2_test_sni_cert.certificate_arn)
 
 pulumi.export("pubsub_platform_events_topic_uri", platform_events_topic_uri)
 pulumi.export("sns_platform_events_topic_arn", platform_events_topic_uri)

@@ -37,11 +37,18 @@ api_dns_record = provision_route53_alias_record(
     alias_target_zone_id=main_alb_zone_id,
 )
 
-# ── 2. Per-Tenant AS2 Wildcard Subdomain (*.as2.<domain>) ─────────────────────
+# ── 2. Per-Tenant AS2 Wildcard Subdomains (*.as2.<domain> & *.test.as2.<domain>) ─
 as2_wildcard_dns_record = provision_route53_alias_record(
     name=f"{_prefix}as2-wildcard-dns",
     zone_id=hosted_zone.id,
     record_name=pulumi.Output.concat("*.as2.", staging_domain),
+    alias_target_dns_name=main_alb_dns_name,
+    alias_target_zone_id=main_alb_zone_id,
+)
+as2_test_wildcard_dns_record = provision_route53_alias_record(
+    name=f"{_prefix}as2-test-wildcard-dns",
+    zone_id=hosted_zone.id,
+    record_name=pulumi.Output.concat("*.test.as2.", staging_domain),
     alias_target_dns_name=main_alb_dns_name,
     alias_target_zone_id=main_alb_zone_id,
 )
@@ -66,5 +73,6 @@ dashboard_dns_record = provision_route53_alias_record(
 
 pulumi.export("api_domain", api_dns_record.name)
 pulumi.export("as2_wildcard_domain", as2_wildcard_dns_record.name)
+pulumi.export("as2_test_wildcard_domain", as2_test_wildcard_dns_record.name)
 pulumi.export("openas2_domain", openas2_dns_record.name)
 pulumi.export("dashboard_domain", dashboard_dns_record.name)

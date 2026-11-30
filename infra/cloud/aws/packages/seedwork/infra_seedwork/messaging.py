@@ -337,7 +337,7 @@ def provision_from_topology(  # noqa: C901 - Infrastructure assembler natively r
 
     Args:
         topology:            Parsed topology dict (use ``load_topology()``).
-        prefix:              Physical AWS name prefix (e.g. ``"staging-edi-"``).
+        prefix:              Physical AWS name prefix (e.g. ``"staging-app-"``).
         tags:                AWS resource tags.
         queue_filter:        Set of topology queue names to provision. If None,
                              provisions ALL queues in topology.
@@ -345,7 +345,7 @@ def provision_from_topology(  # noqa: C901 - Infrastructure assembler natively r
                              provisions ALL topics in topology.
         external_topic_arns: Map of topic name → ARN for topics owned by another
                              stack that are referenced in subscriptions (e.g.
-                             ``"platform-events-topic"`` owned by the platform stack).
+                             ``"shared-events-topic"`` owned by the core stack).
 
     Returns:
         TopologyOutput with provisioned queues/topics and a structured env-var map.
