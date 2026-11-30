@@ -316,7 +316,7 @@ class EdiDeliveryWorkerModule(_BaseEdiDeliveryWorkerModule):
         )
 
         self.http_delivery = HttpxDeliveryClient(validator=validate_target_url)
-        sftp_delivery = ParamikoSftpClient()
+        sftp_delivery = ParamikoSftpClient(allow_local=settings.allow_private_ips)
         self.as2_delivery = HttpxAS2DeliveryClient(
             validator=partial(validate_target_url, allow_private_ips=settings.allow_private_ips),
             allow_private_ips=settings.allow_private_ips,

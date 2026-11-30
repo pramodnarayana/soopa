@@ -6,6 +6,7 @@ import ipaddress
 import socket
 
 import structlog
+from seedwork.infra.ip_policy import evaluate_ip_ssrf_policy
 
 from sftp.exceptions import SftpHostValidationError
 
@@ -17,10 +18,11 @@ def resolve_and_validate_host(
     port: int = 22,
     allow_local: bool = False,
 ) -> list[str]:
-    """Resolves an SFTP hostname and validates that each IP address is globally routable.
+    """Resolves an SFTP hostname and validates every resolved IP against centralized SSRF policy.
 
-    Blocks SSRF attacks against internal cloud metadata endpoints (e.g. 169.254.169.254)
-    and internal VPC networks.
+    Blocks cloud metadata endpoints (AWS IPv4/IPv6 IMDS, Alibaba CGNAT IMDS), link-local,
+    multicast, unspecified, reserved, NAT64/6to4/Teredo tunnels, and (unless allow_local=True)
+    internal VPC/loopback networks.
     """
     clean_host = host.strip()
     if not clean_host:
@@ -36,6 +38,7 @@ def resolve_and_validate_host(
         raise SftpHostValidationError(f"No addresses resolved for host '{clean_host}'")
 
     validated_ips: list[str] = []
+    seen_ips: set[str] = set()
     for _family, _type, _proto, _canonname, sockaddr in addr_infos:
         ip_str = str(sockaddr[0])
         try:
@@ -45,38 +48,20 @@ def resolve_and_validate_host(
                 f"Unparsable IP address '{ip_str}' for host '{clean_host}'"
             ) from exc
 
-        effective_ip = (
-            ip.ipv4_mapped
-            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
-            else ip
-        )
-
-        if (
-            effective_ip.is_link_local
-            or effective_ip.is_multicast
-            or effective_ip.is_unspecified
-            or effective_ip.is_reserved
-        ):
+        restriction_reason = evaluate_ip_ssrf_policy(ip, allow_private_ips=allow_local)
+        if restriction_reason is not None:
             logger.error(
                 "sftp_ssrf_blocked",
                 host=clean_host,
                 resolved_ip=ip_str,
-                reason="restricted_range",
+                reason=restriction_reason.value,
             )
             raise SftpHostValidationError(
                 f"SSRF blocked: host '{clean_host}' resolved to restricted address '{ip_str}'"
             )
 
-        if not allow_local and not effective_ip.is_global:
-            logger.error(
-                "sftp_ssrf_blocked",
-                host=clean_host,
-                resolved_ip=ip_str,
-            )
-            raise SftpHostValidationError(
-                f"SSRF blocked: host '{clean_host}' resolved to non-global address '{ip_str}'"
-            )
-
-        validated_ips.append(ip_str)
+        if ip_str not in seen_ips:
+            seen_ips.add(ip_str)
+            validated_ips.append(ip_str)
 
     return validated_ips

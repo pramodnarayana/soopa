@@ -46,7 +46,16 @@ def test_get_safe_ip() -> None:
     # AWS IMDS and link-local must NEVER be allowed even if allow_private_ips=True
     assert get_safe_ip("169.254.169.254", allow_private_ips=True) is None
     assert get_safe_ip("fe80::1", allow_private_ips=True) is None
+    assert get_safe_ip("fd00:ec2::254", allow_private_ips=True) is None
+    assert get_safe_ip("100.64.0.1", allow_private_ips=False) is None
+    assert get_safe_ip("100.100.100.200", allow_private_ips=True) is None
+    assert get_safe_ip("2002:a9fe:a9fe::1", allow_private_ips=True) is None
     assert validate_target_url("http://169.254.169.254", allow_private_ips=True) is False
+    assert validate_target_url("http://100.100.100.200", allow_private_ips=False) is False
+
+    # IPv6 loopback obeys allow_private_ips (despite IPv6 ::1 having is_reserved=True in stdlib)
+    assert get_safe_ip("::1", allow_private_ips=False) is None
+    assert get_safe_ip("::1", allow_private_ips=True) == "::1"
 
     # Test public IPs natively without mocking
     assert get_safe_ip("8.8.8.8") == "8.8.8.8"
