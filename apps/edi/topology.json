@@ -21,6 +21,12 @@
       "env_var": "SQS_CONTROL_PLANE_JOBS_QUEUE_URL"
     },
     {
+      "name": "edi-platform-events",
+      "fifo": true,
+      "dlq": true,
+      "env_var": "SQS_EDI_PLATFORM_EVENTS_QUEUE_URL"
+    },
+    {
       "name": "edi-deliver",
       "fifo": false,
       "dlq": true,
@@ -29,7 +35,15 @@
       "max_receive_count": 3
     }
   ],
-  "subscriptions": [],
+  "subscriptions": [
+    {
+      "topic": "platform-events-topic",
+      "queue": "edi-platform-events",
+      "filterPolicy": {
+        "event_type": ["app.subscribed", "tenant.provisioned"]
+      }
+    }
+  ],
   "buckets": [],
   "secrets": [
     {

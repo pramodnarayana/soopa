@@ -142,6 +142,28 @@ def provision_alb(
     )
 
 
+def _normalize_host_headers(
+    host_header: pulumi.Input[str] | Sequence[pulumi.Input[str]] | None,
+) -> list[pulumi.Input[str]]:
+    """Normalize a single host pattern or sequence of host patterns for ALB host-header conditions."""
+    if host_header is None:
+        return []
+    if isinstance(host_header, str):
+        cleaned = host_header.strip()
+        return [cleaned] if cleaned else []
+    if not isinstance(host_header, Sequence):
+        return [host_header]
+    normalized: list[pulumi.Input[str]] = []
+    for item in host_header:
+        if isinstance(item, str):
+            cleaned_item = item.strip()
+            if cleaned_item:
+                normalized.append(cleaned_item)
+        else:
+            normalized.append(item)
+    return normalized
+
+
 def attach_listener_rule(
     *,
     name: str,
@@ -149,7 +171,7 @@ def attach_listener_rule(
     target_group_arn: pulumi.Input[str],
     priority: int,
     path_pattern: pulumi.Input[str] | None = None,
-    host_header: pulumi.Input[str] | None = None,
+    host_header: pulumi.Input[str] | Sequence[pulumi.Input[str]] | None = None,
     http_header_name: str | None = None,
     http_header_values: Sequence[pulumi.Input[str]] | None = None,
     tags: dict[str, str] | None = None,
@@ -165,11 +187,12 @@ def attach_listener_rule(
                 )
             )
         )
-    if host_header:
+    host_values = _normalize_host_headers(host_header)
+    if host_values:
         conditions.append(
             aws.lb.ListenerRuleConditionArgs(
                 host_header=aws.lb.ListenerRuleConditionHostHeaderArgs(
-                    values=[host_header],
+                    values=host_values,
                 )
             )
         )
@@ -204,7 +227,7 @@ def provision_target_group_and_rule(
     listener_arn: pulumi.Input[str],
     priority: int,
     path_pattern: pulumi.Input[str] | None = None,
-    host_header: pulumi.Input[str] | None = None,
+    host_header: pulumi.Input[str] | Sequence[pulumi.Input[str]] | None = None,
     tags: dict[str, str] | None = None,
     port: int = 8000,
     health_check_path: str = "/health",
