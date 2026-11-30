@@ -34,7 +34,7 @@ import type {
   TransactionSummary,
   TransactionsInitialFilters,
 } from '../types';
-import { computeTimeRangeAfter } from '../utils/transactionFormatters';
+import { computeTimeRangeAfter, formatTimeWindowChip } from '../utils/transactionFormatters';
 import {
   DirectionFlowCell,
   MiniPipelineProgress,
@@ -81,6 +81,14 @@ export function TransactionsPage({
   );
   const [timeRange, setTimeRange] = useState<TimeRangePreset>(
     () => initialFilters?.timeRange ?? 'all',
+  );
+  const [customTimeWindow, setCustomTimeWindow] = useState<{
+    readonly after?: string;
+    readonly before?: string;
+  } | null>(() =>
+    initialFilters?.createdAfter || initialFilters?.createdBefore
+      ? { after: initialFilters.createdAfter, before: initialFilters.createdBefore }
+      : null,
   );
   const [timeRangeAnchorMs, setTimeRangeAnchorMs] = useState<number>(() => Date.now());
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -153,17 +161,23 @@ export function TransactionsPage({
   );
   const handleTimeRangeChange = useCallback(
     (next: TimeRangePreset) => {
+      setCustomTimeWindow(null);
       setTimeRange(next);
       setTimeRangeAnchorMs(Date.now());
       resetPageAndSelection();
     },
     [resetPageAndSelection],
   );
+  const handleClearCustomTimeWindow = useCallback(() => {
+    setCustomTimeWindow(null);
+    resetPageAndSelection();
+  }, [resetPageAndSelection]);
 
   const createdAfter = useMemo(
-    () => computeTimeRangeAfter(timeRange, new Date(timeRangeAnchorMs)),
-    [timeRange, timeRangeAnchorMs],
+    () => customTimeWindow?.after ?? computeTimeRangeAfter(timeRange, new Date(timeRangeAnchorMs)),
+    [customTimeWindow, timeRange, timeRangeAnchorMs],
   );
+  const createdBefore = customTimeWindow?.before;
 
   const filterResetKey = useMemo(
     () =>
@@ -175,6 +189,8 @@ export function TransactionsPage({
         Array.from(accountFilter).sort(),
         Array.from(docTypeFilter).sort(),
         timeRange,
+        customTimeWindow?.after ?? null,
+        customTimeWindow?.before ?? null,
       ]),
     [
       debouncedSearch,
@@ -184,6 +200,7 @@ export function TransactionsPage({
       accountFilter,
       docTypeFilter,
       timeRange,
+      customTimeWindow,
     ],
   );
 
@@ -201,6 +218,7 @@ export function TransactionsPage({
       transactionTypes: Array.from(docTypeFilter),
       search: debouncedSearch || undefined,
       createdAfter,
+      createdBefore,
       sortBy,
       sortOrder,
       limit: pagination.pageSize,
@@ -215,6 +233,7 @@ export function TransactionsPage({
     docTypeFilter,
     debouncedSearch,
     createdAfter,
+    createdBefore,
     pagination.pageIndex,
     pagination.pageSize,
   ]);
@@ -254,6 +273,7 @@ export function TransactionsPage({
     accountFilter.size > 0 ||
     docTypeFilter.size > 0 ||
     timeRange !== 'all' ||
+    customTimeWindow !== null ||
     searchInput.trim().length > 0;
 
   const clearFilters = () => {
@@ -265,6 +285,7 @@ export function TransactionsPage({
     setAccountFilter(new Set());
     setDocTypeFilter(new Set());
     setTimeRange('all');
+    setCustomTimeWindow(null);
     resetPageAndSelection();
   };
 
@@ -534,25 +555,41 @@ export function TransactionsPage({
               disabled={isLoading || Boolean(error)}
               searchable
             />
-            <Select
-              value={timeRange}
-              disabled={isLoading || Boolean(error)}
-              onValueChange={(value) => handleTimeRangeChange(value as TimeRangePreset)}
-            >
-              <SelectTrigger
-                aria-label="Filter by time range"
-                className="h-8 w-[124px] border-dashed text-xs"
+            {customTimeWindow ? (
+              <div className="inline-flex h-8 items-center gap-1.5 rounded-md border border-dashed border-primary/40 bg-primary/5 px-2.5 text-xs text-foreground">
+                <span className="font-mono tabular-nums">
+                  {formatTimeWindowChip(customTimeWindow.after, customTimeWindow.before)}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClearCustomTimeWindow}
+                  aria-label="Clear selected time bucket filter"
+                  className="rounded-xs p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <X aria-hidden="true" className="h-3 w-3" />
+                </button>
+              </div>
+            ) : (
+              <Select
+                value={timeRange}
+                disabled={isLoading || Boolean(error)}
+                onValueChange={(value) => handleTimeRangeChange(value as TimeRangePreset)}
               >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {TIME_RANGE_PRESETS.map((preset) => (
-                  <SelectItem key={preset.value} value={preset.value} className="text-xs">
-                    {preset.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+                <SelectTrigger
+                  aria-label="Filter by time range"
+                  className="h-8 w-[124px] border-dashed text-xs"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {TIME_RANGE_PRESETS.map((preset) => (
+                    <SelectItem key={preset.value} value={preset.value} className="text-xs">
+                      {preset.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
           </>
         }
         toolbarRight={

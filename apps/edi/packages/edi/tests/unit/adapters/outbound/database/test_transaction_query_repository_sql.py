@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
@@ -16,6 +16,7 @@ from edi.adapters.outbound.database.data_plane.transaction_query_repository impo
     SqlAlchemyTransactionQueryRepository,
 )
 from edi.domain.transaction.dashboard import (
+    DEFAULT_STALLED_THRESHOLD,
     DashboardTimeWindow,
     TransactionDashboardCriteria,
     resolve_dashboard_window_bounds,
@@ -130,22 +131,11 @@ def _kpi_row(total: int) -> dict[str, object]:
         "delivered_count": total,
         "failed_count": 0,
         "in_progress_count": 0,
+        "stalled_count": 0,
         "replayed_count": 0,
         "failed_ingest_count": 0,
         "failed_transform_count": 0,
         "failed_delivery_count": 0,
-        "ingest_completed_count": total,
-        "ingest_failed_count": 0,
-        "ingest_pending_count": 0,
-        "ingest_skipped_count": 0,
-        "transform_completed_count": total,
-        "transform_failed_count": 0,
-        "transform_pending_count": 0,
-        "transform_skipped_count": 0,
-        "delivery_completed_count": total,
-        "delivery_failed_count": 0,
-        "delivery_pending_count": 0,
-        "delivery_skipped_count": 0,
     }
 
 
@@ -163,6 +153,7 @@ async def test_get_dashboard_summary_short_circuits_when_window_is_empty() -> No
             granularity=bounds.granularity,
             created_after=bounds.start_at,
             created_before=bounds.end_at,
+            stalled_cutoff=bounds.end_at - DEFAULT_STALLED_THRESHOLD,
             bucket_starts=bounds.bucket_starts,
         )
     )
@@ -172,10 +163,13 @@ async def test_get_dashboard_summary_short_circuits_when_window_is_empty() -> No
     assert summary.kpis.success_rate_pct is None
     assert len(summary.volume_series) == 24
     assert all(bucket.total == 0 for bucket in summary.volume_series)
+    assert summary.volume_series[0].bucket_end == summary.volume_series[0].bucket_start + timedelta(
+        hours=1
+    )
 
 
 @pytest.mark.asyncio
-async def test_get_dashboard_summary_compiles_postgresql_aggregations() -> None:
+async def test_get_dashboard_summary_compiles_postgresql_daily_aggregations() -> None:
     now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=UTC)
     bounds = resolve_dashboard_window_bounds(DashboardTimeWindow.DAYS_7, now=now)
     session = _RecordingAsyncSession(one_mapping=_kpi_row(12))
@@ -188,24 +182,52 @@ async def test_get_dashboard_summary_compiles_postgresql_aggregations() -> None:
             granularity=bounds.granularity,
             created_after=bounds.start_at,
             created_before=bounds.end_at,
+            stalled_cutoff=bounds.end_at - DEFAULT_STALLED_THRESHOLD,
             bucket_starts=bounds.bucket_starts,
         )
     )
 
     assert summary.kpis.total_transactions == 12
     assert summary.kpis.success_rate_pct == 100.0
-    assert len(session.compiled_sql) == 4
+    assert len(session.compiled_sql) == 3
 
-    kpi_sql, series_sql, doc_types_sql, feed_sql = session.compiled_sql
+    kpi_sql, series_sql, feed_sql = session.compiled_sql
     assert "FILTER (WHERE" in kpi_sql
+    assert "stalled_count" in kpi_sql
     assert "windowed_metrics" in kpi_sql
     assert "trading_partners" not in kpi_sql
     assert "partner_accounts" not in kpi_sql
     assert "date_trunc(" in series_sql
     assert "GROUP BY" in series_sql
+    assert "doc_type" in series_sql
     assert "trading_partners" not in series_sql
-    assert "GROUP BY" in doc_types_sql
-    assert "LIMIT" in doc_types_sql
     assert "UNION ALL" in feed_sql
     assert "attention_feed" in feed_sql
     assert "recent_feed" in feed_sql
+
+
+@pytest.mark.asyncio
+async def test_get_dashboard_summary_compiles_date_bin_for_15m_granularity() -> None:
+    now = datetime(2026, 11, 30, 12, 22, 0, tzinfo=UTC)
+    bounds = resolve_dashboard_window_bounds(DashboardTimeWindow.HOURS_6, now=now)
+    session = _RecordingAsyncSession(one_mapping=_kpi_row(4))
+    repo = SqlAlchemyTransactionQueryRepository(cast(TenantSession, session))
+
+    summary = await repo.get_dashboard_summary(
+        TransactionDashboardCriteria(
+            tenant_id="tnt_123",
+            window=bounds.window,
+            granularity=bounds.granularity,
+            created_after=bounds.start_at,
+            created_before=bounds.end_at,
+            stalled_cutoff=bounds.end_at - DEFAULT_STALLED_THRESHOLD,
+            bucket_starts=bounds.bucket_starts,
+        )
+    )
+
+    assert len(summary.volume_series) == 24
+    assert summary.volume_series[0].bucket_end == summary.volume_series[0].bucket_start + timedelta(
+        minutes=15
+    )
+    _, series_sql, _ = session.compiled_sql
+    assert "date_bin(" in series_sql

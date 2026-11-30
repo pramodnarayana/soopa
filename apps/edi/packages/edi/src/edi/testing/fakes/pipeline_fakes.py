@@ -52,15 +52,16 @@ from edi.domain.routing.outbound_route import OutboundRoute, select_outbound_rou
 from edi.domain.routing.webhook import Webhook
 from edi.domain.transaction.dashboard import (
     UNKNOWN_TRANSACTION_TYPE,
-    DashboardBucketGranularity,
     DashboardKpis,
     DocumentTypeBreakdownItem,
-    PipelineStageHealthItem,
     StageFailureBreakdown,
     TransactionDashboardCriteria,
     TransactionDashboardSummary,
     VolumeSeriesBucket,
     compute_success_rate_pct,
+    fold_bucket_document_types,
+    get_bucket_step,
+    truncate_to_utc_bucket,
 )
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
@@ -71,7 +72,6 @@ from edi.domain.transaction.summary import (
     TransactionOverallStatus,
     TransactionPage,
     TransactionStageName,
-    TransactionStageState,
     TransactionSummary,
 )
 from edi.ports.outbound.api_gateway_repository import ApiGatewayRepositoryPort
@@ -1391,6 +1391,14 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
         if criteria.transaction_types:
             allowed_types = set(criteria.transaction_types)
             filtered = [i for i in filtered if i.transaction_type in allowed_types]
+        if criteria.created_after is not None:
+            filtered = [
+                i for i in filtered if i.created_at.astimezone(UTC) >= criteria.created_after
+            ]
+        if criteria.created_before is not None:
+            filtered = [
+                i for i in filtered if i.created_at.astimezone(UTC) < criteria.created_before
+            ]
         if criteria.search and criteria.search.strip():
             q = criteria.search.strip().lower()
             filtered = [
@@ -1426,6 +1434,12 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
         in_progress = sum(
             1 for i in in_window if i.overall_status == TransactionOverallStatus.IN_PROGRESS
         )
+        stalled = sum(
+            1
+            for i in in_window
+            if i.overall_status == TransactionOverallStatus.IN_PROGRESS
+            and i.created_at.astimezone(UTC) <= criteria.stalled_cutoff
+        )
         inbound = sum(1 for i in in_window if i.direction.upper() == EdiDirection.INBOUND.value)
         outbound = sum(1 for i in in_window if i.direction.upper() == EdiDirection.OUTBOUND.value)
         replayed = sum(1 for i in in_window if i.replay_count > 0)
@@ -1437,6 +1451,7 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
             delivered_count=delivered,
             failed_count=failed,
             in_progress_count=in_progress,
+            stalled_count=stalled,
             replayed_count=replayed,
             success_rate_pct=compute_success_rate_pct(delivered, failed),
             failed_by_stage=StageFailureBreakdown(
@@ -1450,67 +1465,15 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
             ),
         )
 
-        def _stage_health(
-            stage: TransactionStageName,
-            states: list[TransactionStageState],
-        ) -> PipelineStageHealthItem:
-            return PipelineStageHealthItem(
-                stage=stage,
-                completed_count=sum(1 for s in states if s == TransactionStageState.COMPLETED),
-                failed_count=sum(1 for s in states if s == TransactionStageState.FAILED),
-                pending_count=sum(1 for s in states if s == TransactionStageState.PENDING),
-                skipped_count=sum(1 for s in states if s == TransactionStageState.SKIPPED),
-            )
-
-        stage_health = (
-            _stage_health(TransactionStageName.INGEST, [i.ingest_status for i in in_window]),
-            _stage_health(TransactionStageName.TRANSFORM, [i.transform_status for i in in_window]),
-            _stage_health(TransactionStageName.DELIVERY, [i.delivery_status for i in in_window]),
-        )
-
-        def _truncate(dt: datetime) -> datetime:
-            utc_dt = dt.astimezone(UTC)
-            if criteria.granularity == DashboardBucketGranularity.HOUR:
-                return utc_dt.replace(minute=0, second=0, microsecond=0)
-            return utc_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-
-        by_bucket: dict[datetime, list[TransactionSummary]] = {}
-        for item in in_window:
-            by_bucket.setdefault(_truncate(item.created_at), []).append(item)
-
-        volume_series = tuple(
-            VolumeSeriesBucket(
-                bucket_start=bucket_start,
-                total=len(bucket_items),
-                inbound=sum(
-                    1 for i in bucket_items if i.direction.upper() == EdiDirection.INBOUND.value
-                ),
-                outbound=sum(
-                    1 for i in bucket_items if i.direction.upper() == EdiDirection.OUTBOUND.value
-                ),
-                delivered=sum(
-                    1
-                    for i in bucket_items
-                    if i.overall_status == TransactionOverallStatus.DELIVERED
-                ),
-                failed=sum(
-                    1 for i in bucket_items if i.overall_status == TransactionOverallStatus.FAILED
-                ),
-                in_progress=sum(
-                    1
-                    for i in bucket_items
-                    if i.overall_status == TransactionOverallStatus.IN_PROGRESS
-                ),
-            )
-            for bucket_start in criteria.bucket_starts
-            for bucket_items in (by_bucket.get(bucket_start, []),)
-        )
-
         by_doc: dict[str, list[TransactionSummary]] = {}
         for item in in_window:
             key = (item.transaction_type or "").strip() or UNKNOWN_TRANSACTION_TYPE
             by_doc.setdefault(key, []).append(item)
 
+        sorted_docs = sorted(
+            by_doc.items(),
+            key=lambda kv: (-len(kv[1]), kv[0]),
+        )
         doc_types = tuple(
             DocumentTypeBreakdownItem(
                 transaction_type=doc_type,
@@ -1531,18 +1494,69 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
                     1 for i in doc_items if i.overall_status == TransactionOverallStatus.IN_PROGRESS
                 ),
             )
-            for doc_type, doc_items in sorted(
-                by_doc.items(),
-                key=lambda kv: (-len(kv[1]), kv[0]),
-            )[: criteria.doc_type_limit]
+            for doc_type, doc_items in sorted_docs[: criteria.doc_type_limit]
         )
+        top_chart_doc_types = tuple(
+            doc_type for doc_type, _ in sorted_docs[: criteria.chart_doc_type_limit]
+        )
+
+        by_bucket: dict[datetime, list[TransactionSummary]] = {}
+        for item in in_window:
+            bucket_dt = truncate_to_utc_bucket(item.created_at, criteria.granularity)
+            by_bucket.setdefault(bucket_dt, []).append(item)
+
+        bucket_step = get_bucket_step(criteria.granularity)
+        volume_buckets: list[VolumeSeriesBucket] = []
+        for bucket_start in criteria.bucket_starts:
+            bucket_items = by_bucket.get(bucket_start, [])
+            doc_counts: dict[str, int] = {}
+            for item in bucket_items:
+                key = (item.transaction_type or "").strip() or UNKNOWN_TRANSACTION_TYPE
+                doc_counts[key] = doc_counts.get(key, 0) + 1
+            volume_buckets.append(
+                VolumeSeriesBucket(
+                    bucket_start=bucket_start,
+                    bucket_end=bucket_start + bucket_step,
+                    total=len(bucket_items),
+                    inbound=sum(
+                        1 for i in bucket_items if i.direction.upper() == EdiDirection.INBOUND.value
+                    ),
+                    outbound=sum(
+                        1
+                        for i in bucket_items
+                        if i.direction.upper() == EdiDirection.OUTBOUND.value
+                    ),
+                    delivered=sum(
+                        1
+                        for i in bucket_items
+                        if i.overall_status == TransactionOverallStatus.DELIVERED
+                    ),
+                    failed=sum(
+                        1
+                        for i in bucket_items
+                        if i.overall_status == TransactionOverallStatus.FAILED
+                    ),
+                    in_progress=sum(
+                        1
+                        for i in bucket_items
+                        if i.overall_status == TransactionOverallStatus.IN_PROGRESS
+                    ),
+                    by_document_type=fold_bucket_document_types(
+                        doc_counts,
+                        top_doc_types=top_chart_doc_types,
+                    ),
+                )
+            )
 
         attention_items = sorted(
             [
                 i
                 for i in in_window
-                if i.overall_status
-                in (TransactionOverallStatus.FAILED, TransactionOverallStatus.IN_PROGRESS)
+                if i.overall_status == TransactionOverallStatus.FAILED
+                or (
+                    i.overall_status == TransactionOverallStatus.IN_PROGRESS
+                    and i.created_at.astimezone(UTC) <= criteria.stalled_cutoff
+                )
             ],
             key=lambda i: (
                 0 if i.overall_status == TransactionOverallStatus.FAILED else 1,
@@ -1560,10 +1574,10 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
             granularity=criteria.granularity,
             window_start=criteria.created_after,
             window_end=criteria.created_before,
+            stalled_threshold_minutes=criteria.stalled_threshold_minutes,
             kpis=kpis,
-            volume_series=volume_series,
+            volume_series=tuple(volume_buckets),
             document_types=doc_types,
-            stage_health=stage_health,
             attention_transactions=tuple(attention_items),
             recent_transactions=tuple(recent_items),
         )

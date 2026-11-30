@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
 
@@ -11,6 +11,8 @@ from sqlalchemy import (
     CTE,
     Boolean,
     ColumnElement,
+    DateTime,
+    Interval,
     String,
     and_,
     case,
@@ -47,14 +49,16 @@ from edi.adapters.outbound.database.models.data_plane import (
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.dashboard import (
     UNKNOWN_TRANSACTION_TYPE,
+    DashboardBucketGranularity,
     DashboardKpis,
     DocumentTypeBreakdownItem,
-    PipelineStageHealthItem,
     StageFailureBreakdown,
     TransactionDashboardCriteria,
     TransactionDashboardSummary,
     VolumeSeriesBucket,
     compute_success_rate_pct,
+    fold_bucket_document_types,
+    get_bucket_step,
 )
 from edi.domain.transaction.enums import MessageStatus
 from edi.domain.transaction.summary import (
@@ -76,6 +80,28 @@ from edi.ports.outbound.transaction_query_repository import TransactionQueryRepo
 
 _FEED_KIND_ATTENTION = "attention"
 _FEED_KIND_RECENT = "recent"
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+@dataclass
+class _BucketAccumulator:
+    total: int = 0
+    inbound: int = 0
+    outbound: int = 0
+    delivered: int = 0
+    failed: int = 0
+    in_progress: int = 0
+    doc_type_counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class _DocTypeAccumulator:
+    total_count: int = 0
+    inbound_count: int = 0
+    outbound_count: int = 0
+    delivered_count: int = 0
+    failed_count: int = 0
+    in_progress_count: int = 0
 
 
 def _escape_like(value: str) -> str:
@@ -342,9 +368,6 @@ class SqlAlchemyTransactionQueryRepository(
                 trace_keys_cte.c.trace_id.label("trace_id"),
                 resolved_direction.label("direction"),
                 pipeline.overall_status.label("overall_status"),
-                pipeline.ingest_status.label("ingest_status"),
-                pipeline.transform_status.label("transform_status"),
-                pipeline.delivery_status.label("delivery_status"),
                 pipeline.failed_stage.label("failed_stage"),
                 resolved_txn_type.label("transaction_type"),
                 resolved_replay_count.label("replay_count"),
@@ -685,7 +708,7 @@ class SqlAlchemyTransactionQueryRepository(
         if criteria.created_after is not None:
             filters.append(base_select.c.created_at >= criteria.created_after)
         if criteria.created_before is not None:
-            filters.append(base_select.c.created_at <= criteria.created_before)
+            filters.append(base_select.c.created_at < criteria.created_before)
         if criteria.search and criteria.search.strip():
             pattern = f"%{_escape_like(criteria.search.strip())}%"
             filters.append(
@@ -757,6 +780,23 @@ class SqlAlchemyTransactionQueryRepository(
             offset=offset,
         )
 
+    @staticmethod
+    def _build_bucket_expr(
+        created_at_col: ColumnElement[datetime],
+        granularity: DashboardBucketGranularity,
+    ) -> ColumnElement[datetime]:
+        if granularity == DashboardBucketGranularity.FIFTEEN_MINUTES:
+            return func.date_bin(
+                literal(get_bucket_step(granularity), type_=Interval()),
+                created_at_col,
+                literal(_EPOCH_UTC, type_=DateTime(timezone=True)),
+            ).label("bucket_start")
+        return func.date_trunc(
+            literal(granularity.value),
+            created_at_col,
+            literal("UTC"),
+        ).label("bucket_start")
+
     async def get_dashboard_summary(
         self, criteria: TransactionDashboardCriteria
     ) -> TransactionDashboardSummary:
@@ -791,6 +831,15 @@ class SqlAlchemyTransactionQueryRepository(
                 windowed_metrics_cte.c.overall_status == TransactionOverallStatus.IN_PROGRESS.value
             )
             .label("in_progress_count"),
+            func.count()
+            .filter(
+                and_(
+                    windowed_metrics_cte.c.overall_status
+                    == TransactionOverallStatus.IN_PROGRESS.value,
+                    windowed_metrics_cte.c.created_at <= criteria.stalled_cutoff,
+                )
+            )
+            .label("stalled_count"),
             func.count().filter(windowed_metrics_cte.c.replay_count > 0).label("replayed_count"),
             func.count()
             .filter(windowed_metrics_cte.c.failed_stage == TransactionStageName.INGEST.value)
@@ -801,44 +850,6 @@ class SqlAlchemyTransactionQueryRepository(
             func.count()
             .filter(windowed_metrics_cte.c.failed_stage == TransactionStageName.DELIVERY.value)
             .label("failed_delivery_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.ingest_status == TransactionStageState.COMPLETED.value)
-            .label("ingest_completed_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.ingest_status == TransactionStageState.FAILED.value)
-            .label("ingest_failed_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.ingest_status == TransactionStageState.PENDING.value)
-            .label("ingest_pending_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.ingest_status == TransactionStageState.SKIPPED.value)
-            .label("ingest_skipped_count"),
-            func.count()
-            .filter(
-                windowed_metrics_cte.c.transform_status == TransactionStageState.COMPLETED.value
-            )
-            .label("transform_completed_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.transform_status == TransactionStageState.FAILED.value)
-            .label("transform_failed_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.transform_status == TransactionStageState.PENDING.value)
-            .label("transform_pending_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.transform_status == TransactionStageState.SKIPPED.value)
-            .label("transform_skipped_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.delivery_status == TransactionStageState.COMPLETED.value)
-            .label("delivery_completed_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.delivery_status == TransactionStageState.FAILED.value)
-            .label("delivery_failed_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.delivery_status == TransactionStageState.PENDING.value)
-            .label("delivery_pending_count"),
-            func.count()
-            .filter(windowed_metrics_cte.c.delivery_status == TransactionStageState.SKIPPED.value)
-            .label("delivery_skipped_count"),
         ).select_from(windowed_metrics_cte)
 
         kpi_row = (await self.session.execute(kpi_stmt)).mappings().one()
@@ -853,6 +864,7 @@ class SqlAlchemyTransactionQueryRepository(
             delivered_count=delivered_count,
             failed_count=failed_count,
             in_progress_count=int(kpi_row["in_progress_count"] or 0),
+            stalled_count=int(kpi_row["stalled_count"] or 0),
             replayed_count=int(kpi_row["replayed_count"] or 0),
             success_rate_pct=compute_success_rate_pct(delivered_count, failed_count),
             failed_by_stage=StageFailureBreakdown(
@@ -862,40 +874,19 @@ class SqlAlchemyTransactionQueryRepository(
             ),
         )
 
-        stage_health = (
-            PipelineStageHealthItem(
-                stage=TransactionStageName.INGEST,
-                completed_count=int(kpi_row["ingest_completed_count"] or 0),
-                failed_count=int(kpi_row["ingest_failed_count"] or 0),
-                pending_count=int(kpi_row["ingest_pending_count"] or 0),
-                skipped_count=int(kpi_row["ingest_skipped_count"] or 0),
-            ),
-            PipelineStageHealthItem(
-                stage=TransactionStageName.TRANSFORM,
-                completed_count=int(kpi_row["transform_completed_count"] or 0),
-                failed_count=int(kpi_row["transform_failed_count"] or 0),
-                pending_count=int(kpi_row["transform_pending_count"] or 0),
-                skipped_count=int(kpi_row["transform_skipped_count"] or 0),
-            ),
-            PipelineStageHealthItem(
-                stage=TransactionStageName.DELIVERY,
-                completed_count=int(kpi_row["delivery_completed_count"] or 0),
-                failed_count=int(kpi_row["delivery_failed_count"] or 0),
-                pending_count=int(kpi_row["delivery_pending_count"] or 0),
-                skipped_count=int(kpi_row["delivery_skipped_count"] or 0),
-            ),
-        )
-
+        bucket_step = get_bucket_step(criteria.granularity)
         if total_transactions == 0:
             empty_series = tuple(
                 VolumeSeriesBucket(
                     bucket_start=bucket_start,
+                    bucket_end=bucket_start + bucket_step,
                     total=0,
                     inbound=0,
                     outbound=0,
                     delivered=0,
                     failed=0,
                     in_progress=0,
+                    by_document_type=(),
                 )
                 for bucket_start in criteria.bucket_starts
             )
@@ -904,23 +895,27 @@ class SqlAlchemyTransactionQueryRepository(
                 granularity=criteria.granularity,
                 window_start=criteria.created_after,
                 window_end=criteria.created_before,
+                stalled_threshold_minutes=criteria.stalled_threshold_minutes,
                 kpis=kpis,
                 volume_series=empty_series,
                 document_types=(),
-                stage_health=stage_health,
                 attention_transactions=(),
                 recent_transactions=(),
             )
 
-        bucket_expr = func.date_trunc(
-            literal(criteria.granularity.value),
-            windowed_metrics_cte.c.created_at,
-            literal("UTC"),
-        ).label("bucket_start")
+        bucket_expr = self._build_bucket_expr(
+            windowed_metrics_cte.c.created_at, criteria.granularity
+        )
+        normalized_doc_type = func.coalesce(
+            func.nullif(func.btrim(windowed_metrics_cte.c.transaction_type), ""),
+            literal(UNKNOWN_TRANSACTION_TYPE),
+        ).label("doc_type")
 
+        # Single-pass grouped aggregation yields both time-series buckets and window doc-type mix.
         series_stmt = (
             select(
                 bucket_expr,
+                normalized_doc_type,
                 func.count().label("total"),
                 func.count()
                 .filter(windowed_metrics_cte.c.direction == EdiDirection.INBOUND.value)
@@ -947,94 +942,89 @@ class SqlAlchemyTransactionQueryRepository(
                 .label("in_progress"),
             )
             .select_from(windowed_metrics_cte)
-            .group_by(bucket_expr)
-            .order_by(bucket_expr.asc())
+            .group_by(bucket_expr, normalized_doc_type)
+            .order_by(bucket_expr.asc(), normalized_doc_type.asc())
         )
         series_rows = (await self.session.execute(series_stmt)).mappings().all()
-        series_by_bucket: dict[datetime, VolumeSeriesBucket] = {}
+
+        buckets_acc: dict[datetime, _BucketAccumulator] = {}
+        doc_types_acc: dict[str, _DocTypeAccumulator] = {}
         for row in series_rows:
             bucket_dt = _normalize_utc_bucket(row["bucket_start"])
             if bucket_dt is None:
                 continue
-            series_by_bucket[bucket_dt] = VolumeSeriesBucket(
-                bucket_start=bucket_dt,
-                total=int(row["total"] or 0),
-                inbound=int(row["inbound"] or 0),
-                outbound=int(row["outbound"] or 0),
-                delivered=int(row["delivered"] or 0),
-                failed=int(row["failed"] or 0),
-                in_progress=int(row["in_progress"] or 0),
+            doc_type = str(row["doc_type"])
+            row_total = int(row["total"] or 0)
+            row_inbound = int(row["inbound"] or 0)
+            row_outbound = int(row["outbound"] or 0)
+            row_delivered = int(row["delivered"] or 0)
+            row_failed = int(row["failed"] or 0)
+            row_in_progress = int(row["in_progress"] or 0)
+
+            bucket_entry = buckets_acc.setdefault(bucket_dt, _BucketAccumulator())
+            bucket_entry.total += row_total
+            bucket_entry.inbound += row_inbound
+            bucket_entry.outbound += row_outbound
+            bucket_entry.delivered += row_delivered
+            bucket_entry.failed += row_failed
+            bucket_entry.in_progress += row_in_progress
+            bucket_entry.doc_type_counts[doc_type] = (
+                bucket_entry.doc_type_counts.get(doc_type, 0) + row_total
             )
 
+            doc_entry = doc_types_acc.setdefault(doc_type, _DocTypeAccumulator())
+            doc_entry.total_count += row_total
+            doc_entry.inbound_count += row_inbound
+            doc_entry.outbound_count += row_outbound
+            doc_entry.delivered_count += row_delivered
+            doc_entry.failed_count += row_failed
+            doc_entry.in_progress_count += row_in_progress
+
+        sorted_docs = sorted(
+            doc_types_acc.items(),
+            key=lambda kv: (-kv[1].total_count, kv[0]),
+        )
+        doc_type_limit = min(max(1, criteria.doc_type_limit), 25)
+        document_types = tuple(
+            DocumentTypeBreakdownItem(
+                transaction_type=doc_type,
+                total_count=acc.total_count,
+                inbound_count=acc.inbound_count,
+                outbound_count=acc.outbound_count,
+                delivered_count=acc.delivered_count,
+                failed_count=acc.failed_count,
+                in_progress_count=acc.in_progress_count,
+            )
+            for doc_type, acc in sorted_docs[:doc_type_limit]
+        )
+
+        chart_doc_type_limit = min(max(1, criteria.chart_doc_type_limit), 10)
+        top_chart_doc_types = tuple(doc_type for doc_type, _ in sorted_docs[:chart_doc_type_limit])
+
         volume_series = tuple(
-            series_by_bucket.get(
-                bucket_start,
-                VolumeSeriesBucket(
-                    bucket_start=bucket_start,
-                    total=0,
-                    inbound=0,
-                    outbound=0,
-                    delivered=0,
-                    failed=0,
-                    in_progress=0,
+            VolumeSeriesBucket(
+                bucket_start=bucket_start,
+                bucket_end=bucket_start + bucket_step,
+                total=acc.total if acc is not None else 0,
+                inbound=acc.inbound if acc is not None else 0,
+                outbound=acc.outbound if acc is not None else 0,
+                delivered=acc.delivered if acc is not None else 0,
+                failed=acc.failed if acc is not None else 0,
+                in_progress=acc.in_progress if acc is not None else 0,
+                by_document_type=(
+                    fold_bucket_document_types(
+                        acc.doc_type_counts,
+                        top_doc_types=top_chart_doc_types,
+                    )
+                    if acc is not None
+                    else ()
                 ),
             )
             for bucket_start in criteria.bucket_starts
+            for acc in (buckets_acc.get(bucket_start),)
         )
 
-        normalized_doc_type = func.coalesce(
-            func.nullif(func.btrim(windowed_metrics_cte.c.transaction_type), ""),
-            literal(UNKNOWN_TRANSACTION_TYPE),
-        ).label("doc_type")
-        doc_type_limit = min(max(1, criteria.doc_type_limit), 25)
-        doc_types_stmt = (
-            select(
-                normalized_doc_type,
-                func.count().label("total_count"),
-                func.count()
-                .filter(windowed_metrics_cte.c.direction == EdiDirection.INBOUND.value)
-                .label("inbound_count"),
-                func.count()
-                .filter(windowed_metrics_cte.c.direction == EdiDirection.OUTBOUND.value)
-                .label("outbound_count"),
-                func.count()
-                .filter(
-                    windowed_metrics_cte.c.overall_status
-                    == TransactionOverallStatus.DELIVERED.value
-                )
-                .label("delivered_count"),
-                func.count()
-                .filter(
-                    windowed_metrics_cte.c.overall_status == TransactionOverallStatus.FAILED.value
-                )
-                .label("failed_count"),
-                func.count()
-                .filter(
-                    windowed_metrics_cte.c.overall_status
-                    == TransactionOverallStatus.IN_PROGRESS.value
-                )
-                .label("in_progress_count"),
-            )
-            .select_from(windowed_metrics_cte)
-            .group_by(normalized_doc_type)
-            .order_by(func.count().desc(), normalized_doc_type.asc())
-            .limit(doc_type_limit)
-        )
-        doc_type_rows = (await self.session.execute(doc_types_stmt)).mappings().all()
-        document_types = tuple(
-            DocumentTypeBreakdownItem(
-                transaction_type=str(row["doc_type"]),
-                total_count=int(row["total_count"] or 0),
-                inbound_count=int(row["inbound_count"] or 0),
-                outbound_count=int(row["outbound_count"] or 0),
-                delivered_count=int(row["delivered_count"] or 0),
-                failed_count=int(row["failed_count"] or 0),
-                in_progress_count=int(row["in_progress_count"] or 0),
-            )
-            for row in doc_type_rows
-        )
-
-        # Fetch both attention and recent feeds in a single query sharing one CTE materialization
+        # Fetch both attention (failed + stalled) and recent feeds in a single CTE materialization.
         full_base = self._build_unified_transactions_cte(criteria.tenant_id)
         windowed_full_cte = (
             select(full_base)
@@ -1052,11 +1042,13 @@ class SqlAlchemyTransactionQueryRepository(
         attention_sub = (
             select(literal(_FEED_KIND_ATTENTION).label("feed_kind"), windowed_full_cte)
             .where(
-                windowed_full_cte.c.overall_status.in_(
-                    (
-                        TransactionOverallStatus.FAILED.value,
-                        TransactionOverallStatus.IN_PROGRESS.value,
-                    )
+                or_(
+                    windowed_full_cte.c.overall_status == TransactionOverallStatus.FAILED.value,
+                    and_(
+                        windowed_full_cte.c.overall_status
+                        == TransactionOverallStatus.IN_PROGRESS.value,
+                        windowed_full_cte.c.created_at <= criteria.stalled_cutoff,
+                    ),
                 )
             )
             .order_by(
@@ -1090,10 +1082,10 @@ class SqlAlchemyTransactionQueryRepository(
             granularity=criteria.granularity,
             window_start=criteria.created_after,
             window_end=criteria.created_before,
+            stalled_threshold_minutes=criteria.stalled_threshold_minutes,
             kpis=kpis,
             volume_series=volume_series,
             document_types=document_types,
-            stage_health=stage_health,
             attention_transactions=tuple(attention_transactions),
             recent_transactions=tuple(recent_transactions),
         )

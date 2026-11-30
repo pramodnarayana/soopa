@@ -1,100 +1,65 @@
-"""Pure domain read models and window calculations for the Tenant EDI Operations Dashboard."""
+"""Pure domain read models for the Tenant EDI Operations Dashboard."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from enum import StrEnum
+from datetime import datetime, timedelta
 
-from edi.domain.transaction.summary import TransactionStageName, TransactionSummary
+from seedwork.domain.time_series import (
+    OTHER_CATEGORY,
+    UNKNOWN_CATEGORY,
+    RollingTimeWindow,
+    TimeBucketGranularity,
+    TimeWindowBounds,
+    compute_rate_pct,
+    fold_top_category_counts,
+    get_bucket_step,
+    resolve_time_window_bounds,
+    truncate_to_utc_bucket,
+)
 
-UNKNOWN_TRANSACTION_TYPE = "UNKNOWN"
+from edi.domain.transaction.summary import TransactionSummary
 
+UNKNOWN_TRANSACTION_TYPE = UNKNOWN_CATEGORY
+OTHER_TRANSACTION_TYPE = OTHER_CATEGORY
+DEFAULT_STALLED_THRESHOLD_MINUTES = 5
+DEFAULT_STALLED_THRESHOLD = timedelta(minutes=DEFAULT_STALLED_THRESHOLD_MINUTES)
+DEFAULT_CHART_DOC_TYPE_LIMIT = 5
 
-class DashboardTimeWindow(StrEnum):
-    """Supported rolling operational windows for the Tenant EDI Dashboard."""
-
-    HOURS_24 = "24h"
-    DAYS_7 = "7d"
-    DAYS_30 = "30d"
-
-
-class DashboardBucketGranularity(StrEnum):
-    """Time-series aggregation bucket width."""
-
-    HOUR = "hour"
-    DAY = "day"
-
-
-@dataclass(frozen=True, kw_only=True)
-class _DashboardWindowSpec:
-    granularity: DashboardBucketGranularity
-    bucket_count: int
-    step: timedelta
-
-
-_WINDOW_SPECS: Mapping[DashboardTimeWindow, _DashboardWindowSpec] = {
-    DashboardTimeWindow.HOURS_24: _DashboardWindowSpec(
-        granularity=DashboardBucketGranularity.HOUR,
-        bucket_count=24,
-        step=timedelta(hours=1),
-    ),
-    DashboardTimeWindow.DAYS_7: _DashboardWindowSpec(
-        granularity=DashboardBucketGranularity.DAY,
-        bucket_count=7,
-        step=timedelta(days=1),
-    ),
-    DashboardTimeWindow.DAYS_30: _DashboardWindowSpec(
-        granularity=DashboardBucketGranularity.DAY,
-        bucket_count=30,
-        step=timedelta(days=1),
-    ),
-}
-
-
-@dataclass(frozen=True, kw_only=True)
-class DashboardWindowBounds:
-    """Resolved UTC boundaries and gapless bucket sequence for a dashboard window."""
-
-    window: DashboardTimeWindow
-    granularity: DashboardBucketGranularity
-    start_at: datetime
-    end_at: datetime
-    bucket_starts: tuple[datetime, ...]
-
-
-def resolve_dashboard_window_bounds(
-    window: DashboardTimeWindow,
-    now: datetime | None = None,
-) -> DashboardWindowBounds:
-    """Resolve deterministic UTC window bounds and contiguous bucket start timestamps."""
-    resolved_now = (now or datetime.now(UTC)).astimezone(UTC)
-    spec = _WINDOW_SPECS[window]
-
-    if spec.granularity == DashboardBucketGranularity.HOUR:
-        current_bucket = resolved_now.replace(minute=0, second=0, microsecond=0)
-    else:
-        current_bucket = resolved_now.replace(hour=0, minute=0, second=0, microsecond=0)
-
-    start_at = current_bucket - spec.step * (spec.bucket_count - 1)
-    bucket_starts = tuple(start_at + spec.step * offset for offset in range(spec.bucket_count))
-
-    return DashboardWindowBounds(
-        window=window,
-        granularity=spec.granularity,
-        start_at=start_at,
-        end_at=resolved_now,
-        bucket_starts=bucket_starts,
-    )
+DashboardTimeWindow = RollingTimeWindow
+DashboardBucketGranularity = TimeBucketGranularity
+DashboardWindowBounds = TimeWindowBounds
+resolve_dashboard_window_bounds = resolve_time_window_bounds
 
 
 def compute_success_rate_pct(delivered: int, failed: int) -> float | None:
     """Compute delivery success rate over resolved transactions (delivered + failed)."""
-    resolved_total = delivered + failed
-    if resolved_total <= 0:
-        return None
-    return round((delivered / resolved_total) * 100.0, 1)
+    return compute_rate_pct(delivered, delivered + failed)
+
+
+@dataclass(frozen=True, kw_only=True)
+class BucketDocumentTypeCount:
+    """Transaction count for a single EDI document type within one time bucket."""
+
+    transaction_type: str
+    count: int
+
+
+def fold_bucket_document_types(
+    counts: Mapping[str, int],
+    *,
+    top_doc_types: tuple[str, ...],
+) -> tuple[BucketDocumentTypeCount, ...]:
+    """Order per-bucket counts by window top document types and fold the rest into OTHER."""
+    return tuple(
+        BucketDocumentTypeCount(transaction_type=item.category, count=item.count)
+        for item in fold_top_category_counts(
+            counts,
+            top_categories=top_doc_types,
+            other_label=OTHER_TRANSACTION_TYPE,
+        )
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -106,9 +71,12 @@ class TransactionDashboardCriteria:
     granularity: DashboardBucketGranularity
     created_after: datetime
     created_before: datetime
+    stalled_cutoff: datetime
     bucket_starts: tuple[datetime, ...]
+    stalled_threshold_minutes: int = DEFAULT_STALLED_THRESHOLD_MINUTES
     recent_limit: int = 8
     doc_type_limit: int = 8
+    chart_doc_type_limit: int = DEFAULT_CHART_DOC_TYPE_LIMIT
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,6 +98,7 @@ class DashboardKpis:
     delivered_count: int
     failed_count: int
     in_progress_count: int
+    stalled_count: int
     replayed_count: int
     success_rate_pct: float | None
     failed_by_stage: StageFailureBreakdown
@@ -137,15 +106,17 @@ class DashboardKpis:
 
 @dataclass(frozen=True, kw_only=True)
 class VolumeSeriesBucket:
-    """Single time-bucketed transaction volume snapshot."""
+    """Single UTC time-bucketed transaction volume snapshot."""
 
     bucket_start: datetime
+    bucket_end: datetime
     total: int
     inbound: int
     outbound: int
     delivered: int
     failed: int
     in_progress: int
+    by_document_type: tuple[BucketDocumentTypeCount, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -162,17 +133,6 @@ class DocumentTypeBreakdownItem:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PipelineStageHealthItem:
-    """Execution state distribution for one canonical EDI pipeline stage."""
-
-    stage: TransactionStageName
-    completed_count: int
-    failed_count: int
-    pending_count: int
-    skipped_count: int
-
-
-@dataclass(frozen=True, kw_only=True)
 class TransactionDashboardSummary:
     """Complete pure-transaction operational snapshot for the Tenant EDI Dashboard."""
 
@@ -180,26 +140,33 @@ class TransactionDashboardSummary:
     granularity: DashboardBucketGranularity
     window_start: datetime
     window_end: datetime
+    stalled_threshold_minutes: int
     kpis: DashboardKpis
     volume_series: tuple[VolumeSeriesBucket, ...]
     document_types: tuple[DocumentTypeBreakdownItem, ...]
-    stage_health: tuple[PipelineStageHealthItem, ...]
     attention_transactions: tuple[TransactionSummary, ...]
     recent_transactions: tuple[TransactionSummary, ...]
 
 
 __all__ = [
+    "DEFAULT_CHART_DOC_TYPE_LIMIT",
+    "DEFAULT_STALLED_THRESHOLD",
+    "DEFAULT_STALLED_THRESHOLD_MINUTES",
+    "OTHER_TRANSACTION_TYPE",
     "UNKNOWN_TRANSACTION_TYPE",
+    "BucketDocumentTypeCount",
     "DashboardBucketGranularity",
     "DashboardKpis",
     "DashboardTimeWindow",
     "DashboardWindowBounds",
     "DocumentTypeBreakdownItem",
-    "PipelineStageHealthItem",
     "StageFailureBreakdown",
     "TransactionDashboardCriteria",
     "TransactionDashboardSummary",
     "VolumeSeriesBucket",
     "compute_success_rate_pct",
+    "fold_bucket_document_types",
+    "get_bucket_step",
     "resolve_dashboard_window_bounds",
+    "truncate_to_utc_bucket",
 ]

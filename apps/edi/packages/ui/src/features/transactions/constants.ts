@@ -40,6 +40,7 @@ export const TIME_RANGE_PRESETS: readonly {
   readonly value: TimeRangePreset;
   readonly label: string;
 }[] = [
+  { value: '6h', label: 'Last 6h' },
   { value: '24h', label: 'Last 24h' },
   { value: '7d', label: 'Last 7d' },
   { value: '30d', label: 'Last 30d' },

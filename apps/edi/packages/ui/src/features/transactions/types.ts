@@ -23,7 +23,7 @@ export type SortOrder = 'asc' | 'desc';
 
 export type ReplayCheckpoint = 'TRANSFORM' | 'DELIVERY';
 
-export const TimeRangePresetSchema = z.enum(['24h', '7d', '30d', 'all']);
+export const TimeRangePresetSchema = z.enum(['6h', '24h', '7d', '30d', 'all']);
 export type TimeRangePreset = z.infer<typeof TimeRangePresetSchema>;
 
 export interface TransactionsInitialFilters {
@@ -31,6 +31,8 @@ export interface TransactionsInitialFilters {
   readonly directions?: readonly EdiDirection[];
   readonly transactionTypes?: readonly string[];
   readonly timeRange?: TimeRangePreset;
+  readonly createdAfter?: string;
+  readonly createdBefore?: string;
 }
 
 export interface TransactionsSearchParams {
@@ -38,6 +40,15 @@ export interface TransactionsSearchParams {
   readonly direction?: EdiDirection;
   readonly transactionType?: string;
   readonly timeRange?: TimeRangePreset;
+  readonly createdAfter?: string;
+  readonly createdBefore?: string;
+}
+
+function parseIsoTimestampParam(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || Number.isNaN(Date.parse(trimmed))) return undefined;
+  return trimmed;
 }
 
 export function parseTransactionsSearchParams(
@@ -50,12 +61,16 @@ export function parseTransactionsSearchParams(
     typeof search.transactionType === 'string' && search.transactionType.trim().length > 0
       ? search.transactionType.trim()
       : undefined;
+  const createdAfter = parseIsoTimestampParam(search.createdAfter);
+  const createdBefore = parseIsoTimestampParam(search.createdBefore);
 
   return {
     ...(status.success ? { status: status.data } : {}),
     ...(direction.success ? { direction: direction.data } : {}),
     ...(transactionType ? { transactionType } : {}),
     ...(timeRange.success ? { timeRange: timeRange.data } : {}),
+    ...(createdAfter ? { createdAfter } : {}),
+    ...(createdBefore ? { createdBefore } : {}),
   };
 }
 

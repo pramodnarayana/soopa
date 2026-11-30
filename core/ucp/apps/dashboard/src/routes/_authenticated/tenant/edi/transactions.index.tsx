@@ -16,7 +16,14 @@ function TransactionsRoute() {
   const search = Route.useSearch();
 
   const initialFilters = useMemo<TransactionsInitialFilters | undefined>(() => {
-    if (!search.status && !search.direction && !search.transactionType && !search.timeRange) {
+    if (
+      !search.status &&
+      !search.direction &&
+      !search.transactionType &&
+      !search.timeRange &&
+      !search.createdAfter &&
+      !search.createdBefore
+    ) {
       return undefined;
     }
     return {
@@ -24,10 +31,19 @@ function TransactionsRoute() {
       directions: search.direction ? [search.direction] : undefined,
       transactionTypes: search.transactionType ? [search.transactionType] : undefined,
       timeRange: search.timeRange,
+      createdAfter: search.createdAfter,
+      createdBefore: search.createdBefore,
     };
-  }, [search.direction, search.status, search.timeRange, search.transactionType]);
+  }, [
+    search.createdAfter,
+    search.createdBefore,
+    search.direction,
+    search.status,
+    search.timeRange,
+    search.transactionType,
+  ]);
 
-  const filterKey = `${search.status ?? ''}|${search.direction ?? ''}|${search.transactionType ?? ''}|${search.timeRange ?? ''}`;
+  const filterKey = `${search.status ?? ''}|${search.direction ?? ''}|${search.transactionType ?? ''}|${search.timeRange ?? ''}|${search.createdAfter ?? ''}|${search.createdBefore ?? ''}`;
 
   return (
     <TransactionsPage

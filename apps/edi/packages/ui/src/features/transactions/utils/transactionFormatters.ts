@@ -1,6 +1,7 @@
 import { EDI_DOC_TYPE_LABELS } from '../constants';
 
 export { formatRelativeTime, formatUtcTimestamp } from '@soopa/ui/lib/date-time';
+export { formatLocalTimeRangeChip as formatTimeWindowChip } from '@soopa/ui/lib/time-series';
 
 import type {
   EdiDirection,
@@ -397,7 +398,7 @@ export function computeTimeRangeAfter(
   now: Date = new Date(),
 ): string | undefined {
   if (preset === 'all') return undefined;
-  const hours = preset === '24h' ? 24 : preset === '7d' ? 24 * 7 : 24 * 30;
+  const hours = preset === '6h' ? 6 : preset === '24h' ? 24 : preset === '7d' ? 24 * 7 : 24 * 30;
   return new Date(now.getTime() - hours * 60 * 60 * 1000).toISOString();
 }
 

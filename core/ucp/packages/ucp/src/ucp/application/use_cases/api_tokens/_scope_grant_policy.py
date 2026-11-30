@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from identity.domain.api_token import validate_token_scopes
 from identity.domain.authorization import (
@@ -58,7 +58,7 @@ async def resolve_effective_caller_authority(
 def _evaluate_explicit_scopes(
     canonical_scopes: tuple[str, ...],
     *,
-    catalog_by_code: dict[str, CapabilityDescriptor],
+    catalog_by_code: Mapping[str, CapabilityDescriptor],
     enabled_apps: frozenset[str],
     effective_caps: frozenset[str],
     effective_admin: bool,

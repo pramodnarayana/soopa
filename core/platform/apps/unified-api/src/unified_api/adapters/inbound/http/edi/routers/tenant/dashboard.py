@@ -9,7 +9,6 @@ from edi.application.use_cases.trace.get_edi_dashboard_summary_use_case import (
     DocumentTypeBreakdownDTO,
     GetEdiDashboardSummaryQuery,
     GetEdiDashboardSummaryUseCase,
-    PipelineStageHealthDTO,
     VolumeSeriesBucketDTO,
 )
 from edi.application.use_cases.trace.list_transactions_use_case import TransactionSummaryDTO
@@ -38,10 +37,10 @@ class EdiDashboardSummaryResponse(BaseModel):
     granularity: str
     window_start: datetime
     window_end: datetime
+    stalled_threshold_minutes: int
     kpis: DashboardKpisDTO
     volume_series: list[VolumeSeriesBucketDTO]
     document_types: list[DocumentTypeBreakdownDTO]
-    stage_health: list[PipelineStageHealthDTO]
     attention_transactions: list[TransactionSummaryDTO]
     recent_transactions: list[TransactionSummaryDTO]
 
@@ -56,10 +55,10 @@ async def get_edi_dashboard_summary(
     uow: DataPlaneUnitOfWorkPort = Depends(get_data_plane_uow),
     window: DashboardTimeWindow = Query(
         DashboardTimeWindow.HOURS_24,
-        description="Rolling operational time window (24h, 7d, or 30d)",
+        description="Rolling operational time window (6h, 24h, 7d, or 30d)",
     ),
 ) -> EdiDashboardSummaryResponse:
-    """Return Data-Plane transaction operational KPIs, volume trend, mix, and recent feed."""
+    """Return Data-Plane transaction operational KPIs, volume trend, doc mix, and recent feed."""
     async with uow:
         summary = await GetEdiDashboardSummaryUseCase(uow).execute(
             GetEdiDashboardSummaryQuery(
@@ -72,10 +71,10 @@ async def get_edi_dashboard_summary(
             granularity=summary.granularity,
             window_start=summary.window_start,
             window_end=summary.window_end,
+            stalled_threshold_minutes=summary.stalled_threshold_minutes,
             kpis=summary.kpis,
             volume_series=list(summary.volume_series),
             document_types=list(summary.document_types),
-            stage_health=list(summary.stage_health),
             attention_transactions=list(summary.attention_transactions),
             recent_transactions=list(summary.recent_transactions),
         )

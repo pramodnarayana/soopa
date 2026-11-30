@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.transaction.summary import (
@@ -84,24 +84,43 @@ def test_get_edi_dashboard_summary_serializes_typed_metrics_response() -> None:
             created_at=now,
             updated_at=now,
         ),
+        TransactionSummary(
+            trace_id="trace_stalled_1",
+            direction="INBOUND",
+            overall_status=TransactionOverallStatus.IN_PROGRESS,
+            ingest_status=TransactionStageState.COMPLETED,
+            transform_status=TransactionStageState.COMPLETED,
+            delivery_status=TransactionStageState.PENDING,
+            transaction_type="204",
+            created_at=now - timedelta(minutes=10),
+            updated_at=now - timedelta(minutes=10),
+        ),
     ]
     client = TestClient(_build_dashboard_app(uow))
 
-    resp = client.get(f"/api/v1/tenants/{TENANT_ID}/edi/dashboard?window=7d")
+    resp = client.get(f"/api/v1/tenants/{TENANT_ID}/edi/dashboard?window=6h")
     assert resp.status_code == 200
     body = resp.json()
 
-    assert body["window"] == "7d"
-    assert body["granularity"] == "day"
-    assert len(body["volume_series"]) == 7
-    assert body["kpis"]["total_transactions"] == 2
+    assert body["window"] == "6h"
+    assert body["granularity"] == "15m"
+    assert body["stalled_threshold_minutes"] == 5
+    assert "stage_health" not in body
+    assert len(body["volume_series"]) == 24
+    assert "bucket_end" in body["volume_series"][0]
+    assert "by_document_type" in body["volume_series"][0]
+    assert body["kpis"]["total_transactions"] == 3
     assert body["kpis"]["delivered_count"] == 1
     assert body["kpis"]["failed_count"] == 1
+    assert body["kpis"]["stalled_count"] == 1
     assert body["kpis"]["success_rate_pct"] == 50.0
     assert body["kpis"]["failed_by_stage"] == {"ingest": 0, "transform": 0, "delivery": 1}
     assert len(body["document_types"]) == 2
-    assert [t["trace_id"] for t in body["attention_transactions"]] == ["trace_fail_1"]
-    assert len(body["recent_transactions"]) == 2
+    assert [t["trace_id"] for t in body["attention_transactions"]] == [
+        "trace_fail_1",
+        "trace_stalled_1",
+    ]
+    assert len(body["recent_transactions"]) == 3
 
 
 def test_get_edi_dashboard_summary_rejects_invalid_window_with_422() -> None:

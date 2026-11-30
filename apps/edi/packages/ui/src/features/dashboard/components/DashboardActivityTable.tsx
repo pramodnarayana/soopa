@@ -1,11 +1,4 @@
 import { Button } from '@soopa/ui/components/ui/button';
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@soopa/ui/components/ui/card';
 import { DataTable } from '@soopa/ui/components/ui/data-table';
 import {
   SegmentedControl,
@@ -13,7 +6,7 @@ import {
 } from '@soopa/ui/components/ui/segmented-control';
 import type { ColumnDef } from '@tanstack/react-table';
 import { ArrowRight, CheckCircle2, ChevronRight } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import {
   DirectionFlowCell,
   MiniPipelineProgress,
@@ -32,7 +25,7 @@ export interface DashboardActivityTableProps {
   readonly attentionTransactions: readonly TransactionSummary[];
   readonly recentTransactions: readonly TransactionSummary[];
   readonly failedCount: number;
-  readonly inProgressCount: number;
+  readonly stalledCount: number;
   readonly onTraceClick?: (traceId: string) => void;
   readonly getTraceHref?: (traceId: string) => string;
   readonly onViewAllTransactions?: () => void;
@@ -43,24 +36,26 @@ export function DashboardActivityTable({
   attentionTransactions,
   recentTransactions,
   failedCount,
-  inProgressCount,
+  stalledCount,
   onTraceClick,
   getTraceHref,
   onViewAllTransactions,
   onViewAttentionTransactions,
 }: DashboardActivityTableProps) {
+  const feedHeadingId = useId();
   const [userSelectedTab, setUserSelectedTab] = useState<ActivityFeedTab | null>(null);
   const activeTab: ActivityFeedTab =
     userSelectedTab ?? (attentionTransactions.length > 0 ? 'attention' : 'recent');
 
-  const totalAttentionCount = failedCount + inProgressCount;
+  const hasStalled = stalledCount > 0;
+  const totalAttentionCount = failedCount + stalledCount;
   const attentionTargetStatus: AttentionStatusFilter = failedCount > 0 ? 'FAILED' : 'IN_PROGRESS';
 
   const tabOptions = useMemo<readonly SegmentedControlOption<ActivityFeedTab>[]>(
     () => [
       {
         value: 'attention',
-        label: 'Needs Attention',
+        label: hasStalled ? 'Needs Attention' : 'Failed',
         badge:
           totalAttentionCount > 0 ? (
             <span
@@ -76,7 +71,7 @@ export function DashboardActivityTable({
       },
       { value: 'recent', label: 'Recent Activity' },
     ],
-    [failedCount, totalAttentionCount],
+    [failedCount, hasStalled, totalAttentionCount],
   );
 
   const rows = useMemo(
@@ -172,18 +167,11 @@ export function DashboardActivityTable({
   );
 
   return (
-    <Card>
-      <CardHeader className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="space-y-1">
-          <CardTitle className="text-base font-semibold tracking-tight">
-            Live Transaction Feed
-          </CardTitle>
-          <CardDescription className="text-xs">
-            {activeTab === 'attention'
-              ? 'Failed and in-progress interchanges prioritized for triage'
-              : 'Most recent inbound and outbound interchanges in the selected window'}
-          </CardDescription>
-        </div>
+    <section aria-labelledby={feedHeadingId} className="space-y-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <h2 id={feedHeadingId} className="text-base font-semibold tracking-tight text-foreground">
+          Live Transaction Feed
+        </h2>
 
         <div className="flex flex-wrap items-center gap-2">
           <SegmentedControl
@@ -202,7 +190,7 @@ export function DashboardActivityTable({
               className="h-8 gap-1.5 text-xs"
               onClick={() => onViewAttentionTransactions(attentionTargetStatus)}
             >
-              {failedCount > 0 ? 'View All Failures' : 'View In Progress'}
+              {failedCount > 0 ? 'View All Failures' : 'Inspect Stalled'}
               <ArrowRight aria-hidden="true" className="h-3.5 w-3.5" />
             </Button>
           ) : onViewAllTransactions ? (
@@ -218,40 +206,38 @@ export function DashboardActivityTable({
             </Button>
           ) : null}
         </div>
-      </CardHeader>
+      </div>
 
-      <CardContent className="pt-0">
-        <DataTable
-          columns={columns}
-          data={rows}
-          variant="grid"
-          maxHeight="none"
-          ariaLabel={
-            activeTab === 'attention'
-              ? 'EDI transactions requiring attention'
-              : 'Recent EDI transactions'
-          }
-          getRowId={(row) => row.trace_id}
-          getRowHref={getTraceHref ? (row) => getTraceHref(row.trace_id) : undefined}
-          onRowClick={onTraceClick ? (row) => onTraceClick(row.trace_id) : undefined}
-          emptyIcon={
-            activeTab === 'attention' ? (
-              <CheckCircle2
-                aria-hidden="true"
-                className="h-5 w-5 text-emerald-600 dark:text-emerald-400"
-              />
-            ) : undefined
-          }
-          emptyTitle={
-            activeTab === 'attention' ? 'All clear in this window' : 'No recent transactions'
-          }
-          emptyDescription={
-            activeTab === 'attention'
-              ? 'No failed or stalled EDI transactions require triage right now.'
-              : 'Transactions will appear here as soon as interchanges flow through EDI.'
-          }
-        />
-      </CardContent>
-    </Card>
+      <DataTable
+        columns={columns}
+        data={rows}
+        variant="grid"
+        maxHeight="none"
+        ariaLabel={
+          activeTab === 'attention'
+            ? 'Failed or stalled EDI transactions'
+            : 'Recent EDI transactions'
+        }
+        getRowId={(row) => row.trace_id}
+        getRowHref={getTraceHref ? (row) => getTraceHref(row.trace_id) : undefined}
+        onRowClick={onTraceClick ? (row) => onTraceClick(row.trace_id) : undefined}
+        emptyIcon={
+          activeTab === 'attention' ? (
+            <CheckCircle2
+              aria-hidden="true"
+              className="h-5 w-5 text-emerald-600 dark:text-emerald-400"
+            />
+          ) : undefined
+        }
+        emptyTitle={
+          activeTab === 'attention' ? 'All clear in this window' : 'No recent transactions'
+        }
+        emptyDescription={
+          activeTab === 'attention'
+            ? 'No failed or stalled EDI transactions require triage right now.'
+            : 'Transactions will appear here as soon as interchanges flow through EDI.'
+        }
+      />
+    </section>
   );
 }

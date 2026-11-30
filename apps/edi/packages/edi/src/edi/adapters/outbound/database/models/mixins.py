@@ -342,7 +342,7 @@ class InboundRouteMixin(TimestampMixin):
 
     @declared_attr
     def content_match_rule(cls) -> Mapped[JsonDict | None]:
-        return mapped_column(JSONB, nullable=True)
+        return mapped_column(JSONB(none_as_null=True), nullable=True)
 
     @declared_attr
     def processing_mode(cls) -> Mapped[str]:

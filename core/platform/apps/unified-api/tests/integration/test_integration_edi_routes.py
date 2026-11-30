@@ -298,9 +298,22 @@ async def test_edi_dashboard_summary_contract(
     dash_res = await auth_client.get(f"/api/v1/tenants/{tenant_id}/edi/dashboard")
     assert dash_res.status_code == 200, dash_res.text
     body = dash_res.json()
-    assert "window" in body
-    assert "kpis" in body
+    assert body["window"] == "24h"
+    assert body["granularity"] == "hour"
+    assert body["stalled_threshold_minutes"] == 5
+    assert "stage_health" not in body
+    assert "stalled_count" in body["kpis"]
     assert isinstance(body["volume_series"], list)
+    assert len(body["volume_series"]) == 24
+    assert "bucket_end" in body["volume_series"][0]
+    assert "by_document_type" in body["volume_series"][0]
+
+    dash_6h = await auth_client.get(f"/api/v1/tenants/{tenant_id}/edi/dashboard?window=6h")
+    assert dash_6h.status_code == 200, dash_6h.text
+    body_6h = dash_6h.json()
+    assert body_6h["window"] == "6h"
+    assert body_6h["granularity"] == "15m"
+    assert len(body_6h["volume_series"]) == 24
 
 
 async def _seed_partner_account(
@@ -348,7 +361,10 @@ async def test_edi_outbound_submission_appears_in_transactions_list(
         json={
             "account_id": account_code,
             "transaction_type": "850",
-            "payload": {"po_number": "PO-777", "items": [{"sku": "SKU-1", "qty": 5}]},
+            "payload": {
+                "BEG": {"BEG03": "PO-777", "BEG05": "20261130"},
+                "items": [{"sku": "SKU-1", "qty": 5}],
+            },
         },
     )
     assert submit_res.status_code == 202, submit_res.text
@@ -363,6 +379,21 @@ async def test_edi_outbound_submission_appears_in_transactions_list(
     list_body = list_res.json()
     assert list_body["total_count"] >= 1
     assert any(item["trace_id"] == trace_id for item in list_body["items"])
+
+    # Live PostgreSQL 15-minute date_bin + per-bucket document-type aggregation
+    dash_6h = await auth_client.get(
+        f"/api/v1/tenants/{tenant_id}/edi/dashboard",
+        params={"window": "6h"},
+    )
+    assert dash_6h.status_code == 200, dash_6h.text
+    dash_body = dash_6h.json()
+    assert dash_body["granularity"] == "15m"
+    assert dash_body["kpis"]["total_transactions"] >= 1
+    assert dash_body["kpis"]["stalled_count"] == 0
+    assert any(
+        any(doc["transaction_type"] == "850" for doc in bucket["by_document_type"])
+        for bucket in dash_body["volume_series"]
+    )
 
     bad_status_res = await auth_client.get(
         f"/api/v1/tenants/{tenant_id}/edi/transactions",

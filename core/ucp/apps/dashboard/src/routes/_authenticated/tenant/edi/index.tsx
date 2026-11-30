@@ -21,6 +21,8 @@ function EdiDashboard() {
         direction: filter?.directions?.[0],
         transactionType: filter?.transactionTypes?.[0],
         timeRange: filter?.timeRange,
+        createdAfter: filter?.createdAfter,
+        createdBefore: filter?.createdBefore,
       },
     });
   };

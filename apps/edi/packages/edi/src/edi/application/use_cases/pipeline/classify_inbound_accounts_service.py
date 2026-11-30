@@ -9,7 +9,7 @@ PartnerAccount metadata onto EdiJson.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import structlog
 
@@ -68,7 +68,7 @@ class ClassifyInboundAccountsService:
         *,
         uow: DataPlaneUnitOfWorkPort,
         candidates: Sequence[InboundRouteCandidate],
-        accounts_cache: dict[str, PartnerAccount | None],
+        accounts_by_id: Mapping[str, PartnerAccount],
         tenant_id: str,
         trace_id: str,
         trading_partner_id: str | None,
@@ -98,10 +98,7 @@ class ClassifyInboundAccountsService:
             resolution.status == InboundRouteResolutionStatus.ACTIVE
             and resolution.partner_account_id is not None
         ):
-            acct_key = resolution.partner_account_id
-            if acct_key not in accounts_cache:
-                accounts_cache[acct_key] = await uow.partner_accounts.get_by_id(tenant_id, acct_key)
-            account = accounts_cache[acct_key]
+            account = accounts_by_id.get(resolution.partner_account_id)
             if account is not None and account.status == PartnerAccountStatus.ACTIVE:
                 resolved_partner_account_id = account.id
                 resolved_account_id = account.account_id
@@ -199,13 +196,16 @@ class ClassifyInboundAccountsService:
 
         routes = await uow.inbound_routes.list_inbound_routes(tenant_id)
         candidates = _to_inbound_candidates(routes)
-        accounts_cache: dict[str, PartnerAccount | None] = {}
+        partner_accounts = await uow.partner_accounts.list_accounts(
+            tenant_id, trading_partner_id=trading_partner_id
+        )
+        accounts_by_id: Mapping[str, PartnerAccount] = {acct.id: acct for acct in partner_accounts}
 
         for edi_json in edi_jsons:
             await self._classify_single_json(
                 uow=uow,
                 candidates=candidates,
-                accounts_cache=accounts_cache,
+                accounts_by_id=accounts_by_id,
                 tenant_id=tenant_id,
                 trace_id=trace_id,
                 trading_partner_id=trading_partner_id,
