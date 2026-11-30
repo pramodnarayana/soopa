@@ -50,6 +50,7 @@ async def _seed_account(session: AsyncSession, *, tenant_id: str, account_id: st
             updated_at=now,
         )
     )
+    await session.flush()
     session.add(
         OrmPartnerAccount(
             id=generate_id(DomainIdPrefix.EDI_PARTNER_ACCOUNT),

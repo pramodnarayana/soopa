@@ -1,7 +1,7 @@
 import email
 
 """
-Integration tests for the AS2 inbound receiver endpoint: POST /as2
+Integration tests for the AS2 inbound receiver endpoint: POST /inbox
 
 Tests use real X.509 certificates and real S/MIME signed/encrypted payloads.
 All observability is wired with NoOp adapters — no infrastructure required.
@@ -58,7 +58,7 @@ class TestAS2ServerHealthProbes:
 
 class TestAS2MessageReceiving:
     """
-    Tests for the main /as2 inbound message flow.
+    Tests for the main /inbox inbound message flow.
     Payloads are real S/MIME signed/encrypted bytes built in conftest.py.
     """
 
@@ -111,13 +111,13 @@ class TestAS2MessageReceiving:
         assert b"processed" in response.content
         assert b"test-signed-001" in response.content
 
-    async def test_as2_message_from_unknown_partner_returns_security_failed_mdn(
+    async def test_as2_message_from_unknown_partner_returns_auth_failed_mdn(
         self, as2_client: AsyncClient, edi_payload: bytes
     ) -> None:
         """
-        A signed message from an AS2-ID not in our Trading Partner database
-        should return HTTP 200 but with disposition: failed/insufficient-message-security.
-        The endpoint must still return HTTP 200 (AS2 protocol requirement).
+        A message from an AS2-ID not configured in our Trading Partner connections
+        should return HTTP 200 with disposition: processed/error: authentication-failed.
+        The endpoint must still return HTTP 200 (RFC 4130 AS2 protocol requirement).
         """
         headers = _build_as2_headers(
             as2_from="UNKNOWN-PARTNER",
@@ -129,7 +129,7 @@ class TestAS2MessageReceiving:
 
         # AS2 protocol: always HTTP 200 — even for failures
         assert response.status_code == 200
-        assert b"insufficient-message-security" in response.content
+        assert b"authentication-failed" in response.content
 
     async def test_missing_mandatory_as2_headers_returns_400(
         self, as2_client: AsyncClient, edi_payload: bytes
@@ -206,3 +206,21 @@ class TestAS2MessageReceiving:
 
         assert response.status_code == 200
         assert b"authentication-failed" in response.content
+
+    async def test_invalid_host_header_returns_404(
+        self, as2_client: AsyncClient, sender_keypair: _KeypairFixture, edi_payload: bytes
+    ) -> None:
+        """
+        A request targeting an unrecognized Host domain must be rejected with HTTP 404
+        before tenant shard resolution or S/MIME processing.
+        """
+        headers = _build_as2_headers(
+            as2_from=sender_keypair.as2_id,
+            as2_to="SOOPAEDI-AS2-ID",
+            message_id="test-invalid-host-001",
+            content_type="application/edi-x12",
+        )
+        headers["host"] = "acme.invalid.example"
+        response = await as2_client.post("/inbox", content=edi_payload, headers=headers)
+
+        assert response.status_code == 404

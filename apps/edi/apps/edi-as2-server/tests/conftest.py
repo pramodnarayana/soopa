@@ -46,6 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from as2_server.dependencies import get_vault_service
 from as2_server.main import app
+from as2_server.settings import get_settings
 
 load_dotenv()
 
@@ -435,9 +436,10 @@ async def as2_client(
     app.state.tenant_slug_resolver = FakeTenantSlugResolver(tenant_id=tenant_id, slug="acme")
     app.state.crypto_service = SmimeCryptoService()
 
+    as2_base_domain = get_settings().as2_base_domain
     async with AsyncClient(
         transport=ASGITransport(app=app),
-        base_url="http://acme.as2.soopa.local",
+        base_url=f"http://acme.{as2_base_domain}",
     ) as client:
         yield client
 
