@@ -7,11 +7,11 @@ const queryClient = new QueryClient();
 
 export const Route = createRootRoute({
   component: () => (
-    <AuthProvider>
-      <QueryClientProvider client={queryClient}>
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
         <Outlet />
         <Toaster />
-      </QueryClientProvider>
-    </AuthProvider>
+      </AuthProvider>
+    </QueryClientProvider>
   ),
 });

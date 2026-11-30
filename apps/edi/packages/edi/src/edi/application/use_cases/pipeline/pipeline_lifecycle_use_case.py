@@ -7,6 +7,9 @@ from seedwork.domain.types import JsonDict
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_deterministic_id
 
+from edi.application.use_cases.pipeline.classify_inbound_accounts_service import (
+    ClassifyInboundAccountsService,
+)
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.enums import MessageStatus, PipelineEventType
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
@@ -27,9 +30,11 @@ class PipelineLifecycleUseCase:
         self,
         uow_factory: Callable[[], AbstractAsyncContextManager[DataPlaneUnitOfWorkPort]],
         publisher: OutboxPublisherPort | None = None,
+        account_classifier: ClassifyInboundAccountsService | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.publisher = publisher
+        self._account_classifier = account_classifier or ClassifyInboundAccountsService()
 
     async def handle_transform_successful(
         self, tenant_id: str, idempotency_key: str | None, payload: JsonDict
@@ -53,10 +58,14 @@ class PipelineLifecycleUseCase:
                     return
 
             if direction == EdiDirection.INBOUND.value:
+                isa_sender_val = payload.get("isa_sender_id")
+                isa_receiver_val = payload.get("isa_receiver_id")
                 gs_sender_val = payload.get("gs_sender_id")
                 gs_receiver_val = payload.get("gs_receiver_id")
                 txn_val = payload.get("transaction_type")
 
+                isa_sender_id = str(isa_sender_val) if isa_sender_val else None
+                isa_receiver_id = str(isa_receiver_val) if isa_receiver_val else None
                 gs_sender_id = str(gs_sender_val) if gs_sender_val else None
                 gs_receiver_id = str(gs_receiver_val) if gs_receiver_val else None
                 transaction_type = str(txn_val) if txn_val else None
@@ -70,6 +79,16 @@ class PipelineLifecycleUseCase:
                     )
                 await uow.edi_messages.update_edi_message_status(
                     trace_id, MessageStatus.TRANSFORMED
+                )
+                await self._account_classifier.classify_trace(
+                    uow=uow,
+                    tenant_id=tenant_id,
+                    trace_id=trace_id,
+                    isa_sender_id=isa_sender_id,
+                    isa_receiver_id=isa_receiver_id,
+                    gs_sender_id=gs_sender_id,
+                    gs_receiver_id=gs_receiver_id,
+                    transaction_type=transaction_type,
                 )
             else:
                 trading_partner_id = (

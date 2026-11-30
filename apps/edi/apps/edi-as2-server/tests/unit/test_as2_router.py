@@ -18,13 +18,11 @@ from fastapi.testclient import TestClient
 from observability import NoOpLogger, NoOpMetrics, NoOpTracer, ObservabilityProvider
 from secret_store.ports.secret_store_port import SecretStorePort
 from seedwork.domain.exceptions import Result
-from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
 from as2_server.adapters.inbound.http.multipart import render_mdn_report
 from as2_server.adapters.inbound.http.routers import as2, ops
 from as2_server.dependencies import get_receive_as2_use_case
-from as2_server.ports.outbound.repository_port import PartnerEntity
 
 _InboundHandler = Callable[
     [ProcessInboundAs2Command], Result[ProcessInboundAs2Result, As2InboundError]
@@ -104,24 +102,14 @@ def _build_test_app(
             "Message integrity check failed.",
         ),
         (
-            As2InboundError.partnership_not_found(
+            As2InboundError.connection_not_found(
+                tenant_id="ten_1",
                 as2_from="PARTNER_STATION",
                 as2_to="SOOPA_STATION",
                 message_id="<msg-001@partner.example>",
             ),
-            As2MdnDispositionModifier.INSUFFICIENT_MESSAGE_SECURITY.value,
+            As2MdnDispositionModifier.AUTHENTICATION_FAILED.value,
             "PARTNER_STATION",
-        ),
-        (
-            As2InboundError.tenant_not_found(
-                isa_sender="LOGIFLOW",
-                isa_receiver="GLTP",
-                as2_from="PARTNER_STATION",
-                as2_to="SOOPA_STATION",
-                message_id="<msg-001@partner.example>",
-            ),
-            As2MdnDispositionModifier.UNEXPECTED_PROCESSING_ERROR.value,
-            "ISA pair 'LOGIFLOW' -> 'GLTP'",
         ),
     ],
 )
@@ -138,9 +126,10 @@ def test_receive_as2_first_class_error_returns_rfc4130_mdn_disposition(
     recording_logger = _RecordingLogger()
     client = TestClient(_build_test_app(_return_err, logger=recording_logger))
     response = client.post(
-        "/as2/inbox",
+        "/inbox",
         content=b"ISA*00*...",
         headers={
+            "Host": "acme.as2.soopa.local",
             "AS2-To": "SOOPA_STATION",
             "AS2-From": "PARTNER_STATION",
             "Message-ID": "<msg-001@partner.example>",
@@ -156,9 +145,31 @@ def test_receive_as2_first_class_error_returns_rfc4130_mdn_disposition(
     logged_event, logged_fields = recording_logger.error_calls[0]
     assert logged_event == "as2_inbound_rejected"
     assert logged_fields["error_code"] == inbound_error.code.value
-    if "isa_sender" in inbound_error.details:
-        assert logged_fields["isa_sender"] == inbound_error.details["isa_sender"]
-        assert logged_fields["isa_receiver"] == inbound_error.details["isa_receiver"]
+
+
+def test_receive_as2_unknown_host_returns_http_404() -> None:
+    def _return_invalid_host(
+        _cmd: ProcessInboundAs2Command,
+    ) -> Result[ProcessInboundAs2Result, As2InboundError]:
+        return Result.fail(
+            As2InboundError.invalid_host_header(
+                host="unknown.example.com",
+                reason="Unrecognized AS2 host",
+            )
+        )
+
+    client = TestClient(_build_test_app(_return_invalid_host))
+    response = client.post(
+        "/inbox",
+        content=b"ISA*00*...",
+        headers={
+            "Host": "unknown.example.com",
+            "AS2-To": "SOOPA_STATION",
+            "AS2-From": "PARTNER_STATION",
+            "Message-ID": "<msg-404@partner.example>",
+        },
+    )
+    assert response.status_code == 404
 
 
 def test_receive_as2_inactive_route_returns_processed_mdn_to_remote_tp() -> None:
@@ -181,6 +192,8 @@ def test_receive_as2_inactive_route_returns_processed_mdn_to_remote_tp() -> None
                 mdn_headers={"Content-Type": "multipart/report"},
                 edi_message_id="edi_msg_1",
                 tenant_id="iam_ten_1",
+                trading_partner_id="tp_1",
+                as2_connection_id="as2c_1",
                 isa_sender="LOGIFLOW",
                 isa_receiver="GLTP",
                 routing_error=routing_error,
@@ -190,9 +203,10 @@ def test_receive_as2_inactive_route_returns_processed_mdn_to_remote_tp() -> None
     recording_logger = _RecordingLogger()
     client = TestClient(_build_test_app(_return_ok_with_routing_error, logger=recording_logger))
     response = client.post(
-        "/as2/inbox",
+        "/inbox",
         content=b"ISA*00*...",
         headers={
+            "Host": "acme.as2.soopa.local",
             "AS2-To": "SOOPA_STATION",
             "AS2-From": "PARTNER_STATION",
             "Message-ID": "<msg-003@partner.example>",
@@ -217,7 +231,7 @@ def test_receive_as2_error_without_as2_headers_returns_400() -> None:
         return Result.fail(As2InboundError.parse_failed(reason="Missing required AS2 headers"))
 
     client = TestClient(_build_test_app(_return_err))
-    response = client.post("/as2/inbox", content=b"invalid")
+    response = client.post("/inbox", content=b"invalid")
     assert response.status_code == 400
     assert "Missing required AS2 headers" in response.json()["detail"]
 
@@ -230,9 +244,10 @@ def test_receive_as2_orchestration_error_with_headers_returns_error_mdn() -> Non
 
     client = TestClient(_build_test_app(_raise_orchestration))
     response = client.post(
-        "/as2/inbox",
+        "/inbox",
         content=b"ISA*00*...",
         headers={
+            "Host": "acme.as2.soopa.local",
             "AS2-To": "SOOPA_STATION",
             "AS2-From": "PARTNER_STATION",
             "Message-ID": "<msg-002@partner.example>",
@@ -251,12 +266,12 @@ def test_receive_as2_orchestration_error_without_headers_returns_500() -> None:
         raise OrchestrationError("Downstream storage unavailable")
 
     client = TestClient(_build_test_app(_raise_orchestration))
-    response = client.post("/as2/inbox", content=b"ISA*00*...")
+    response = client.post("/inbox", content=b"ISA*00*...")
     assert response.status_code == 500
     assert response.json()["detail"] == "Internal server error"
 
 
-def test_ops_health_ready_and_metrics_endpoints() -> None:
+def test_ops_probe_endpoints_report_status() -> None:
     test_app = _build_test_app(
         lambda _cmd: Result.ok(
             ProcessInboundAs2Result(
@@ -264,6 +279,8 @@ def test_ops_health_ready_and_metrics_endpoints() -> None:
                 mdn_headers={"Content-Type": "text/plain"},
                 edi_message_id="edi_msg_1",
                 tenant_id="ten_1",
+                trading_partner_id="tp_1",
+                as2_connection_id="as2c_1",
                 isa_sender="LOGIFLOW",
                 isa_receiver="GLTP",
             )
@@ -288,43 +305,39 @@ def test_dependencies_guard_uninitialized_app_state() -> None:
     state_holder.state.s3_storage = None
     state_holder.state.db_router = None
     state_holder.state.tenant_resolver = None
+    state_holder.state.tenant_slug_resolver = None
     state_holder.state.crypto_service = None
 
     scope = {"type": "http", "app": state_holder, "headers": [], "method": "POST", "path": "/"}
     req = Request(scope)
-    dummy_session = cast(AsyncSession, object())
     dummy_vault = cast(SecretStorePort, object())
 
     with pytest.raises(HTTPException) as exc_s3:
-        get_receive_as2_use_case(req, dummy_session, dummy_vault)
+        get_receive_as2_use_case(req, dummy_vault)
     assert exc_s3.value.status_code == 503
 
     state_holder.state.s3_storage = object()
     with pytest.raises(HTTPException) as exc_db:
-        get_receive_as2_use_case(req, dummy_session, dummy_vault)
+        get_receive_as2_use_case(req, dummy_vault)
     assert exc_db.value.status_code == 503
 
     state_holder.state.db_router = object()
     with pytest.raises(HTTPException) as exc_tenant:
-        get_receive_as2_use_case(req, dummy_session, dummy_vault)
+        get_receive_as2_use_case(req, dummy_vault)
     assert exc_tenant.value.status_code == 503
 
     state_holder.state.tenant_resolver = object()
+    with pytest.raises(HTTPException) as exc_slug:
+        get_receive_as2_use_case(req, dummy_vault)
+    assert exc_slug.value.status_code == 503
+
+    state_holder.state.tenant_slug_resolver = object()
     with pytest.raises(HTTPException) as exc_crypto:
-        get_receive_as2_use_case(req, dummy_session, dummy_vault)
+        get_receive_as2_use_case(req, dummy_vault)
     assert exc_crypto.value.status_code == 503
 
 
-def test_render_mdn_report_and_partner_entity() -> None:
-    partner = PartnerEntity(
-        as2_id="STATION_A",
-        public_cert_pem="-----BEGIN CERTIFICATE-----",
-        active=True,
-        private_key_vault_ref="vault://as2_keys/key1",
-    )
-    assert partner.as2_id == "STATION_A"
-    assert partner.active is True
-
+def test_render_mdn_report_formats_disposition_messages() -> None:
     processed_mdn = AS2MDN(
         original_message_id="msg-100",
         disposition="automatic-action/MDN-sent-automatically; processed",

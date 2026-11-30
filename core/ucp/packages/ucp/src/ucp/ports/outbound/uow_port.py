@@ -3,7 +3,9 @@ from types import TracebackType
 from typing import Self
 
 from identity.ports.outbound.api_token_repository_port import ApiTokenRepositoryPort
+from identity.ports.outbound.capability_repository_port import CapabilityRepositoryPort
 from identity.ports.outbound.role_repository_port import RoleRepositoryPort
+from identity.ports.outbound.tenant_entitlement_port import TenantEntitlementPort
 from identity.ports.outbound.user_repository_port import UserRepositoryPort
 
 from ucp.ports.outbound.app_repository_port import AppRepositoryPort
@@ -23,6 +25,8 @@ class UcpUnitOfWorkPort(ABC):
     api_token_repo: ApiTokenRepositoryPort
     app_repo: AppRepositoryPort
     role_repo: RoleRepositoryPort
+    capability_repo: CapabilityRepositoryPort
+    tenant_entitlement_repo: TenantEntitlementPort
     webhook_repo: WebhookRepositoryPort
     idempotency_repo: IdempotencyRepositoryPort
 

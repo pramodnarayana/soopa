@@ -10,10 +10,15 @@ export const Route = createFileRoute('/_authenticated/tenant_/settings/notificat
 function NotificationTemplatesRoute() {
   const { tenantId, token } = useTenantContext();
 
-  if (!tenantId) {
+  if (!tenantId || !token) {
     return null;
   }
 
-  const apiUrl = getApiUrl('/api/v1/notifications');
-  return <NotificationTemplatesPage tenantId={tenantId} accessToken={token} apiUrl={apiUrl} />;
+  return (
+    <NotificationTemplatesPage
+      tenantId={tenantId}
+      accessToken={token}
+      apiUrl={getApiUrl('/api/v1/notifications')}
+    />
+  );
 }

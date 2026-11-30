@@ -5,9 +5,9 @@ from typing import Protocol
 
 from seedwork.events import EventEnvelope
 
+from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.enums import MessageStatus
-from edi.domain.transaction.stage_filter import StageFilterCriterion
 
 
 class EdiJsonRepositoryPort(Protocol):
@@ -23,14 +23,12 @@ class EdiJsonRepositoryPort(Protocol):
         self, tenant_id: str, idempotency_key: str
     ) -> EdiJson | None: ...
 
-    async def list_edi_json(self, tenant_id: str, key: str, value: str) -> Sequence[EdiJson]: ...
-
-    async def explorer_list_edi_json(
+    async def list_by_original_trace_id(
         self,
         tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
+        original_trace_id: str,
+        direction: EdiDirection,
         limit: int = 50,
-        offset: int = 0,
     ) -> Sequence[EdiJson]: ...
 
     async def save(self, aggregate: EdiJson) -> Sequence[EventEnvelope]: ...
@@ -42,7 +40,11 @@ class EdiJsonRepositoryPort(Protocol):
         trace_id: str,
         *,
         trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        account_id: str | None = None,
+        account_name: str | None = None,
         standard: str | None = None,
+        record_id: str | None = None,
     ) -> None: ...
 
     async def update_edi_json_status(self, trace_id: str, status: MessageStatus) -> None: ...

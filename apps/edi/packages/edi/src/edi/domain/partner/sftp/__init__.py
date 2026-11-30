@@ -1,17 +1,5 @@
-"""SFTP Domain Subdomain Package."""
+"""SFTP Connection Domain Models."""
 
-from edi.domain.partner.sftp.events import (
-    SftpPartnerCreatedEvent,
-    SftpPartnerDeletedEvent,
-    SftpPartnerEventType,
-    SftpPartnerUpdatedEvent,
-)
-from edi.domain.partner.sftp.partner import SFTPPartner
+from edi.domain.partner.sftp.connection import SftpConnection
 
-__all__ = [
-    "SFTPPartner",
-    "SftpPartnerCreatedEvent",
-    "SftpPartnerDeletedEvent",
-    "SftpPartnerEventType",
-    "SftpPartnerUpdatedEvent",
-]
+__all__ = ["SftpConnection"]

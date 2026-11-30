@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 
 from seedwork.domain.types import JsonDict
 
+from identity.domain.exceptions import IdentityError, IdentityErrorCode
+
 
 @dataclass(frozen=True)
 class TokenClaims:
@@ -33,6 +35,7 @@ class TokenClaims:
 # The canonical tenant ID used to represent the global platform administrator scope.
 PLATFORM_TENANT_ID = "ten_000000000000000000000000"
 PLATFORM_ADMIN_CAPABILITY = "platform:admin"
+CANONICAL_USER_ID_PREFIXES: tuple[str, ...] = ("iam_usr_", "usr_")
 
 M2M_API_KEY_PREFIX = "sp_api_"
 M2M_CLIENT_ID_PREFIX = "cli_"
@@ -51,6 +54,53 @@ class IdentityContext:
     permissions: tuple[str, ...] = ()
     tenant_roles: Mapping[str, list[str]] = field(default_factory=dict)
     capabilities: set[str] = field(default_factory=set)
+
+    @property
+    def is_canonical_user(self) -> bool:
+        """True when ``subject`` has been resolved to a canonical platform user ID."""
+        return self.subject.startswith(CANONICAL_USER_ID_PREFIXES)
+
+    def diagnose_account_configuration(
+        self,
+        active_tenant_id: str | None = None,
+    ) -> IdentityError | None:
+        """Return a first-class domain error when an authenticated human identity lacks
+        canonical user linkage or active tenant access; otherwise return ``None``."""
+        effective_tenant_id = active_tenant_id or self.tenant_id
+        if effective_tenant_id or self.is_platform_admin or self.authorized_tenants:
+            return None
+
+        raw_issuer = self.claims.get("iss")
+        idp_issuer = raw_issuer.strip().rstrip("/") if isinstance(raw_issuer, str) else ""
+        raw_realm = self.claims.get("owner") or self.claims.get("idp_realm")
+        idp_realm = raw_realm.strip() if isinstance(raw_realm, str) else ""
+
+        if not self.is_canonical_user:
+            return IdentityError(
+                code=IdentityErrorCode.IDENTITY_NOT_LINKED,
+                message=(
+                    "Your sign-in identity is not linked to a provisioned platform user account. "
+                    "Please contact your administrator."
+                ),
+                details={
+                    "idp_subject": self.subject,
+                    "idp_issuer": idp_issuer,
+                    "idp_realm": idp_realm,
+                },
+            )
+
+        return IdentityError(
+            code=IdentityErrorCode.NO_TENANT_ACCESS,
+            message=(
+                "Your user account does not have active access to any organization. "
+                "Please contact your administrator."
+            ),
+            details={
+                "user_id": self.subject,
+                "idp_issuer": idp_issuer,
+                "idp_realm": idp_realm,
+            },
+        )
 
     @property
     def is_platform_admin(self) -> bool:

@@ -1,12 +1,16 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from database.models.identity import ApiToken as ApiTokenORM
+from database.models.identity import IdentityOutbox
+from database.outbox_serializer import serialize_domain_event
+from seedwork.utils import generate_id
 from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from identity.domain.api_token import ApiToken
+from identity.domain.identity_context import PLATFORM_TENANT_ID
 from identity.ports.outbound.api_token_repository_port import ApiTokenRepositoryPort
 
 
@@ -34,6 +38,7 @@ class SqlAlchemyApiTokenRepository(ApiTokenRepositoryPort):
             name=orm_model.name,
             client_id=orm_model.client_id,
             secret_hash=orm_model.secret_hash,
+            scopes=tuple(orm_model.scopes or ()),
             last_used_at=_normalize_optional_utc(orm_model.last_used_at),
             expires_at=_normalize_optional_utc(orm_model.expires_at),
             active=orm_model.active,
@@ -49,6 +54,7 @@ class SqlAlchemyApiTokenRepository(ApiTokenRepositoryPort):
             name=domain_model.name,
             client_id=domain_model.client_id,
             secret_hash=domain_model.secret_hash,
+            scopes=list(domain_model.scopes),
             last_used_at=_normalize_optional_utc(domain_model.last_used_at),
             expires_at=_normalize_optional_utc(domain_model.expires_at),
             active=domain_model.active,
@@ -59,10 +65,22 @@ class SqlAlchemyApiTokenRepository(ApiTokenRepositoryPort):
     @staticmethod
     def _update_record_from_domain(orm_model: ApiTokenORM, domain_model: ApiToken) -> None:
         orm_model.name = domain_model.name
+        orm_model.scopes = list(domain_model.scopes)
         orm_model.last_used_at = _normalize_optional_utc(domain_model.last_used_at)
         orm_model.expires_at = _normalize_optional_utc(domain_model.expires_at)
         orm_model.active = domain_model.active
         orm_model.updated_at = _normalize_utc(domain_model.updated_at)
+
+    def _flush_events(self, token: ApiToken) -> None:
+        for event in token.pull_domain_events():
+            outbox_event = IdentityOutbox(
+                id=generate_id(IdentityOutbox.ID_PREFIX),
+                idempotency_key=event.idempotency_key,
+                tenant_id=event.get_routing_tenant_id() or PLATFORM_TENANT_ID,
+                event_type=event.event_name,
+                payload=serialize_domain_event(event),
+            )
+            self.session.add(outbox_event)
 
     async def get_all_by_tenant(self, tenant_id: str) -> list[ApiToken]:
         result = await self.session.execute(
@@ -97,6 +115,7 @@ class SqlAlchemyApiTokenRepository(ApiTokenRepositoryPort):
             self.session.add(orm_model)
         else:
             self._update_record_from_domain(orm_model, token)
+        self._flush_events(token)
         await self.session.flush()
         return self._to_domain_model(orm_model)
 
@@ -126,3 +145,26 @@ class SqlAlchemyApiTokenRepository(ApiTokenRepositoryPort):
         )
         orm_model = result.scalar_one_or_none()
         return self._to_domain_model(orm_model) if orm_model else None
+
+    async def record_last_used(
+        self,
+        token_id: str,
+        *,
+        used_at: datetime,
+        min_interval: timedelta = timedelta(minutes=5),
+    ) -> bool:
+        effective_used_at = _normalize_utc(used_at)
+        threshold = effective_used_at - min_interval
+        result = await self.session.execute(
+            update(ApiTokenORM)
+            .where(
+                ApiTokenORM.id == token_id,
+                ApiTokenORM.deleted_at.is_(None),
+                or_(
+                    ApiTokenORM.last_used_at.is_(None),
+                    ApiTokenORM.last_used_at <= threshold,
+                ),
+            )
+            .values(last_used_at=effective_used_at)
+        )
+        return cast(CursorResult[tuple[()]], result).rowcount > 0

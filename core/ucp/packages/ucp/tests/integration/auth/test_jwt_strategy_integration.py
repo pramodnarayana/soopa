@@ -4,11 +4,12 @@ from datetime import UTC, datetime
 import pytest
 from identity.adapters.outbound.database.role_repository import SqlAlchemyRoleRepository
 from identity.adapters.outbound.database.user_repository import SqlAlchemyUserRepository
-from identity.application.authenticate_use_case import TenantNotProvisionedError
 from identity.domain.constants import TenantIsolationMode, UserStatus
+from identity.domain.exceptions import IdentityError, IdentityErrorCode
 from identity.domain.identity_context import PLATFORM_TENANT_ID, TokenClaims
 from identity.domain.user import User
 from identity.ports.outbound.token_verifier_port import TokenVerifierPort
+from seedwork.domain.exceptions import Result
 from seedwork.utils import generate_id
 
 from ucp.adapters.outbound.database.tenant_repository import SqlAlchemyTenantRepository
@@ -24,8 +25,8 @@ class FakeTokenVerifier(TokenVerifierPort):
     def __init__(self, claims: TokenClaims):
         self.claims = claims
 
-    async def verify(self, token: str) -> TokenClaims:
-        return self.claims
+    async def verify(self, token: str) -> Result[TokenClaims, IdentityError]:
+        return Result.ok(self.claims)
 
 
 @pytest.fixture
@@ -99,7 +100,9 @@ async def test_jwt_strategy_resolves_idp_ids(jwt_strategy, db_session):
         )
     )
 
-    identity = await strategy.authenticate("fake_token")
+    auth_res = await strategy.authenticate("fake_token")
+    assert auth_res.is_ok
+    identity = auth_res.unwrap()
 
     assert identity.subject == canonical_user_id
     assert identity.tenant_id == canonical_tenant_id
@@ -107,7 +110,7 @@ async def test_jwt_strategy_resolves_idp_ids(jwt_strategy, db_session):
 
 
 @pytest.mark.asyncio
-async def test_jwt_strategy_raises_if_tenant_not_provisioned(jwt_strategy, db_session):
+async def test_jwt_strategy_fails_if_tenant_not_provisioned(jwt_strategy, db_session):
     idp_org_id = "unprovisioned_org"
 
     strategy = jwt_strategy(
@@ -122,12 +125,13 @@ async def test_jwt_strategy_raises_if_tenant_not_provisioned(jwt_strategy, db_se
         )
     )
 
-    with pytest.raises(TenantNotProvisionedError):
-        await strategy.authenticate("fake_token")
+    res = await strategy.authenticate("fake_token")
+    assert res.is_err
+    assert res.unwrap_err().code == IdentityErrorCode.TENANT_NOT_PROVISIONED
 
 
 @pytest.mark.asyncio
-async def test_jwt_strategy_raises_if_primary_tenant_is_not_provisioned(jwt_strategy, db_session):
+async def test_jwt_strategy_fails_if_primary_tenant_is_not_provisioned(jwt_strategy, db_session):
     idp_org_id = "unprovisioned_primary_org"
     strategy = jwt_strategy(
         TokenClaims(
@@ -141,8 +145,10 @@ async def test_jwt_strategy_raises_if_primary_tenant_is_not_provisioned(jwt_stra
         )
     )
 
-    with pytest.raises(TenantNotProvisionedError, match=idp_org_id):
-        await strategy.authenticate("fake_token")
+    res = await strategy.authenticate("fake_token")
+    assert res.is_err
+    assert res.unwrap_err().code == IdentityErrorCode.TENANT_NOT_PROVISIONED
+    assert idp_org_id in res.unwrap_err().message
 
 
 @pytest.mark.asyncio
@@ -174,7 +180,7 @@ async def test_jwt_strategy_passes_unmapped_claims(jwt_strategy, db_session):
         )
     )
 
-    identity = await strategy.authenticate("fake_token")
+    identity = (await strategy.authenticate("fake_token")).unwrap()
 
     assert identity.tenant_id is None
 
@@ -211,7 +217,7 @@ async def test_jwt_strategy_platform_admin_with_sentinel_tenant_mapping(jwt_stra
         )
     )
 
-    identity = await strategy.authenticate("fake_token")
+    identity = (await strategy.authenticate("fake_token")).unwrap()
 
     assert identity.tenant_id == PLATFORM_TENANT_ID
     assert PLATFORM_TENANT_ID in identity.authorized_tenants
@@ -239,7 +245,7 @@ async def test_jwt_strategy_premapped_tenant_skips_database_lookup(jwt_strategy,
         )
     )
 
-    identity = await strategy.authenticate("fake_token")
+    identity = (await strategy.authenticate("fake_token")).unwrap()
 
     assert identity.tenant_id == canonical_id
     assert canonical_id in identity.authorized_tenants

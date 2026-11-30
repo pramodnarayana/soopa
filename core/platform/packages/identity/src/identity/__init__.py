@@ -4,7 +4,7 @@ from identity.adapters.inbound.http.fastapi_middleware import (
     require_identity,
 )
 from identity.application.authenticate_use_case import (
-    AuthenticationError,
+    AuthenticateCommand,
     authenticate_bearer_token,
 )
 from identity.config import PlatformIdentitySettings
@@ -14,9 +14,14 @@ from identity.domain.authorization import (
     Role,
     StandardRole,
 )
+from identity.domain.exceptions import (
+    AuthorizationError,
+    IdentityError,
+    IdentityErrorCode,
+    TokenNotFoundError,
+)
 from identity.domain.identity_context import IdentityContext, TokenClaims
 from identity.domain.permissions import (
-    AuthorizationError,
     has_permission,
     has_role,
     require_any_permission,
@@ -24,15 +29,18 @@ from identity.domain.permissions import (
 )
 
 __all__ = [
-    "AuthenticationError",
+    "AuthenticateCommand",
     "AuthorizationError",
     "Capability",
     "CapabilityDescriptor",
     "IdentityContext",
+    "IdentityError",
+    "IdentityErrorCode",
     "PlatformIdentitySettings",
     "Role",
     "StandardRole",
     "TokenClaims",
+    "TokenNotFoundError",
     "attach_identity_to_request",
     "authenticate_bearer_token",
     "has_permission",

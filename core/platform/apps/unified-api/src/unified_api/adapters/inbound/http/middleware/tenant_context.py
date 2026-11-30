@@ -31,7 +31,6 @@ _TENANT_EXEMPT_PATHS: frozenset[str] = frozenset(
 _TENANT_EXEMPT_PREFIXES: tuple[str, ...] = (
     "/api/v1/as2/",
     "/api/v1/edi-tools/",
-    "/api/v1/edi_json",
     "/api/v1/endpoints",
     "/api/v1/internal/",
 )
@@ -141,19 +140,33 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # 1. Resolve Active Tenant ID
-        # Header (x-tenant-id) is injected by API Gateway for UI requests.
+        # Path parameter (extracted dynamically from the routing tree) is authoritative when present.
+        # Reject conflicting header/query tenant overrides to prevent cross-tenant privilege confusion.
+        # Header (x-tenant-id) is injected by API Gateway for UI requests without a tenant path param.
         # Query parameter (tenant_id) is used as a fallback for EventSource (SSE) which cannot send headers.
-        # Path parameter (extracted dynamically from the routing tree).
         # IdentityContext (identity.tenant_id) is the primary fallback for M2M API requests.
 
         route_params = self._extract_route_tenant_params(request.app.router, request.scope)
+        header_tid = request.headers.get("x-tenant-id")
+        query_tid = request.query_params.get("tenant_id")
 
-        active_tenant_id = (
-            request.headers.get("x-tenant-id")
-            or request.query_params.get("tenant_id")
-            or route_params.tenant_id
-            or identity.tenant_id
-        )
+        if route_params.tenant_id and (
+            (header_tid and header_tid != route_params.tenant_id)
+            or (query_tid and query_tid != route_params.tenant_id)
+        ):
+            logger.error(
+                "tenant_context_conflicting_tenant_id",
+                path=request.url.path,
+                route_tenant_id=route_params.tenant_id,
+                header_tenant_id=header_tid,
+                query_tenant_id=query_tid,
+            )
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Conflicting tenant_id between path and header/query."},
+            )
+
+        active_tenant_id = route_params.tenant_id or header_tid or query_tid or identity.tenant_id
 
         is_platform_admin = identity.is_platform_admin
 

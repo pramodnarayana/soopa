@@ -172,6 +172,18 @@ extra_task_policy_statements = [
         "Resource": f"arn:aws:secretsmanager:{_region.name}:{_identity.account_id}:secret:edi/*",
     },
     {
+        "Sid": "EdiCpWorkerManageAs2Keys",
+        "Effect": "Allow",
+        "Action": [
+            "secretsmanager:CreateSecret",
+            "secretsmanager:PutSecretValue",
+            "secretsmanager:DescribeSecret",
+            "secretsmanager:DeleteSecret",
+            "secretsmanager:UpdateSecret",
+        ],
+        "Resource": f"arn:aws:secretsmanager:{_region.name}:{_identity.account_id}:secret:edi/as2_key/*",
+    },
+    {
         "Sid": "SidecarListSecrets",
         "Effect": "Allow",
         "Action": ["secretsmanager:ListSecrets"],

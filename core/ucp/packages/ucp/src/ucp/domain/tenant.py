@@ -29,6 +29,7 @@ from ucp.domain.exceptions import (
     TenantInactiveForSubscriptionError,
     UcpError,
 )
+from ucp.domain.services.slug_service import is_reserved_tenant_slug
 
 __all__ = ["Tenant", "TenantSubscription"]
 
@@ -73,7 +74,9 @@ class Tenant(AggregateRoot):
 
         now = datetime.now(UTC)
         cleaned_name = name.strip()
-        cleaned_slug = slug.strip()
+        cleaned_slug = slug.strip().lower()
+        if is_reserved_tenant_slug(cleaned_slug):
+            return Result.fail(InvalidTenantSlugError.reserved_slug(cleaned_slug))
         resolved_subs = list(subscriptions) if subscriptions is not None else []
 
         tenant = cls(
@@ -130,7 +133,13 @@ class Tenant(AggregateRoot):
         self.updated_at = datetime.now(UTC)
         return Result.ok(self)
 
-    def subscribe(self, app_id: str, idp_project_id: str | None = None) -> Result[Tenant, UcpError]:
+    def subscribe(
+        self,
+        app_id: str,
+        idp_project_id: str | None = None,
+        *,
+        app_slug: str | None = None,
+    ) -> Result[Tenant, UcpError]:
         if self.status != LifecycleStatus.ACTIVE:
             return Result.fail(TenantInactiveForSubscriptionError())
 
@@ -146,7 +155,12 @@ class Tenant(AggregateRoot):
 
         self.updated_at = datetime.now(UTC)
         self.add_domain_event(
-            AppSubscribedEvent(tenant_id=self.id, app_id=app_id, idp_project_id=idp_project_id)
+            AppSubscribedEvent(
+                tenant_id=self.id,
+                app_id=app_id,
+                app_slug=app_slug,
+                idp_project_id=idp_project_id,
+            )
         )
         return Result.ok(self)
 

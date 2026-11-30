@@ -74,39 +74,6 @@ export function FormGrid({
   );
 }
 
-export interface FormSectionProps {
-  readonly title?: React.ReactNode;
-  readonly description?: React.ReactNode;
-  readonly actions?: React.ReactNode;
-  readonly children: React.ReactNode;
-  readonly className?: string;
-}
-
-export function FormSection({
-  title,
-  description,
-  actions,
-  children,
-  className,
-}: FormSectionProps) {
-  return (
-    <section className={cn('space-y-3 pt-4 first:pt-0 xl:col-span-2', className)}>
-      {title || description || actions ? (
-        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-2">
-          <div>
-            {title ? <h3 className="text-sm font-semibold text-foreground">{title}</h3> : null}
-            {description ? (
-              <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
-            ) : null}
-          </div>
-          {actions ? <div className="flex items-center gap-2">{actions}</div> : null}
-        </div>
-      ) : null}
-      <div className="space-y-1">{children}</div>
-    </section>
-  );
-}
-
 export interface EditPageShellProps {
   readonly title: React.ReactNode;
   readonly subtitle?: React.ReactNode;

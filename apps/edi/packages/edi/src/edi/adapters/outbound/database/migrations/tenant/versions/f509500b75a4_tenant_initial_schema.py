@@ -85,7 +85,7 @@ def upgrade() -> None:
     op.create_index(op.f("ix_api_gateway_tenant_id"), "api_gateway", ["tenant_id"], unique=False)
     op.create_index(op.f("ix_api_gateway_trace_id"), "api_gateway", ["trace_id"], unique=False)
     op.create_table(
-        "as2_partners",
+        "local_as2_profiles",
         sa.Column(
             "tenant_id",
             sa.String(length=128),
@@ -94,27 +94,62 @@ def upgrade() -> None:
         ),
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
-        sa.Column("as2_id", sa.String(length=255), nullable=False),
-        sa.Column("public_cert_pem", sa.Text(), nullable=True),
-        sa.Column("public_cert_vault_ref", sa.String(length=255), nullable=True),
-        sa.Column("private_key_vault_ref", sa.String(length=255), nullable=True),
+        sa.Column("as2_id", sa.String(length=128), nullable=False),
+        sa.Column("environment", sa.String(length=16), server_default="PROD", nullable=False),
+        sa.Column("is_default", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("public_cert_pem", sa.Text(), nullable=False),
+        sa.Column("private_key_vault_ref", sa.String(length=512), nullable=False),
+        sa.Column("cert_fingerprint_sha256", sa.String(length=128), nullable=True),
+        sa.Column("cert_serial_number", sa.String(length=128), nullable=True),
+        sa.Column("cert_subject_cn", sa.String(length=255), nullable=True),
+        sa.Column("cert_not_before", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("cert_not_after", sa.DateTime(timezone=True), nullable=True),
         sa.Column("prev_public_cert_pem", sa.Text(), nullable=True),
-        sa.Column("prev_public_cert_vault_ref", sa.String(length=255), nullable=True),
-        sa.Column("prev_private_key_vault_ref", sa.String(length=255), nullable=True),
-        sa.Column("url", sa.String(length=1024), nullable=True),
-        sa.Column("is_local", sa.Boolean(), server_default=sa.text("false"), nullable=False),
-        sa.Column("active", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("prev_private_key_vault_ref", sa.String(length=512), nullable=True),
+        sa.Column("prev_cert_not_after", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
     )
-    op.create_index(op.f("ix_as2_partners_tenant_id"), "as2_partners", ["tenant_id"], unique=False)
+    op.create_index(
+        op.f("ix_local_as2_profiles_tenant_id"),
+        "local_as2_profiles",
+        ["tenant_id"],
+        unique=False,
+    )
+    op.create_table(
+        "trading_partners",
+        sa.Column(
+            "tenant_id",
+            sa.String(length=128),
+            server_default=sa.text("current_setting('platform.current_tenant_id')::varchar"),
+            nullable=False,
+        ),
+        sa.Column("id", sa.String(length=128), nullable=False),
+        sa.Column("name", sa.String(length=255), nullable=False),
+        sa.Column("status", sa.String(length=32), server_default="ACTIVE", nullable=False),
+        sa.Column("contact_name", sa.String(length=255), nullable=True),
+        sa.Column("contact_email", sa.String(length=255), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    op.create_index(
+        op.f("ix_trading_partners_tenant_id"),
+        "trading_partners",
+        ["tenant_id"],
+        unique=False,
+    )
     op.create_table(
         "edi_json",
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("direction", sa.String(length=50), nullable=False),
         sa.Column("trading_partner_id", sa.String(length=255), nullable=True),
+        sa.Column("partner_account_id", sa.String(length=128), nullable=True),
+        sa.Column("account_id", sa.String(length=128), nullable=True),
+        sa.Column("account_name", sa.String(length=255), nullable=True),
         sa.Column("transaction_type", sa.String(length=50), nullable=True),
         sa.Column("standard", sa.String(length=50), nullable=True),
         sa.Column("business_metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
@@ -163,6 +198,10 @@ def upgrade() -> None:
         op.f("ix_edi_json_trading_partner_id"), "edi_json", ["trading_partner_id"], unique=False
     )
     op.create_index(
+        op.f("ix_edi_json_partner_account_id"), "edi_json", ["partner_account_id"], unique=False
+    )
+    op.create_index(op.f("ix_edi_json_account_id"), "edi_json", ["account_id"], unique=False)
+    op.create_index(
         op.f("ix_edi_json_transaction_type"), "edi_json", ["transaction_type"], unique=False
     )
     op.create_table(
@@ -189,9 +228,12 @@ def upgrade() -> None:
         sa.Column("state", sa.String(length=255), nullable=True),
         sa.Column("msg_headers", sa.Text(), nullable=True),
         sa.Column("trading_partner_id", sa.String(length=255), nullable=True),
+        sa.Column("as2_connection_id", sa.String(length=128), nullable=True),
         sa.Column("as2_sender_id", sa.String(length=255), nullable=True),
         sa.Column("as2_receiver_id", sa.String(length=255), nullable=True),
         sa.Column("interchange_control_no", sa.String(length=255), nullable=True),
+        sa.Column("envelope_version", sa.String(length=32), nullable=True),
+        sa.Column("usage_indicator", sa.String(length=1), nullable=True),
         sa.Column("transaction_type", sa.String(length=50), nullable=True),
         sa.Column("format_standard", sa.String(length=50), nullable=True),
         sa.Column("edi_data", sa.Text(), nullable=True),
@@ -233,6 +275,12 @@ def upgrade() -> None:
         unique=False,
     )
     op.create_index(
+        op.f("ix_edi_messages_as2_connection_id"),
+        "edi_messages",
+        ["as2_connection_id"],
+        unique=False,
+    )
+    op.create_index(
         "ix_edi_msgs_sender_recv",
         "edi_messages",
         ["sender_id", "receiver_id", "created_at"],
@@ -269,7 +317,7 @@ def upgrade() -> None:
     op.create_index(op.f("ix_jobs_tenant_id"), "jobs", ["tenant_id"], unique=False)
     op.create_index(op.f("ix_jobs_trace_id"), "jobs", ["trace_id"], unique=False)
     op.create_table(
-        "outbound_edi_headers",
+        "edi_envelopes",
         sa.Column(
             "tenant_id",
             sa.String(length=128),
@@ -277,32 +325,94 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("id", sa.String(length=128), nullable=False),
-        sa.Column("trading_partner_id", sa.String(length=255), nullable=False),
+        sa.Column("trading_partner_id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
-        sa.Column("isa_sender_id", sa.String(length=255), nullable=False),
-        sa.Column("isa_sender_qualifier", sa.String(length=2), nullable=True),
-        sa.Column("isa_receiver_id", sa.String(length=255), nullable=False),
-        sa.Column("isa_receiver_qualifier", sa.String(length=2), nullable=True),
-        sa.Column("gs_sender_id", sa.String(length=255), nullable=False),
-        sa.Column("gs_receiver_id", sa.String(length=255), nullable=False),
-        sa.Column("transaction_type", sa.String(length=50), nullable=False),
-        sa.Column("default_standard", sa.String(length=50), server_default="x12", nullable=False),
-        sa.Column("default_version", sa.String(length=50), server_default="004010", nullable=False),
+        sa.Column("standard", sa.String(length=16), server_default="X12", nullable=False),
+        sa.Column("version", sa.String(length=32), server_default="005010", nullable=False),
+        sa.Column("usage_indicator", sa.String(length=1), server_default="P", nullable=False),
+        sa.Column(
+            "interchange_sender_qualifier", sa.String(length=4), server_default="ZZ", nullable=False
+        ),
+        sa.Column("interchange_sender_id", sa.String(length=64), nullable=False),
+        sa.Column(
+            "interchange_receiver_qualifier",
+            sa.String(length=4),
+            server_default="01",
+            nullable=False,
+        ),
+        sa.Column("interchange_receiver_id", sa.String(length=64), nullable=False),
+        sa.Column("gs_sender_id", sa.String(length=64), nullable=True),
+        sa.Column("gs_receiver_id", sa.String(length=64), nullable=True),
+        sa.Column("syntax_identifier", sa.String(length=16), nullable=True),
+        sa.Column("segment_terminator", sa.String(length=4), nullable=True),
+        sa.Column("element_separator", sa.String(length=4), nullable=True),
+        sa.Column("subelement_separator", sa.String(length=4), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("standard IN ('X12', 'EDIFACT')", name="chk_edi_envelopes_standard"),
+        sa.CheckConstraint(
+            "usage_indicator IN ('P', 'T')", name="chk_edi_envelopes_usage_indicator"
+        ),
+        sa.CheckConstraint(
+            "standard != 'X12' OR (gs_sender_id IS NOT NULL AND gs_receiver_id IS NOT NULL AND syntax_identifier IS NULL)",
+            name="chk_edi_envelopes_x12_requires_gs",
+        ),
+        sa.CheckConstraint(
+            "standard != 'EDIFACT' OR (syntax_identifier IS NOT NULL AND gs_sender_id IS NULL AND gs_receiver_id IS NULL)",
+            name="chk_edi_envelopes_edifact_requires_syntax",
+        ),
+        sa.ForeignKeyConstraint(
+            ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
-        op.f("ix_outbound_edi_headers_tenant_id"),
-        "outbound_edi_headers",
+        op.f("ix_edi_envelopes_tenant_id"),
+        "edi_envelopes",
         ["tenant_id"],
         unique=False,
     )
     op.create_index(
-        "ix_outbound_edi_headers_unique_trading_partner_id",
-        "outbound_edi_headers",
-        ["tenant_id", "trading_partner_id"],
-        unique=True,
+        op.f("ix_edi_envelopes_trading_partner_id"),
+        "edi_envelopes",
+        ["trading_partner_id"],
+        unique=False,
+    )
+    op.create_table(
+        "partner_accounts",
+        sa.Column(
+            "tenant_id",
+            sa.String(length=128),
+            server_default=sa.text("current_setting('platform.current_tenant_id')::varchar"),
+            nullable=False,
+        ),
+        sa.Column("trading_partner_id", sa.String(length=128), nullable=False),
+        sa.Column("id", sa.String(length=128), nullable=False),
+        sa.Column("account_id", sa.String(length=128), nullable=False),
+        sa.Column("name", sa.String(length=255), nullable=False),
+        sa.Column("status", sa.String(length=32), server_default="ACTIVE", nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("status IN ('ACTIVE', 'INACTIVE')", name="chk_partner_accounts_status"),
+        sa.ForeignKeyConstraint(
+            ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"
+        ),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    op.create_index(
+        op.f("ix_partner_accounts_tenant_id"), "partner_accounts", ["tenant_id"], unique=False
+    )
+    op.create_index(
+        op.f("ix_partner_accounts_trading_partner_id"),
+        "partner_accounts",
+        ["trading_partner_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_partner_accounts_tenant_account_id_lower",
+        "partner_accounts",
+        ["tenant_id", sa.text("lower(account_id)")],
+        unique=False,
     )
     op.create_table(
         "outbox",
@@ -348,6 +458,7 @@ def upgrade() -> None:
         postgresql_where=sa.text("status = 'PENDING'"),
     )
     op.create_index(op.f("ix_outbox_tenant_id"), "outbox", ["tenant_id"], unique=False)
+    op.create_index(op.f("ix_outbox_trace_id"), "outbox", ["trace_id"], unique=False)
     op.create_table(
         "events_processed",
         sa.Column("idempotency_key", sa.String(length=255), nullable=False),
@@ -364,30 +475,41 @@ def upgrade() -> None:
         op.f("ix_events_processed_tenant_id"), "events_processed", ["tenant_id"], unique=False
     )
     op.create_table(
-        "sftp_partners",
+        "sftp_connections",
         sa.Column(
             "tenant_id",
             sa.String(length=128),
             server_default=sa.text("current_setting('platform.current_tenant_id')::varchar"),
             nullable=False,
         ),
+        sa.Column("trading_partner_id", sa.String(length=128), nullable=False),
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
+        sa.Column("environment", sa.String(length=16), server_default="PROD", nullable=False),
         sa.Column("host", sa.String(length=1024), nullable=False),
-        sa.Column("port", sa.Integer(), nullable=False),
+        sa.Column("port", sa.Integer(), server_default=sa.text("22"), nullable=False),
         sa.Column("username", sa.String(length=255), nullable=False),
         sa.Column("host_key", sa.Text(), nullable=True),
         sa.Column("inbound_remote_path", sa.String(length=1024), nullable=True),
         sa.Column("outbound_remote_path", sa.String(length=1024), nullable=True),
         sa.Column("password_encrypted", sa.String(length=1024), nullable=True),
         sa.Column("credentials_vault_ref", sa.String(length=255), nullable=True),
-        sa.Column("active", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
-        op.f("ix_sftp_partners_tenant_id"), "sftp_partners", ["tenant_id"], unique=False
+        op.f("ix_sftp_connections_tenant_id"), "sftp_connections", ["tenant_id"], unique=False
+    )
+    op.create_index(
+        op.f("ix_sftp_connections_trading_partner_id"),
+        "sftp_connections",
+        ["trading_partner_id"],
+        unique=False,
     )
     op.create_table(
         "webhooks",
@@ -408,9 +530,9 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_webhooks_tenant_id"), "webhooks", ["tenant_id"], unique=False)
     op.create_table(
-        "as2_partnerships",
-        sa.Column("local_partner_id", sa.String(length=128), nullable=False),
-        sa.Column("remote_partner_id", sa.String(length=128), nullable=False),
+        "as2_connections",
+        sa.Column("trading_partner_id", sa.String(length=128), nullable=False),
+        sa.Column("local_profile_id", sa.String(length=128), nullable=False),
         sa.Column(
             "tenant_id",
             sa.String(length=128),
@@ -419,27 +541,74 @@ def upgrade() -> None:
         ),
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
-        sa.Column("credentials_vault_ref", sa.String(length=255), nullable=True),
-        sa.Column("mdn_type", sa.String(length=50), nullable=False),
-        sa.Column("mdn_url", sa.String(length=1024), nullable=True),
-        sa.Column("encryption_algorithm", sa.String(length=50), nullable=False),
-        sa.Column("signature_algorithm", sa.String(length=50), nullable=False),
-        sa.Column("advanced_flags", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
-        sa.Column("active", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("environment", sa.String(length=16), server_default="PROD", nullable=False),
+        sa.Column("remote_as2_id", sa.String(length=128), nullable=False),
+        sa.Column("remote_url", sa.String(length=1024), nullable=False),
+        sa.Column("remote_signing_cert_pem", sa.Text(), nullable=True),
+        sa.Column("prev_remote_signing_cert_pem", sa.Text(), nullable=True),
+        sa.Column("signing_cert_fingerprint_sha256", sa.String(length=128), nullable=True),
+        sa.Column("signing_cert_not_after", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("remote_encryption_cert_pem", sa.Text(), nullable=True),
+        sa.Column("prev_remote_encryption_cert_pem", sa.Text(), nullable=True),
+        sa.Column("encryption_cert_fingerprint_sha256", sa.String(length=128), nullable=True),
+        sa.Column("encryption_cert_not_after", sa.DateTime(timezone=True), nullable=True),
+        sa.Column(
+            "encryption_algorithm", sa.String(length=32), server_default="AES256", nullable=False
+        ),
+        sa.Column(
+            "signature_algorithm", sa.String(length=32), server_default="SHA256", nullable=False
+        ),
+        sa.Column("mdn_mode", sa.String(length=32), server_default="SYNC", nullable=False),
+        sa.Column(
+            "mdn_signing_algorithm", sa.String(length=32), server_default="SHA256", nullable=False
+        ),
+        sa.Column("async_mdn_url", sa.String(length=1024), nullable=True),
+        sa.Column(
+            "compression_enabled", sa.Boolean(), server_default=sa.text("false"), nullable=False
+        ),
+        sa.Column(
+            "require_signed_inbound", sa.Boolean(), server_default=sa.text("true"), nullable=False
+        ),
+        sa.Column(
+            "require_encrypted_inbound",
+            sa.Boolean(),
+            server_default=sa.text("true"),
+            nullable=False,
+        ),
+        sa.Column("outbound_auth_vault_ref", sa.String(length=512), nullable=True),
+        sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-        sa.ForeignKeyConstraint(["local_partner_id"], ["as2_partners.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["remote_partner_id"], ["as2_partners.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"
+        ),
+        sa.ForeignKeyConstraint(
+            ["local_profile_id"], ["local_as2_profiles.id"], ondelete="RESTRICT"
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
-        op.f("ix_as2_partnerships_tenant_id"), "as2_partnerships", ["tenant_id"], unique=False
+        op.f("ix_as2_connections_tenant_id"), "as2_connections", ["tenant_id"], unique=False
+    )
+    op.create_index(
+        op.f("ix_as2_connections_trading_partner_id"),
+        "as2_connections",
+        ["trading_partner_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_as2_connections_local_profile_id"),
+        "as2_connections",
+        ["local_profile_id"],
+        unique=False,
     )
     op.create_table(
         "inbound_routes",
+        sa.Column("trading_partner_id", sa.String(length=128), nullable=False),
+        sa.Column("partner_account_id", sa.String(length=128), nullable=True),
         sa.Column("webhook_id", sa.String(length=128), nullable=True),
-        sa.Column("as2_partner_id", sa.String(length=128), nullable=True),
-        sa.Column("sftp_partner_id", sa.String(length=128), nullable=True),
+        sa.Column("as2_connection_id", sa.String(length=128), nullable=True),
+        sa.Column("sftp_connection_id", sa.String(length=128), nullable=True),
         sa.Column(
             "tenant_id",
             sa.String(length=128),
@@ -448,54 +617,64 @@ def upgrade() -> None:
         ),
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
-        sa.Column("trading_partner_id", sa.String(length=255), nullable=True),
-        sa.Column("isa_sender_id", sa.String(length=255), nullable=False),
-        sa.Column("isa_receiver_id", sa.String(length=255), nullable=False),
+        sa.Column("isa_sender_id", sa.String(length=255), nullable=True),
+        sa.Column("isa_receiver_id", sa.String(length=255), nullable=True),
         sa.Column("gs_sender_id", sa.String(length=255), nullable=True),
         sa.Column("gs_receiver_id", sa.String(length=255), nullable=True),
-        sa.Column("transaction_type", sa.String(length=50), nullable=False),
+        sa.Column("transaction_type", sa.String(length=50), nullable=True),
+        sa.Column("content_match_rule", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column(
             "processing_mode", sa.String(length=50), server_default="TRANSFORM", nullable=False
         ),
         sa.Column(
             "connection_type", sa.String(length=50), server_default="WEBHOOK", nullable=False
         ),
-        sa.Column("active", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
-            "(webhook_id IS NOT NULL)::int + (as2_partner_id IS NOT NULL)::int + (sftp_partner_id IS NOT NULL)::int = 1",
+            "(webhook_id IS NOT NULL)::int + (as2_connection_id IS NOT NULL)::int + (sftp_connection_id IS NOT NULL)::int = 1",
             name="chk_inbound_routes_exactly_one_dest",
         ),
-        sa.ForeignKeyConstraint(
-            ["as2_partner_id"],
-            ["as2_partners.id"],
+        sa.CheckConstraint(
+            "processing_mode != 'PASSTHROUGH' OR content_match_rule IS NULL",
+            name="chk_inbound_routes_content_rule_requires_transform",
         ),
         sa.ForeignKeyConstraint(
-            ["sftp_partner_id"],
-            ["sftp_partners.id"],
+            ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"
         ),
         sa.ForeignKeyConstraint(
-            ["webhook_id"],
-            ["webhooks.id"],
+            ["partner_account_id"], ["partner_accounts.id"], ondelete="RESTRICT"
         ),
+        sa.ForeignKeyConstraint(["as2_connection_id"], ["as2_connections.id"], ondelete="RESTRICT"),
+        sa.ForeignKeyConstraint(
+            ["sftp_connection_id"], ["sftp_connections.id"], ondelete="RESTRICT"
+        ),
+        sa.ForeignKeyConstraint(["webhook_id"], ["webhooks.id"], ondelete="RESTRICT"),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
         op.f("ix_inbound_routes_tenant_id"), "inbound_routes", ["tenant_id"], unique=False
     )
     op.create_index(
-        "ix_inbound_routes_unique_active",
+        op.f("ix_inbound_routes_trading_partner_id"),
         "inbound_routes",
-        ["tenant_id", "isa_sender_id", "isa_receiver_id", "transaction_type"],
-        unique=True,
-        postgresql_where=sa.text("active = true"),
+        ["trading_partner_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_inbound_routes_partner_account_id"),
+        "inbound_routes",
+        ["partner_account_id"],
+        unique=False,
     )
     op.create_table(
         "outbound_routes",
-        sa.Column("as2_partner_id", sa.String(length=128), nullable=True),
-        sa.Column("sftp_partner_id", sa.String(length=128), nullable=True),
-        sa.Column("webhook_id", sa.String(length=128), nullable=True),
+        sa.Column("trading_partner_id", sa.String(length=128), nullable=False),
+        sa.Column("partner_account_id", sa.String(length=128), nullable=True),
+        sa.Column("edi_envelope_id", sa.String(length=128), nullable=True),
+        sa.Column("as2_connection_id", sa.String(length=128), nullable=True),
+        sa.Column("sftp_connection_id", sa.String(length=128), nullable=True),
         sa.Column(
             "tenant_id",
             sa.String(length=128),
@@ -503,32 +682,49 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("id", sa.String(length=128), nullable=False),
-        sa.Column("trading_partner_id", sa.String(length=255), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
+        sa.Column("transaction_type", sa.String(length=50), server_default="*", nullable=False),
         sa.Column("connection_type", sa.String(length=50), server_default="AS2", nullable=False),
-        sa.Column("active", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
-            "(webhook_id IS NOT NULL)::int + (as2_partner_id IS NOT NULL)::int + (sftp_partner_id IS NOT NULL)::int = 1",
+            "(as2_connection_id IS NOT NULL)::int + (sftp_connection_id IS NOT NULL)::int = 1",
             name="chk_outbound_routes_exactly_one_dest",
         ),
         sa.ForeignKeyConstraint(
-            ["as2_partner_id"],
-            ["as2_partners.id"],
+            ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"
         ),
         sa.ForeignKeyConstraint(
-            ["sftp_partner_id"],
-            ["sftp_partners.id"],
+            ["partner_account_id"], ["partner_accounts.id"], ondelete="RESTRICT"
         ),
+        sa.ForeignKeyConstraint(["edi_envelope_id"], ["edi_envelopes.id"], ondelete="RESTRICT"),
+        sa.ForeignKeyConstraint(["as2_connection_id"], ["as2_connections.id"], ondelete="RESTRICT"),
         sa.ForeignKeyConstraint(
-            ["webhook_id"],
-            ["webhooks.id"],
+            ["sftp_connection_id"], ["sftp_connections.id"], ondelete="RESTRICT"
         ),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
         op.f("ix_outbound_routes_tenant_id"), "outbound_routes", ["tenant_id"], unique=False
+    )
+    op.create_index(
+        op.f("ix_outbound_routes_trading_partner_id"),
+        "outbound_routes",
+        ["trading_partner_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_outbound_routes_partner_account_id"),
+        "outbound_routes",
+        ["partner_account_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_outbound_routes_edi_envelope_id"),
+        "outbound_routes",
+        ["edi_envelope_id"],
+        unique=False,
     )
 
     op.create_table(
@@ -561,71 +757,64 @@ def upgrade() -> None:
     op.create_index(op.f("ix_trace_events_trace_id"), "trace_events", ["trace_id"], unique=False)
     op.create_index(op.f("ix_trace_events_tenant_id"), "trace_events", ["tenant_id"], unique=False)
     op.create_index(
-        "ix_outbound_routes_unique_trading_partner_id",
+        "ix_outbound_routes_unique_partner_account_txn",
         "outbound_routes",
-        ["tenant_id", "trading_partner_id"],
+        [
+            "tenant_id",
+            "trading_partner_id",
+            sa.text("COALESCE(partner_account_id, '')"),
+            "transaction_type",
+        ],
         unique=True,
         postgresql_where=sa.text("active = true"),
     )
+    # Enforce PostgreSQL Row-Level Security (RLS) across all pooled EDI tenant tables
+    for rls_table in (
+        "ack_receipts",
+        "api_gateway",
+        "local_as2_profiles",
+        "trading_partners",
+        "edi_json",
+        "edi_messages",
+        "jobs",
+        "edi_envelopes",
+        "partner_accounts",
+        "outbox",
+        "events_processed",
+        "sftp_connections",
+        "webhooks",
+        "as2_connections",
+        "inbound_routes",
+        "outbound_routes",
+        "trace_events",
+    ):
+        op.execute(sa.text(f"ALTER TABLE {rls_table} ENABLE ROW LEVEL SECURITY"))
+        op.execute(
+            sa.text(
+                f"CREATE POLICY tenant_isolation_{rls_table} ON {rls_table} "
+                "USING (tenant_id = current_setting('platform.current_tenant_id', true)) "
+                "WITH CHECK (tenant_id = current_setting('platform.current_tenant_id', true))"
+            )
+        )
     # ### end Alembic commands ###
 
 
 def downgrade() -> None:
     """Downgrade schema."""
-    # ### commands auto generated by Alembic - please adjust! ###
-    op.drop_index(op.f("ix_trace_events_tenant_id"), table_name="trace_events")
-    op.drop_index(op.f("ix_trace_events_trace_id"), table_name="trace_events")
     op.drop_table("trace_events")
-    op.drop_index(
-        "ix_outbound_routes_unique_trading_partner_id",
-        table_name="outbound_routes",
-        postgresql_where=sa.text("active = true"),
-    )
-    op.drop_index(op.f("ix_outbound_routes_tenant_id"), table_name="outbound_routes")
     op.drop_table("outbound_routes")
-    op.drop_index(
-        "ix_inbound_routes_unique_active",
-        table_name="inbound_routes",
-        postgresql_where=sa.text("active = true"),
-    )
-    op.drop_index(op.f("ix_inbound_routes_tenant_id"), table_name="inbound_routes")
     op.drop_table("inbound_routes")
-    op.drop_index(op.f("ix_as2_partnerships_tenant_id"), table_name="as2_partnerships")
-    op.drop_table("as2_partnerships")
-    op.drop_index(op.f("ix_webhooks_tenant_id"), table_name="webhooks")
+    op.drop_table("as2_connections")
     op.drop_table("webhooks")
-    op.drop_index(op.f("ix_sftp_partners_tenant_id"), table_name="sftp_partners")
-    op.drop_table("sftp_partners")
-    op.drop_index(op.f("ix_events_processed_tenant_id"), table_name="events_processed")
+    op.drop_table("sftp_connections")
     op.drop_table("events_processed")
-    op.drop_index(op.f("ix_outbox_tenant_id"), table_name="outbox")
     op.drop_table("outbox")
-    op.drop_index(
-        "ix_outbound_edi_headers_unique_trading_partner_id", table_name="outbound_edi_headers"
-    )
-    op.drop_index(op.f("ix_outbound_edi_headers_tenant_id"), table_name="outbound_edi_headers")
-    op.drop_table("outbound_edi_headers")
-    op.drop_index(op.f("ix_jobs_trace_id"), table_name="jobs")
-    op.drop_index(op.f("ix_jobs_tenant_id"), table_name="jobs")
+    op.drop_table("partner_accounts")
+    op.drop_table("edi_envelopes")
     op.drop_table("jobs")
-    op.drop_index("ix_edi_msgs_sender_recv", table_name="edi_messages")
-    op.drop_index(op.f("ix_edi_messages_trading_partner_id"), table_name="edi_messages")
-    op.drop_index(op.f("ix_edi_messages_trace_id"), table_name="edi_messages")
-    op.drop_index(op.f("ix_edi_messages_tenant_id"), table_name="edi_messages")
     op.drop_table("edi_messages")
-    op.drop_index(op.f("ix_edi_json_transaction_type"), table_name="edi_json")
-    op.drop_index(op.f("ix_edi_json_trading_partner_id"), table_name="edi_json")
-    op.drop_index(op.f("ix_edi_json_trace_id"), table_name="edi_json")
-    op.drop_index(op.f("ix_edi_json_tenant_id"), table_name="edi_json")
-    op.drop_index("ix_edi_json_business_metadata", table_name="edi_json", postgresql_using="gin")
     op.drop_table("edi_json")
-
-    op.drop_index(op.f("ix_as2_partners_tenant_id"), table_name="as2_partners")
-    op.drop_table("as2_partners")
-    op.drop_index(op.f("ix_api_gateway_trace_id"), table_name="api_gateway")
-    op.drop_index(op.f("ix_api_gateway_tenant_id"), table_name="api_gateway")
+    op.drop_table("trading_partners")
+    op.drop_table("local_as2_profiles")
     op.drop_table("api_gateway")
-    op.drop_index(op.f("ix_ack_receipts_trace_id"), table_name="ack_receipts")
-    op.drop_index(op.f("ix_ack_receipts_tenant_id"), table_name="ack_receipts")
     op.drop_table("ack_receipts")
-    # ### end Alembic commands ###

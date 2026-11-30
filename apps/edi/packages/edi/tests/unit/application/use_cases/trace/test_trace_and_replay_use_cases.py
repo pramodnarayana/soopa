@@ -28,12 +28,6 @@ from edi.application.use_cases.replay.replay_stage_use_case import (
 from edi.application.use_cases.replay.stage_replay_processor import (
     build_default_edi_stage_replay_processors,
 )
-from edi.application.use_cases.trace.explore_edi_stage_use_case import (
-    ExploreEdiJsonQuery,
-    ExploreEdiMessagesQuery,
-    ExploreEdiStageUseCase,
-    RawStageFilterInput,
-)
 from edi.application.use_cases.trace.get_edi_trace_lineage_use_case import (
     GetEdiTraceLineageQuery,
     GetEdiTraceLineageUseCase,
@@ -42,13 +36,9 @@ from edi.application.use_cases.trace.get_edi_trace_use_case import (
     GetEdiTraceQuery,
     GetEdiTraceUseCase,
 )
-from edi.application.use_cases.trace.list_edi_json_use_case import (
-    ListEdiJsonQuery,
-    ListEdiJsonUseCase,
-)
-from edi.application.use_cases.trace.list_edi_messages_use_case import (
-    ListEdiMessagesQuery,
-    ListEdiMessagesUseCase,
+from edi.application.use_cases.trace.list_transactions_use_case import (
+    ListTransactionsQuery,
+    ListTransactionsUseCase,
 )
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.enums import EdiTraceEventType
@@ -58,8 +48,13 @@ from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import MessageStatus, RecordStatus, ReplayCheckpoint
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
-from edi.domain.transaction.stage_filter import StageFilterCriterion
+from edi.domain.transaction.summary import (
+    TransactionOverallStatus,
+    TransactionStageState,
+    TransactionSummary,
+)
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
+from edi.testing.fakes.pipeline_fakes import FakeTransactionQueryRepository
 
 
 async def _drain_events(
@@ -126,49 +121,21 @@ class FakeEdiMessageRepository:
             m for m in self._models.values() if m.tenant_id == tenant_id and m.trace_id in trace_ids
         ]
 
-    async def list_edi_messages(
+    async def list_by_original_trace_id(
         self,
         tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
         limit: int = 50,
-        offset: int = 0,
-        partner_id: str | None = None,
-        transaction_type: str | None = None,
-        direction: str | None = None,
     ) -> Sequence[EdiMessage]:
-        _ = (partner_id, transaction_type, direction)
-        items = [m for m in self._ordered_list if m.tenant_id == tenant_id]
-        return items[offset : offset + limit]
-
-    async def explorer_list_edi_messages(
-        self,
-        tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
-        limit: int = 50,
-        offset: int = 0,
-    ) -> Sequence[EdiMessage]:
-        results: list[EdiMessage] = []
-        for m in self._models.values():
-            if m.tenant_id != tenant_id:
-                continue
-            matches = True
-            for criterion in filters:
-                if (
-                    (
-                        criterion.field == "original_trace_id"
-                        and (
-                            m.original_trace_id != criterion.value and m.trace_id != criterion.value
-                        )
-                    )
-                    or (
-                        criterion.field == "direction"
-                        and (m.direction.value if m.direction else None) != criterion.value
-                    )
-                    or (criterion.field == "sender_id" and m.sender_id != criterion.value)
-                ):
-                    matches = False
-            if matches:
-                results.append(m)
-        return results[offset : offset + limit]
+        results = [
+            m
+            for m in self._models.values()
+            if m.tenant_id == tenant_id
+            and (m.original_trace_id == original_trace_id or m.trace_id == original_trace_id)
+            and m.direction == direction
+        ]
+        return results[:limit]
 
     async def save(self, aggregate: EdiMessage) -> Sequence[EventEnvelope]:
         self._models[aggregate.id] = aggregate
@@ -217,39 +184,21 @@ class FakeEdiJsonRepository:
             if model.trace_id == trace_id and (tenant_id is None or model.tenant_id == tenant_id)
         ]
 
-    async def list_edi_json(self, tenant_id: str, key: str, value: str) -> Sequence[EdiJson]:
-        return [
+    async def list_by_original_trace_id(
+        self,
+        tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
+        limit: int = 50,
+    ) -> Sequence[EdiJson]:
+        results = [
             j
             for j in self._models.values()
             if j.tenant_id == tenant_id
-            and j.business_metadata is not None
-            and j.business_metadata.get(key) == value
+            and (j.original_trace_id == original_trace_id or j.trace_id == original_trace_id)
+            and j.direction == direction
         ]
-
-    async def explorer_list_edi_json(
-        self,
-        tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
-        limit: int = 50,
-        offset: int = 0,
-    ) -> Sequence[EdiJson]:
-        results: list[EdiJson] = []
-        for j in self._models.values():
-            if j.tenant_id != tenant_id:
-                continue
-            matches = True
-            for criterion in filters:
-                if (
-                    criterion.field == "original_trace_id"
-                    and (j.original_trace_id != criterion.value and j.trace_id != criterion.value)
-                ) or (
-                    criterion.field == "direction"
-                    and (j.direction.value if j.direction else None) != criterion.value
-                ):
-                    matches = False
-            if matches:
-                results.append(j)
-        return results[offset : offset + limit]
+        return results[:limit]
 
     async def save(self, aggregate: EdiJson) -> Sequence[EventEnvelope]:
         self._models[aggregate.id] = aggregate
@@ -285,6 +234,7 @@ class FakeDataPlaneUnitOfWork:
         self.edi_messages = FakeEdiMessageRepository(self.outbox_events, trace_repo)
         self.edi_jsons = FakeEdiJsonRepository(self.outbox_events, trace_repo)
         self.api_gateway_receipts = FakeApiGatewayRepository()
+        self.transactions = FakeTransactionQueryRepository()
         self.committed = False
 
     async def __aenter__(self) -> FakeDataPlaneUnitOfWork:
@@ -1054,92 +1004,101 @@ async def test_bulk_replay_transform_and_deliver_commit_and_record_trace_events(
     assert missing_res.unwrap_err().code == EdiErrorCode.TRACE_NOT_FOUND
 
 
-class TestListAndExploreEdiStageUseCases:
+class TestListTransactionsUseCase:
     def setup_method(self) -> None:
         self.trace_repo = InMemoryTraceRepository()
         self.uow = FakeDataPlaneUnitOfWork(self.trace_repo)
-        self.use_case = ListEdiMessagesUseCase(uow=cast(DataPlaneUnitOfWorkPort, self.uow))
-        self.json_use_case = ListEdiJsonUseCase(uow=cast(DataPlaneUnitOfWorkPort, self.uow))
-        self.explore_use_case = ExploreEdiStageUseCase(uow=cast(DataPlaneUnitOfWorkPort, self.uow))
+        self.use_case = ListTransactionsUseCase(uow=cast(DataPlaneUnitOfWorkPort, self.uow))
         self.tenant_id = generate_id(DomainIdPrefix.TENANT)
 
     @pytest.mark.asyncio
-    async def test_returns_empty_list_when_no_messages(self) -> None:
+    async def test_returns_empty_page_when_no_transactions(self) -> None:
         result = await self.use_case.execute(
-            ListEdiMessagesQuery(tenant_id=self.tenant_id, limit=10, offset=0)
+            ListTransactionsQuery(tenant_id=self.tenant_id, limit=20, offset=0)
         )
-        assert result == []
+        assert result.items == ()
+        assert result.total_count == 0
+        assert result.limit == 20
+        assert result.offset == 0
 
     @pytest.mark.asyncio
-    async def test_returns_dtos_mapped_from_domain_models_for_messages_json_and_explorer(
-        self,
-    ) -> None:
+    async def test_filters_transaction_summaries_by_overall_status(self) -> None:
         now = datetime.now(UTC)
-        self.uow.edi_messages.seed(
-            EdiMessage(
-                id="msg-1",
+        self.uow.transactions.items.extend(
+            [
+                TransactionSummary(
+                    trace_id="trc_001",
+                    direction="INBOUND",
+                    overall_status=TransactionOverallStatus.DELIVERED,
+                    ingest_status=TransactionStageState.COMPLETED,
+                    transform_status=TransactionStageState.COMPLETED,
+                    delivery_status=TransactionStageState.COMPLETED,
+                    transaction_type="204",
+                    document_count=1,
+                    business_reference="LOAD-88412",
+                    trading_partner_id="tp_1",
+                    trading_partner_name="Acme Logistics",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                TransactionSummary(
+                    trace_id="trc_002",
+                    direction="OUTBOUND",
+                    overall_status=TransactionOverallStatus.FAILED,
+                    ingest_status=TransactionStageState.COMPLETED,
+                    transform_status=TransactionStageState.FAILED,
+                    delivery_status=TransactionStageState.SKIPPED,
+                    transaction_type="850",
+                    document_count=2,
+                    business_reference="PO-1042",
+                    trading_partner_id="tp_2",
+                    trading_partner_name="Beta Corp",
+                    error_code="ENVELOPE_MISSING",
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ]
+        )
+
+        failed_page = await self.use_case.execute(
+            ListTransactionsQuery(
                 tenant_id=self.tenant_id,
-                trace_id="t-001",
-                sender_id="SENDER_A",
-                connection_type="AS2",
-                direction=Direction.INBOUND,
-                status=RecordStatus.SUCCESS,
+                statuses=(TransactionOverallStatus.FAILED,),
+            )
+        )
+        assert failed_page.total_count == 1
+        assert failed_page.items[0].trace_id == "trc_002"
+        assert failed_page.items[0].overall_status == "FAILED"
+        assert failed_page.items[0].document_count == 2
+        assert failed_page.items[0].business_reference == "PO-1042"
+
+    @pytest.mark.asyncio
+    async def test_searches_transaction_summaries_by_business_reference(self) -> None:
+        now = datetime.now(UTC)
+        self.uow.transactions.items.append(
+            TransactionSummary(
+                trace_id="trc_001",
+                direction="INBOUND",
+                overall_status=TransactionOverallStatus.DELIVERED,
+                ingest_status=TransactionStageState.COMPLETED,
+                transform_status=TransactionStageState.COMPLETED,
+                delivery_status=TransactionStageState.COMPLETED,
+                transaction_type="204",
+                document_count=1,
+                business_reference="LOAD-88412",
+                trading_partner_id="tp_1",
+                trading_partner_name="Acme Logistics",
                 created_at=now,
                 updated_at=now,
             )
         )
-        self.uow.edi_messages.seed(
-            EdiMessage(
-                id="msg-2",
-                tenant_id=self.tenant_id,
-                trace_id="t-002",
-                sender_id="SENDER_B",
-                connection_type="AS2",
-                direction=Direction.INBOUND,
-                status=RecordStatus.SUCCESS,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        result = await self.use_case.execute(
-            ListEdiMessagesQuery(tenant_id=self.tenant_id, limit=1, offset=1)
-        )
-        assert len(result) == 1
-        assert result[0].trace_id == "t-002"
 
-        self.uow.edi_jsons.seed(
-            EdiJson(
-                id="json-thread-1",
+        search_page = await self.use_case.execute(
+            ListTransactionsQuery(
                 tenant_id=self.tenant_id,
-                trace_id="t-001",
-                direction=Direction.INBOUND,
-                status=RecordStatus.SUCCESS,
-                business_metadata={"po_number": "PO-999"},
-                payload={"po": "PO-999"},
-                created_at=now,
-                updated_at=now,
+                search="LOAD-88412",
             )
         )
-        thread = await self.json_use_case.execute(
-            ListEdiJsonQuery(tenant_id=self.tenant_id, key="po_number", value="PO-999")
-        )
-        assert len(thread) == 1
-        assert thread[0].trace_id == "t-001"
-
-        explore_res = await self.explore_use_case.explore_messages(
-            ExploreEdiMessagesQuery(
-                tenant_id=self.tenant_id,
-                filters=(RawStageFilterInput(field="sender_id", operator="eq", value="SENDER_A"),),
-            )
-        )
-        assert explore_res.is_ok
-        assert [m.trace_id for m in explore_res.unwrap()] == ["t-001"]
-
-        unsupported_json_filter = await self.explore_use_case.explore_json(
-            ExploreEdiJsonQuery(
-                tenant_id=self.tenant_id,
-                filters=(RawStageFilterInput(field="sender_id", operator="eq", value="SENDER_A"),),
-            )
-        )
-        assert unsupported_json_filter.is_err
-        assert unsupported_json_filter.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
+        assert search_page.total_count == 1
+        assert search_page.items[0].trace_id == "trc_001"
+        assert search_page.items[0].trading_partner_name == "Acme Logistics"

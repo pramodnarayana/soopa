@@ -157,7 +157,7 @@ class TestEdiAggregateReplayCloningAndFactories:
         tenant_id = generate_id(EdiIdPrefix.TENANT)
         root_id = generate_id(EdiIdPrefix.EDI_JSON)
         root_trace = generate_id(SystemIdPrefix.TRACE)
-        partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+        partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
         idem_key = generate_id(SystemIdPrefix.IDEMPOTENCY)
         r1_id = generate_id(EdiIdPrefix.EDI_JSON)
         r1_trace = generate_id(SystemIdPrefix.TRACE)
@@ -199,7 +199,7 @@ class TestEdiAggregateReplayCloningAndFactories:
 
     def test_edi_message_clone_and_inbound_outbound_factories(self) -> None:
         tenant_id = generate_id(EdiIdPrefix.TENANT)
-        partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+        partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
         in_id_1 = generate_id(EdiIdPrefix.EDI_MESSAGE)
         in_trace_1 = generate_id(SystemIdPrefix.TRACE)
         in_id_2 = generate_id(EdiIdPrefix.EDI_MESSAGE)
@@ -271,7 +271,7 @@ class TestEdiAggregateReplayCloningAndFactories:
 
     def test_behavioral_pipeline_event_recording_methods(self) -> None:
         tenant_id = generate_id(EdiIdPrefix.TENANT)
-        partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+        partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
         idem_tx = generate_id(SystemIdPrefix.IDEMPOTENCY)
         idem_del = generate_id(SystemIdPrefix.IDEMPOTENCY)
 

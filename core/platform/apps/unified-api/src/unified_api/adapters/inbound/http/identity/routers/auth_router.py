@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import structlog
+from database.provider import DatabaseProvider
 from fastapi import APIRouter, HTTPException, Request, status
 from identity.application.resolve_home_realm_use_case import ResolveHomeRealmCommand
 from identity.domain.constants import MFA_AMR_VALUES
+from identity.domain.exceptions import IdentityError, IdentityErrorCode
 from identity.domain.identity_context import IdentityContext
 from pydantic import BaseModel, Field
 
@@ -30,6 +32,8 @@ class AuthMeResponse(BaseModel):
     capabilities: list[str] | None = None
     authorizedTenants: list[str] | None = None
     subscribedApps: list[str] | None = None
+    errorCode: str | None = None
+    errorMessage: str | None = None
 
 
 class HrdRequest(BaseModel):
@@ -94,6 +98,44 @@ async def home_realm_discovery(payload: HrdRequest, request: Request) -> HrdResp
     )
 
 
+async def _resolve_authorized_tenant_id(
+    *,
+    request: Request,
+    identity: IdentityContext,
+    authz_runtime: IdentityAuthzRuntime | None,
+    db_provider: DatabaseProvider | None,
+) -> str | None:
+    requested_tid = request.headers.get("x-tenant-id")
+    if not requested_tid or not requested_tid.strip():
+        return identity.tenant_id
+
+    cleaned_tid = requested_tid.strip()
+    canonical_tid = str(identity.tenant_mapping.get(cleaned_tid, cleaned_tid))
+    has_access = (
+        identity.is_platform_admin
+        or cleaned_tid in identity.authorized_tenants
+        or canonical_tid in identity.authorized_tenants
+    )
+    if not has_access and authz_runtime is not None and db_provider is not None:
+        async with db_provider.session() as session:
+            has_access = await authz_runtime.has_hierarchical_tenant_access(
+                session=session,
+                user_id=identity.subject,
+                target_tenant_id=canonical_tid,
+            )
+    if not has_access:
+        logger.error(
+            "auth_me_cross_tenant_denied",
+            subject=identity.subject,
+            requested_tenant_id=canonical_tid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized for requested tenant context.",
+        )
+    return canonical_tid
+
+
 @router.get("/me", response_model=AuthMeResponse)
 async def get_me(request: Request) -> AuthMeResponse:
     """Return the authenticated user's IdP-agnostic IdentityContext, capabilities, and subscribed apps."""
@@ -101,10 +143,28 @@ async def get_me(request: Request) -> AuthMeResponse:
         identity: IdentityContext | None = request.state.identity
     except AttributeError:
         identity = None
-    if not identity:
-        return AuthMeResponse(authenticated=False)
+    try:
+        middleware_auth_error: IdentityError | None = request.state.auth_error
+    except AttributeError:
+        middleware_auth_error = None
 
-    active_tenant_id = request.headers.get("x-tenant-id") or identity.tenant_id
+    if not identity:
+        effective_err = middleware_auth_error or IdentityError(
+            code=IdentityErrorCode.MISSING_TOKEN,
+            message="Missing bearer token.",
+        )
+        if middleware_auth_error is None:
+            logger.error(
+                "auth_me_unauthenticated",
+                error_code=effective_err.code.value,
+                has_authorization_header=bool(request.headers.get("authorization")),
+            )
+        return AuthMeResponse(
+            authenticated=False,
+            errorCode=effective_err.code.value,
+            errorMessage=effective_err.message,
+        )
+
     subscribed_apps: list[str] = []
     try:
         db_provider = request.app.state.db_provider
@@ -112,6 +172,13 @@ async def get_me(request: Request) -> AuthMeResponse:
     except AttributeError:
         db_provider = None
         authz_runtime = None
+
+    active_tenant_id = await _resolve_authorized_tenant_id(
+        request=request,
+        identity=identity,
+        authz_runtime=authz_runtime,
+        db_provider=db_provider,
+    )
 
     if active_tenant_id and authz_runtime is not None:
         cached_apps = await authz_runtime.principal_cache.get_enabled_apps(active_tenant_id)
@@ -135,6 +202,21 @@ async def get_me(request: Request) -> AuthMeResponse:
     raw_realm = identity.claims.get("owner") or identity.claims.get("idp_realm")
     idp_realm = str(raw_realm) if isinstance(raw_realm, str) and raw_realm else None
 
+    config_error = identity.diagnose_account_configuration(active_tenant_id)
+    # Emit a structured error here only when AuthenticationMiddleware did not already record it
+    # (prevents duplicate ERROR logs per request in production observability).
+    if config_error is not None and middleware_auth_error is None:
+        raw_issuer = identity.claims.get("iss")
+        logger.error(
+            "auth_me_account_configuration_error",
+            error_code=config_error.code.value,
+            subject=identity.subject,
+            idp_issuer=raw_issuer.strip().rstrip("/") if isinstance(raw_issuer, str) else None,
+            idp_realm=idp_realm,
+            email=str(identity.claims.get("email")) if identity.claims.get("email") else None,
+            detail=config_error.message,
+        )
+
     return AuthMeResponse(
         authenticated=True,
         subject=identity.subject,
@@ -147,4 +229,6 @@ async def get_me(request: Request) -> AuthMeResponse:
         capabilities=sorted(list(identity.capabilities)),
         authorizedTenants=sorted(list(identity.authorized_tenants)),
         subscribedApps=subscribed_apps,
+        errorCode=config_error.code.value if config_error is not None else None,
+        errorMessage=config_error.message if config_error is not None else None,
     )

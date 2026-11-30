@@ -5,6 +5,7 @@ pytestmark = pytest.mark.integration
 import httpx
 import pytest
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
+from seedwork.domain.exceptions import Result
 
 
 @pytest.mark.asyncio
@@ -108,7 +109,7 @@ async def test_provision_tenant_missing_identity_subject(
     )
 
     async def fake_authenticate_api_key(*args, **kwargs):
-        return fake_identity
+        return Result.ok(fake_identity)
 
     monkeypatch.setattr(
         "ucp.application.use_cases.authenticators.api_key_strategy.authenticate_api_key",

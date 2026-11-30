@@ -49,6 +49,9 @@ class EntitySpecProtocol(Protocol):
     def include_shared(self) -> bool: ...
 
     @property
+    def soft_deletable(self) -> bool: ...
+
+    @property
     def dependencies(self) -> Sequence[EntityDependencyProtocol]: ...
 
     def map_entity(self, entity: object) -> Mapping[str, object]: ...
@@ -64,6 +67,7 @@ class EntitySpec(Generic[TSource]):
     data_plane_model: type
     mapper: Callable[[TSource], Mapping[str, object]]
     include_shared: bool = False
+    soft_deletable: bool = False
     dependencies: Sequence[EntityDependency[TSource]] = field(default_factory=tuple)
 
     def map_entity(self, entity: object) -> Mapping[str, object]:

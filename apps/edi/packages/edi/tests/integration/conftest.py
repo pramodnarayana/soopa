@@ -1,6 +1,5 @@
 import asyncio
 import uuid
-from typing import Any
 
 from dotenv import load_dotenv
 from secret_store.ports.secret_store_port import (
@@ -13,6 +12,7 @@ from tests.test_settings import get_test_settings
 
 load_dotenv()
 
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 
 import pytest
@@ -20,9 +20,10 @@ import pytest_asyncio
 from database.provider import get_async_engine
 from database.testing import get_test_shard_url_async
 from dependency_injector import providers
-from fastapi import Depends
+from fastapi import Depends, Request, Response
 from httpx import ASGITransport, AsyncClient
-from identity.domain.identity_context import PLATFORM_TENANT_ID
+from identity.domain.authorization import Capability
+from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from unified_api.adapters.inbound.http.dependencies.edi.auth import (
@@ -185,7 +186,9 @@ class FakeVault:
     async def retrieve_private_key(self, vault_ref: str) -> bytes:
         return await self.retrieve_secret(vault_ref)
 
-    async def store_private_key(self, private_key_pem: bytes, category: Any = None) -> str:
+    async def store_private_key(
+        self, private_key_pem: bytes, category: Category | None = None
+    ) -> str:
         ref = f"vault_ref_{uuid.uuid4().hex[:8]}"
         self.secrets[ref] = (
             private_key_pem.decode("utf-8")
@@ -204,12 +207,44 @@ def override_get_secret_store():
     return FakeVault()
 
 
+_ALL_EDI_CAPABILITIES: frozenset[str] = frozenset(
+    {
+        Capability.EDI_AS2_READ.value,
+        Capability.EDI_AS2_WRITE.value,
+        Capability.EDI_PARTNERS_READ.value,
+        Capability.EDI_PARTNERS_WRITE.value,
+        Capability.EDI_ROUTES_READ.value,
+        Capability.EDI_ROUTES_WRITE.value,
+        Capability.EDI_TRANSACTIONS_READ.value,
+        Capability.EDI_TRANSACTIONS_WRITE.value,
+    }
+)
+
+
 @pytest_asyncio.fixture(scope="function")
 async def client(
     override_get_global_session, override_get_tenant_session, override_get_secret_store
 ):
-
     app = create_edi_app(settings=get_test_settings())
+
+    tenant_identity = IdentityContext(
+        subject="test-user",
+        tenant_id="1",
+        organization_id=None,
+        authorized_tenants={"1"},
+        roles=("TenantAdmin",),
+        permissions=(),
+        claims={"email": "test-user@example.com"},
+        capabilities=set(_ALL_EDI_CAPABILITIES),
+    )
+
+    @app.middleware("http")
+    async def _attach_identity(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request.state.identity = tenant_identity
+        return await call_next(request)
 
     app.state.db_router = None
     app.state.tenant_resolver = None
@@ -271,8 +306,26 @@ async def client(
 async def platform_client(
     override_get_global_session, override_get_tenant_session, override_get_secret_store
 ):
-
     app = create_edi_app(settings=get_test_settings())
+
+    platform_identity = IdentityContext(
+        subject="admin-user",
+        tenant_id=PLATFORM_TENANT_ID,
+        organization_id=None,
+        authorized_tenants={PLATFORM_TENANT_ID},
+        roles=("PlatformAdmin",),
+        permissions=(),
+        claims={"email": "admin@example.com"},
+        capabilities=set(_ALL_EDI_CAPABILITIES) | {Capability.PLATFORM_ADMIN.value},
+    )
+
+    @app.middleware("http")
+    async def _attach_platform_identity(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request.state.identity = platform_identity
+        return await call_next(request)
 
     app.state.db_router = None
     app.state.tenant_resolver = None

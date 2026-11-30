@@ -390,7 +390,7 @@ async def test_composite_txid_version_cursor_prevents_txid_vs_sequence_interleav
         async with broadcaster.subscribe(app_id="edi", tenant_id=tenant_id) as sub:
             it = sub.__aiter__()
             async with session_factory() as session_t1:
-                # Step 1: T1 allocates txid_1 FIRST (like `UPDATE as2_partners` before changelog insert)
+                # Step 1: T1 allocates txid_1 FIRST (like `UPDATE trading_partners` before changelog insert)
                 t1_txid = int(
                     (await session_t1.execute(select(func.pg_current_xact_id()))).scalar_one()
                 )

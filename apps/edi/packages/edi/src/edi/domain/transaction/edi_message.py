@@ -24,6 +24,7 @@ class EdiMessage(EdiRecordBase):
     gs_sender_id: str | None = None
     gs_receiver_id: str | None = None
     trading_partner_id: str | None = None
+    as2_connection_id: str | None = None
     as2_sender_id: str | None = None
     as2_receiver_id: str | None = None
     message_id: str | None = None
@@ -41,6 +42,8 @@ class EdiMessage(EdiRecordBase):
     headers: dict[str, JsonValue] | None = None
     storage_uri: str | None = None
     interchange_control_no: str | None = None
+    envelope_version: str | None = None
+    usage_indicator: str | None = None
     file_size_bytes: int | None = None
 
     def clone_for_transform_retry(self, new_id: str, new_trace_id: str) -> EdiMessage:
@@ -104,6 +107,8 @@ class EdiMessage(EdiRecordBase):
             gs_sender_id=self.gs_sender_id,
             gs_receiver_id=self.gs_receiver_id,
             trading_partner_id=self.trading_partner_id,
+            envelope_version=self.envelope_version,
+            usage_indicator=self.usage_indicator,
             edi_data=modified_payload,
         )
 
@@ -164,6 +169,8 @@ class EdiMessage(EdiRecordBase):
         gs_sender_id: str | None,
         gs_receiver_id: str | None,
         trading_partner_id: str | None,
+        envelope_version: str | None = None,
+        usage_indicator: str | None = None,
     ) -> None:
         self.edi_data = edi_data
         self.format_standard = format_standard
@@ -174,6 +181,10 @@ class EdiMessage(EdiRecordBase):
         self.gs_sender_id = gs_sender_id
         self.gs_receiver_id = gs_receiver_id
         self.trading_partner_id = trading_partner_id
+        if envelope_version is not None:
+            self.envelope_version = envelope_version
+        if usage_indicator is not None:
+            self.usage_indicator = usage_indicator
 
     @classmethod
     def create_outbound(
@@ -193,6 +204,8 @@ class EdiMessage(EdiRecordBase):
         gs_sender_id: str | None,
         gs_receiver_id: str | None,
         trading_partner_id: str | None,
+        envelope_version: str | None = None,
+        usage_indicator: str | None = None,
     ) -> EdiMessage:
         instance = cls(
             id=id,
@@ -213,6 +226,8 @@ class EdiMessage(EdiRecordBase):
             gs_sender_id=gs_sender_id,
             gs_receiver_id=gs_receiver_id,
             trading_partner_id=trading_partner_id,
+            envelope_version=envelope_version,
+            usage_indicator=usage_indicator,
         )
         return instance
 

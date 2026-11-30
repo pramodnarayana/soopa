@@ -1,3 +1,7 @@
+"""Outbound AS2 Delivery Strategy using bilateral As2Connection + LocalAs2Profile."""
+
+from __future__ import annotations
+
 import contextlib
 import json
 import re
@@ -13,10 +17,10 @@ from edi.core.pipeline.delivery.base import (
     TerminalDeliveryError,
     TransientDeliveryError,
 )
+from edi.domain.partner.as2.connection import As2Connection
+from edi.domain.partner.as2.local_profile import LocalAs2Profile
 from edi.domain.partner.as2.messages import OutboundAS2Message
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
-from edi.domain.partner.as2.protocol import parse_mdn
+from edi.domain.partner.as2.protocol import evaluate_mdn_disposition, parse_mdn
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.ports.outbound.as2_delivery_port import AS2DeliveryPort
@@ -52,13 +56,13 @@ class As2DeliveryStrategy(BaseDeliveryStrategy):
         idempotency_key: str | None = None,
         edi_msg: EdiMessage | None = None,
     ) -> None:
+        del direction, idempotency_key
         if not (200 <= status_code < 300):
             logger.error(
                 "as2_delivery_http_failed",
                 trace_id=trace_id,
                 status_code=status_code,
             )
-            # Transient error, raise so outbox can retry if applicable
             raise TransientDeliveryError(
                 message=f"AS2 Delivery failed with HTTP {status_code}",
                 code=ErrorCode.UNKNOWN_TRANSPORT_ERROR,
@@ -87,33 +91,24 @@ class As2DeliveryStrategy(BaseDeliveryStrategy):
             edi_msg.mdn_response = response_body.decode("utf-8", errors="ignore").replace(
                 "\x00", ""
             )
-            # Usually the MDN has a Message-ID header too, we could set mdn_id
             edi_msg.mdn_id = response_headers.get("Message-ID") or response_headers.get(
                 "message-id"
             )
 
-        is_success = False
-        if disposition:
-            disp_parts = disposition.split(";", 1)
-            if len(disp_parts) == 2:
-                status_part = disp_parts[1].strip().lower()
-                if (
-                    status_part.startswith("processed")
-                    and "error" not in status_part
-                    and "failed" not in status_part
-                ):
-                    is_success = True
-                    if as2_msg.mic and (
-                        not received_mic
-                        or as2_msg.mic.replace(" ", "") != received_mic.replace(" ", "")
-                    ):
-                        is_success = False
-                        logger.error(
-                            "as2_mdn_mic_mismatch",
-                            trace_id=trace_id,
-                            expected_mic=as2_msg.mic,
-                            received_mic=received_mic,
-                        )
+        mdn_ok, _parsed_disposition, _mdn_reason = evaluate_mdn_disposition(disposition)
+        is_success = mdn_ok
+        if (
+            is_success
+            and as2_msg.mic
+            and (not received_mic or as2_msg.mic.replace(" ", "") != received_mic.replace(" ", ""))
+        ):
+            is_success = False
+            logger.error(
+                "as2_mdn_mic_mismatch",
+                trace_id=trace_id,
+                expected_mic=as2_msg.mic,
+                received_mic=received_mic,
+            )
 
         if is_success:
             logger.info(
@@ -137,58 +132,37 @@ class As2DeliveryStrategy(BaseDeliveryStrategy):
             details={"disposition": disposition},
         )
 
-    async def _fetch_and_map_partners(
-        self, tenant_id: str, partner_id: str
-    ) -> tuple[str, AS2Partner, AS2Partnership, AS2Partner | None]:
+    async def _fetch_connection_and_profile(
+        self, tenant_id: str, as2_connection_id: str
+    ) -> tuple[As2Connection, LocalAs2Profile]:
         async with self.uow_factory() as uow, uow:
-            partnerships = await uow.as2_partnerships.get_as2_partnerships_by_remote_partner_id(
-                tenant_id, partner_id, active=True
-            )
-            if not partnerships:
+            pair = await uow.as2_connections.get_with_local_profile(tenant_id, as2_connection_id)
+            if pair is None:
                 raise TerminalDeliveryError(
-                    message=f"No active AS2 partnership found for remote partner {partner_id}.",
+                    message=f"AS2 connection '{as2_connection_id}' not found.",
                     code=ErrorCode.NOT_FOUND,
-                    details={"partner_id": partner_id},
+                    details={"as2_connection_id": as2_connection_id},
                 )
-
-            if len(partnerships) != 1:
-                logger.error(
-                    "multiple_active_as2_partnerships_found_for_remote_partner",
-                    tenant_id=tenant_id,
-                    remote_partner_id=partner_id,
-                )
+            as2_connection, local_profile = pair
+            if not as2_connection.active:
                 raise TerminalDeliveryError(
-                    message=f"Expected exactly 1 active AS2 partnership for remote partner {partner_id}, found {len(partnerships)}.",
-                    code=ErrorCode.CONFLICT,
-                    details={"partner_id": partner_id, "found": len(partnerships)},
-                )
-
-            partnership = partnerships[0]
-
-            remote_partner = await uow.as2_partners.get_as2_partner(
-                tenant_id, partnership.remote_partner_id
-            )
-            if not remote_partner:
-                raise TerminalDeliveryError(
-                    message="AS2 remote partner not found.", code=ErrorCode.NOT_FOUND
-                )
-
-            remote_url: str | None = remote_partner.url
-            if not remote_url:
-                raise TerminalDeliveryError(
-                    message=f"AS2 partner {partner_id} has no remote_url configured.",
+                    message=f"AS2 connection '{as2_connection_id}' is inactive.",
                     code=ErrorCode.VALIDATION_FAILED,
-                    details={"partner_id": partner_id},
+                    details={"as2_connection_id": as2_connection_id},
                 )
-
-            local_partner_id: str | None = partnership.local_partner_id
-            local_partner = (
-                await uow.as2_partners.get_as2_partner(tenant_id, local_partner_id)
-                if local_partner_id
-                else None
-            )
-
-        return remote_url, remote_partner, partnership, local_partner
+            if not local_profile.active:
+                raise TerminalDeliveryError(
+                    message=f"Local AS2 profile '{local_profile.id}' is inactive.",
+                    code=ErrorCode.VALIDATION_FAILED,
+                    details={"local_profile_id": local_profile.id},
+                )
+            if not as2_connection.remote_url:
+                raise TerminalDeliveryError(
+                    message=f"AS2 connection '{as2_connection_id}' has no remote_url configured.",
+                    code=ErrorCode.VALIDATION_FAILED,
+                    details={"as2_connection_id": as2_connection_id},
+                )
+            return as2_connection, local_profile
 
     async def deliver(
         self,
@@ -198,14 +172,13 @@ class As2DeliveryStrategy(BaseDeliveryStrategy):
         idempotency_key: str | None = None,
     ) -> None:
         direction = str(edi_msg.direction) if edi_msg.direction else EdiDirection.OUTBOUND.value
+        as2_connection_id = partner_id
 
         try:
-            (
-                remote_url,
-                remote_dto,
-                partnership_dto_mapped,
-                local_dto,
-            ) = await self._fetch_and_map_partners(edi_msg.tenant_id, partner_id)
+            as2_connection, local_profile = await self._fetch_connection_and_profile(
+                edi_msg.tenant_id, as2_connection_id
+            )
+            remote_url = as2_connection.remote_url
 
             if not edi_msg.edi_data:
                 raise TerminalDeliveryError(
@@ -215,19 +188,19 @@ class As2DeliveryStrategy(BaseDeliveryStrategy):
 
             as2_msg = await self._as2_orchestrator.build(
                 raw_payload=raw_payload,
-                local_partner=local_dto,
-                remote_partner=remote_dto,
-                partnership=partnership_dto_mapped,
+                local_profile=local_profile,
+                as2_connection=as2_connection,
                 idempotency_key=idempotency_key,
             )
 
-            # Populate outbound AS2 metadata on the aggregate
+            edi_msg.trading_partner_id = as2_connection.trading_partner_id
+            edi_msg.as2_connection_id = as2_connection.id
             edi_msg.message_id = as2_msg.headers.get("Message-ID")
             edi_msg.as2_sender_id = as2_msg.headers.get("AS2-From")
             edi_msg.as2_receiver_id = as2_msg.headers.get("AS2-To")
             edi_msg.content_type = as2_msg.headers.get("Content-Type")
-            edi_msg.signature_algorithm = partnership_dto_mapped.signature_algorithm
-            edi_msg.encryption_algorithm = partnership_dto_mapped.encryption_algorithm
+            edi_msg.signature_algorithm = as2_connection.signature_algorithm
+            edi_msg.encryption_algorithm = as2_connection.encryption_algorithm
             edi_msg.msg_headers = json.dumps(as2_msg.headers).replace("\x00", "")
             content_disposition = as2_msg.headers.get("Content-Disposition")
             if content_disposition:
@@ -238,7 +211,7 @@ class As2DeliveryStrategy(BaseDeliveryStrategy):
             logger.error(
                 "as2_message_build_terminal_failure",
                 trace_id=trace_id,
-                partner_id=partner_id,
+                as2_connection_id=as2_connection_id,
                 error=str(e),
             )
             raise TerminalDeliveryError(

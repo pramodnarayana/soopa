@@ -4,6 +4,7 @@ from outbox.domain.constants import OutboxStatus
 from seedwork.domain.types import JsonDict
 from seedwork.events import EventProcessingLane
 from sqlalchemy import (
+    JSON,
     DateTime,
     Integer,
     String,
@@ -21,7 +22,7 @@ class OutboxMixin:
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     event_type: Mapped[str] = mapped_column(String(100), nullable=False)
-    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     lane: Mapped[str] = mapped_column(
         String(32),
@@ -29,7 +30,9 @@ class OutboxMixin:
         default=EventProcessingLane.REALTIME.value,
         server_default=text("'realtime'"),
     )
-    payload: Mapped[JsonDict] = mapped_column(JSONB, nullable=False)
+    payload: Mapped[JsonDict] = mapped_column(
+        JSONB().with_variant(JSON(), "sqlite"), nullable=False
+    )
     status: Mapped[str] = mapped_column(String(50), nullable=False, default=OutboxStatus.PENDING)
     attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"), default=0)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -75,11 +78,11 @@ class SoftDeleteMixin:
 
     @declared_attr
     def deleted_at(cls) -> Mapped[datetime | None]:
-        return mapped_column(DateTime(timezone=True), nullable=True)
+        return mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
     @declared_attr
     def deleted_by(cls) -> Mapped[str | None]:
-        return mapped_column(String, nullable=True)
+        return mapped_column(String(128), nullable=True)
 
 
 class ProcessedEventMixin:

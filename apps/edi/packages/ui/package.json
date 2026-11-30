@@ -16,7 +16,9 @@
   "scripts": {
     "dev": "tsup --watch",
     "build": "tsup",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit",
     "lint": "oxlint -A react/only-export-components",
+    "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {

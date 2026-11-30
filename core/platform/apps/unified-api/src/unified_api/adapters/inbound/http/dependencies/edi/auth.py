@@ -79,7 +79,20 @@ async def get_current_tenant_id(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Perimeter failed to inject tenant_id into request state.",
         )
-    return str(tenant_id)
+    resolved = str(tenant_id)
+    path_tid = request.path_params.get("tenant_id")
+    if isinstance(path_tid, str) and path_tid.strip() and path_tid.strip() != resolved:
+        logger.error(
+            "edi_tenant_id_path_state_mismatch",
+            path=request.url.path,
+            path_tenant_id=path_tid.strip(),
+            state_tenant_id=resolved,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Conflicting tenant_id between path and request context.",
+        )
+    return resolved
 
 
 async def require_platform_admin(

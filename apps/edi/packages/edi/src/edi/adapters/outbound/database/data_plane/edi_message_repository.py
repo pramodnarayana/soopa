@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import structlog
 from seedwork.events import EventEnvelope
 from seedwork.utils import generate_id
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, select, update
 
 from database.exceptions import DuplicateEntityError
 from database.outbox_serializer import serialize_domain_event
@@ -19,10 +19,9 @@ from edi.adapters.outbound.database.models.data_plane import EdiMessage as OrmEd
 from edi.adapters.outbound.database.payload_hydration import hydrate_edi_data
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.enums import EdiOutboxSource
-from edi.domain.routing.enums import Direction
+from edi.domain.routing.enums import Direction, EdiDirection
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import MessageStatus, RecordStatus
-from edi.domain.transaction.stage_filter import StageFilterCriterion
 from edi.ports.outbound.edi_message_repository import EdiMessageRepositoryPort
 
 logger = structlog.get_logger(__name__)
@@ -64,8 +63,11 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
             msg_headers=record.msg_headers,
             edi_data=hydrated_edi_data if hydrated_edi_data is not None else record.edi_data,
             trading_partner_id=record.trading_partner_id,
+            as2_connection_id=record.as2_connection_id,
             storage_uri=record.storage_uri,
             interchange_control_no=record.interchange_control_no,
+            envelope_version=record.envelope_version,
+            usage_indicator=record.usage_indicator,
             file_size_bytes=record.file_size_bytes,
             replay_count=record.replay_count,
             parent_trace_id=record.parent_trace_id,
@@ -105,9 +107,12 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
             state=aggregate.state,
             msg_headers=aggregate.msg_headers,
             trading_partner_id=aggregate.trading_partner_id,
+            as2_connection_id=aggregate.as2_connection_id,
             edi_data=aggregate.edi_data,
             storage_uri=aggregate.storage_uri,
             interchange_control_no=aggregate.interchange_control_no,
+            envelope_version=aggregate.envelope_version,
+            usage_indicator=aggregate.usage_indicator,
             file_size_bytes=aggregate.file_size_bytes,
             replay_count=aggregate.replay_count,
             parent_trace_id=aggregate.parent_trace_id,
@@ -144,9 +149,12 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
         record.state = aggregate.state
         record.msg_headers = aggregate.msg_headers
         record.trading_partner_id = aggregate.trading_partner_id
+        record.as2_connection_id = aggregate.as2_connection_id
         record.edi_data = aggregate.edi_data
         record.storage_uri = aggregate.storage_uri
         record.interchange_control_no = aggregate.interchange_control_no
+        record.envelope_version = aggregate.envelope_version
+        record.usage_indicator = aggregate.usage_indicator
         record.file_size_bytes = aggregate.file_size_bytes
         record.replay_count = aggregate.replay_count
         record.parent_trace_id = aggregate.parent_trace_id
@@ -187,6 +195,7 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
                 status=aggregate.status.value if aggregate.status else None,
                 connection_type=aggregate.connection_type,
                 trading_partner_id=aggregate.trading_partner_id,
+                as2_connection_id=aggregate.as2_connection_id,
                 message_id=aggregate.message_id,
                 as2_sender_id=aggregate.as2_sender_id,
                 as2_receiver_id=aggregate.as2_receiver_id,
@@ -202,6 +211,8 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
                 msg_headers=aggregate.msg_headers,
                 file_name=aggregate.file_name,
                 content_type=aggregate.content_type,
+                envelope_version=aggregate.envelope_version,
+                usage_indicator=aggregate.usage_indicator,
             )
         )
         await self.session.execute(stmt)
@@ -338,67 +349,23 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
         )
         await self.session.execute(stmt)
 
-    async def list_edi_messages(
+    async def list_by_original_trace_id(
         self,
         tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
         limit: int = 50,
-        offset: int = 0,
-        partner_id: str | None = None,
-        transaction_type: str | None = None,
-        direction: str | None = None,
     ) -> Sequence[EdiMessage]:
-        limit = min(max(1, limit), 200)
-        offset = max(0, offset)
-
-        tid_str = tenant_id if tenant_id is not None else None
-        stmt = select(OrmEdiMessage).where(OrmEdiMessage.tenant_id == tid_str)
-        if direction:
-            stmt = stmt.where(OrmEdiMessage.direction == direction)
-        if transaction_type:
-            stmt = stmt.where(OrmEdiMessage.transaction_type == transaction_type)
-        if partner_id:
-            stmt = stmt.where(
-                or_(
-                    OrmEdiMessage.sender_id == partner_id,
-                    OrmEdiMessage.receiver_id == partner_id,
-                    OrmEdiMessage.gs_sender_id == partner_id,
-                    OrmEdiMessage.gs_receiver_id == partner_id,
-                )
+        stmt = (
+            select(OrmEdiMessage)
+            .where(
+                OrmEdiMessage.tenant_id == tenant_id,
+                OrmEdiMessage.original_trace_id == original_trace_id,
+                OrmEdiMessage.direction == direction.value,
             )
-        stmt = stmt.order_by(OrmEdiMessage.created_at.desc()).limit(limit).offset(offset)
+            .order_by(OrmEdiMessage.created_at.asc())
+            .limit(min(max(1, limit), 200))
+        )
         result = await self.session.execute(stmt)
         records = result.scalars().all()
-        if not records:
-            return []
-
-        hydrated_payloads = await asyncio.gather(
-            *(hydrate_edi_data(self.storage, r.storage_uri, r.edi_data) for r in records)
-        )
-        return [
-            self._to_domain_model(record, payload)
-            for record, payload in zip(records, hydrated_payloads, strict=True)
-        ]
-
-    async def explorer_list_edi_messages(
-        self,
-        tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
-        limit: int = 50,
-        offset: int = 0,
-    ) -> Sequence[EdiMessage]:
-        tid_str = tenant_id if tenant_id is not None else None
-        base_stmt = select(OrmEdiMessage).where(OrmEdiMessage.tenant_id == tid_str)
-        stmt = self._apply_dynamic_filters(base_stmt, OrmEdiMessage, filters)
-        stmt = stmt.order_by(OrmEdiMessage.created_at.desc()).limit(limit).offset(offset)
-        result = await self.session.execute(stmt)
-        records = result.scalars().all()
-        if not records:
-            return []
-
-        hydrated_payloads = await asyncio.gather(
-            *(hydrate_edi_data(self.storage, j.storage_uri, j.edi_data) for j in records)
-        )
-        return [
-            self._to_domain_model(record, payload)
-            for record, payload in zip(records, hydrated_payloads, strict=True)
-        ]
+        return [self._to_domain_model(record) for record in records]

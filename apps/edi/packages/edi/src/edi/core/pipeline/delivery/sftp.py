@@ -43,12 +43,18 @@ class SftpDeliveryStrategy(BaseDeliveryStrategy):
         idempotency_key: str | None = None,
     ) -> None:
         async with self.uow_factory() as uow, uow:
-            partner = await uow.sftp_partners.get_sftp_partner(edi_msg.tenant_id, partner_id)
+            partner = await uow.sftp_connections.get_by_id(edi_msg.tenant_id, partner_id)
             if not partner:
                 raise TerminalDeliveryError(
-                    message=f"SFTP partner {partner_id} not found.",
+                    message=f"SFTP connection {partner_id} not found.",
                     code=ErrorCode.NOT_FOUND,
-                    details={"partner_id": partner_id},
+                    details={"sftp_connection_id": partner_id},
+                )
+            if not partner.active:
+                raise TerminalDeliveryError(
+                    message=f"SFTP connection '{partner_id}' is inactive.",
+                    code=ErrorCode.VALIDATION_FAILED,
+                    details={"sftp_connection_id": partner_id},
                 )
             if not edi_msg.edi_data:
                 raise TerminalDeliveryError(

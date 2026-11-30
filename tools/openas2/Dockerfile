@@ -6,7 +6,9 @@ FROM ${REGISTRY_URL}:${OPENAS2_VERSION}
 COPY config/ /opt/openas2/config/
 
 # Ensure the directories for data exist so we don't crash on startup
-RUN mkdir -p /opt/openas2/data/outbox/FLOWWOLF_LOCAL_AS2 \
+RUN mkdir -p /opt/openas2/data/outbox/GREATLAKES_AS2 \
+    && mkdir -p /opt/openas2/data/outbox/GREATLAKES_AS2_TEST \
+    && mkdir -p /opt/openas2/data/outbox/FLOWWOLF_LOCAL_AS2 \
     && mkdir -p /opt/openas2/data/outbox/FLOWWOLF_AWS_AS2 \
     && mkdir -p /opt/openas2/data/inbox \
     && mkdir -p /opt/openas2/data/resend \

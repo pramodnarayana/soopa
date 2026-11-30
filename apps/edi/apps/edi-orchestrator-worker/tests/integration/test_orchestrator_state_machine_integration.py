@@ -1,12 +1,9 @@
 import contextlib
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import TypeAlias
 
 import pytest
-from pubsub.testing.in_memory_event_bus import InMemoryEventBus
-
-pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 from database.testing import TransactionalTestRouter
 from edi.adapters.outbound.transformer.bots_transformer_adapter import BotsTransformerAdapter
 from edi.application.use_cases.pipeline.delivery_router_use_case import DeliveryRouterUseCase
@@ -18,6 +15,8 @@ from edi.application.use_cases.pipeline.dispatch_outbound_transform_use_case imp
 )
 from edi.bootstrap.container import create_edi_data_plane_uow
 from edi.domain.transaction.enums import PipelineEventType
+from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
+from pubsub.testing.in_memory_event_bus import InMemoryEventBus
 from seedwork import generate_random_hex
 from seedwork.events import EventEnvelope
 from sqlalchemy import text
@@ -28,6 +27,12 @@ from worker.adapters.inbound.workers.edi_data_plane_event_dispatcher import (
 )
 from worker.domain.edi_data_plane_route_registry import EdiDataPlaneRouteRegistry
 from worker.settings import get_settings
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+_UowFactory: TypeAlias = Callable[
+    [], contextlib.AbstractAsyncContextManager[DataPlaneUnitOfWorkPort]
+]
 
 
 async def test_inbound_routing_state_machine_transition(db_router: TransactionalTestRouter) -> None:
@@ -69,7 +74,7 @@ async def test_inbound_routing_state_machine_transition(db_router: Transactional
             yield create_edi_data_plane_uow(tenant_session=session, storage=transformer)
             break
 
-    async def run_inbound(e: EdiDataPlaneEventMessage, uow_fact: Callable[..., Any]) -> None:
+    async def run_inbound(e: EdiDataPlaneEventMessage, uow_fact: _UowFactory) -> None:
         fake_publisher = InMemoryEventBus()
         await DispatchInboundTransformUseCase(
             uow_fact, transformer, settings, fake_publisher
@@ -192,7 +197,7 @@ async def test_inbound_webhook_dispatch_transition(db_router: TransactionalTestR
             )
             break
 
-    async def run_delivery(e: EdiDataPlaneEventMessage, uow_fact: Callable[..., Any]) -> None:
+    async def run_delivery(e: EdiDataPlaneEventMessage, uow_fact: _UowFactory) -> None:
         async with uow_fact() as uow:
 
             def mock_uow_factory():
@@ -266,7 +271,8 @@ async def test_outbound_routing_state_machine_transition(
     tenant_id = f"ten_ob_{generate_random_hex(6)}"
     trace_id = f"trace_ob_{generate_random_hex(6)}"
     trading_partner_id = f"tp_{generate_random_hex(6)}"
-    as2_partner_id = f"as2_{generate_random_hex(6)}"
+    local_profile_id = f"lap_{generate_random_hex(6)}"
+    as2_connection_id = f"as2c_{generate_random_hex(6)}"
 
     await db_router.global_conn.execute(
         text(
@@ -277,40 +283,74 @@ async def test_outbound_routing_state_machine_transition(
     )
 
     async for test_session in db_router.get_shard_session("ucp_shard_1", "fake_dsn"):
-        # AS2 partner (needed by outbound_routes FK)
+        # Trading partner, local AS2 station, and bilateral AS2 connection (V1 schema)
         await test_session.execute(
             text("""
-                INSERT INTO as2_partners
-                (id, tenant_id, name, as2_id, url, active, created_at, updated_at)
-                VALUES (:id, :tenant_id, 'Test AS2 Partner', 'PARTNER_AS2', 'https://as2.example.com', true, NOW(), NOW())
+                INSERT INTO trading_partners
+                (id, tenant_id, name, status, created_at, updated_at)
+                VALUES (:id, :tenant_id, 'Test Trading Partner', 'ACTIVE', NOW(), NOW())
             """),
-            {"id": as2_partner_id, "tenant_id": tenant_id},
+            {"id": trading_partner_id, "tenant_id": tenant_id},
         )
-        # Outbound route linked to the trading partner and AS2 partner
+        await test_session.execute(
+            text("""
+                INSERT INTO local_as2_profiles
+                (id, tenant_id, name, as2_id, environment, is_default, public_cert_pem,
+                 private_key_vault_ref, active, created_at, updated_at)
+                VALUES (:id, :tenant_id, 'Test Local AS2', 'LOCAL_AS2', 'PROD', true,
+                        '-----BEGIN CERTIFICATE-----\\nTEST\\n-----END CERTIFICATE-----',
+                        'vault://test/local_key', true, NOW(), NOW())
+            """),
+            {"id": local_profile_id, "tenant_id": tenant_id},
+        )
+        await test_session.execute(
+            text("""
+                INSERT INTO as2_connections
+                (id, tenant_id, trading_partner_id, local_profile_id, name, environment,
+                 remote_as2_id, remote_url, active, created_at, updated_at)
+                VALUES (:id, :tenant_id, :tp_id, :lap_id, 'Test AS2 Connection', 'PROD',
+                        'PARTNER_AS2', 'https://as2.example.com', true, NOW(), NOW())
+            """),
+            {
+                "id": as2_connection_id,
+                "tenant_id": tenant_id,
+                "tp_id": trading_partner_id,
+                "lap_id": local_profile_id,
+            },
+        )
+        # Outbound route linked to the trading partner and AS2 connection
+        envelope_id = f"edi_env_{generate_random_hex(6)}"
+        # EDI envelope for the trading partner (standard, version, usage, ISA/GS live here)
+        await test_session.execute(
+            text("""
+                INSERT INTO edi_envelopes
+                (id, tenant_id, trading_partner_id, name, standard, version, usage_indicator,
+                 interchange_sender_qualifier, interchange_sender_id,
+                 interchange_receiver_qualifier, interchange_receiver_id,
+                 gs_sender_id, gs_receiver_id, created_at, updated_at)
+                VALUES (:id, :tenant_id, :tp_id, 'Test Envelope', 'X12', '005010', 'P',
+                        'ZZ', 'SENDER01', 'ZZ', 'RECEIVER01', 'GS_SENDER', 'GS_RECV', NOW(), NOW())
+            """),
+            {
+                "id": envelope_id,
+                "tenant_id": tenant_id,
+                "tp_id": trading_partner_id,
+            },
+        )
         await test_session.execute(
             text("""
                 INSERT INTO outbound_routes
-                (id, tenant_id, name, trading_partner_id, active, connection_type, as2_partner_id, created_at, updated_at)
-                VALUES (:id, :tenant_id, 'Test Outbound Route', :tp_id, true, 'AS2', :as2_id, NOW(), NOW())
+                (id, tenant_id, name, trading_partner_id, transaction_type, edi_envelope_id,
+                 active, connection_type, as2_connection_id, created_at, updated_at)
+                VALUES (:id, :tenant_id, 'Test Outbound Route', :tp_id, '850', :env_id,
+                        true, 'AS2', :as2_id, NOW(), NOW())
             """),
             {
                 "id": f"ob_route_{generate_random_hex(6)}",
                 "tenant_id": tenant_id,
                 "tp_id": trading_partner_id,
-                "as2_id": as2_partner_id,
-            },
-        )
-        # EDI headers for the trading partner (transaction_type and environment live here)
-        await test_session.execute(
-            text("""
-                INSERT INTO outbound_edi_headers
-                (id, tenant_id, trading_partner_id, name, isa_sender_id, isa_receiver_id, gs_sender_id, gs_receiver_id, transaction_type, default_standard, created_at, updated_at)
-                VALUES (:id, :tenant_id, :tp_id, 'Test Headers', 'SENDER01', 'RECEIVER01', 'GS_SENDER', 'GS_RECV', '850', 'x12', NOW(), NOW())
-            """),
-            {
-                "id": f"hdr_{generate_random_hex(6)}",
-                "tenant_id": tenant_id,
-                "tp_id": trading_partner_id,
+                "env_id": envelope_id,
+                "as2_id": as2_connection_id,
             },
         )
         # edi_json record — the JSON payload to be transformed
@@ -344,7 +384,7 @@ async def test_outbound_routing_state_machine_transition(
             yield create_edi_data_plane_uow(tenant_session=session, storage=transformer)
             break
 
-    async def run_outbound(e: EdiDataPlaneEventMessage, uow_fact: Callable[..., Any]) -> None:
+    async def run_outbound(e: EdiDataPlaneEventMessage, uow_fact: _UowFactory) -> None:
         fake_publisher = InMemoryEventBus()
         await DispatchOutboundTransformUseCase(
             uow_fact, transformer, settings, fake_publisher

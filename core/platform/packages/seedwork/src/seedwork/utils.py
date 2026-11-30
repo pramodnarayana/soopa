@@ -48,3 +48,11 @@ def generate_deterministic_id(prefix: Enum | str, namespace: str, name: str) -> 
     deterministic_uuid = uuid.uuid5(namespace_uuid, name)
 
     return f"{prefix_val}_{deterministic_uuid.hex}"
+
+
+def trim(value: str | None) -> str | None:
+    """Trim surrounding whitespace and convert blank strings to None."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None

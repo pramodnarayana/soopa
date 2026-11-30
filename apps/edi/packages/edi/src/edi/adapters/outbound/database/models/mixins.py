@@ -1,7 +1,11 @@
-from datetime import UTC, datetime
+"""Shared SQLAlchemy ORM Mixins for EDI Control Plane and Tenant Data Plane."""
+
+from __future__ import annotations
+
+from datetime import datetime
 
 from seedwork import generate_id
-from seedwork.domain.types import JsonValue
+from seedwork.domain.types import JsonDict
 from sqlalchemy import (
     Boolean,
     DateTime,
@@ -13,29 +17,14 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 from sqlalchemy.sql import text
 
+from database.models.common import TimestampMixin
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 
 
-class TimestampMixin:
-    """Shared timestamp columns."""
+class LocalAs2ProfileMixin(TimestampMixin):
+    """Shared columns for LocalAs2Profile across Global and Tenant schemas."""
 
-    @declared_attr
-    def created_at(cls) -> Mapped[datetime]:
-        return mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
-
-    @declared_attr
-    def updated_at(cls) -> Mapped[datetime]:
-        return mapped_column(
-            DateTime(timezone=True),
-            default=lambda: datetime.now(UTC),
-            onupdate=lambda: datetime.now(UTC),
-        )
-
-
-class AS2PartnerMixin(TimestampMixin):
-    """Shared columns for AS2Partner across Global and Tenant schemas."""
-
-    ID_PREFIX = DomainIdPrefix.EDI_AS2_PARTNER.value
+    ID_PREFIX = DomainIdPrefix.EDI_LOCAL_AS2_PROFILE.value
 
     @declared_attr
     def id(cls) -> Mapped[str]:
@@ -49,49 +38,65 @@ class AS2PartnerMixin(TimestampMixin):
 
     @declared_attr
     def as2_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
+        return mapped_column(String(128), nullable=False)
 
     @declared_attr
-    def public_cert_pem(cls) -> Mapped[str | None]:
-        return mapped_column(Text, nullable=True)
+    def environment(cls) -> Mapped[str]:
+        return mapped_column(String(16), nullable=False, default="PROD", server_default="PROD")
 
     @declared_attr
-    def public_cert_vault_ref(cls) -> Mapped[str | None]:
+    def is_default(cls) -> Mapped[bool]:
+        return mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+
+    @declared_attr
+    def public_cert_pem(cls) -> Mapped[str]:
+        return mapped_column(Text, nullable=False)
+
+    @declared_attr
+    def private_key_vault_ref(cls) -> Mapped[str]:
+        return mapped_column(String(512), nullable=False)
+
+    @declared_attr
+    def cert_fingerprint_sha256(cls) -> Mapped[str | None]:
+        return mapped_column(String(128), nullable=True)
+
+    @declared_attr
+    def cert_serial_number(cls) -> Mapped[str | None]:
+        return mapped_column(String(128), nullable=True)
+
+    @declared_attr
+    def cert_subject_cn(cls) -> Mapped[str | None]:
         return mapped_column(String(255), nullable=True)
 
     @declared_attr
-    def private_key_vault_ref(cls) -> Mapped[str | None]:
-        return mapped_column(String(255), nullable=True)
+    def cert_not_before(cls) -> Mapped[datetime | None]:
+        return mapped_column(DateTime(timezone=True), nullable=True)
+
+    @declared_attr
+    def cert_not_after(cls) -> Mapped[datetime | None]:
+        return mapped_column(DateTime(timezone=True), nullable=True)
 
     @declared_attr
     def prev_public_cert_pem(cls) -> Mapped[str | None]:
         return mapped_column(Text, nullable=True)
 
     @declared_attr
-    def prev_public_cert_vault_ref(cls) -> Mapped[str | None]:
-        return mapped_column(String(255), nullable=True)
-
-    @declared_attr
     def prev_private_key_vault_ref(cls) -> Mapped[str | None]:
-        return mapped_column(String(255), nullable=True)
+        return mapped_column(String(512), nullable=True)
 
     @declared_attr
-    def url(cls) -> Mapped[str | None]:
-        return mapped_column(String(1024), nullable=True)
-
-    @declared_attr
-    def is_local(cls) -> Mapped[bool]:
-        return mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    def prev_cert_not_after(cls) -> Mapped[datetime | None]:
+        return mapped_column(DateTime(timezone=True), nullable=True)
 
     @declared_attr
     def active(cls) -> Mapped[bool]:
-        return mapped_column(Boolean, default=False, server_default=text("false"))
+        return mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 
 
-class AS2PartnershipMixin(TimestampMixin):
-    """Shared columns for AS2Partnership across Global and Tenant schemas."""
+class TradingPartnerMixin(TimestampMixin):
+    """Shared columns for protocol-agnostic TradingPartner across Global and Tenant schemas."""
 
-    ID_PREFIX = DomainIdPrefix.EDI_AS2_PARTNERSHIP.value
+    ID_PREFIX = DomainIdPrefix.EDI_TRADING_PARTNER.value
 
     @declared_attr
     def id(cls) -> Mapped[str]:
@@ -104,38 +109,122 @@ class AS2PartnershipMixin(TimestampMixin):
         return mapped_column(String(255), nullable=False)
 
     @declared_attr
-    def credentials_vault_ref(cls) -> Mapped[str | None]:
+    def status(cls) -> Mapped[str]:
+        return mapped_column(String(32), nullable=False, default="ACTIVE", server_default="ACTIVE")
+
+    @declared_attr
+    def contact_name(cls) -> Mapped[str | None]:
         return mapped_column(String(255), nullable=True)
 
     @declared_attr
-    def mdn_type(cls) -> Mapped[str]:
-        return mapped_column(String(50), nullable=False, default="SYNC")
+    def contact_email(cls) -> Mapped[str | None]:
+        return mapped_column(String(255), nullable=True)
+
+
+class As2ConnectionMixin(TimestampMixin):
+    """Shared columns for As2Connection across Global and Tenant schemas."""
+
+    ID_PREFIX = DomainIdPrefix.EDI_AS2_CONNECTION.value
 
     @declared_attr
-    def mdn_url(cls) -> Mapped[str | None]:
-        return mapped_column(String(1024), nullable=True)
+    def id(cls) -> Mapped[str]:
+        return mapped_column(
+            String(128), primary_key=True, default=lambda: generate_id(cls.ID_PREFIX)
+        )
+
+    @declared_attr
+    def name(cls) -> Mapped[str]:
+        return mapped_column(String(255), nullable=False)
+
+    @declared_attr
+    def environment(cls) -> Mapped[str]:
+        return mapped_column(String(16), nullable=False, default="PROD", server_default="PROD")
+
+    @declared_attr
+    def remote_as2_id(cls) -> Mapped[str]:
+        return mapped_column(String(128), nullable=False)
+
+    @declared_attr
+    def remote_url(cls) -> Mapped[str]:
+        return mapped_column(String(1024), nullable=False)
+
+    @declared_attr
+    def remote_signing_cert_pem(cls) -> Mapped[str | None]:
+        return mapped_column(Text, nullable=True)
+
+    @declared_attr
+    def prev_remote_signing_cert_pem(cls) -> Mapped[str | None]:
+        return mapped_column(Text, nullable=True)
+
+    @declared_attr
+    def signing_cert_fingerprint_sha256(cls) -> Mapped[str | None]:
+        return mapped_column(String(128), nullable=True)
+
+    @declared_attr
+    def signing_cert_not_after(cls) -> Mapped[datetime | None]:
+        return mapped_column(DateTime(timezone=True), nullable=True)
+
+    @declared_attr
+    def remote_encryption_cert_pem(cls) -> Mapped[str | None]:
+        return mapped_column(Text, nullable=True)
+
+    @declared_attr
+    def prev_remote_encryption_cert_pem(cls) -> Mapped[str | None]:
+        return mapped_column(Text, nullable=True)
+
+    @declared_attr
+    def encryption_cert_fingerprint_sha256(cls) -> Mapped[str | None]:
+        return mapped_column(String(128), nullable=True)
+
+    @declared_attr
+    def encryption_cert_not_after(cls) -> Mapped[datetime | None]:
+        return mapped_column(DateTime(timezone=True), nullable=True)
 
     @declared_attr
     def encryption_algorithm(cls) -> Mapped[str]:
-        return mapped_column(String(50), nullable=False, default="AES256")
+        return mapped_column(String(32), nullable=False, default="AES256", server_default="AES256")
 
     @declared_attr
     def signature_algorithm(cls) -> Mapped[str]:
-        return mapped_column(String(50), nullable=False, default="SHA256")
+        return mapped_column(String(32), nullable=False, default="SHA256", server_default="SHA256")
 
     @declared_attr
-    def advanced_flags(cls) -> Mapped[dict[str, JsonValue] | None]:
-        return mapped_column(JSONB, nullable=True)
+    def mdn_mode(cls) -> Mapped[str]:
+        return mapped_column(String(32), nullable=False, default="SYNC", server_default="SYNC")
+
+    @declared_attr
+    def mdn_signing_algorithm(cls) -> Mapped[str]:
+        return mapped_column(String(32), nullable=False, default="SHA256", server_default="SHA256")
+
+    @declared_attr
+    def async_mdn_url(cls) -> Mapped[str | None]:
+        return mapped_column(String(1024), nullable=True)
+
+    @declared_attr
+    def compression_enabled(cls) -> Mapped[bool]:
+        return mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+
+    @declared_attr
+    def require_signed_inbound(cls) -> Mapped[bool]:
+        return mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+
+    @declared_attr
+    def require_encrypted_inbound(cls) -> Mapped[bool]:
+        return mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+
+    @declared_attr
+    def outbound_auth_vault_ref(cls) -> Mapped[str | None]:
+        return mapped_column(String(512), nullable=True)
 
     @declared_attr
     def active(cls) -> Mapped[bool]:
-        return mapped_column(Boolean, default=False, server_default=text("false"))
+        return mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 
 
-class SFTPPartnerMixin(TimestampMixin):
-    """Shared columns for SFTPPartner across Global and Tenant schemas."""
+class SftpConnectionMixin(TimestampMixin):
+    """Shared columns for SftpConnection across Global and Tenant schemas."""
 
-    ID_PREFIX = DomainIdPrefix.EDI_SFTP_PARTNER.value
+    ID_PREFIX = DomainIdPrefix.EDI_SFTP_CONNECTION.value
 
     @declared_attr
     def id(cls) -> Mapped[str]:
@@ -146,6 +235,10 @@ class SFTPPartnerMixin(TimestampMixin):
     @declared_attr
     def name(cls) -> Mapped[str]:
         return mapped_column(String(255), nullable=False)
+
+    @declared_attr
+    def environment(cls) -> Mapped[str]:
+        return mapped_column(String(16), nullable=False, default="PROD", server_default="PROD")
 
     @declared_attr
     def host(cls) -> Mapped[str]:
@@ -153,7 +246,7 @@ class SFTPPartnerMixin(TimestampMixin):
 
     @declared_attr
     def port(cls) -> Mapped[int]:
-        return mapped_column(Integer, default=22)
+        return mapped_column(Integer, default=22, server_default=text("22"))
 
     @declared_attr
     def username(cls) -> Mapped[str]:
@@ -181,7 +274,7 @@ class SFTPPartnerMixin(TimestampMixin):
 
     @declared_attr
     def active(cls) -> Mapped[bool]:
-        return mapped_column(Boolean, default=False, server_default=text("false"))
+        return mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
 
 
 class WebhookMixin(TimestampMixin):
@@ -228,16 +321,12 @@ class InboundRouteMixin(TimestampMixin):
         return mapped_column(String(255), nullable=False)
 
     @declared_attr
-    def trading_partner_id(cls) -> Mapped[str | None]:
+    def isa_sender_id(cls) -> Mapped[str | None]:
         return mapped_column(String(255), nullable=True)
 
     @declared_attr
-    def isa_sender_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
-
-    @declared_attr
-    def isa_receiver_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
+    def isa_receiver_id(cls) -> Mapped[str | None]:
+        return mapped_column(String(255), nullable=True)
 
     @declared_attr
     def gs_sender_id(cls) -> Mapped[str | None]:
@@ -248,8 +337,12 @@ class InboundRouteMixin(TimestampMixin):
         return mapped_column(String(255), nullable=True)
 
     @declared_attr
-    def transaction_type(cls) -> Mapped[str]:
-        return mapped_column(String(50), nullable=False)
+    def transaction_type(cls) -> Mapped[str | None]:
+        return mapped_column(String(50), nullable=True)
+
+    @declared_attr
+    def content_match_rule(cls) -> Mapped[JsonDict | None]:
+        return mapped_column(JSONB, nullable=True)
 
     @declared_attr
     def processing_mode(cls) -> Mapped[str]:
@@ -261,13 +354,13 @@ class InboundRouteMixin(TimestampMixin):
 
     @declared_attr
     def active(cls) -> Mapped[bool]:
-        return mapped_column(Boolean, default=False, server_default=text("false"))
+        return mapped_column(Boolean, default=True, server_default=text("true"))
 
 
-class OutboundEdiHeaderMixin(TimestampMixin):
-    """Configuration for Outbound EDI Headers (Ingestion/Translation Config)."""
+class EdiEnvelopeMixin(TimestampMixin):
+    """Shared columns for multi-standard EDI Envelopes (ANSI X12 & EDIFACT)."""
 
-    ID_PREFIX = DomainIdPrefix.EDI_OUTBOUND_HEADER.value
+    ID_PREFIX = DomainIdPrefix.EDI_ENVELOPE.value
 
     @declared_attr
     def id(cls) -> Mapped[str]:
@@ -276,48 +369,60 @@ class OutboundEdiHeaderMixin(TimestampMixin):
         )
 
     @declared_attr
-    def trading_partner_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
-
-    @declared_attr
     def name(cls) -> Mapped[str]:
         return mapped_column(String(255), nullable=False)
 
     @declared_attr
-    def isa_sender_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
+    def standard(cls) -> Mapped[str]:
+        return mapped_column(String(16), nullable=False, default="X12", server_default="X12")
 
     @declared_attr
-    def isa_sender_qualifier(cls) -> Mapped[str | None]:
-        return mapped_column(String(2), nullable=True)
+    def version(cls) -> Mapped[str]:
+        return mapped_column(String(32), nullable=False, default="005010", server_default="005010")
 
     @declared_attr
-    def isa_receiver_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
+    def usage_indicator(cls) -> Mapped[str]:
+        return mapped_column(String(1), nullable=False, default="P", server_default="P")
 
     @declared_attr
-    def isa_receiver_qualifier(cls) -> Mapped[str | None]:
-        return mapped_column(String(2), nullable=True)
+    def interchange_sender_qualifier(cls) -> Mapped[str]:
+        return mapped_column(String(4), nullable=False, default="ZZ", server_default="ZZ")
 
     @declared_attr
-    def gs_sender_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
+    def interchange_sender_id(cls) -> Mapped[str]:
+        return mapped_column(String(64), nullable=False)
 
     @declared_attr
-    def gs_receiver_id(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
+    def interchange_receiver_qualifier(cls) -> Mapped[str]:
+        return mapped_column(String(4), nullable=False, default="01", server_default="01")
 
     @declared_attr
-    def transaction_type(cls) -> Mapped[str]:
-        return mapped_column(String(50), nullable=False)
+    def interchange_receiver_id(cls) -> Mapped[str]:
+        return mapped_column(String(64), nullable=False)
 
     @declared_attr
-    def default_standard(cls) -> Mapped[str]:
-        return mapped_column(String(50), default="x12", server_default="x12")
+    def gs_sender_id(cls) -> Mapped[str | None]:
+        return mapped_column(String(64), nullable=True)
 
     @declared_attr
-    def default_version(cls) -> Mapped[str]:
-        return mapped_column(String(50), default="004010", server_default="004010")
+    def gs_receiver_id(cls) -> Mapped[str | None]:
+        return mapped_column(String(64), nullable=True)
+
+    @declared_attr
+    def syntax_identifier(cls) -> Mapped[str | None]:
+        return mapped_column(String(16), nullable=True)
+
+    @declared_attr
+    def segment_terminator(cls) -> Mapped[str | None]:
+        return mapped_column(String(4), nullable=True)
+
+    @declared_attr
+    def element_separator(cls) -> Mapped[str | None]:
+        return mapped_column(String(4), nullable=True)
+
+    @declared_attr
+    def subelement_separator(cls) -> Mapped[str | None]:
+        return mapped_column(String(4), nullable=True)
 
 
 class OutboundRouteMixin(TimestampMixin):
@@ -332,21 +437,41 @@ class OutboundRouteMixin(TimestampMixin):
         )
 
     @declared_attr
-    def trading_partner_id(cls) -> Mapped[str]:
+    def name(cls) -> Mapped[str]:
         return mapped_column(String(255), nullable=False)
 
     @declared_attr
-    def name(cls) -> Mapped[str]:
-        return mapped_column(String(255), nullable=False)
+    def transaction_type(cls) -> Mapped[str]:
+        return mapped_column(String(50), nullable=False, default="*", server_default="*")
 
     @declared_attr
     def connection_type(cls) -> Mapped[str]:
         return mapped_column(String(50), nullable=False, server_default="AS2")
 
     @declared_attr
-    def webhook_id(cls) -> Mapped[str | None]:
-        return mapped_column(String(128), nullable=True)
+    def active(cls) -> Mapped[bool]:
+        return mapped_column(Boolean, default=True, server_default=text("true"))
+
+
+class PartnerAccountMixin(TimestampMixin):
+    """Shared columns for PartnerAccount across Global and Tenant schemas."""
+
+    ID_PREFIX = DomainIdPrefix.EDI_PARTNER_ACCOUNT.value
 
     @declared_attr
-    def active(cls) -> Mapped[bool]:
-        return mapped_column(Boolean, default=False, server_default=text("false"))
+    def id(cls) -> Mapped[str]:
+        return mapped_column(
+            String(128), primary_key=True, default=lambda: generate_id(cls.ID_PREFIX)
+        )
+
+    @declared_attr
+    def account_id(cls) -> Mapped[str]:
+        return mapped_column(String(128), nullable=False)
+
+    @declared_attr
+    def name(cls) -> Mapped[str]:
+        return mapped_column(String(255), nullable=False)
+
+    @declared_attr
+    def status(cls) -> Mapped[str]:
+        return mapped_column(String(32), nullable=False, default="ACTIVE", server_default="ACTIVE")

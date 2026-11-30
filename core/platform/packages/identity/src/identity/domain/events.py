@@ -180,3 +180,70 @@ class ExternalIdentityLinkedEvent(DomainEvent):
 
     def get_routing_tenant_id(self) -> str | None:
         return None
+
+
+@dataclass(frozen=True)
+class ApiTokenCreatedEvent(DomainEvent):
+    token_id: str
+    tenant_id: str
+    client_id: str
+    name: str
+    scopes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "scopes", tuple(self.scopes))
+
+    @property
+    def event_name(self) -> str:
+        return IdentityEventType.API_TOKEN_CREATED.value
+
+    def get_routing_tenant_id(self) -> str | None:
+        return self.tenant_id
+
+
+@dataclass(frozen=True)
+class ApiTokenScopesUpdatedEvent(DomainEvent):
+    token_id: str
+    tenant_id: str
+    client_id: str
+    previous_scopes: tuple[str, ...]
+    scopes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "previous_scopes", tuple(self.previous_scopes))
+        object.__setattr__(self, "scopes", tuple(self.scopes))
+
+    @property
+    def event_name(self) -> str:
+        return IdentityEventType.API_TOKEN_SCOPES_UPDATED.value
+
+    def get_routing_tenant_id(self) -> str | None:
+        return self.tenant_id
+
+
+@dataclass(frozen=True)
+class ApiTokenRevokedEvent(DomainEvent):
+    token_id: str
+    tenant_id: str
+    client_id: str
+
+    @property
+    def event_name(self) -> str:
+        return IdentityEventType.API_TOKEN_REVOKED.value
+
+    def get_routing_tenant_id(self) -> str | None:
+        return self.tenant_id
+
+
+@dataclass(frozen=True)
+class ApiTokenActivatedEvent(DomainEvent):
+    token_id: str
+    tenant_id: str
+    client_id: str
+
+    @property
+    def event_name(self) -> str:
+        return IdentityEventType.API_TOKEN_ACTIVATED.value
+
+    def get_routing_tenant_id(self) -> str | None:
+        return self.tenant_id

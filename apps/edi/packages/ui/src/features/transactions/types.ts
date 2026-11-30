@@ -1,83 +1,271 @@
-export interface TransactionListResponse {
-  items: TransactionListItem[];
+import { z } from 'zod';
+
+export const EdiDirectionSchema = z.enum(['INBOUND', 'OUTBOUND']);
+export type EdiDirection = z.infer<typeof EdiDirectionSchema>;
+
+export const TransactionOverallStatusSchema = z.enum(['DELIVERED', 'FAILED', 'IN_PROGRESS']);
+export type TransactionOverallStatus = z.infer<typeof TransactionOverallStatusSchema>;
+
+export const TransactionStageStateSchema = z.enum(['COMPLETED', 'FAILED', 'PENDING', 'SKIPPED']);
+export type TransactionStageState = z.infer<typeof TransactionStageStateSchema>;
+
+export const TransactionStageNameSchema = z.enum(['INGEST', 'TRANSFORM', 'DELIVERY']);
+export type TransactionStageName = z.infer<typeof TransactionStageNameSchema>;
+
+export type TransactionSortField =
+  | 'created_at'
+  | 'status'
+  | 'transaction_type'
+  | 'partner_name'
+  | 'direction';
+
+export type SortOrder = 'asc' | 'desc';
+
+export type ReplayCheckpoint = 'TRANSFORM' | 'DELIVERY';
+
+export const TimeRangePresetSchema = z.enum(['24h', '7d', '30d', 'all']);
+export type TimeRangePreset = z.infer<typeof TimeRangePresetSchema>;
+
+export interface TransactionsInitialFilters {
+  readonly statuses?: readonly TransactionOverallStatus[];
+  readonly directions?: readonly EdiDirection[];
+  readonly transactionTypes?: readonly string[];
+  readonly timeRange?: TimeRangePreset;
 }
 
-export interface TransactionListItem {
-  id: string;
-  trace_id: string;
-  direction: 'INBOUND' | 'OUTBOUND';
-  transaction_type: string | null;
-  sender_id: string | null;
-  receiver_id: string | null;
-  status: string;
-  status_message?: string | null;
-  edi_data?: string | null;
-  created_at: string;
-  replay_count: number;
-  parent_trace_id: string | null;
-  original_trace_id: string | null;
+export interface TransactionsSearchParams {
+  readonly status?: TransactionOverallStatus;
+  readonly direction?: EdiDirection;
+  readonly transactionType?: string;
+  readonly timeRange?: TimeRangePreset;
 }
 
-export interface TransactionDetailResponse {
-  // edi_message is nullable: outbound replay creates EdiJson first; the EdiMessage
-  // is written asynchronously by the transform worker. The UI must handle this race window.
-  edi_message: {
-    id: string;
-    trace_id: string;
-    direction: 'INBOUND' | 'OUTBOUND';
-    connection_type: string | null;
-    sender_id: string | null;
-    receiver_id: string | null;
-    gs_sender_id: string | null;
-    gs_receiver_id: string | null;
-    status: string;
-    status_message?: string | null;
-    edi_data: string | null;
-    created_at: string;
-    replay_count: number;
-    parent_trace_id: string | null;
-    original_trace_id: string | null;
-  } | null;
-  edi_json: {
-    id: string;
-    direction: 'INBOUND' | 'OUTBOUND';
-    transaction_type: string;
-    business_metadata: Record<string, any> | null;
-    payload: Record<string, unknown> | null;
-    status: string;
-    created_at: string;
-    replay_count: number;
-    parent_trace_id: string | null;
-    original_trace_id: string | null;
-  }[];
-  api_gateway: {
-    id: string;
-    webhook_url: string | null;
-    http_status_code: number | null;
-    payload: Record<string, unknown> | null;
-    response: string | null;
-    status: string;
-    created_at: string;
-    replay_count: number;
-    parent_trace_id: string | null;
-    original_trace_id: string | null;
-  }[];
-  trading_partner_name?: string | null;
+export function parseTransactionsSearchParams(
+  search: Record<string, unknown>,
+): TransactionsSearchParams {
+  const status = TransactionOverallStatusSchema.safeParse(search.status);
+  const direction = EdiDirectionSchema.safeParse(search.direction);
+  const timeRange = TimeRangePresetSchema.safeParse(search.timeRange);
+  const transactionType =
+    typeof search.transactionType === 'string' && search.transactionType.trim().length > 0
+      ? search.transactionType.trim()
+      : undefined;
+
+  return {
+    ...(status.success ? { status: status.data } : {}),
+    ...(direction.success ? { direction: direction.data } : {}),
+    ...(transactionType ? { transactionType } : {}),
+    ...(timeRange.success ? { timeRange: timeRange.data } : {}),
+  };
 }
 
-export interface TransactionThreadResponse {
-  items: {
-    id: string;
-    trace_id: string;
-    direction: string;
-    transaction_type: string | null;
-    sender_id: string | null;
-    receiver_id: string | null;
-    status: string;
-    business_metadata: Record<string, unknown> | null;
-    created_at: string;
-    replay_count: number;
-    parent_trace_id: string | null;
-    original_trace_id: string | null;
-  }[];
+const JsonRecordSchema = z.record(z.string(), z.unknown());
+
+export const TransactionSummarySchema = z.object({
+  trace_id: z.string(),
+  direction: z.string(),
+  overall_status: TransactionOverallStatusSchema,
+  ingest_status: TransactionStageStateSchema,
+  transform_status: TransactionStageStateSchema,
+  delivery_status: TransactionStageStateSchema,
+  failed_stage: TransactionStageNameSchema.nullable().default(null),
+  transaction_type: z.string().nullable().default(null),
+  format_standard: z.string().nullable().default(null),
+  document_count: z.number().int().default(1),
+  business_reference: z.string().nullable().default(null),
+  trading_partner_id: z.string().nullable().default(null),
+  trading_partner_name: z.string().nullable().default(null),
+  partner_account_id: z.string().nullable().default(null),
+  account_id: z.string().nullable().default(null),
+  account_name: z.string().nullable().default(null),
+  connection_type: z.string().nullable().default(null),
+  sender_id: z.string().nullable().default(null),
+  receiver_id: z.string().nullable().default(null),
+  interchange_control_no: z.string().nullable().default(null),
+  http_status_code: z.number().int().nullable().default(null),
+  error_code: z.string().nullable().default(null),
+  status_message: z.string().nullable().default(null),
+  replay_count: z.number().int().default(0),
+  parent_trace_id: z.string().nullable().default(null),
+  original_trace_id: z.string().nullable().default(null),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+export type TransactionSummary = z.infer<typeof TransactionSummarySchema>;
+
+export const TransactionListResponseSchema = z.object({
+  items: z.array(TransactionSummarySchema),
+  total_count: z.number().int(),
+  limit: z.number().int(),
+  offset: z.number().int(),
+});
+
+export type TransactionListResponse = z.infer<typeof TransactionListResponseSchema>;
+
+export interface TransactionListParams {
+  readonly directions?: readonly string[];
+  readonly statuses?: readonly TransactionOverallStatus[];
+  readonly tradingPartnerIds?: readonly string[];
+  readonly partnerAccountIds?: readonly string[];
+  readonly transactionTypes?: readonly string[];
+  readonly connectionTypes?: readonly string[];
+  readonly search?: string;
+  readonly createdAfter?: string;
+  readonly createdBefore?: string;
+  readonly sortBy?: TransactionSortField;
+  readonly sortOrder?: SortOrder;
+  readonly limit: number;
+  readonly offset: number;
 }
+
+export const EdiMessageDetailSchema = z.object({
+  id: z.string(),
+  trace_id: z.string(),
+  direction: z.string().nullable().default(null),
+  connection_type: z.string().nullable().default(null),
+  sender_id: z.string().nullable().default(null),
+  receiver_id: z.string().nullable().default(null),
+  as2_sender_id: z.string().nullable().optional(),
+  as2_receiver_id: z.string().nullable().optional(),
+  gs_sender_id: z.string().nullable().default(null),
+  gs_receiver_id: z.string().nullable().default(null),
+  message_id: z.string().nullable().optional(),
+  mdn_id: z.string().nullable().optional(),
+  mdn_mode: z.string().nullable().optional(),
+  mdn_response: z.string().nullable().optional(),
+  file_name: z.string().nullable().optional(),
+  content_type: z.string().nullable().optional(),
+  signature_algorithm: z.string().nullable().optional(),
+  encryption_algorithm: z.string().nullable().optional(),
+  trading_partner_id: z.string().nullable().optional(),
+  status: z.string().nullable().default(null),
+  edi_data: z.string().nullable().default(null),
+  interchange_control_no: z.string().nullable().optional(),
+  envelope_version: z.string().nullable().optional(),
+  usage_indicator: z.string().nullable().optional(),
+  transaction_type: z.string().nullable().optional(),
+  format_standard: z.string().nullable().optional(),
+  storage_uri: z.string().nullable().optional(),
+  file_size_bytes: z.number().nullable().optional(),
+  msg_headers: JsonRecordSchema.nullable().optional(),
+  state: z.string().nullable().optional(),
+  status_message: z.string().nullable().optional(),
+  error_code: z.string().nullable().optional(),
+  error_details: JsonRecordSchema.nullable().optional(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  replay_count: z.number().int().default(0),
+  parent_trace_id: z.string().nullable().default(null),
+  original_trace_id: z.string().nullable().default(null),
+});
+
+export type EdiMessageDetail = z.infer<typeof EdiMessageDetailSchema>;
+
+export const EdiJsonDetailSchema = z.object({
+  id: z.string(),
+  trace_id: z.string(),
+  direction: z.string().nullable().default(null),
+  status: z.string().nullable().default(null),
+  status_message: z.string().nullable().optional(),
+  error_code: z.string().nullable().optional(),
+  error_details: JsonRecordSchema.nullable().optional(),
+  trading_partner_id: z.string().nullable().optional(),
+  partner_account_id: z.string().nullable().optional(),
+  account_id: z.string().nullable().optional(),
+  account_name: z.string().nullable().optional(),
+  business_metadata: JsonRecordSchema.nullable().default(null),
+  transaction_type: z.string().nullable().default(null),
+  standard: z.string().nullable().optional(),
+  payload: z
+    .union([JsonRecordSchema, z.array(z.unknown())])
+    .nullable()
+    .default(null),
+  created_at: z.string(),
+  updated_at: z.string(),
+  replay_count: z.number().int().default(0),
+  parent_trace_id: z.string().nullable().default(null),
+  original_trace_id: z.string().nullable().default(null),
+});
+
+export type EdiJsonDetail = z.infer<typeof EdiJsonDetailSchema>;
+
+export const ApiGatewayDetailSchema = z.object({
+  id: z.string(),
+  trace_id: z.string(),
+  status: z.string().nullable().default(null),
+  webhook_url: z.string().nullable().default(null),
+  http_status_code: z.number().int().nullable().default(null),
+  payload: z
+    .union([JsonRecordSchema, z.array(z.unknown())])
+    .nullable()
+    .default(null),
+  response: z.string().nullable().default(null),
+  headers: JsonRecordSchema.nullable().optional(),
+  error_code: z.string().nullable().optional(),
+  error_details: JsonRecordSchema.nullable().optional(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  replay_count: z.number().int().default(0),
+  parent_trace_id: z.string().nullable().default(null),
+  original_trace_id: z.string().nullable().default(null),
+});
+
+export type ApiGatewayDetail = z.infer<typeof ApiGatewayDetailSchema>;
+
+export const TraceEventItemSchema = z.object({
+  id: z.string(),
+  trace_id: z.string(),
+  event_type: z.string(),
+  actor: z.string(),
+  metadata: JsonRecordSchema.default({}),
+  created_at: z.string(),
+});
+
+export type TraceEventItem = z.infer<typeof TraceEventItemSchema>;
+
+export const TransactionDetailResponseSchema = z.object({
+  edi_message: EdiMessageDetailSchema.nullable().default(null),
+  edi_json: z.array(EdiJsonDetailSchema).default([]),
+  api_gateway: z.array(ApiGatewayDetailSchema).default([]),
+  trace_events: z.array(TraceEventItemSchema).optional().default([]),
+  trading_partner_id: z.string().nullable().optional(),
+  trading_partner_name: z.string().nullable().optional(),
+});
+
+export type TransactionDetailResponse = z.infer<typeof TransactionDetailResponseSchema>;
+
+export const TraceLineageItemSchema = z.object({
+  trace_id: z.string(),
+  status: z.string(),
+  created_at: z.string().nullable().default(null),
+  replay_count: z.number().int().default(0),
+  parent_trace_id: z.string().nullable().optional(),
+  original_trace_id: z.string().nullable().optional(),
+});
+
+export type TraceLineageItem = z.infer<typeof TraceLineageItemSchema>;
+export const TraceLineageArraySchema = z.array(TraceLineageItemSchema);
+
+export const ReplayResponseSchema = z.object({
+  status: z.string(),
+  trace_id: z.string(),
+  replay_trace_id: z.string(),
+});
+
+export type ReplayResponse = z.infer<typeof ReplayResponseSchema>;
+
+export const ModifyAndReplayResponseSchema = z.object({
+  status: z.string(),
+  original_trace_id: z.string(),
+  new_trace_id: z.string(),
+});
+
+export type ModifyAndReplayResponse = z.infer<typeof ModifyAndReplayResponseSchema>;
+
+export const BulkReplayResponseSchema = z.object({
+  status: z.string(),
+  processed_count: z.number().int(),
+});
+
+export type BulkReplayResponse = z.infer<typeof BulkReplayResponseSchema>;

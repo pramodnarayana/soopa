@@ -1,10 +1,5 @@
-import pytest
-
-from edi.testing.fakes.pipeline_fakes import FakeOutboxPublisher
-
-pytestmark = pytest.mark.integration
-
 import json
+from datetime import UTC, datetime
 
 import pytest
 import pytest_asyncio
@@ -12,13 +7,21 @@ from seedwork.utils import generate_id
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from edi.adapters.outbound.database.models.data_plane import (
+    PartnerAccount as OrmPartnerAccount,
+)
+from edi.adapters.outbound.database.models.data_plane import (
+    TradingPartner as OrmTradingPartner,
+)
 from edi.application.use_cases.process_api_edi_json_use_case import (
     ProcessApiEdiJsonCommand,
     ProcessApiEdiJsonUseCase,
 )
 from edi.bootstrap.container import create_edi_data_plane_uow
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
-from edi.testing.fakes.pipeline_fakes import InMemoryStorageAdapter
+from edi.testing.fakes.pipeline_fakes import FakeOutboxPublisher, InMemoryStorageAdapter
+
+pytestmark = pytest.mark.integration
 
 
 @pytest_asyncio.fixture
@@ -34,33 +37,66 @@ async def tenant_session(tenant_db_connection):
         yield session
 
 
+async def _seed_account(session: AsyncSession, *, tenant_id: str, account_id: str = "saia") -> str:
+    now = datetime.now(UTC)
+    partner_id = generate_id(DomainIdPrefix.EDI_TRADING_PARTNER)
+    session.add(
+        OrmTradingPartner(
+            id=partner_id,
+            tenant_id=tenant_id,
+            name="Cleo Saia",
+            status="ACTIVE",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    session.add(
+        OrmPartnerAccount(
+            id=generate_id(DomainIdPrefix.EDI_PARTNER_ACCOUNT),
+            tenant_id=tenant_id,
+            trading_partner_id=partner_id,
+            account_id=account_id,
+            name="Saia",
+            status="ACTIVE",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    await session.flush()
+    return partner_id
+
+
 @pytest.mark.asyncio
 async def test_process_api_edi_json_success(tenant_session):
     uow = create_edi_data_plane_uow(tenant_session, InMemoryStorageAdapter())
     svc = ProcessApiEdiJsonUseCase(uow, publisher=FakeOutboxPublisher())
 
     tenant_id = generate_id(DomainIdPrefix.TENANT)
-    trace_id = await svc.process_api_edi_json(
-        ProcessApiEdiJsonCommand(
-            tenant_id=tenant_id,
-            trading_partner_id=generate_id(DomainIdPrefix.EDI_AS2_PARTNER),
-            payload={"transaction_type": "204", "shipment_id": "SHP001"},
+    await _seed_account(tenant_session, tenant_id=tenant_id, account_id="saia")
+    trace_id = (
+        await svc.process_api_edi_json(
+            ProcessApiEdiJsonCommand(
+                tenant_id=tenant_id,
+                account_id="saia",
+                payload={"transaction_type": "204", "shipment_id": "SHP001"},
+            )
         )
-    )
+    ).unwrap()
 
     assert trace_id is not None
 
-    # Verify db state
     result = await tenant_session.execute(
-        text("SELECT transaction_type, payload FROM edi_json WHERE trace_id = :trace_id"),
+        text(
+            "SELECT transaction_type, payload, account_id FROM edi_json WHERE trace_id = :trace_id"
+        ),
         {"trace_id": trace_id},
     )
     row = result.fetchone()
     assert row is not None
     assert row[0] == "204"
     assert row[1]["transaction_type"] == "204"
+    assert row[2] == "saia"
 
-    # Verify outbox event
     outbox_result = await tenant_session.execute(
         text(
             "SELECT event_type, payload FROM outbox WHERE event_type = 'TRANSFORMATION_REQUESTED' AND payload->>'trace_id' = :trace_id"
@@ -82,19 +118,23 @@ async def test_process_api_edi_json_heading(tenant_session):
     uow = create_edi_data_plane_uow(tenant_session, InMemoryStorageAdapter())
     svc = ProcessApiEdiJsonUseCase(uow, publisher=FakeOutboxPublisher())
 
-    trace_id = await svc.process_api_edi_json(
-        ProcessApiEdiJsonCommand(
-            tenant_id=generate_id(DomainIdPrefix.TENANT),
-            trading_partner_id=generate_id(DomainIdPrefix.EDI_AS2_PARTNER),
-            payload=[
-                {
-                    "heading": {
-                        "transaction_set_header_ST": {"transaction_set_identifier_code": "850"}
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    await _seed_account(tenant_session, tenant_id=tenant_id, account_id="saia")
+    trace_id = (
+        await svc.process_api_edi_json(
+            ProcessApiEdiJsonCommand(
+                tenant_id=tenant_id,
+                account_id="saia",
+                payload=[
+                    {
+                        "heading": {
+                            "transaction_set_header_ST": {"transaction_set_identifier_code": "850"}
+                        }
                     }
-                }
-            ],
+                ],
+            )
         )
-    )
+    ).unwrap()
     assert trace_id is not None
 
     result = await tenant_session.execute(
@@ -111,13 +151,17 @@ async def test_process_api_edi_json_st_segment(tenant_session):
     uow = create_edi_data_plane_uow(tenant_session, InMemoryStorageAdapter())
     svc = ProcessApiEdiJsonUseCase(uow, publisher=FakeOutboxPublisher())
 
-    trace_id = await svc.process_api_edi_json(
-        ProcessApiEdiJsonCommand(
-            tenant_id=generate_id(DomainIdPrefix.TENANT),
-            trading_partner_id=generate_id(DomainIdPrefix.EDI_AS2_PARTNER),
-            payload=[{"ST": {"ST01": "855"}}],
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    await _seed_account(tenant_session, tenant_id=tenant_id, account_id="saia")
+    trace_id = (
+        await svc.process_api_edi_json(
+            ProcessApiEdiJsonCommand(
+                tenant_id=tenant_id,
+                account_id="saia",
+                payload=[{"ST": {"ST01": "855"}}],
+            )
         )
-    )
+    ).unwrap()
     assert trace_id is not None
 
     result = await tenant_session.execute(
@@ -134,16 +178,21 @@ async def test_process_api_edi_json_list_extraction(tenant_session):
     uow = create_edi_data_plane_uow(tenant_session, InMemoryStorageAdapter())
     svc = ProcessApiEdiJsonUseCase(uow, publisher=FakeOutboxPublisher())
 
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    p_id = await _seed_account(tenant_session, tenant_id=tenant_id, account_id="saia")
     payload = [
         {"ST": {"ST01": "850"}, "BEG": {"BEG03": "123"}, "foo": "bar"},
         {"ST": {"ST01": "850"}, "BEG": {"BEG03": "456"}, "foo": "baz"},
     ]
-    p_id = generate_id(DomainIdPrefix.EDI_AS2_PARTNER)
-    trace_id = await svc.process_api_edi_json(
-        ProcessApiEdiJsonCommand(
-            tenant_id=generate_id(DomainIdPrefix.TENANT), trading_partner_id=p_id, payload=payload
+    trace_id = (
+        await svc.process_api_edi_json(
+            ProcessApiEdiJsonCommand(
+                tenant_id=tenant_id,
+                account_id="saia",
+                payload=payload,
+            )
         )
-    )
+    ).unwrap()
     assert trace_id is not None
 
     result = await tenant_session.execute(

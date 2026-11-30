@@ -1,34 +1,33 @@
-import pytest
-
-pytestmark = pytest.mark.integration
-
 import asyncio
 import contextlib
 import os
 from collections.abc import AsyncGenerator
-from typing import Any
 
 import pytest
 import pytest_asyncio
+from database.provider import get_async_engine
 from edi.application.use_cases.pipeline.compute_outbound_transform_use_case import (
     ComputeOutboundTransformUseCase,
 )
 from edi.application.use_cases.pipeline.compute_transform_use_case import ComputeTransformUseCase
 from edi.bootstrap.container import create_edi_data_plane_uow
-from edi.domain.routing.outbound_header import EdiEnvelopeHeaders
+from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders
 from edi.ports.outbound.transformer_port import ParsedEdiMessage, TransformerPort
 from edi.testing.fakes.pipeline_fakes import InMemoryStorageAdapter
 from pubsub.testing.in_memory_event_bus import InMemoryEventBus
 from seedwork import generate_random_hex
+from seedwork.domain.types import JsonDict, JsonValue
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 
 from compute_worker.compute_dispatcher import EdiComputeDispatcher
+
+pytestmark = pytest.mark.integration
 
 
 class FakeTransformerAdapter(TransformerPort):
@@ -49,7 +48,7 @@ class FakeTransformerAdapter(TransformerPort):
 
     async def transform_json_to_edi(
         self,
-        payload: dict[str, Any] | list[Any],
+        payload: JsonDict | list[JsonValue],
         standard: str,
         transaction_type: str,
         edi_headers: EdiEnvelopeHeaders,
@@ -65,9 +64,9 @@ def event_loop() -> AsyncGenerator[asyncio.AbstractEventLoop, None]:
 
 
 @pytest_asyncio.fixture(scope="function")
-async def db_engine() -> AsyncGenerator[Any, None]:
+async def db_engine() -> AsyncGenerator[AsyncEngine, None]:
     db_url = os.environ["TEST_SHARD_DB_URL"]
-    engine = create_async_engine(db_url, echo=True, future=True, pool_pre_ping=True)
+    engine = get_async_engine(db_url)
     yield engine
     await engine.dispose()
 
@@ -131,15 +130,15 @@ async def test_compute_worker_transforms_edi_and_publishes_event(
     # 2. Seed test data within the transaction boundary (rolled back automatically on test teardown)
     trace_id = f"trace_{generate_random_hex(6)}"
     tenant_id = f"tenant_{generate_random_hex(6)}"
-    partner_id = f"edi_as2_{generate_random_hex(6)}"
+    partner_id = f"tp_{generate_random_hex(6)}"
     webhook_id = f"wh_{generate_random_hex(6)}"
     route_id = f"edi_ib_rt_{generate_random_hex(6)}"
     msg_id = f"edi_msg_{generate_random_hex(6)}"
 
     await db_connection.execute(
         text(
-            "INSERT INTO as2_partners (id, tenant_id, name, as2_id, active, is_local, created_at, updated_at) "
-            "VALUES (:pid, :tid, 'Test Partner', 'AS2TEST', true, false, NOW(), NOW())"
+            "INSERT INTO trading_partners (id, tenant_id, name, status, created_at, updated_at) "
+            "VALUES (:pid, :tid, 'Test Partner', 'ACTIVE', NOW(), NOW())"
         ),
         {"pid": partner_id, "tid": tenant_id},
     )

@@ -48,6 +48,27 @@ class OutboundRouteType(StrEnum):
     WEBHOOK = "WEBHOOK"
 
 
+class EdiEnvelopeStandard(StrEnum):
+    """Supported EDI interchange envelope standards."""
+
+    X12 = "X12"
+    EDIFACT = "EDIFACT"
+
+
+class EdiUsageIndicator(StrEnum):
+    """Interchange usage indicator (Production vs Test)."""
+
+    PRODUCTION = "P"
+    TEST = "T"
+
+
+class ContentMatchRuleType(StrEnum):
+    """Discriminator for declarative InboundRoute content match rules."""
+
+    SEGMENT_QUALIFIER = "SEGMENT_QUALIFIER"
+    JSONPATH = "JSONPATH"
+
+
 class WebhookEventType(StrEnum):
     """Domain events for webhook configuration lifecycle."""
 

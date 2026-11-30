@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from fastapi import FastAPI
+import structlog
+from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 from identity.adapters.outbound.cache.in_memory_global_authz_catalog import (
     InMemoryGlobalAuthzCatalog,
@@ -17,11 +18,13 @@ from identity.application.resolve_home_realm_use_case import (
 )
 from identity.config import PlatformIdentitySettings
 from identity.domain.dtos import EmailDomainRouteDTO, HomeRealmDecisionDTO
+from identity.domain.exceptions import IdentityErrorCode
 from identity.domain.identity_context import (
     PLATFORM_ADMIN_CAPABILITY,
     PLATFORM_TENANT_ID,
     IdentityContext,
 )
+from starlette.middleware.base import RequestResponseEndpoint
 
 from unified_api.adapters.inbound.http.identity.routers.auth_router import router as auth_router
 from unified_api.bootstrap.identity_authz import (
@@ -143,11 +146,14 @@ def test_hrd_ignores_unverified_enterprise_domain_route() -> None:
     }
 
 
-def test_hrd_rejects_malformed_email_and_enforces_rate_limit() -> None:
+def test_hrd_rejects_malformed_email() -> None:
     client = _build_test_app(max_requests=2)
-
     bad = client.post("/api/v1/auth/hrd", json={"email": "not-an-email"})
     assert bad.status_code == 422
+
+
+def test_hrd_enforces_rate_limit() -> None:
+    client = _build_test_app(max_requests=2)
 
     assert client.post("/api/v1/auth/hrd", json={"email": "a@example.com"}).status_code == 200
     assert client.post("/api/v1/auth/hrd", json={"email": "b@example.com"}).status_code == 200
@@ -202,9 +208,7 @@ def test_resolve_home_realm_use_case_accepts_custom_ocp_resolver() -> None:
     assert fallback.client_id == "global_client"
 
 
-def test_identity_context_is_platform_admin_requires_platform_tenant_membership_and_capability() -> (
-    None
-):
+def test_identity_context_is_platform_admin_requires_platform_tenant_membership() -> None:
     # Both PLATFORM_TENANT_ID membership AND platform:admin capability -> True
     platform_admin = IdentityContext(
         subject="iam_usr_admin",
@@ -234,3 +238,93 @@ def test_identity_context_is_platform_admin_requires_platform_tenant_membership_
         capabilities={"tenants:read"},
     )
     assert unprivileged_platform_user.is_platform_admin is False
+
+
+def _build_me_test_client(identity: IdentityContext | None) -> TestClient:
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def attach_identity(
+        request: Request,
+        call_next: RequestResponseEndpoint,
+    ) -> Response:
+        request.state.identity = identity
+        return await call_next(request)
+
+    app.include_router(auth_router, prefix="/api/v1")
+    return TestClient(app)
+
+
+def test_auth_me_reports_identity_not_linked_error() -> None:
+    unlinked_identity = IdentityContext(
+        subject="74bc199d-61b7-48b7-8de6-ae67dc07f1f4",
+        claims={
+            "iss": "http://localhost:8080",
+            "owner": "soopa-platform",
+            "email": "admin@flowwolf.io",
+        },
+    )
+    client = _build_me_test_client(unlinked_identity)
+
+    with structlog.testing.capture_logs() as captured:
+        resp = client.get("/api/v1/auth/me")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["authenticated"] is True
+    assert body["errorCode"] == IdentityErrorCode.IDENTITY_NOT_LINKED.value
+    assert body["errorMessage"] is not None
+    assert any(
+        entry.get("event") == "auth_me_account_configuration_error"
+        and entry.get("log_level") == "error"
+        and entry.get("error_code") == IdentityErrorCode.IDENTITY_NOT_LINKED.value
+        and entry.get("subject") == "74bc199d-61b7-48b7-8de6-ae67dc07f1f4"
+        for entry in captured
+    )
+
+
+def test_auth_me_reports_no_tenant_access_for_canonical_user_without_memberships() -> None:
+    canonical_without_tenant = IdentityContext(
+        subject="iam_usr_10bad1ade430f3ed",
+        claims={"iss": "http://localhost:8080", "email": "orphan@example.com"},
+    )
+    client = _build_me_test_client(canonical_without_tenant)
+
+    with structlog.testing.capture_logs() as captured:
+        resp = client.get("/api/v1/auth/me")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["errorCode"] == IdentityErrorCode.NO_TENANT_ACCESS.value
+    assert body["errorMessage"] is not None
+    assert any(
+        entry.get("event") == "auth_me_account_configuration_error"
+        and entry.get("log_level") == "error"
+        and entry.get("error_code") == IdentityErrorCode.NO_TENANT_ACCESS.value
+        for entry in captured
+    )
+
+
+def test_auth_me_returns_no_configuration_error_for_platform_admin() -> None:
+    admin_identity = IdentityContext(
+        subject="iam_usr_10bad1ade430f3ed",
+        claims={
+            "iss": "http://localhost:8080",
+            "owner": "soopa-platform",
+            "email": "admin@flowwolf.io",
+        },
+        tenant_id=PLATFORM_TENANT_ID,
+        authorized_tenants={PLATFORM_TENANT_ID},
+        capabilities={PLATFORM_ADMIN_CAPABILITY},
+    )
+    client = _build_me_test_client(admin_identity)
+
+    with structlog.testing.capture_logs() as captured:
+        resp = client.get("/api/v1/auth/me")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["isPlatformAdmin"] is True
+    assert body["errorCode"] is None
+    assert body["errorMessage"] is None
+    assert not any(entry.get("log_level") == "error" for entry in captured)

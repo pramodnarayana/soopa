@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import structlog
 from database.interceptors import intercept_db_errors
-from database.models.identity import ApiKey, ApiToken, Role, TenantUser, UserRole
+from database.models.identity import ApiToken, Role, TenantUser, UserRole
 from database.models.identity import Tenant as DbTenant
 from database.models.webhooks import Webhook
 from database.outbox_serializer import serialize_domain_event
@@ -220,7 +220,7 @@ class SqlAlchemyTenantRepository(TenantRepositoryPort):
             delete(AppSubscription).where(AppSubscription.tenant_id == tenant_id)
         )
 
-        # Note: ApiToken, ApiKey, Webhook, and Role cascades are handled asynchronously via TenantDeletedEventHandler
+        # Note: ApiToken, Webhook, and Role cascades are handled asynchronously via TenantDeletedEventHandler
         # They will call soft_delete_tenant_infrastructure in a separate transaction
 
     async def soft_delete_tenant_infrastructure(self, tenant_id: str) -> None:
@@ -244,13 +244,6 @@ class SqlAlchemyTenantRepository(TenantRepositoryPort):
         await self.session.execute(
             update(ApiToken)
             .where(ApiToken.tenant_id == tenant_id, ApiToken.deleted_at.is_(None))
-            .values(deleted_at=now)
-        )
-
-        # Soft delete ApiKeys
-        await self.session.execute(
-            update(ApiKey)
-            .where(ApiKey.tenant_id == tenant_id, ApiKey.deleted_at.is_(None))
             .values(deleted_at=now)
         )
 

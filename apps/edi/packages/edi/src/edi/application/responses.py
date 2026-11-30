@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import cast
 
 from seedwork.domain.types import JsonDict, JsonValue
+from strace.domain import TraceEvent
 
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
@@ -45,6 +46,8 @@ class EdiMessageDTO:
     status: str | None = None
     edi_data: str | None = None
     interchange_control_no: str | None = None
+    envelope_version: str | None = None
+    usage_indicator: str | None = None
     transaction_type: str | None = None
     format_standard: str | None = None
     storage_uri: str | None = None
@@ -85,6 +88,8 @@ class EdiMessageDTO:
             status=msg.status.value if msg.status else None,
             edi_data=msg.edi_data,
             interchange_control_no=msg.interchange_control_no,
+            envelope_version=msg.envelope_version,
+            usage_indicator=msg.usage_indicator,
             transaction_type=msg.transaction_type,
             format_standard=msg.format_standard,
             storage_uri=msg.storage_uri,
@@ -115,8 +120,12 @@ class EdiJsonDTO:
     error_code: str | None = None
     error_details: JsonDict | None = None
     trading_partner_id: str | None = None
+    partner_account_id: str | None = None
+    account_id: str | None = None
+    account_name: str | None = None
     business_metadata: JsonDict | None = None
     transaction_type: str | None = None
+    standard: str | None = None
     payload: JsonValue | None = None
     created_at: datetime
     updated_at: datetime
@@ -136,8 +145,12 @@ class EdiJsonDTO:
             error_code=record.error_code,
             error_details=record.error_details,
             trading_partner_id=record.trading_partner_id,
+            partner_account_id=record.partner_account_id,
+            account_id=record.account_id,
+            account_name=record.account_name,
             business_metadata=record.business_metadata,
             transaction_type=record.transaction_type,
+            standard=record.standard,
             payload=record.payload,
             created_at=record.created_at,
             updated_at=record.updated_at,
@@ -156,6 +169,7 @@ class ApiGatewayDTO:
     http_status_code: int | None = None
     payload: JsonValue | None = None
     response: str | None = None
+    headers: JsonDict | None = None
     error_code: str | None = None
     error_details: JsonDict | None = None
     created_at: datetime
@@ -174,6 +188,7 @@ class ApiGatewayDTO:
             http_status_code=receipt.http_status_code,
             payload=receipt.payload,
             response=receipt.response,
+            headers=receipt.headers,
             error_code=receipt.error_code,
             error_details=receipt.error_details,
             created_at=receipt.created_at,
@@ -185,12 +200,34 @@ class ApiGatewayDTO:
 
 
 @dataclass(frozen=True, kw_only=True)
+class TraceEventDTO:
+    id: str
+    trace_id: str
+    event_type: str
+    actor: str
+    metadata: JsonDict
+    created_at: datetime
+
+    @classmethod
+    def from_domain(cls, event: TraceEvent) -> TraceEventDTO:
+        return cls(
+            id=str(event.id),
+            trace_id=str(event.trace_id),
+            event_type=str(event.event_type),
+            actor=str(event.actor),
+            metadata=cast(JsonDict, dict(event.metadata)) if event.metadata else {},
+            created_at=event.created_at,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class EdiTraceDTO:
-    """Composed lifecycle view of a full trace: EdiMessage + EdiJson(s) + ApiGateway(s)."""
+    """Composed lifecycle view of a full trace: EdiMessage + EdiJson(s) + ApiGateway(s) + TraceEvents."""
 
     edi_message: EdiMessageDTO | None = None
     edi_jsons: tuple[EdiJsonDTO, ...] = ()
     api_gateways: tuple[ApiGatewayDTO, ...] = ()
+    trace_events: tuple[TraceEventDTO, ...] = ()
 
 
 __all__ = [
@@ -198,4 +235,5 @@ __all__ = [
     "EdiJsonDTO",
     "EdiMessageDTO",
     "EdiTraceDTO",
+    "TraceEventDTO",
 ]

@@ -239,10 +239,15 @@ export function MonacoCodeEditor({
   };
 
   const toolbarVisibility = fileUpload?.toolbarVisibility ?? MonacoFileToolbarVisibility.EMPTY_ONLY;
-  const shouldShowToolbar =
+  const isEmptyOverlayMode =
+    fileUpload !== undefined &&
+    toolbarVisibility === MonacoFileToolbarVisibility.EMPTY_ONLY &&
+    !value &&
+    !isDragging;
+  const shouldShowPersistentToolbar =
     fileUpload !== undefined &&
     !isDragging &&
-    (toolbarVisibility === MonacoFileToolbarVisibility.ALWAYS || !value);
+    toolbarVisibility === MonacoFileToolbarVisibility.ALWAYS;
 
   const emptyPromptText =
     fileUpload === undefined
@@ -298,10 +303,29 @@ export function MonacoCodeEditor({
           </div>
         ) : null}
 
-        {emptyPromptText && !value && !isDragging ? (
-          <div className="pointer-events-none absolute inset-x-0 top-1/3 z-10 flex flex-col items-center gap-1 px-6 text-center">
-            <UploadCloud className="mb-1 h-8 w-8 text-muted-foreground/40" />
-            <p className="text-xs font-medium text-muted-foreground">{emptyPromptText}</p>
+        {isEmptyOverlayMode && fileUpload ? (
+          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 px-6 text-center">
+            <UploadCloud aria-hidden="true" className="h-7 w-7 text-muted-foreground/45" />
+            {emptyPromptText ? (
+              <p className="text-xs font-medium text-muted-foreground">{emptyPromptText}</p>
+            ) : null}
+            <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2">
+              <input
+                id={fileInputId}
+                type="file"
+                accept={fileUpload.accept}
+                onChange={handleFileInputChange}
+                className="peer sr-only"
+              />
+              <label
+                htmlFor={fileInputId}
+                className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-border bg-background/95 px-3 text-xs font-medium text-foreground shadow-2xs backdrop-blur-xs transition-colors hover:bg-accent hover:text-accent-foreground peer-focus-visible:ring-2 peer-focus-visible:ring-ring"
+              >
+                <UploadCloud aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>{uploadButtonLabel}</span>
+              </label>
+              {fileUpload.extraActions}
+            </div>
           </div>
         ) : null}
 
@@ -339,15 +363,8 @@ export function MonacoCodeEditor({
 
       {!fileError && statusBanner ? <div className="shrink-0">{statusBanner}</div> : null}
 
-      {shouldShowToolbar && fileUpload ? (
-        <div
-          className={cn(
-            'flex shrink-0 items-center gap-2 border-t border-border bg-muted/30 px-3 py-1.5',
-            toolbarVisibility === MonacoFileToolbarVisibility.ALWAYS
-              ? 'justify-between'
-              : 'justify-center py-2',
-          )}
-        >
+      {shouldShowPersistentToolbar && fileUpload ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-muted/30 px-3 py-1.5">
           <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
             {fileUpload.statusText ? (
               <>
@@ -357,11 +374,7 @@ export function MonacoCodeEditor({
             ) : (
               <>
                 <UploadCloud className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">
-                  {toolbarVisibility === MonacoFileToolbarVisibility.ALWAYS
-                    ? 'Drag & drop file or upload'
-                    : 'Drag & drop or'}
-                </span>
+                <span className="truncate">Drag &amp; drop file or upload</span>
               </>
             )}
           </div>

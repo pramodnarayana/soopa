@@ -16,6 +16,9 @@ __all__ = ["EdiJson"]
 @dataclass(kw_only=True)
 class EdiJson(EdiRecordBase):
     trading_partner_id: str | None = None
+    partner_account_id: str | None = None
+    account_id: str | None = None
+    account_name: str | None = None
     transaction_type: str | None = None
     standard: str | None = None
     business_metadata: JsonDict | None = None
@@ -85,6 +88,9 @@ class EdiJson(EdiRecordBase):
             direction=self.direction,
             status=MessageStatus.RECEIVED if is_outbound else MessageStatus.TRANSFORMED,
             trading_partner_id=self.trading_partner_id,
+            partner_account_id=self.partner_account_id,
+            account_id=self.account_id,
+            account_name=self.account_name,
             transaction_type=self.transaction_type,
             standard=self.standard,
             business_metadata=self._sanitized_metadata_copy(),

@@ -1,32 +1,30 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from pydantic import BaseModel, Field
 from seedwork.domain.types import JsonDict
 
 
-class TransactionSet(BaseModel):
+@dataclass(frozen=True)
+class TransactionSet:
     """Represents a single EDI document/transaction set (e.g., an 850 or 810)."""
 
-    transaction_type: str = Field(
-        ..., description="The EDI transaction type, e.g., '850', '810', 'ORDERS'"
-    )
-    control_number: str = Field(..., description="The transaction set control number")
-    gs_sender_id: str | None = Field(default=None, description="Functional Group Sender ID")
-    gs_receiver_id: str | None = Field(default=None, description="Functional Group Receiver ID")
-    data: JsonDict = Field(
-        ..., description="The hierarchical JSON representation of the transaction"
-    )
+    transaction_type: str
+    control_number: str
+    data: JsonDict
+    gs_sender_id: str | None = None
+    gs_receiver_id: str | None = None
+    envelope_version: str | None = None
 
 
-class ParsedEdiPayload(BaseModel):
+@dataclass(frozen=True)
+class ParsedEdiPayload:
     """Represents the complete parsed result of an inbound raw EDI file."""
 
-    sender_id: str = Field(..., description="Interchange sender ID")
-    receiver_id: str = Field(..., description="Interchange receiver ID")
-    interchange_control_number: str = Field(..., description="ISA/UNB control number")
-    transactions: list[TransactionSet] = Field(
-        default_factory=list, description="List of transaction sets in this interchange"
-    )
+    sender_id: str
+    receiver_id: str
+    interchange_control_number: str
+    envelope_version: str | None = None
+    usage_indicator: str | None = None
+    transactions: list[TransactionSet] = field(default_factory=list)
 
 
 @dataclass

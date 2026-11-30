@@ -15,6 +15,8 @@ class IdentityErrorCode(StrEnum):
     VALIDATION_FAILED = "VALIDATION_FAILED"
     INVALID_TOKEN_NAME = "INVALID_TOKEN_NAME"  # noqa: S105 - Domain error code enum constant, not a secret credential
     INVALID_TOKEN_EXPIRATION = "INVALID_TOKEN_EXPIRATION"  # noqa: S105 - Domain error code enum constant, not a secret credential
+    INVALID_TOKEN_SCOPES = "INVALID_TOKEN_SCOPES"  # noqa: S105 - Domain error code enum constant, not a secret credential
+    TOKEN_SCOPE_FORBIDDEN = "TOKEN_SCOPE_FORBIDDEN"  # noqa: S105 - Domain error code enum constant, not a secret credential
     TOKEN_NOT_FOUND = "TOKEN_NOT_FOUND"  # noqa: S105 - Domain error code enum constant, not a secret credential
     TOKEN_ALREADY_REVOKED = "TOKEN_ALREADY_REVOKED"  # noqa: S105 - Domain error code enum constant, not a secret credential
     TOKEN_INACTIVE = "TOKEN_INACTIVE"  # noqa: S105 - Domain error code enum constant, not a secret credential
@@ -27,8 +29,16 @@ class IdentityErrorCode(StrEnum):
     UNTRUSTED_ISSUER = "UNTRUSTED_ISSUER"
     INVALID_TOKEN = "INVALID_TOKEN"  # noqa: S105 - Domain error code enum constant, not a secret credential
     MISSING_TOKEN = "MISSING_TOKEN"  # noqa: S105 - Domain error code enum constant, not a secret credential
+    TOKEN_REVOKED = "TOKEN_REVOKED"  # noqa: S105 - Domain error code enum constant, not a secret credential
+    USER_INACTIVE = "USER_INACTIVE"
+    TENANT_NOT_PROVISIONED = "TENANT_NOT_PROVISIONED"
+    APIKEY_INVALID_PREFIX = "APIKEY_INVALID_PREFIX"
+    APIKEY_INVALID_FORMAT = "APIKEY_INVALID_FORMAT"
+    APIKEY_INVALID_OR_REVOKED = "APIKEY_INVALID_OR_REVOKED"
     SSO_REQUIRED = "SSO_REQUIRED"
     ACCOUNT_LINK_CONFIRMATION_REQUIRED = "ACCOUNT_LINK_CONFIRMATION_REQUIRED"
+    IDENTITY_NOT_LINKED = "IDENTITY_NOT_LINKED"
+    NO_TENANT_ACCESS = "NO_TENANT_ACCESS"
     TENANT_NOT_FOUND = "TENANT_NOT_FOUND"
     IDP_ADMIN_ERROR = "IDP_ADMIN_ERROR"
 
@@ -58,7 +68,12 @@ class TokenNotFoundError(IdentityError):
         )
 
 
+class AuthorizationError(Exception):
+    """Raised by imperative permission guards when a required permission is absent."""
+
+
 __all__ = [
+    "AuthorizationError",
     "IdentityError",
     "IdentityErrorCode",
     "Result",

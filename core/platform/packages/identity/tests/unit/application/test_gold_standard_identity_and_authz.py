@@ -845,8 +845,8 @@ async def test_generic_oidc_jwks_verifier_multi_issuer_rs256_and_minimal_claims(
     )
     assert len(token) < 900  # Compact RS256 signed JWT (<600B payload)
 
-    res1 = await verifier.verify_result(token)
-    res2 = await verifier.verify_result(token)
+    res1 = await verifier.verify(token)
+    res2 = await verifier.verify(token)
     assert res1.is_ok and res2.is_ok
     assert jwks_calls == 1  # Cached JWKS — zero extra HTTP calls!
     claims = res1.unwrap()

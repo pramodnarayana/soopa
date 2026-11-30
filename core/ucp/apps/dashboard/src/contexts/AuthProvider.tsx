@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useMemo } from 'react';
 import { AuthProvider as OidcProvider } from 'react-oidc-context';
 import { config } from '@/lib/config';
@@ -34,6 +35,7 @@ interface AuthProviderProps {
  * remain consistent across realms while keeping protocol details internal.
  */
 export function AuthProvider({ children }: AuthProviderProps) {
+  const queryClient = useQueryClient();
   const providerSettings = useMemo(() => {
     const activeTarget = readActiveAuthTarget(DEFAULT_AUTH_TARGET);
     return buildAuthProviderSettings(activeTarget);
@@ -44,6 +46,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       {...providerSettings}
       onRemoveUser={() => {
         clearActiveAuthTarget();
+        queryClient.clear();
       }}
     >
       {children}

@@ -1,9 +1,9 @@
-import { NavGroup } from '@soopa/ui/components/ui/NavGroup';
 import { createFileRoute, Navigate, Outlet } from '@tanstack/react-router';
-import { Clock, LayoutDashboard, LogOut, Network, Settings, Users } from 'lucide-react';
+import { Clock, LayoutDashboard, LogOut, Network, Users } from 'lucide-react';
 import { useAuth } from 'react-oidc-context';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { NavItem } from '@/components/layout/NavItem';
+import { useOnSignOut } from '@/contexts/UcpApiClientContext';
 import { useIsPlatformAdmin } from '@/hooks/useIsPlatformAdmin';
 
 export const Route = createFileRoute('/_authenticated/platform')({
@@ -28,22 +28,13 @@ function PlatformSidebar() {
         <NavItem icon={Users} label="Platform Users" to="/platform/users" />
         <NavItem icon={Clock} label="Scheduler" to="/platform/scheduler" />
       </div>
-
-      <div className="space-y-0.5">
-        <div className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground/80">
-          Global Settings
-        </div>
-        <NavGroup icon={Settings} label="EDI Settings" defaultExpanded={true}>
-          <NavItem icon={Users} label="AS2 Partners" to="/platform/edi/as2partners" />
-          <NavItem icon={Network} label="AS2 Partnerships" to="/platform/edi/as2partnerships" />
-        </NavGroup>
-      </div>
     </div>
   );
 }
 
 function PlatformLayoutGuard() {
   const auth = useAuth();
+  const onSignOut = useOnSignOut();
   const { isPlatformAdmin, isLoading } = useIsPlatformAdmin();
 
   if (isLoading) {
@@ -98,7 +89,13 @@ function PlatformLayoutGuard() {
           </div>
           <button
             type="button"
-            onClick={() => void auth.signoutRedirect()}
+            onClick={() => {
+              if (onSignOut) {
+                onSignOut();
+              } else {
+                void auth.signoutRedirect();
+              }
+            }}
             aria-label="Sign out"
             className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >

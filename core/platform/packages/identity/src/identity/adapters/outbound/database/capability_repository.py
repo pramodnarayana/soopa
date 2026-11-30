@@ -28,6 +28,9 @@ class SqlAlchemyCapabilityRepository(CapabilityRepositoryPort, BaseSqlAlchemyRep
             display_name=row.display_name,
             description=row.description,
             is_sensitive=row.is_sensitive,
+            requires_mfa=row.requires_mfa,
+            machine_allowed=row.machine_allowed,
+            tier_scope=row.tier_scope,
         )
 
     async def list_all(self) -> list[CapabilityDescriptor]:

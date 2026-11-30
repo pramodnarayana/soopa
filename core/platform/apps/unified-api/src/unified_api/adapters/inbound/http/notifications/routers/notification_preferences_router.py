@@ -2,6 +2,7 @@
 
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from identity.domain.authorization import Capability
 from notification.bootstrap.container import Container
 from notification.domain.enums import Channel
 from notification.domain.preference import NotificationPreference
@@ -13,8 +14,12 @@ from pydantic import BaseModel, field_validator
 from unified_api.adapters.inbound.http.guards.notification_auth_guard import (
     assert_tenant_authorized,
 )
+from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notification-preferences"])
+
+_REQUIRE_SETTINGS_READ = Depends(RequireCapability(Capability.TENANT_SETTINGS_READ))
+_REQUIRE_SETTINGS_WRITE = Depends(RequireCapability(Capability.TENANT_SETTINGS_WRITE))
 
 
 class NotificationPreferenceResponse(BaseModel):
@@ -59,6 +64,7 @@ def _to_preference_response(
     response_model=list[NotificationPreferenceResponse],
     status_code=status.HTTP_200_OK,
     summary="List all notification routing rules for a tenant",
+    dependencies=[_REQUIRE_SETTINGS_READ],
 )
 @inject
 async def list_preferences(
@@ -76,6 +82,7 @@ async def list_preferences(
     response_model=NotificationPreferenceResponse,
     status_code=status.HTTP_200_OK,
     summary="Upsert a notification routing rule for a specific event type",
+    dependencies=[_REQUIRE_SETTINGS_WRITE],
 )
 @inject
 async def upsert_preference(
@@ -98,6 +105,7 @@ async def upsert_preference(
     "/{tenant_id}/preferences/{event_type}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete a notification routing rule for a specific event type",
+    dependencies=[_REQUIRE_SETTINGS_WRITE],
 )
 @inject
 async def delete_preference(

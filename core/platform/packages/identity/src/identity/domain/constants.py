@@ -25,6 +25,10 @@ class IdentityEventType(StrEnum):
     RESOURCE_GRANT_UPDATED = "resource_grant.updated"
     POLICY_RULE_UPDATED = "policy_rule.updated"
     EXTERNAL_IDENTITY_LINKED = "external_identity.linked"
+    API_TOKEN_CREATED = "api_token.created"  # noqa: S105 - Domain event type constant, not a secret credential
+    API_TOKEN_SCOPES_UPDATED = "api_token.scopes_updated"  # noqa: S105 - Domain event type constant, not a secret credential
+    API_TOKEN_REVOKED = "api_token.revoked"  # noqa: S105 - Domain event type constant, not a secret credential
+    API_TOKEN_ACTIVATED = "api_token.activated"  # noqa: S105 - Domain event type constant, not a secret credential
 
 
 class UserStatus(StrEnum):
@@ -172,7 +176,6 @@ class IdentityIdPrefix(StrEnum):
     TENANT = "iam_ten"
     USER = "iam_usr"
     TOKEN = "iam_tok"  # noqa: S105 - Entity ID prefix for IAM API tokens, not a secret credential
-    KEY = "iam_key"
     ROLE = "iam_rol"
     USER_ROLE = "iam_usr_rol"
     IDENTITY_OUTBOX = "iam_ob"

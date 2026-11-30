@@ -12,6 +12,7 @@ from dependency_injector import providers
 from fastapi import FastAPI
 
 from edi.adapters.outbound.database.tenant_resolver import SqlAlchemyTenantResolver
+from edi.adapters.outbound.database.tenant_slug_resolver import SqlAlchemyTenantSlugResolver
 from edi.adapters.outbound.http.httpx_as2_tester_adapter import HttpxAS2TesterAdapter
 from edi.bootstrap.container import Container
 
@@ -27,9 +28,7 @@ async def startup(
     shard_overrides: dict[str, str] | None = None,
     db_router: DatabaseRouterPort | None = None,
 ) -> None:
-    """
-    Initializes the EDI DatabaseRouter and attaches it to ``app.state``.
-    """
+    """Initializes the EDI DatabaseRouter and attaches resolvers to `app.state`."""
     owns_db_router = db_router is None
     if db_router is not None:
         logger.info("edi_attaching_shared_db_router")
@@ -47,19 +46,20 @@ async def startup(
     app.state.owns_db_router = owns_db_router
 
     resolver = SqlAlchemyTenantResolver(resolved_router)
+    slug_resolver = SqlAlchemyTenantSlugResolver(resolved_router)
     app.state.tenant_resolver = resolver
+    app.state.tenant_slug_resolver = slug_resolver
 
     container: Container | None = app.state.edi_container
     if container is not None:
         container.tenant_resolver.override(providers.Object(resolver))
+        container.tenant_slug_resolver.override(providers.Object(slug_resolver))
 
     logger.info("edi_db_router_initialized")
 
 
 async def shutdown(app: FastAPI | None = None) -> None:
-    """
-    Gracefully closes the EDI DatabaseRouter connection pool and container resources.
-    """
+    """Gracefully closes the EDI DatabaseRouter connection pool and container resources."""
     if app is None:
         return
 
@@ -85,3 +85,4 @@ async def shutdown(app: FastAPI | None = None) -> None:
     app.state.db_router = None
     app.state.owns_db_router = False
     app.state.tenant_resolver = None
+    app.state.tenant_slug_resolver = None

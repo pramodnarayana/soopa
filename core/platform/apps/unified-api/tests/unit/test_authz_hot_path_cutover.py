@@ -17,6 +17,7 @@ from identity.adapters.outbound.cache.in_memory_global_authz_catalog import (
 )
 from identity.adapters.outbound.cache.l1_lru_principal_cache import L1LruPrincipalCache
 from identity.application.authorize_use_case import HybridLocalAuthorizationEngine
+from identity.domain.authentication_strategy import AuthenticationStrategyPort
 from identity.domain.authorization import Capability, CapabilityDescriptor
 from identity.domain.constants import (
     ActorType,
@@ -33,10 +34,12 @@ from identity.domain.dtos import (
     TenantNodeDTO,
     UserRoleAssignmentDTO,
 )
+from identity.domain.exceptions import IdentityError
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from identity.ports.outbound.authorization_engine_port import AuthorizationEnginePort
 from identity.ports.outbound.tenant_entitlement_port import TenantEntitlementPort
 from identity.ports.outbound.tenant_hierarchy_port import AuthzDirectoryPort
+from seedwork.domain.exceptions import Result
 from sqlalchemy.ext.asyncio import AsyncSession
 from ucp.ports.outbound.tenant_repository_port import TenantRepositoryPort
 
@@ -133,16 +136,16 @@ class _FakeAuthzRuntime:
         )
 
 
-class _StaticIdentityStrategy:
+class _StaticIdentityStrategy(AuthenticationStrategyPort):
     def __init__(self, identity: IdentityContext) -> None:
         self._identity = identity
 
     def can_handle(self, token: str) -> bool:
         return bool(token)
 
-    async def authenticate(self, token: str) -> IdentityContext:
+    async def authenticate(self, token: str) -> Result[IdentityContext, IdentityError]:
         _ = token
-        return self._identity
+        return Result.ok(self._identity)
 
 
 def _tenant_node(

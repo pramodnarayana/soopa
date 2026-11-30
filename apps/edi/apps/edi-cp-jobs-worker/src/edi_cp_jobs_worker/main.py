@@ -22,6 +22,8 @@ class EdiCpJobsWorkerModule(LaunchableWorker):
         tasks: list[asyncio.Task[object]] = []
         if self.container.cp_manager is not None:
             tasks.extend(self.container.cp_manager.background_tasks())
+        if self.container.platform_events_manager is not None:
+            tasks.extend(self.container.platform_events_manager.background_tasks())
         if self.container.cp_outbox_relay is not None:
             tasks.extend(self.container.cp_outbox_relay.background_tasks())
         return tasks

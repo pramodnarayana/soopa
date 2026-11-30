@@ -19,6 +19,8 @@ OPENAS2_DATA_DIR = REPO_ROOT / "tools" / "openas2" / "data"
 DOCKER_BIN = shutil.which("docker")
 
 REQUIRED_DIRS = [
+    OPENAS2_DATA_DIR / "outbox" / "GREATLAKES_AS2",
+    OPENAS2_DATA_DIR / "outbox" / "GREATLAKES_AS2_TEST",
     OPENAS2_DATA_DIR / "outbox" / "FLOWWOLF_LOCAL_AS2",
     OPENAS2_DATA_DIR / "outbox" / "FLOWWOLF_STAGING_AS2",
     OPENAS2_DATA_DIR / "outbox" / "FLOWWOLF_AWS_AS2",

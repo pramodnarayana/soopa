@@ -14,17 +14,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from storage import PlatformStorageSettings, StorageProvider
 from strace.adapters import SqlAlchemyTraceRepository
 
-from edi.adapters.outbound.database.control_plane.as2_partner_repository import (
-    SqlAlchemyAS2TradingPartnerRepository,
+from edi.adapters.outbound.database.control_plane.as2_connection_repository import (
+    SqlAlchemyAs2ConnectionRepository,
 )
-from edi.adapters.outbound.database.control_plane.as2_partnership_repository import (
-    SqlAlchemyAS2PartnershipRepository,
-)
-from edi.adapters.outbound.database.control_plane.edi_header_repository import (
-    SqlAlchemyEdiHeaderRepository,
+from edi.adapters.outbound.database.control_plane.edi_envelope_repository import (
+    SqlAlchemyEdiEnvelopeRepository,
 )
 from edi.adapters.outbound.database.control_plane.inbound_route_repository import (
     SqlAlchemyInboundRouteRepository,
+)
+from edi.adapters.outbound.database.control_plane.local_as2_profile_repository import (
+    SqlAlchemyLocalAs2ProfileRepository,
 )
 from edi.adapters.outbound.database.control_plane.outbound_route_repository import (
     SqlAlchemyOutboundRouteRepository,
@@ -32,14 +32,20 @@ from edi.adapters.outbound.database.control_plane.outbound_route_repository impo
 from edi.adapters.outbound.database.control_plane.outbox_repository import (
     SqlAlchemyControlPlaneOutboxRepository,
 )
+from edi.adapters.outbound.database.control_plane.partner_account_repository import (
+    SqlAlchemyPartnerAccountRepository,
+)
 from edi.adapters.outbound.database.control_plane.settings_repository import (
     SqlAlchemySettingsRepository,
 )
-from edi.adapters.outbound.database.control_plane.sftp_partner_repository import (
-    SqlAlchemySFTPPartnerRepository,
+from edi.adapters.outbound.database.control_plane.sftp_connection_repository import (
+    SqlAlchemySftpConnectionRepository,
 )
 from edi.adapters.outbound.database.control_plane.tenant_repository import (
     SqlAlchemyTenantRepository,
+)
+from edi.adapters.outbound.database.control_plane.trading_partner_repository import (
+    SqlAlchemyTradingPartnerRepository,
 )
 from edi.adapters.outbound.database.control_plane.uow import SqlAlchemyControlPlaneUnitOfWork
 from edi.adapters.outbound.database.control_plane.webhook_repository import (
@@ -48,14 +54,11 @@ from edi.adapters.outbound.database.control_plane.webhook_repository import (
 from edi.adapters.outbound.database.data_plane.api_gateway_repository import (
     SqlAlchemyApiGatewayRepository,
 )
-from edi.adapters.outbound.database.data_plane.as2_partner_repository import (
-    SqlAlchemyDataPlaneAS2PartnerRepository,
+from edi.adapters.outbound.database.data_plane.as2_connection_repository import (
+    SqlAlchemyDataPlaneAs2ConnectionRepository,
 )
-from edi.adapters.outbound.database.data_plane.as2_partnership_repository import (
-    SqlAlchemyDataPlaneAS2PartnershipRepository,
-)
-from edi.adapters.outbound.database.data_plane.edi_header_repository import (
-    SqlAlchemyDataPlaneEdiHeaderRepository,
+from edi.adapters.outbound.database.data_plane.edi_envelope_repository import (
+    SqlAlchemyDataPlaneEdiEnvelopeRepository,
 )
 from edi.adapters.outbound.database.data_plane.edi_json_repository import (
     SqlAlchemyEdiJsonRepository,
@@ -66,18 +69,30 @@ from edi.adapters.outbound.database.data_plane.edi_message_repository import (
 from edi.adapters.outbound.database.data_plane.inbound_route_repository import (
     SqlAlchemyDataPlaneInboundRouteRepository,
 )
+from edi.adapters.outbound.database.data_plane.local_as2_profile_repository import (
+    SqlAlchemyDataPlaneLocalAs2ProfileRepository,
+)
 from edi.adapters.outbound.database.data_plane.outbound_route_repository import (
     SqlAlchemyDataPlaneOutboundRouteRepository,
 )
 from edi.adapters.outbound.database.data_plane.outbox_repository import (
     SqlAlchemyDataPlaneOutboxRepository,
 )
-from edi.adapters.outbound.database.data_plane.sftp_partner_repository import (
-    SqlAlchemyDataPlaneSFTPPartnerRepository,
+from edi.adapters.outbound.database.data_plane.partner_account_repository import (
+    SqlAlchemyDataPlanePartnerAccountRepository,
+)
+from edi.adapters.outbound.database.data_plane.sftp_connection_repository import (
+    SqlAlchemyDataPlaneSftpConnectionRepository,
 )
 from edi.adapters.outbound.database.data_plane.trace_specs import (
     EDI_TRACE_EVENT_SPEC,
     EDI_TRACE_STAGE_SPECS,
+)
+from edi.adapters.outbound.database.data_plane.trading_partner_repository import (
+    SqlAlchemyDataPlaneTradingPartnerRepository,
+)
+from edi.adapters.outbound.database.data_plane.transaction_query_repository import (
+    SqlAlchemyTransactionQueryRepository,
 )
 from edi.adapters.outbound.database.data_plane.uow import SqlAlchemyDataPlaneUnitOfWork
 from edi.adapters.outbound.database.data_plane.webhook_repository import (
@@ -85,11 +100,15 @@ from edi.adapters.outbound.database.data_plane.webhook_repository import (
 )
 from edi.adapters.outbound.database.models.data_plane import DataPlaneOutbox
 from edi.adapters.outbound.database.tenant_resolver import SqlAlchemyTenantResolver
+from edi.adapters.outbound.database.tenant_slug_resolver import SqlAlchemyTenantSlugResolver
 from edi.adapters.outbound.database.tenant_uow_provider import SqlAlchemyTenantUoWProvider
 from edi.adapters.outbound.database.uow_factory import SqlAlchemyDataPlaneUnitOfWorkFactory
 from edi.adapters.outbound.http.httpx_as2_tester_adapter import HttpxAS2TesterAdapter
 from edi.adapters.outbound.pipeline.storage import PlatformStorageAdapter
-from edi.adapters.outbound.security.certificates import CryptographyCertificateGeneratorAdapter
+from edi.adapters.outbound.security.certificates import (
+    CryptographyCertificateGeneratorAdapter,
+    CryptographyCertificateInspectorAdapter,
+)
 from edi.adapters.outbound.security.smime_crypto_service import SmimeCryptoService
 from edi.adapters.outbound.sftp.paramiko_sftp_tester import ParamikoSftpTesterAdapter
 from edi.adapters.outbound.transformer.infrastructure.adapters.bots_adapter import BotsEDIAdapter
@@ -105,13 +124,15 @@ def create_edi_control_plane_uow(global_session: AsyncSession) -> SqlAlchemyCont
     gs = GlobalSession(global_session)
     return SqlAlchemyControlPlaneUnitOfWork(
         global_session,
-        as2_partners=SqlAlchemyAS2TradingPartnerRepository(gs),
-        as2_partnerships=SqlAlchemyAS2PartnershipRepository(gs),
+        local_as2_profiles=SqlAlchemyLocalAs2ProfileRepository(gs),
+        trading_partners=SqlAlchemyTradingPartnerRepository(gs),
+        partner_accounts=SqlAlchemyPartnerAccountRepository(gs),
+        as2_connections=SqlAlchemyAs2ConnectionRepository(gs),
+        sftp_connections=SqlAlchemySftpConnectionRepository(gs),
         inbound_routes=SqlAlchemyInboundRouteRepository(gs),
         outbound_routes=SqlAlchemyOutboundRouteRepository(gs),
-        sftp_partners=SqlAlchemySFTPPartnerRepository(gs),
         tenants=SqlAlchemyTenantRepository(gs),
-        edi_headers=SqlAlchemyEdiHeaderRepository(gs),
+        edi_envelopes=SqlAlchemyEdiEnvelopeRepository(gs),
         control_plane_outbox=SqlAlchemyControlPlaneOutboxRepository(gs),
         settings=SqlAlchemySettingsRepository(gs),
         webhooks=SqlAlchemyWebhookRepository(gs),
@@ -129,19 +150,24 @@ def create_edi_data_plane_uow(
         edi_messages=SqlAlchemyEdiMessageRepository(typed_tenant_session, storage),
         edi_jsons=SqlAlchemyEdiJsonRepository(typed_tenant_session, storage),
         api_gateway_receipts=SqlAlchemyApiGatewayRepository(typed_tenant_session),
+        transactions=SqlAlchemyTransactionQueryRepository(typed_tenant_session),
         traces=SqlAlchemyTraceRepository(
             tenant_session,
             event_spec=EDI_TRACE_EVENT_SPEC,
             stage_specs=EDI_TRACE_STAGE_SPECS,
         ),
         outbox=SqlAlchemyDataPlaneOutboxRepository(session=tenant_session),
-        inbound_routes=SqlAlchemyDataPlaneInboundRouteRepository(session=tenant_session),
-        outbound_routes=SqlAlchemyDataPlaneOutboundRouteRepository(session=tenant_session),
-        sftp_partners=SqlAlchemyDataPlaneSFTPPartnerRepository(session=tenant_session),
-        as2_partners=SqlAlchemyDataPlaneAS2PartnerRepository(session=tenant_session),
-        as2_partnerships=SqlAlchemyDataPlaneAS2PartnershipRepository(session=tenant_session),
+        local_as2_profiles=SqlAlchemyDataPlaneLocalAs2ProfileRepository(
+            session=typed_tenant_session
+        ),
+        trading_partners=SqlAlchemyDataPlaneTradingPartnerRepository(session=typed_tenant_session),
+        partner_accounts=SqlAlchemyDataPlanePartnerAccountRepository(session=typed_tenant_session),
+        as2_connections=SqlAlchemyDataPlaneAs2ConnectionRepository(session=typed_tenant_session),
+        sftp_connections=SqlAlchemyDataPlaneSftpConnectionRepository(session=typed_tenant_session),
+        inbound_routes=SqlAlchemyDataPlaneInboundRouteRepository(session=typed_tenant_session),
+        outbound_routes=SqlAlchemyDataPlaneOutboundRouteRepository(session=typed_tenant_session),
         webhooks=SqlAlchemyDataPlaneWebhookRepository(session=tenant_session),
-        edi_headers=SqlAlchemyDataPlaneEdiHeaderRepository(session=tenant_session),
+        edi_envelopes=SqlAlchemyDataPlaneEdiEnvelopeRepository(session=typed_tenant_session),
     )
 
 
@@ -167,7 +193,7 @@ def create_edi_dp_filtered_outbox_drain_repo(
     db_router: DatabaseRouterPort,
     event_types: Sequence[str] | None = None,
 ) -> ShardOutboxDrainPort:
-    """Composition root factory assembling a stage-filtered SqlAlchemyShardedOutboxRepository for direct Single-Queue EDI worker draining."""
+    """Composition root factory assembling a stage-filtered SqlAlchemyShardedOutboxRepository."""
     return SqlAlchemyShardedOutboxRepository(
         db_router=db_router,
         model_cls=DataPlaneOutbox,
@@ -218,6 +244,7 @@ class Container(containers.DeclarativeContainer):
     # -----------------------------------------------------------------------
     crypto_service = providers.Singleton(SmimeCryptoService)
     certificate_generator = providers.Singleton(CryptographyCertificateGeneratorAdapter)
+    certificate_inspector = providers.Singleton(CryptographyCertificateInspectorAdapter)
     field_encryption = providers.Singleton(SecurityProvider.get_fernet_cipher)
     edi_ast_codec = providers.Singleton(BotsEDIAdapter)
     sftp_tester = providers.Singleton(
@@ -253,6 +280,7 @@ class Container(containers.DeclarativeContainer):
     # Session dependencies must be passed at runtime using kwargs.
     # -----------------------------------------------------------------------
     tenant_resolver = providers.Dependency(instance_of=SqlAlchemyTenantResolver)
+    tenant_slug_resolver = providers.Dependency(instance_of=SqlAlchemyTenantSlugResolver)
     tenant_repo = providers.Factory(SqlAlchemyTenantRepository)
     cp_uow = providers.Factory(create_edi_control_plane_uow)
     dp_uow = providers.Factory(create_edi_data_plane_uow, storage=storage)

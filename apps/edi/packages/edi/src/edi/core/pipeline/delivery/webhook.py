@@ -12,7 +12,7 @@ from edi.core.pipeline.delivery.base import (
     TerminalDeliveryError,
     TransientDeliveryError,
 )
-from edi.core.pipeline.webhook_payload import EdiWebhookPayload
+from edi.core.pipeline.webhook_payload import EdiWebhookEnvelopeMetadata, EdiWebhookPayload
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_message import EdiMessage
@@ -61,14 +61,34 @@ class WebhookDeliveryStrategy(BaseDeliveryStrategy):
 
         standard: str = edi_jsons[0].standard or "Unknown"
         partner_id_from_json = edi_jsons[0].trading_partner_id if edi_jsons else None
+        distinct_account_ids = {j.account_id for j in edi_jsons if j.account_id}
+        resolved_account_id = (
+            next(iter(distinct_account_ids)) if len(distinct_account_ids) == 1 else None
+        )
+        resolved_account_name = (
+            next((j.account_name for j in edi_jsons if j.account_name), None)
+            if resolved_account_id is not None
+            else None
+        )
 
         direction_val = edi_msg.direction.value if edi_msg.direction else EdiDirection.INBOUND.value
 
-        # Collect all non-None JSON payloads. j.payload is JsonValue (no Any needed).
+        # Collect all non-None JSON payloads. Keep transactions[] 100% pure EDI JSON.
         transactions: list[JsonDict] = []
         for j in edi_jsons:
             if isinstance(j.payload, dict):
                 transactions.append(j.payload)
+
+        envelope_meta = EdiWebhookEnvelopeMetadata(
+            standard=edi_msg.format_standard or standard,
+            version=edi_msg.envelope_version,
+            usage_indicator=edi_msg.usage_indicator,
+            isa_sender_id=edi_msg.sender_id,
+            isa_receiver_id=edi_msg.receiver_id,
+            gs_sender_id=edi_msg.gs_sender_id,
+            gs_receiver_id=edi_msg.gs_receiver_id,
+            control_number=edi_msg.interchange_control_no,
+        )
 
         envelope = EdiWebhookPayload.build(
             trace_id=trace_id,
@@ -78,6 +98,9 @@ class WebhookDeliveryStrategy(BaseDeliveryStrategy):
             trading_partner_id=edi_msg.trading_partner_id or partner_id_from_json,
             format_standard=standard,
             transactions=transactions,
+            account_id=resolved_account_id,
+            account_name=resolved_account_name,
+            envelope=envelope_meta,
         )
         return partner.url, envelope, partner.auth_header_vault_ref, standard
 
@@ -199,7 +222,7 @@ class WebhookDeliveryStrategy(BaseDeliveryStrategy):
 
         if status_code is not None and (status_code in (429, 529) or 500 <= status_code < 600):
             logger.warning(
-                "Webhook delivery received transient HTTP {status_code} for trace_id={trace_id}",
+                "webhook_delivery_transient_http_error",
                 status_code=status_code,
                 trace_id=trace_id,
             )
@@ -217,7 +240,7 @@ class WebhookDeliveryStrategy(BaseDeliveryStrategy):
             )
         elif status_code is None or not (200 <= status_code < 300):
             logger.error(
-                "Webhook delivery failed for trace_id={trace_id}. HTTP {status_code}",
+                "webhook_delivery_http_failed",
                 trace_id=trace_id,
                 status_code=status_code,
             )
@@ -228,7 +251,7 @@ class WebhookDeliveryStrategy(BaseDeliveryStrategy):
             )
 
         logger.info(
-            "Delivered trace_id={trace_id} → webhook {partner_url}",
+            "webhook_delivery_succeeded",
             trace_id=trace_id,
             partner_url=partner_url,
         )

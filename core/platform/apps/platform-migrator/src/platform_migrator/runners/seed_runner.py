@@ -4,13 +4,49 @@ Domain Data Seeding Runner (Isolated Bootstrap Tasks)
 
 import os
 import runpy
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from pathlib import Path
 
 import structlog
-from seedwork.infra.config import load_repo_env
+from dotenv import dotenv_values
+from seedwork.infra.config import ENV_FILE_SELECTOR_VAR, load_repo_env
 
 logger = structlog.get_logger(__name__)
+
+
+def sync_seed_environment(
+    *,
+    repo_root: Path,
+    target_environ: MutableMapping[str, str] | None = None,
+) -> None:
+    """Synchronize the process environment with the active `.env` file on disk.
+
+    In local interactive bootstrap chains (e.g. `pnpm bootstrap:edi`, where
+    `infra:bootstrap-identity` rewrites `.env` before `db:seed:platform` runs),
+    overwrite stale inherited shell variables with the freshly written `.env`
+    values so `IDENTITY_PLATFORM_ADMIN_ID` and related keys never drift.
+    When `SOOPA_ENV_FILE` is explicitly set (hermetic runners), preserve
+    explicit process overrides (such as rewritten `*_test` database URLs).
+    """
+    env = os.environ if target_environ is None else target_environ
+    selector = env.get(ENV_FILE_SELECTOR_VAR, "").strip()
+    if selector:
+        candidate = Path(selector)
+        env_path = candidate if candidate.is_absolute() else repo_root / candidate
+        fresh_env = (
+            {k: v for k, v in dotenv_values(env_path).items() if v is not None}
+            if env_path.is_file()
+            else {}
+        )
+    else:
+        fresh_env = load_repo_env(repo_root=repo_root)
+
+    preserve_existing = bool(selector)
+    for key, value in fresh_env.items():
+        if preserve_existing:
+            env.setdefault(key, value)
+        else:
+            env[key] = value
 
 
 def find_repo_root() -> Path:
@@ -41,9 +77,7 @@ def execute_seed_script(script_relative_path: str) -> None:
 
     # Synchronize process environment with the active .env file on disk
     # to eliminate stale environment variable inheritance in chained bootstrap commands.
-    fresh_env = load_repo_env(repo_root=repo_root)
-    for key, value in fresh_env.items():
-        os.environ.setdefault(key, value)
+    sync_seed_environment(repo_root=repo_root)
 
     logger.info("seed_script_started", script=script_relative_path)
     runpy.run_path(str(target_path), run_name="__main__")

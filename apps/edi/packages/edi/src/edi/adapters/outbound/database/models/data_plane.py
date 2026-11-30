@@ -12,6 +12,7 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     String,
     Text,
+    func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
@@ -24,12 +25,14 @@ from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.transaction.enums import MessageStatus
 
 from .mixins import (
-    AS2PartnerMixin,
-    AS2PartnershipMixin,
+    As2ConnectionMixin,
+    EdiEnvelopeMixin,
     InboundRouteMixin,
-    OutboundEdiHeaderMixin,
+    LocalAs2ProfileMixin,
     OutboundRouteMixin,
-    SFTPPartnerMixin,
+    PartnerAccountMixin,
+    SftpConnectionMixin,
+    TradingPartnerMixin,
     WebhookMixin,
 )
 
@@ -78,28 +81,40 @@ class TenantAwareMixin:
 # ---------------------------------------------------------------------------
 
 
-class AS2Partner(TenantBase, TenantAwareMixin, AS2PartnerMixin, TimestampMixin):
-    __tablename__ = "as2_partners"
+class LocalAs2Profile(TenantBase, TenantAwareMixin, LocalAs2ProfileMixin, TimestampMixin):
+    __tablename__ = "local_as2_profiles"
 
 
-class AS2Partnership(TenantBase, TenantAwareMixin, AS2PartnershipMixin, TimestampMixin):
-    __tablename__ = "as2_partnerships"
+class TradingPartner(TenantBase, TenantAwareMixin, TradingPartnerMixin, TimestampMixin):
+    __tablename__ = "trading_partners"
 
-    local_partner_id: Mapped[str] = mapped_column(
-        String(128), ForeignKey("as2_partners.id", ondelete="CASCADE"), nullable=False
+
+class As2Connection(TenantBase, TenantAwareMixin, As2ConnectionMixin, TimestampMixin):
+    __tablename__ = "as2_connections"
+
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
-    remote_partner_id: Mapped[str] = mapped_column(
-        String(128), ForeignKey("as2_partners.id", ondelete="CASCADE"), nullable=False
+    local_profile_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("local_as2_profiles.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
 
 
-# ---------------------------------------------------------------------------
-# Tenant Protocol & Routing Models
-# ---------------------------------------------------------------------------
+class SftpConnection(TenantBase, TenantAwareMixin, SftpConnectionMixin, TimestampMixin):
+    __tablename__ = "sftp_connections"
 
-
-class SFTPPartner(TenantBase, TenantAwareMixin, SFTPPartnerMixin, TimestampMixin):
-    __tablename__ = "sftp_partners"
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
 
 
 class Webhook(TenantBase, TenantAwareMixin, WebhookMixin, TimestampMixin):
@@ -109,29 +124,89 @@ class Webhook(TenantBase, TenantAwareMixin, WebhookMixin, TimestampMixin):
 class InboundRoute(TenantBase, TenantAwareMixin, InboundRouteMixin, TimestampMixin):
     __tablename__ = "inbound_routes"
 
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    partner_account_id: Mapped[str | None] = mapped_column(
+        String(128),
+        ForeignKey("partner_accounts.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     webhook_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("webhooks.id"), nullable=True
+        String(128), ForeignKey("webhooks.id", ondelete="RESTRICT"), nullable=True
     )
-    as2_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("as2_partners.id"), nullable=True
+    as2_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("as2_connections.id", ondelete="RESTRICT"), nullable=True
     )
-    sftp_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("sftp_partners.id"), nullable=True
+    sftp_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("sftp_connections.id", ondelete="RESTRICT"), nullable=True
     )
 
     __table_args__ = (
         CheckConstraint(
-            "(webhook_id IS NOT NULL)::int + (as2_partner_id IS NOT NULL)::int + (sftp_partner_id IS NOT NULL)::int = 1",
+            "(webhook_id IS NOT NULL)::int + (as2_connection_id IS NOT NULL)::int + (sftp_connection_id IS NOT NULL)::int = 1",
             name="chk_inbound_routes_exactly_one_dest",
         ),
+        CheckConstraint(
+            "processing_mode != 'PASSTHROUGH' OR content_match_rule IS NULL",
+            name="chk_inbound_routes_content_rule_requires_transform",
+        ),
+    )
+
+
+class EdiEnvelope(TenantBase, TenantAwareMixin, EdiEnvelopeMixin, TimestampMixin):
+    __tablename__ = "edi_envelopes"
+
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "standard IN ('X12', 'EDIFACT')",
+            name="chk_edi_envelopes_standard",
+        ),
+        CheckConstraint(
+            "usage_indicator IN ('P', 'T')",
+            name="chk_edi_envelopes_usage_indicator",
+        ),
+        CheckConstraint(
+            "standard != 'X12' OR (gs_sender_id IS NOT NULL AND gs_receiver_id IS NOT NULL AND syntax_identifier IS NULL)",
+            name="chk_edi_envelopes_x12_requires_gs",
+        ),
+        CheckConstraint(
+            "standard != 'EDIFACT' OR (syntax_identifier IS NOT NULL AND gs_sender_id IS NULL AND gs_receiver_id IS NULL)",
+            name="chk_edi_envelopes_edifact_requires_syntax",
+        ),
+    )
+
+
+class PartnerAccount(TenantBase, TenantAwareMixin, PartnerAccountMixin, TimestampMixin):
+    __tablename__ = "partner_accounts"
+
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('ACTIVE', 'INACTIVE')",
+            name="chk_partner_accounts_status",
+        ),
         Index(
-            "ix_inbound_routes_unique_active",
+            "ix_partner_accounts_tenant_account_id_lower",
             "tenant_id",
-            "isa_sender_id",
-            "isa_receiver_id",
-            "transaction_type",
-            unique=True,
-            postgresql_where=text("active = true"),
+            func.lower(text("account_id")),
         ),
     )
 
@@ -139,40 +214,41 @@ class InboundRoute(TenantBase, TenantAwareMixin, InboundRouteMixin, TimestampMix
 class OutboundRoute(TenantBase, TenantAwareMixin, OutboundRouteMixin, TimestampMixin):
     __tablename__ = "outbound_routes"
 
-    as2_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("as2_partners.id"), nullable=True
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
-    sftp_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("sftp_partners.id"), nullable=True
+    partner_account_id: Mapped[str | None] = mapped_column(
+        String(128),
+        ForeignKey("partner_accounts.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
     )
-    webhook_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("webhooks.id"), nullable=True
+    edi_envelope_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("edi_envelopes.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    as2_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("as2_connections.id", ondelete="RESTRICT"), nullable=True
+    )
+    sftp_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("sftp_connections.id", ondelete="RESTRICT"), nullable=True
     )
 
     __table_args__ = (
         CheckConstraint(
-            "(webhook_id IS NOT NULL)::int + (as2_partner_id IS NOT NULL)::int + (sftp_partner_id IS NOT NULL)::int = 1",
+            "(as2_connection_id IS NOT NULL)::int + (sftp_connection_id IS NOT NULL)::int = 1",
             name="chk_outbound_routes_exactly_one_dest",
         ),
         Index(
-            "ix_outbound_routes_unique_trading_partner_id",
+            "ix_outbound_routes_unique_partner_account_txn",
             "tenant_id",
             "trading_partner_id",
+            text("COALESCE(partner_account_id, '')"),
+            "transaction_type",
             unique=True,
             postgresql_where=text("active = true"),
-        ),
-    )
-
-
-class OutboundEdiHeader(TenantBase, TenantAwareMixin, OutboundEdiHeaderMixin, TimestampMixin):
-    __tablename__ = "outbound_edi_headers"
-
-    __table_args__ = (
-        Index(
-            "ix_outbound_edi_headers_unique_trading_partner_id",
-            "tenant_id",
-            "trading_partner_id",
-            unique=True,
         ),
     )
 
@@ -209,10 +285,13 @@ class EdiMessage(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, Times
     state: Mapped[str | None] = mapped_column(String(255), nullable=True)
     msg_headers: Mapped[str | None] = mapped_column(Text, nullable=True)
     trading_partner_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    as2_connection_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     as2_sender_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     as2_receiver_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     interchange_control_no: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    envelope_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    usage_indicator: Mapped[str | None] = mapped_column(String(1), nullable=True)
     transaction_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     format_standard: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
@@ -240,6 +319,9 @@ class EdiJson(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, Timestam
     direction: Mapped[str] = mapped_column(String(50), nullable=False)  # INBOUND, OUTBOUND
 
     trading_partner_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    partner_account_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    account_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    account_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     transaction_type: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     standard: Mapped[str | None] = mapped_column(String(50), nullable=True)
 

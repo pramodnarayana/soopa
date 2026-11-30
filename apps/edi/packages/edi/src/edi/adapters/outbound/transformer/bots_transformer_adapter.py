@@ -7,7 +7,7 @@ from edi.adapters.outbound.transformer.domain.envelope.x12 import X12EnvelopeBui
 from edi.adapters.outbound.transformer.domain.exceptions import TransformationError
 from edi.adapters.outbound.transformer.infrastructure.adapters.bots_adapter import BotsEDIAdapter
 from edi.domain.routing.constants import WILDCARD_TRANSACTION_TYPE
-from edi.domain.routing.outbound_header import EdiEnvelopeHeaders
+from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders
 from edi.domain.transaction.enums import EdiStandard, EdiTransactionType
 from edi.domain.types import AstNode
 from edi.ports.outbound.transformer_port import ParsedEdiMessage, TransformerPort
@@ -27,13 +27,16 @@ class BotsTransformerAdapter(TransformerPort):
         """
         Transforms EDI to JSON using the wrapped BOTS facade.
         """
+        normalized_standard = standard.lower()
         messagetype = (
             EdiTransactionType.ENVELOPE.value
-            if not transaction_type or transaction_type == WILDCARD_TRANSACTION_TYPE
+            if normalized_standard in (EdiStandard.X12.value, EdiStandard.EDIFACT.value)
+            or not transaction_type
+            or transaction_type == WILDCARD_TRANSACTION_TYPE
             else transaction_type
         )
         parsed_payload = await self._adapter.transform(
-            payload, editype=standard.lower(), messagetype=messagetype
+            payload, editype=normalized_standard, messagetype=messagetype
         )
         transactions = []
         for txn in parsed_payload.transactions:
@@ -50,6 +53,8 @@ class BotsTransformerAdapter(TransformerPort):
                         gs_sender_id=txn.gs_sender_id,
                         gs_receiver_id=txn.gs_receiver_id,
                         control_number=txn.control_number,
+                        envelope_version=txn.envelope_version or parsed_payload.envelope_version,
+                        usage_indicator=parsed_payload.usage_indicator,
                         payload=txn.data,
                     )
                 )

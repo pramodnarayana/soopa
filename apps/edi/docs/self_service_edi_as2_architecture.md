@@ -235,9 +235,9 @@ Every customer receives an active AS2 station automatically with zero manual set
    - Generates an RSA 2048-bit (configurable 4096-bit) X.509 v3 self-signed certificate via `CertificateGeneratorPort` (`CN={as2_id}`, `O=Flowwolf EDI`, 730-day validity).
    - Stores encrypted private key in `SecretStorePort` under `edi/{tenant_id}/local-as2/{profile_id}/key-{version}`.
    - Parses and stores `X509CertificateMetadata`.
-3. **Dual Provisioning Trigger (Idempotent & Race-Safe):**
-   - **Primary (Async Event-Driven):** Subscribe to tenant creation / EDI app entitlement activation outbox event → invoke `EnsureDefaultLocalAs2ProfileUseCase(tenant_id, tenant_slug)`.
-   - **Secondary (Idempotent Ensure-on-Read):** `GET /v1/edi/as2/profiles` transparently calls `EnsureDefaultLocalAs2ProfileUseCase` if no default `PROD` profile exists yet (covers pre-existing tenants and instantaneous post-signup navigation).
+3. **CQRS Provisioning Trigger (Idempotent & Race-Safe):**
+   - **Primary (Async Event-Driven):** Subscribe to tenant creation / EDI app entitlement activation outbox event → invoke `ProvisionLocalAs2ProfileUseCase(tenant_id, tenant_slug)`.
+   - **Secondary (Explicit Idempotent Command):** `GET /v1/edi/as2/profiles` remains strictly read-only (pure CQRS); `POST /v1/edi/as2/profiles/provision` (and `OnboardAs2TradingPartnerUseCase`) idempotently invokes `ProvisionLocalAs2ProfileUseCase` if no station exists yet for the requested environment.
    - **Concurrency Safety:** Protected by `uq_local_as2_default_per_env (tenant_id, environment) WHERE is_default = true`. On concurrent `IntegrityError`, the losing call cleans up its generated vault key and returns the winning profile.
 4. **One-Click Test Profile:**
    - Customer clicks **"+ Add Test Profile"** → `CreateLocalAs2ProfileUseCase(environment=TEST)` provisions `{SLUG}_AS2_TEST` with its own keypair.
@@ -377,9 +377,9 @@ In `apps/edi/packages/edi/src/edi/adapters/outbound/database/replication_registr
 
 | Topological Layer | Replicated Entities | FK Dependencies | `include_shared` |
 | :--- | :--- | :--- | :--- |
-| **Layer 0 (Leaf)** | `local_as2_profile`, `trading_partner`, `webhook`, `outbound_edi_header` | None | `False` |
-| **Layer 1 (Connections)** | `as2_connection`, `sftp_connection` | `as2_connection -> (local_as2_profile, trading_partner)`; `sftp_connection -> trading_partner` | `False` |
-| **Layer 2 (Routes)** | `inbound_route`, `outbound_route` | `trading_partner`, `as2_connection`, `sftp_connection`, `webhook` | `False` |
+| **Layer 0 (Leaf)** | `local_as2_profile`, `trading_partner`, `webhook` | None | `False` |
+| **Layer 1 (Envelopes & Connections)** | `edi_envelope`, `as2_connection`, `sftp_connection` | `edi_envelope -> trading_partner`; `as2_connection -> (local_as2_profile, trading_partner)`; `sftp_connection -> trading_partner` | `False` |
+| **Layer 2 (Routes)** | `inbound_route`, `outbound_route` | `trading_partner`, `as2_connection`, `sftp_connection`, `webhook` (inbound), `edi_envelope` (outbound) | `False` |
 
 The existing Queue-Free HTTPS/SSE Dynamic Watch (`EdiConfigSyncWorkerModule` + `EdiShardConfigSink`) automatically replicates all 3 layers to tenant shards with zero new worker services.
 

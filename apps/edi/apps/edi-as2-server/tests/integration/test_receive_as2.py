@@ -7,12 +7,16 @@ Tests use real X.509 certificates and real S/MIME signed/encrypted payloads.
 All observability is wired with NoOp adapters — no infrastructure required.
 """
 
-from typing import Any
+from typing import Protocol
 
 import pytest
 from httpx import AsyncClient
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
+
+
+class _KeypairFixture(Protocol):
+    as2_id: str
 
 
 def _build_as2_headers(
@@ -59,7 +63,7 @@ class TestAS2MessageReceiving:
     """
 
     async def test_plain_as2_message_returns_processed_mdn(
-        self, as2_client: AsyncClient, sender_keypair: Any, edi_payload: bytes
+        self, as2_client: AsyncClient, sender_keypair: _KeypairFixture, edi_payload: bytes
     ) -> None:
         """
         A plain (unsigned, unencrypted) AS2 message should return HTTP 200
@@ -71,7 +75,7 @@ class TestAS2MessageReceiving:
             message_id="test-plain-001",
             content_type="application/edi-x12",
         )
-        response = await as2_client.post("/as2/inbox", content=edi_payload, headers=headers)
+        response = await as2_client.post("/inbox", content=edi_payload, headers=headers)
 
         assert response.status_code == 200
         assert "multipart/report" in response.headers["content-type"]
@@ -79,7 +83,7 @@ class TestAS2MessageReceiving:
         assert b"test-plain-001" in response.content
 
     async def test_signed_as2_message_with_valid_cert_returns_processed_mdn(
-        self, as2_client: AsyncClient, sender_keypair: Any, signed_as2_payload: bytes
+        self, as2_client: AsyncClient, sender_keypair: _KeypairFixture, signed_as2_payload: bytes
     ) -> None:
         """
         A real multipart/signed payload from a known Trading Partner
@@ -101,7 +105,7 @@ class TestAS2MessageReceiving:
         idx_rn = signed_as2_payload.find(b"\r\n\r\n")
         split_idx = idx_rn + 4 if idx_rn != -1 else (idx + 2 if idx != -1 else 0)
         body = signed_as2_payload[split_idx:]
-        response = await as2_client.post("/as2/inbox", content=body, headers=headers)
+        response = await as2_client.post("/inbox", content=body, headers=headers)
 
         assert response.status_code == 200
         assert b"processed" in response.content
@@ -121,7 +125,7 @@ class TestAS2MessageReceiving:
             message_id="test-unknown-001",
             content_type='multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256',
         )
-        response = await as2_client.post("/as2/inbox", content=edi_payload, headers=headers)
+        response = await as2_client.post("/inbox", content=edi_payload, headers=headers)
 
         # AS2 protocol: always HTTP 200 — even for failures
         assert response.status_code == 200
@@ -135,14 +139,14 @@ class TestAS2MessageReceiving:
         must be rejected with HTTP 400 (not a valid AS2 message at all).
         """
         response = await as2_client.post(
-            "/as2/inbox",
+            "/inbox",
             content=edi_payload,
             headers={"content-type": "application/edi-x12"},
         )
         assert response.status_code == 400
 
     async def test_mic_is_included_in_mdn_response(
-        self, as2_client: AsyncClient, sender_keypair: Any, edi_payload: bytes
+        self, as2_client: AsyncClient, sender_keypair: _KeypairFixture, edi_payload: bytes
     ) -> None:
         """
         The synchronous MDN must include a Received-content-MIC header
@@ -154,13 +158,13 @@ class TestAS2MessageReceiving:
             message_id="test-mic-001",
             content_type="application/edi-x12",
         )
-        response = await as2_client.post("/as2/inbox", content=edi_payload, headers=headers)
+        response = await as2_client.post("/inbox", content=edi_payload, headers=headers)
 
         assert response.status_code == 200
         assert b"Received-Content-MIC" in response.content
 
     async def test_encrypted_as2_message_fails_decryption(
-        self, as2_client: AsyncClient, sender_keypair: Any, encrypted_as2_payload: bytes
+        self, as2_client: AsyncClient, sender_keypair: _KeypairFixture, encrypted_as2_payload: bytes
     ) -> None:
         """
         An encrypted payload where we simulated a decryption failure (since fake returns empty key).
@@ -176,13 +180,13 @@ class TestAS2MessageReceiving:
         # the ASN.1 parser or the decryption algorithm to fail organically.
         tampered_payload = encrypted_as2_payload[:500] + b"X" * 10 + encrypted_as2_payload[510:]
 
-        response = await as2_client.post("/as2/inbox", content=tampered_payload, headers=headers)
+        response = await as2_client.post("/inbox", content=tampered_payload, headers=headers)
 
         assert response.status_code == 200
         assert b"decryption-failed" in response.content
 
     async def test_invalid_signature_returns_auth_failed(
-        self, as2_client: AsyncClient, sender_keypair: Any, signed_as2_payload: bytes
+        self, as2_client: AsyncClient, sender_keypair: _KeypairFixture, signed_as2_payload: bytes
     ) -> None:
         """
         A payload that claims to be signed but content is altered.
@@ -198,7 +202,7 @@ class TestAS2MessageReceiving:
         # causes organic signature verification failure.
         tampered_payload = signed_as2_payload[:-50] + b"X" * 10 + signed_as2_payload[-40:]
 
-        response = await as2_client.post("/as2/inbox", content=tampered_payload, headers=headers)
+        response = await as2_client.post("/inbox", content=tampered_payload, headers=headers)
 
         assert response.status_code == 200
         assert b"authentication-failed" in response.content

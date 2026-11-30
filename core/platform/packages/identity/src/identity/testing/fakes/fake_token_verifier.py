@@ -1,5 +1,8 @@
+from seedwork.domain.exceptions import Result
+
+from identity.domain.exceptions import IdentityError, IdentityErrorCode
 from identity.domain.identity_context import TokenClaims
-from identity.ports.outbound.token_verifier_port import TokenValidationError, TokenVerifierPort
+from identity.ports.outbound.token_verifier_port import TokenVerifierPort
 
 
 class FakeTokenVerifier(TokenVerifierPort):
@@ -7,7 +10,7 @@ class FakeTokenVerifier(TokenVerifierPort):
 
     def __init__(self) -> None:
         self.tokens: dict[str, TokenClaims] = {}
-        self.should_raise_format_error: bool = False
+        self.should_return_format_error: bool = False
         self.verified_calls: list[str] = []
 
     def given_valid_token(self, token: str, claims: TokenClaims) -> None:
@@ -15,16 +18,26 @@ class FakeTokenVerifier(TokenVerifierPort):
         self.tokens[token] = claims
 
     def given_invalid_format_error(self) -> None:
-        """Configure the fake to always raise a TokenValidationError for testing bad signatures."""
-        self.should_raise_format_error = True
+        """Configure the fake to return an INVALID_TOKEN Result for testing bad signatures."""
+        self.should_return_format_error = True
 
-    async def verify(self, token: str) -> TokenClaims:
+    async def verify(self, token: str) -> Result[TokenClaims, IdentityError]:
         self.verified_calls.append(token)
 
-        if self.should_raise_format_error:
-            raise TokenValidationError("Invalid token format or signature")
+        if self.should_return_format_error:
+            return Result.fail(
+                IdentityError(
+                    code=IdentityErrorCode.INVALID_TOKEN,
+                    message="Invalid token format or signature",
+                )
+            )
 
         if token not in self.tokens:
-            raise TokenValidationError("Signature has expired or token is invalid")
+            return Result.fail(
+                IdentityError(
+                    code=IdentityErrorCode.INVALID_TOKEN,
+                    message="Signature has expired or token is invalid",
+                )
+            )
 
-        return self.tokens[token]
+        return Result.ok(self.tokens[token])

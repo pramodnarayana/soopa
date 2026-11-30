@@ -3,17 +3,19 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from datetime import UTC, datetime
 
-import structlog
 from identity.application.authenticate_use_case import (
     AuthenticateCommand,
-    AuthenticationError,
-    TenantNotProvisionedError,
     authenticate_bearer_token,
 )
 from identity.domain.authentication_strategy import AuthenticationStrategyPort
 from identity.domain.constants import MembershipStatus, UserStatus
 from identity.domain.dtos import PrincipalSnapshotDTO
-from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
+from identity.domain.exceptions import IdentityError, IdentityErrorCode
+from identity.domain.identity_context import (
+    CANONICAL_USER_ID_PREFIXES,
+    PLATFORM_TENANT_ID,
+    IdentityContext,
+)
 from identity.ports.outbound.external_identity_repository_port import (
     ExternalIdentityRepositoryPort,
 )
@@ -25,10 +27,9 @@ from identity.ports.outbound.tenant_hierarchy_port import (
 )
 from identity.ports.outbound.token_verifier_port import TokenVerifierPort
 from identity.ports.outbound.user_repository_port import UserRepositoryPort
+from seedwork.domain.exceptions import Result
 
 from ucp.ports.outbound.tenant_repository_port import TenantRepositoryPort
-
-logger = structlog.get_logger(__name__)
 
 
 class JwtStrategy(AuthenticationStrategyPort):
@@ -40,6 +41,7 @@ class JwtStrategy(AuthenticationStrategyPort):
        (with legacy `idp_user_id` fallback).
     3. Checks bounded L1 LRU `PrincipalCachePort` + `GlobalAuthzCatalogPort` for zero-DB membership,
        `tokens_valid_after` revocation, and capability resolution (falling back to DB only on miss).
+    4. Returns first-class `Result[IdentityContext, IdentityError]` with zero exception control flow.
     """
 
     def __init__(
@@ -70,18 +72,25 @@ class JwtStrategy(AuthenticationStrategyPort):
     def can_handle(self, token: str) -> bool:
         return True
 
-    async def authenticate(self, token: str) -> IdentityContext:
+    async def authenticate(self, token: str) -> Result[IdentityContext, IdentityError]:
         command = AuthenticateCommand(authorization_header=f"Bearer {token}")
-        identity: IdentityContext = await authenticate_bearer_token(command, self.token_verifier)
+        token_res = await authenticate_bearer_token(command, self.token_verifier)
+        if token_res.is_err:
+            return token_res
+        identity = token_res.unwrap()
 
         subject = await self._resolve_canonical_user_id(identity)
-        tenant_id, authorized_tenants, snapshot = await self._resolve_from_principal_snapshot(
-            identity, subject
-        )
+        snapshot_res = await self._resolve_from_principal_snapshot(identity, subject)
+        if snapshot_res.is_err:
+            return Result.fail(snapshot_res.unwrap_err())
+        tenant_id, authorized_tenants, snapshot = snapshot_res.unwrap()
 
         if snapshot is None or (tenant_id and not tenant_id.startswith(("ten_", "iam_ten_"))):
             async with self.tenant_repo_factory() as repo:
-                mapped_primary, mapped_set = await self._resolve_tenant_mappings(repo, identity)
+                mapping_res = await self._resolve_tenant_mappings(repo, identity)
+                if mapping_res.is_err:
+                    return Result.fail(mapping_res.unwrap_err())
+                mapped_primary, mapped_set = mapping_res.unwrap()
                 authorized_tenants.update(mapped_set)
                 if mapped_primary:
                     tenant_id = mapped_primary
@@ -97,17 +106,17 @@ class JwtStrategy(AuthenticationStrategyPort):
         )
         if not await self._try_populate_cached_capabilities(identity, snapshot):
             await self._populate_capabilities_from_db(identity)
-        return identity
+        return Result.ok(identity)
 
     async def _resolve_from_principal_snapshot(
         self,
         identity: IdentityContext,
         subject: str,
-    ) -> tuple[str | None, set[str], PrincipalSnapshotDTO | None]:
+    ) -> Result[tuple[str | None, set[str], PrincipalSnapshotDTO | None], IdentityError]:
         tenant_id = identity.tenant_id
         authorized_tenants = set(identity.authorized_tenants)
-        if not subject.startswith(("iam_usr_", "usr_")) or self._principal_cache is None:
-            return tenant_id, authorized_tenants, None
+        if not subject.startswith(CANONICAL_USER_ID_PREFIXES) or self._principal_cache is None:
+            return Result.ok((tenant_id, authorized_tenants, None))
 
         snapshot = await self._principal_cache.get_principal(subject)
         if snapshot is None and self._authz_directory_repo_factory is not None:
@@ -117,13 +126,16 @@ class JwtStrategy(AuthenticationStrategyPort):
                 await self._principal_cache.set_principal(snapshot)
 
         if snapshot is None:
-            return tenant_id, authorized_tenants, None
+            return Result.ok((tenant_id, authorized_tenants, None))
 
-        self._enforce_snapshot_revocation(
+        revocation_err = self._check_snapshot_revocation(
             identity,
             snapshot.tokens_valid_after,
             snapshot.status == UserStatus.ACTIVE,
         )
+        if revocation_err is not None:
+            return Result.fail(revocation_err)
+
         for membership in snapshot.memberships:
             if membership.status == MembershipStatus.ACTIVE:
                 authorized_tenants.add(membership.tenant_id)
@@ -131,7 +143,7 @@ class JwtStrategy(AuthenticationStrategyPort):
             tenant_id = PLATFORM_TENANT_ID
         elif not tenant_id and len(authorized_tenants) == 1:
             tenant_id = next(iter(authorized_tenants))
-        return tenant_id, authorized_tenants, snapshot
+        return Result.ok((tenant_id, authorized_tenants, snapshot))
 
     async def _try_populate_cached_capabilities(
         self,
@@ -188,7 +200,7 @@ class JwtStrategy(AuthenticationStrategyPort):
 
     async def _resolve_canonical_user_id(self, identity: IdentityContext) -> str:
         subject = identity.subject
-        if not subject or subject.startswith("iam_usr_"):
+        if not subject or subject.startswith(CANONICAL_USER_ID_PREFIXES):
             return subject
 
         issuer_raw = identity.claims.get("iss")
@@ -210,16 +222,19 @@ class JwtStrategy(AuthenticationStrategyPort):
         return subject
 
     @staticmethod
-    def _enforce_snapshot_revocation(
+    def _check_snapshot_revocation(
         identity: IdentityContext,
         tokens_valid_after: datetime | None,
         is_active: bool,
-    ) -> None:
+    ) -> IdentityError | None:
         if not is_active:
-            logger.error("jwt_auth_rejected_user_inactive", user_id=identity.subject)
-            raise AuthenticationError("User account is inactive.")
+            return IdentityError(
+                code=IdentityErrorCode.USER_INACTIVE,
+                message="User account is inactive.",
+                details={"user_id": identity.subject},
+            )
         if tokens_valid_after is None:
-            return
+            return None
         iat_raw = identity.claims.get("iat")
         if isinstance(iat_raw, int):
             token_iat = datetime.fromtimestamp(iat_raw, tz=UTC)
@@ -229,40 +244,54 @@ class JwtStrategy(AuthenticationStrategyPort):
                 else tokens_valid_after.replace(tzinfo=UTC)
             )
             if token_iat < cutoff:
-                logger.error(
-                    "jwt_auth_rejected_token_revoked",
-                    user_id=identity.subject,
-                    token_iat=token_iat.isoformat(),
-                    tokens_valid_after=cutoff.isoformat(),
+                return IdentityError(
+                    code=IdentityErrorCode.TOKEN_REVOKED,
+                    message="Token has been revoked.",
+                    details={
+                        "user_id": identity.subject,
+                        "token_iat": token_iat.isoformat(),
+                        "tokens_valid_after": cutoff.isoformat(),
+                    },
                 )
-                raise AuthenticationError("Token has been revoked.")
+        return None
 
     async def _map_idp_tenant(
         self, repo: TenantRepositoryPort, identity: IdentityContext, tid: str
-    ) -> str:
+    ) -> Result[str, IdentityError]:
         if tid in identity.tenant_mapping:
-            return identity.tenant_mapping[tid]
+            return Result.ok(identity.tenant_mapping[tid])
         resolved = await repo.find_by_idp_realm(tid)
         if not resolved:
-            logger.error("tenant_idp_mapping_failed_unprovisioned", idp_realm_name=tid)
-            raise TenantNotProvisionedError(tid)
+            return Result.fail(
+                IdentityError(
+                    code=IdentityErrorCode.TENANT_NOT_PROVISIONED,
+                    message=f"Authentication failed: The organization '{tid}' is not provisioned in this system.",
+                    details={"tenant_id": tid},
+                )
+            )
         identity.tenant_mapping[tid] = resolved.id
-        return resolved.id
+        return Result.ok(resolved.id)
 
     async def _resolve_tenant_mappings(
         self, repo: TenantRepositoryPort, identity: IdentityContext
-    ) -> tuple[str | None, set[str]]:
+    ) -> Result[tuple[str | None, set[str]], IdentityError]:
         tenant_id = identity.tenant_id
 
         if tenant_id and not tenant_id.startswith("ten_") and not tenant_id.startswith("iam_ten_"):
-            canonical_primary = await self._map_idp_tenant(repo, identity, tenant_id)
+            mapped_res = await self._map_idp_tenant(repo, identity, tenant_id)
+            if mapped_res.is_err:
+                return Result.fail(mapped_res.unwrap_err())
+            canonical_primary = mapped_res.unwrap()
             tenant_id = canonical_primary
             identity.authorized_tenants.add(canonical_primary)
 
         mapped_tenants: set[str] = set()
         for tid in identity.authorized_tenants:
             if not tid.startswith("iam_ten_") and not tid.startswith("ten_"):
-                canonical_id = await self._map_idp_tenant(repo, identity, tid)
+                mapped_res = await self._map_idp_tenant(repo, identity, tid)
+                if mapped_res.is_err:
+                    return Result.fail(mapped_res.unwrap_err())
+                canonical_id = mapped_res.unwrap()
                 mapped_tenants.add(canonical_id)
                 mapped_tenants.add(tid)
                 if not tenant_id:
@@ -275,4 +304,4 @@ class JwtStrategy(AuthenticationStrategyPort):
         if not tenant_id and PLATFORM_TENANT_ID in mapped_tenants:
             tenant_id = PLATFORM_TENANT_ID
 
-        return tenant_id, mapped_tenants
+        return Result.ok((tenant_id, mapped_tenants))

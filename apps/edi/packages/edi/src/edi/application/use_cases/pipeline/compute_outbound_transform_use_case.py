@@ -12,8 +12,8 @@ from seedwork.utils import generate_deterministic_id, generate_id
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.exceptions import TraceNotFoundError
+from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.routing.outbound_header import EdiEnvelopeHeaders
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import EdiStandard, PipelineEventType
@@ -82,11 +82,13 @@ class ComputeOutboundTransformUseCase:
                 edi_data=edi_str,
                 format_standard=standard,
                 transaction_type=edi_headers.transaction_type,
-                sender_id=edi_headers.isa_sender_id,
-                receiver_id=edi_headers.isa_receiver_id,
+                sender_id=edi_headers.interchange_sender_id,
+                receiver_id=edi_headers.interchange_receiver_id,
                 gs_sender_id=edi_headers.gs_sender_id,
                 gs_receiver_id=edi_headers.gs_receiver_id,
                 trading_partner_id=trading_partner_id,
+                envelope_version=edi_headers.version,
+                usage_indicator=edi_headers.usage_indicator,
             )
         else:
             edi_msg = EdiMessage.create_outbound(
@@ -99,11 +101,13 @@ class ComputeOutboundTransformUseCase:
                 edi_data=edi_str,
                 format_standard=standard,
                 transaction_type=edi_headers.transaction_type,
-                sender_id=edi_headers.isa_sender_id,
-                receiver_id=edi_headers.isa_receiver_id,
+                sender_id=edi_headers.interchange_sender_id,
+                receiver_id=edi_headers.interchange_receiver_id,
                 gs_sender_id=edi_headers.gs_sender_id,
                 gs_receiver_id=edi_headers.gs_receiver_id,
                 trading_partner_id=trading_partner_id,
+                envelope_version=edi_headers.version,
+                usage_indicator=edi_headers.usage_indicator,
             )
 
         edi_msg._append_trace(EdiTraceEventType.TRANSFORMATION_SUCCESSFUL)
@@ -194,8 +198,8 @@ class ComputeOutboundTransformUseCase:
                         "direction": EdiDirection.OUTBOUND.value,
                         "trading_partner_id": trading_partner_id,
                         "standard": standard,
-                        "isa_sender_id": command.edi_headers.isa_sender_id,
-                        "isa_receiver_id": command.edi_headers.isa_receiver_id,
+                        "interchange_sender_id": command.edi_headers.interchange_sender_id,
+                        "interchange_receiver_id": command.edi_headers.interchange_receiver_id,
                         "gs_sender_id": command.edi_headers.gs_sender_id,
                         "gs_receiver_id": command.edi_headers.gs_receiver_id,
                     },

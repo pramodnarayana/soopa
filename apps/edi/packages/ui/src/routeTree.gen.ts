@@ -15,8 +15,8 @@ import { Route as TenantRouteImport } from './routes/tenant'
 import { Route as MarketingIndexRouteImport } from './routes/_marketing/index'
 import { Route as PlatformDashboardRouteImport } from './routes/platform/dashboard'
 import { Route as PlatformUsersRouteImport } from './routes/platform/users'
+import { Route as TenantAs2_profileRouteImport } from './routes/tenant/as2_profile'
 import { Route as TenantDashboardRouteImport } from './routes/tenant/dashboard'
-import { Route as TenantEdi_setupRouteImport } from './routes/tenant/edi_setup'
 import { Route as TenantEdi_toolRouteImport } from './routes/tenant/edi_tool'
 import { Route as TenantPartnersRouteImport } from './routes/tenant/partners'
 import { Route as TenantUsersRouteImport } from './routes/tenant/users'
@@ -53,14 +53,14 @@ const PlatformUsersRoute = PlatformUsersRouteImport.update({
   path: '/users',
   getParentRoute: () => PlatformRoute,
 } as any)
+const TenantAs2_profileRoute = TenantAs2_profileRouteImport.update({
+  id: '/as2_profile',
+  path: '/as2_profile',
+  getParentRoute: () => TenantRoute,
+} as any)
 const TenantDashboardRoute = TenantDashboardRouteImport.update({
   id: '/dashboard',
   path: '/dashboard',
-  getParentRoute: () => TenantRoute,
-} as any)
-const TenantEdi_setupRoute = TenantEdi_setupRouteImport.update({
-  id: '/edi_setup',
-  path: '/edi_setup',
   getParentRoute: () => TenantRoute,
 } as any)
 const TenantEdi_toolRoute = TenantEdi_toolRouteImport.update({
@@ -101,8 +101,8 @@ export interface FileRoutesByFullPath {
   '/tenant': typeof TenantRouteWithChildren
   '/platform/dashboard': typeof PlatformDashboardRoute
   '/platform/users': typeof PlatformUsersRoute
+  '/tenant/as2_profile': typeof TenantAs2_profileRoute
   '/tenant/dashboard': typeof TenantDashboardRoute
-  '/tenant/edi_setup': typeof TenantEdi_setupRoute
   '/tenant/edi_tool': typeof TenantEdi_toolRoute
   '/tenant/partners': typeof TenantPartnersRoute
   '/tenant/users': typeof TenantUsersRoute
@@ -115,8 +115,8 @@ export interface FileRoutesByTo {
   '/tenant': typeof TenantRouteWithChildren
   '/platform/dashboard': typeof PlatformDashboardRoute
   '/platform/users': typeof PlatformUsersRoute
+  '/tenant/as2_profile': typeof TenantAs2_profileRoute
   '/tenant/dashboard': typeof TenantDashboardRoute
-  '/tenant/edi_setup': typeof TenantEdi_setupRoute
   '/tenant/edi_tool': typeof TenantEdi_toolRoute
   '/tenant/partners': typeof TenantPartnersRoute
   '/tenant/users': typeof TenantUsersRoute
@@ -132,8 +132,8 @@ export interface FileRoutesById {
   '/tenant': typeof TenantRouteWithChildren
   '/platform/dashboard': typeof PlatformDashboardRoute
   '/platform/users': typeof PlatformUsersRoute
+  '/tenant/as2_profile': typeof TenantAs2_profileRoute
   '/tenant/dashboard': typeof TenantDashboardRoute
-  '/tenant/edi_setup': typeof TenantEdi_setupRoute
   '/tenant/edi_tool': typeof TenantEdi_toolRoute
   '/tenant/partners': typeof TenantPartnersRoute
   '/tenant/users': typeof TenantUsersRoute
@@ -150,8 +150,8 @@ export interface FileRouteTypes {
     | '/tenant'
     | '/platform/dashboard'
     | '/platform/users'
+    | '/tenant/as2_profile'
     | '/tenant/dashboard'
-    | '/tenant/edi_setup'
     | '/tenant/edi_tool'
     | '/tenant/partners'
     | '/tenant/users'
@@ -164,8 +164,8 @@ export interface FileRouteTypes {
     | '/tenant'
     | '/platform/dashboard'
     | '/platform/users'
+    | '/tenant/as2_profile'
     | '/tenant/dashboard'
-    | '/tenant/edi_setup'
     | '/tenant/edi_tool'
     | '/tenant/partners'
     | '/tenant/users'
@@ -180,8 +180,8 @@ export interface FileRouteTypes {
     | '/tenant'
     | '/platform/dashboard'
     | '/platform/users'
+    | '/tenant/as2_profile'
     | '/tenant/dashboard'
-    | '/tenant/edi_setup'
     | '/tenant/edi_tool'
     | '/tenant/partners'
     | '/tenant/users'
@@ -241,18 +241,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PlatformUsersRouteImport
       parentRoute: typeof PlatformRoute
     }
+    '/tenant/as2_profile': {
+      id: '/tenant/as2_profile'
+      path: '/as2_profile'
+      fullPath: '/tenant/as2_profile'
+      preLoaderRoute: typeof TenantAs2_profileRouteImport
+      parentRoute: typeof TenantRoute
+    }
     '/tenant/dashboard': {
       id: '/tenant/dashboard'
       path: '/dashboard'
       fullPath: '/tenant/dashboard'
       preLoaderRoute: typeof TenantDashboardRouteImport
-      parentRoute: typeof TenantRoute
-    }
-    '/tenant/edi_setup': {
-      id: '/tenant/edi_setup'
-      path: '/edi_setup'
-      fullPath: '/tenant/edi_setup'
-      preLoaderRoute: typeof TenantEdi_setupRouteImport
       parentRoute: typeof TenantRoute
     }
     '/tenant/edi_tool': {
@@ -327,8 +327,8 @@ const PlatformRouteWithChildren = PlatformRoute._addFileChildren(
 )
 
 interface TenantRouteChildren {
+  TenantAs2_profileRoute: typeof TenantAs2_profileRoute
   TenantDashboardRoute: typeof TenantDashboardRoute
-  TenantEdi_setupRoute: typeof TenantEdi_setupRoute
   TenantEdi_toolRoute: typeof TenantEdi_toolRoute
   TenantPartnersRoute: typeof TenantPartnersRoute
   TenantUsersRoute: typeof TenantUsersRoute
@@ -338,8 +338,8 @@ interface TenantRouteChildren {
 }
 
 const TenantRouteChildren: TenantRouteChildren = {
+  TenantAs2_profileRoute: TenantAs2_profileRoute,
   TenantDashboardRoute: TenantDashboardRoute,
-  TenantEdi_setupRoute: TenantEdi_setupRoute,
   TenantEdi_toolRoute: TenantEdi_toolRoute,
   TenantPartnersRoute: TenantPartnersRoute,
   TenantUsersRoute: TenantUsersRoute,

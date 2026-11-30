@@ -18,7 +18,7 @@ class AS2DeliveryPort(Protocol):
         Sends the AS2 POST request to the remote trading partner.
 
         Args:
-            url:     The remote AS2 endpoint URL (remote_url in AS2Partnership).
+            url:     The remote AS2 endpoint URL (remote_url on As2Connection).
             body:    The pre-built S/MIME body bytes (signed, encrypted, or plain).
             headers: The AS2 HTTP headers dict (AS2-From, AS2-To, Message-ID, etc.).
 

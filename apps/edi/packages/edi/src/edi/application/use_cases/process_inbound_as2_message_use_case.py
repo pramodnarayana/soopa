@@ -1,18 +1,11 @@
-"""As2ReceiverService — Application Use Case for inbound AS2 message processing.
+"""Application Use Case for Host-Routed Multi-Tenant Inbound AS2 Message Processing.
 
-Orchestrates the entire inbound AS2 flow strictly through domain models, domain
-services, and outbound ports. No adapter-layer imports are permitted here.
-
-Dependency Inversion is enforced via constructor injection:
-  - CryptoServicePort  ->  edi.adapters.outbound.security.smime_crypto_service
-  - ControlPlaneUnitOfWorkPort  ->  database adapter
-  - DataPlaneUnitOfWorkFactoryPort  ->  database adapter
-  - SecretStorePort  ->  centralized secret-store adapter
-
-First-Class Error Handling:
-  - Known AS2 protocol, cryptographic, and ISA routing rejections return
-    ``Result.fail(As2InboundError)`` with structured RFC 4130 MDN disposition
-    modifiers and full ISA/AS2 diagnostic context.
+Architecture:
+  - Strictly depends ONLY on domain models/services and outbound ports (zero adapter imports).
+  - Resolves tenant deterministically from `Host: <tenant-slug>.<as2_base_domain>` BEFORE crypto
+    or shard lookup.
+  - Supports zero-downtime dual-key rollover on both local private keys and remote signing certs.
+  - Uses tenant-scoped 5-tier InboundRoute resolution (partner-first + ISA override).
 """
 
 from __future__ import annotations
@@ -25,7 +18,6 @@ from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from email import policy
-from types import TracebackType
 from typing import Protocol
 
 import structlog
@@ -35,21 +27,26 @@ from seedwork.domain.exceptions import Result
 from seedwork.id_registry import SystemIdPrefix
 
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.exceptions import (
     As2InboundError,
     EdiError,
     OrchestrationError,
     RouteNotActiveEdiError,
 )
+from edi.domain.partner.as2.connection import As2Connection
+from edi.domain.partner.as2.local_profile import LocalAs2Profile, parse_as2_host
 from edi.domain.partner.as2.messages import AS2Message, MDNResponse
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
 from edi.domain.partner.as2.protocol import build_mdn, calculate_mic, parse_as2_request
 from edi.domain.routing.enums import Direction, EdiConnectionType, EdiDirection
-from edi.domain.routing.isa_resolution import IsaResolutionStatus, IsaTenantResolution
+from edi.domain.routing.inbound_resolution import (
+    InboundRouteResolution,
+    InboundRouteResolutionStatus,
+)
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import EdiStandard, MessageStatus, RecordStatus
 from edi.ports.outbound.crypto_service_port import CryptoServicePort
+from edi.ports.outbound.tenant_slug_resolver_port import TenantSlugResolverPort
 
 logger = structlog.get_logger(__name__)
 
@@ -57,37 +54,28 @@ _AS2_PROCESSED_DISPOSITION = "automatic-action/MDN-sent-automatically; processed
 _INITIAL_MESSAGE_STATE = "EXTRACTED"
 
 
-class _PartnershipLookupPort(Protocol):
-    async def get_partnership_by_as2_ids(
-        self, as2_from: str, as2_to: str
-    ) -> tuple[AS2Partnership, AS2Partner, AS2Partner] | None: ...
+class _As2ConnectionLookupPort(Protocol):
+    async def get_by_as2_headers(
+        self,
+        *,
+        tenant_id: str,
+        local_as2_id: str,
+        remote_as2_id: str,
+    ) -> tuple[As2Connection, LocalAs2Profile] | None: ...
 
 
 class _InboundRouteLookupPort(Protocol):
-    async def resolve_tenant_by_isa(
+    async def resolve_for_inbound(
         self,
-        isa_sender_id: str,
-        isa_receiver_id: str,
+        tenant_id: str,
         *,
+        trading_partner_id: str | None = None,
+        isa_sender_id: str | None = None,
+        isa_receiver_id: str | None = None,
+        gs_sender_id: str | None = None,
+        gs_receiver_id: str | None = None,
         transaction_type: str | None = None,
-    ) -> IsaTenantResolution: ...
-
-
-class InboundAs2ControlPlaneUoWPort(Protocol):
-    """Interface-segregated Control Plane UoW surface required by inbound AS2 ingestion."""
-
-    @property
-    def as2_partnerships(self) -> _PartnershipLookupPort: ...
-    @property
-    def inbound_routes(self) -> _InboundRouteLookupPort: ...
-
-    async def __aenter__(self) -> InboundAs2ControlPlaneUoWPort: ...
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None: ...
+    ) -> InboundRouteResolution: ...
 
 
 class _EdiMessageSaverPort(Protocol):
@@ -95,8 +83,17 @@ class _EdiMessageSaverPort(Protocol):
 
 
 class InboundAs2DataPlaneUoWPort(Protocol):
-    """Interface-segregated Data Plane UoW surface required by inbound AS2 ingestion."""
+    """Interface-segregated Data Plane UoW surface required by inbound AS2 ingestion.
 
+    Reads replicated AS2 config (`as2_connections`, `inbound_routes`) and writes
+    `edi_messages` exclusively on the tenant's Data Plane shard (zero Control Plane
+    DB queries on the inbound hot path).
+    """
+
+    @property
+    def as2_connections(self) -> _As2ConnectionLookupPort: ...
+    @property
+    def inbound_routes(self) -> _InboundRouteLookupPort: ...
     @property
     def edi_messages(self) -> _EdiMessageSaverPort: ...
 
@@ -115,6 +112,8 @@ class InboundAs2DataPlaneFactoryPort(Protocol):
 class ProcessInboundAs2Command:
     headers: Mapping[str, str]
     body_bytes: bytes
+    host_header: str
+    as2_base_domain: str
 
 
 @dataclass(frozen=True)
@@ -125,6 +124,8 @@ class ProcessInboundAs2Result:
     tenant_id: str
     isa_sender: str
     isa_receiver: str
+    trading_partner_id: str
+    as2_connection_id: str
     routing_error: EdiError | None = None
 
 
@@ -134,46 +135,58 @@ class _ExtractedIsaMetadata:
     isa_receiver: str
     transaction_type: str | None
     interchange_control_no: str | None
+    gs_sender: str | None = None
+    gs_receiver: str | None = None
+
+
+@dataclass(frozen=True)
+class _ResolvedCryptoMaterial:
+    active_local_priv_key: bytes | None
+    active_local_cert: bytes | None
+    prev_local_priv_key: bytes | None
+    prev_local_cert: bytes | None
+    active_remote_signing_cert: bytes | None
+    prev_remote_signing_cert: bytes | None
 
 
 class ProcessInboundAs2MessageUseCase:
-    """Application Service (Use Case Layer) for handling inbound AS2 messages.
-
-    Follows Single Responsibility Principle: orchestrates the AS2 receive flow
-    by coordinating domain services and outbound ports.
-
-    Architecture:
-      - Depends ONLY on domain models/services and outbound port abstractions.
-      - Contains ZERO imports from edi.adapters.*.
-    """
+    """Application Use Case orchestrating Host-routed multi-tenant inbound AS2 ingestion."""
 
     def __init__(
         self,
-        control_plane_uow: InboundAs2ControlPlaneUoWPort,
         dp_factory: InboundAs2DataPlaneFactoryPort,
         secret_store: SecretStorePort,
         crypto_service: CryptoServicePort,
+        tenant_slug_resolver: TenantSlugResolverPort,
     ) -> None:
-        self.control_plane_uow = control_plane_uow
         self.dp_factory = dp_factory
         self.secret_store = secret_store
         self.crypto_service = crypto_service
+        self.tenant_slug_resolver = tenant_slug_resolver
 
     async def process_inbound_message(
         self, command: ProcessInboundAs2Command
     ) -> Result[ProcessInboundAs2Result, As2InboundError]:
-        """Orchestrates the entire inbound AS2 flow and returns a first-class Result.
+        # 1. Extract and validate tenant slug + environment from Host header BEFORE any crypto/DB shard lookup
+        host_res = parse_as2_host(command.host_header, command.as2_base_domain)
+        if host_res.is_err:
+            return Result.fail(host_res.unwrap_err())
+        parsed_host = host_res.unwrap()
+        tenant_slug = parsed_host.tenant_slug
 
-        Steps:
-          1. Parse HTTP Request -> domain AS2Message
-          2. Lookup Partnership in Control Plane
-          3. Retrieve cryptographic keys from SecretStorePort
-          4. Cryptographic Pipeline (Decrypt -> Verify -> MIC)
-          5. Extract pure EDI bytes & ISA sender/receiver pair
-          6. Resolve active tenant via ISA pair in Control Plane
-          7. Generate MDN & persist EdiMessage to Tenant Data Plane
-        """
-        # 1. Parse Request
+        tenant_info = await self.tenant_slug_resolver.resolve_by_slug(tenant_slug)
+        if tenant_info is None or not tenant_info.is_active:
+            logger.error(
+                "as2_inbound_tenant_slug_rejected",
+                tenant_slug=tenant_slug,
+                environment=parsed_host.environment.value,
+                found=tenant_info is not None,
+                status=tenant_info.status if tenant_info else None,
+            )
+            return Result.fail(As2InboundError.tenant_slug_not_found(tenant_slug=tenant_slug))
+        tenant_id = tenant_info.tenant_id
+
+        # 2. Parse HTTP Request -> domain AS2Message
         parse_res = self._parse_request(command.headers, command.body_bytes)
         if parse_res.is_err:
             return Result.fail(parse_res.unwrap_err())
@@ -181,35 +194,50 @@ class ProcessInboundAs2MessageUseCase:
 
         logger.info(
             "as2_inbound_received",
+            tenant_id=tenant_id,
+            tenant_slug=tenant_slug,
+            environment=parsed_host.environment.value,
             as2_from=as2_msg.as2_from,
             as2_to=as2_msg.as2_to,
             message_id=as2_msg.message_id,
         )
 
-        # 2. Lookup Partnership
-        partnership_res = await self._lookup_partnership(
+        # 3. Tenant-scoped lookup of (As2Connection, LocalAs2Profile)
+        lookup_res = await self._lookup_connection(
+            tenant_id=tenant_id,
             as2_from=as2_msg.as2_from,
             as2_to=as2_msg.as2_to,
             message_id=as2_msg.message_id,
         )
-        if partnership_res.is_err:
-            return Result.fail(partnership_res.unwrap_err())
-        partnership, local_partner, remote_partner = partnership_res.unwrap()
+        if lookup_res.is_err:
+            return Result.fail(lookup_res.unwrap_err())
+        as2_connection, local_profile = lookup_res.unwrap()
 
-        # 3. Retrieve Keys (once per message)
-        local_priv_key, local_cert, remote_cert = await self._retrieve_keys(
-            local_partner, remote_partner
-        )
+        if local_profile.environment != parsed_host.environment:
+            return Result.fail(
+                As2InboundError.connection_not_found(
+                    tenant_id=tenant_id,
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
+                )
+            )
 
-        # 4. Cryptographic Pipeline (Unbox)
+        # 4. Retrieve active + optional rollover cryptographic keys from SecretStorePort
+        crypto_mat = await self._retrieve_keys(local_profile, as2_connection)
+
+        # 5. Cryptographic Pipeline (Enforce security policy + Dual-Key Decrypt + Dual-Cert Verify + MIC)
         unbox_res = self._unbox_payload(
-            as2_msg, command.headers, local_priv_key, local_cert, remote_cert
+            as2_msg=as2_msg,
+            original_headers=command.headers,
+            as2_connection=as2_connection,
+            crypto_mat=crypto_mat,
         )
         if unbox_res.is_err:
             return Result.fail(unbox_res.unwrap_err())
         final_payload, mic = unbox_res.unwrap()
 
-        # 5. Extract Pure EDI & ISA Metadata
+        # 6. Extract Pure EDI & ISA Metadata
         pure_edi_bytes = self._extract_pure_edi(final_payload)
         isa_res = self._extract_isa_headers(
             pure_edi_bytes,
@@ -221,29 +249,32 @@ class ProcessInboundAs2MessageUseCase:
             return Result.fail(isa_res.unwrap_err())
         isa_meta = isa_res.unwrap()
 
-        # 6. Resolve tenant & route state from Control Plane using ISA pair + transaction type
-        tenant_res = await self._resolve_tenant_for_isa(
+        # 7. Unified tenant-scoped InboundRoute resolution (explicit ISA/GS headers + optional content rule)
+        route_res = await self._resolve_tenant_inbound_route(
+            tenant_id=tenant_id,
+            trading_partner_id=as2_connection.trading_partner_id,
             isa_sender=isa_meta.isa_sender,
             isa_receiver=isa_meta.isa_receiver,
+            gs_sender=isa_meta.gs_sender,
+            gs_receiver=isa_meta.gs_receiver,
             transaction_type=isa_meta.transaction_type,
             as2_msg=as2_msg,
         )
-        if tenant_res.is_err:
-            return Result.fail(tenant_res.unwrap_err())
-        true_tenant_id, resolution = tenant_res.unwrap()
+        if route_res.is_err:
+            return Result.fail(route_res.unwrap_err())
+        resolution = route_res.unwrap()
 
-        # 7. Generate valid RFC 4130 processed MDN (remote TP transport succeeded;
-        # internal inactive-route holds must NEVER return an error MDN to the partner)
+        # 8. Generate signed Sync MDN using ACTIVE local key/cert
         sign_fn = None
         requires_signed = any(
             k.lower() == "disposition-notification-options" for k in as2_msg.headers
         )
-        if requires_signed and local_priv_key and local_cert:
+        if requires_signed and crypto_mat.active_local_priv_key and crypto_mat.active_local_cert:
             sign_fn = functools.partial(
                 self.crypto_service.sign,
-                private_key_pem=local_priv_key,
-                public_cert_pem=local_cert,
-                algorithm=partnership.signature_algorithm or "sha256",
+                private_key_pem=crypto_mat.active_local_priv_key,
+                public_cert_pem=crypto_mat.active_local_cert,
+                algorithm=as2_connection.mdn_signing_algorithm.lower() or "sha256",
             )
 
         mdn: MDNResponse = build_mdn(
@@ -255,7 +286,7 @@ class ProcessInboundAs2MessageUseCase:
             sign_fn=sign_fn,
         )
 
-        # 8. Persist EdiMessage to Tenant Data Plane (status=RECEIVED in both active & inactive-route cases)
+        # 9. Persist EdiMessage to Tenant Data Plane
         routing_error: EdiError | None = (
             RouteNotActiveEdiError.for_isa_pair(
                 isa_sender=isa_meta.isa_sender,
@@ -266,15 +297,18 @@ class ProcessInboundAs2MessageUseCase:
                 as2_to=as2_msg.as2_to,
                 message_id=as2_msg.message_id,
             )
-            if resolution.status == IsaResolutionStatus.INACTIVE
+            if resolution.status
+            in (
+                InboundRouteResolutionStatus.INACTIVE,
+                InboundRouteResolutionStatus.NOT_FOUND,
+            )
             else None
         )
 
         edi_message_id = await self._save_inbound_message(
-            true_tenant_id=true_tenant_id,
+            tenant_id=tenant_id,
             isa_meta=isa_meta,
-            partnership=partnership,
-            remote_partner=remote_partner,
+            as2_connection=as2_connection,
             as2_msg=as2_msg,
             pure_edi_bytes=pure_edi_bytes,
             routing_error=routing_error,
@@ -286,9 +320,11 @@ class ProcessInboundAs2MessageUseCase:
                 mdn_body=mdn.body,
                 mdn_headers=mdn.headers,
                 edi_message_id=edi_message_id,
-                tenant_id=true_tenant_id,
+                tenant_id=tenant_id,
                 isa_sender=isa_meta.isa_sender,
                 isa_receiver=isa_meta.isa_receiver,
+                trading_partner_id=as2_connection.trading_partner_id,
+                as2_connection_id=as2_connection.id,
                 routing_error=routing_error,
             )
         )
@@ -301,21 +337,32 @@ class ProcessInboundAs2MessageUseCase:
         self, headers: Mapping[str, str], body_bytes: bytes
     ) -> Result[AS2Message, As2InboundError]:
         try:
-            return Result.ok(parse_as2_request(headers, body_bytes))
+            normalized_headers = {k.lower(): v for k, v in headers.items()}
+            return Result.ok(parse_as2_request(normalized_headers, body_bytes))
         except ValueError as exc:
             return Result.fail(As2InboundError.parse_failed(reason=str(exc)))
 
-    async def _lookup_partnership(
-        self, *, as2_from: str, as2_to: str, message_id: str
-    ) -> Result[tuple[AS2Partnership, AS2Partner, AS2Partner], As2InboundError]:
-        async with self.control_plane_uow:
-            match = await self.control_plane_uow.as2_partnerships.get_partnership_by_as2_ids(
-                as2_from=as2_from, as2_to=as2_to
+    async def _lookup_connection(
+        self,
+        *,
+        tenant_id: str,
+        as2_from: str,
+        as2_to: str,
+        message_id: str,
+    ) -> Result[tuple[As2Connection, LocalAs2Profile], As2InboundError]:
+        async with self.dp_factory.get_data_plane_uow(tenant_id, EDI_CONFIG_APP_ID) as dp_uow:
+            match = await dp_uow.as2_connections.get_by_as2_headers(
+                tenant_id=tenant_id,
+                local_as2_id=as2_to,
+                remote_as2_id=as2_from,
             )
             if not match:
                 return Result.fail(
-                    As2InboundError.partnership_not_found(
-                        as2_from=as2_from, as2_to=as2_to, message_id=message_id
+                    As2InboundError.connection_not_found(
+                        tenant_id=tenant_id,
+                        as2_from=as2_from,
+                        as2_to=as2_to,
+                        message_id=message_id,
                     )
                 )
             return Result.ok(match)
@@ -324,7 +371,7 @@ class ProcessInboundAs2MessageUseCase:
         self,
         vault_ref: str,
         *,
-        partner_id: str,
+        profile_id: str,
         purpose: str,
     ) -> bytes:
         try:
@@ -332,7 +379,7 @@ class ProcessInboundAs2MessageUseCase:
         except Exception as exc:
             logger.exception(
                 "as2_secret_retrieval_failed",
-                partner_id=partner_id,
+                profile_id=profile_id,
                 purpose=purpose,
                 vault_ref=vault_ref,
             )
@@ -341,112 +388,205 @@ class ProcessInboundAs2MessageUseCase:
             ) from exc
 
     async def _retrieve_keys(
-        self, local_partner: AS2Partner, remote_partner: AS2Partner
-    ) -> tuple[bytes | None, bytes | None, bytes | None]:
-        local_priv_key = None
-        local_cert = None
-        remote_cert = None
-
-        if local_partner.private_key_vault_ref:
-            local_priv_key = await self._retrieve_secret_or_raise(
-                local_partner.private_key_vault_ref,
-                partner_id=local_partner.id,
-                purpose="local_private_key",
+        self,
+        local_profile: LocalAs2Profile,
+        as2_connection: As2Connection,
+    ) -> _ResolvedCryptoMaterial:
+        active_local_priv_key = (
+            await self._retrieve_secret_or_raise(
+                local_profile.private_key_vault_ref,
+                profile_id=local_profile.id,
+                purpose="active_local_private_key",
             )
-        if local_partner.public_cert_vault_ref:
-            local_cert = await self._retrieve_secret_or_raise(
-                local_partner.public_cert_vault_ref,
-                partner_id=local_partner.id,
-                purpose="local_public_cert",
+            if local_profile.private_key_vault_ref
+            else None
+        )
+        prev_local_priv_key = (
+            await self._retrieve_secret_or_raise(
+                local_profile.prev_private_key_vault_ref,
+                profile_id=local_profile.id,
+                purpose="rollover_local_private_key",
             )
-        elif local_partner.public_cert_pem:
-            local_cert = local_partner.public_cert_pem.encode()
+            if local_profile.prev_private_key_vault_ref
+            else None
+        )
 
-        if remote_partner.public_cert_vault_ref:
-            remote_cert = await self._retrieve_secret_or_raise(
-                remote_partner.public_cert_vault_ref,
-                partner_id=remote_partner.id,
-                purpose="remote_public_cert",
+        return _ResolvedCryptoMaterial(
+            active_local_priv_key=active_local_priv_key,
+            active_local_cert=(
+                local_profile.public_cert_pem.encode("utf-8")
+                if local_profile.public_cert_pem
+                else None
+            ),
+            prev_local_priv_key=prev_local_priv_key,
+            prev_local_cert=(
+                local_profile.prev_public_cert_pem.encode("utf-8")
+                if local_profile.prev_public_cert_pem
+                else None
+            ),
+            active_remote_signing_cert=(
+                as2_connection.remote_signing_cert_pem.encode("utf-8")
+                if as2_connection.remote_signing_cert_pem
+                else None
+            ),
+            prev_remote_signing_cert=(
+                as2_connection.prev_remote_signing_cert_pem.encode("utf-8")
+                if as2_connection.prev_remote_signing_cert_pem
+                else None
+            ),
+        )
+
+    @staticmethod
+    def _detect_inner_signed(entity: bytes) -> bool:
+        parsed_inner = email.message_from_bytes(entity, policy=policy.HTTP)
+        return parsed_inner.get_content_type() in (
+            "multipart/signed",
+            "application/pkcs7-signature",
+        )
+
+    def _decrypt_stage(
+        self,
+        *,
+        as2_msg: AS2Message,
+        original_headers: Mapping[str, str],
+        as2_connection: As2Connection,
+        crypto_mat: _ResolvedCryptoMaterial,
+    ) -> Result[tuple[bytes, bool], As2InboundError]:
+        if as2_connection.require_encrypted_inbound and not as2_msg.is_encrypted:
+            return Result.fail(
+                As2InboundError.insufficient_security(
+                    reason="encryption_required_by_connection_policy",
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
+                )
             )
-        elif remote_partner.public_cert_pem:
-            remote_cert = remote_partner.public_cert_pem.encode()
-
-        if not local_priv_key:
-            logger.info(
-                "as2_local_private_key_not_configured",
-                local_partner_id=local_partner.id,
+        if not as2_msg.is_encrypted:
+            return Result.ok((as2_msg.payload, as2_msg.is_signed))
+        if not crypto_mat.active_local_priv_key:
+            return Result.fail(
+                As2InboundError.decryption_failed(
+                    reason="local private key is missing",
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
+                )
             )
-
-        return local_priv_key, local_cert, remote_cert
+        decrypt_res = self._decrypt_with_rollover(
+            current_entity=as2_msg.payload,
+            original_headers=original_headers,
+            active_local_priv_key=crypto_mat.active_local_priv_key,
+            crypto_mat=crypto_mat,
+            as2_msg=as2_msg,
+            tenant_id=as2_connection.tenant_id,
+            connection_id=as2_connection.id,
+        )
+        if decrypt_res.is_err:
+            return Result.fail(decrypt_res.unwrap_err())
+        decrypted = decrypt_res.unwrap()
+        is_signed = as2_msg.is_signed or self._detect_inner_signed(decrypted)
+        return Result.ok((decrypted, is_signed))
 
     def _unbox_payload(
         self,
+        *,
         as2_msg: AS2Message,
         original_headers: Mapping[str, str],
-        local_priv_key: bytes | None,
-        local_cert: bytes | None,
-        remote_cert: bytes | None,
+        as2_connection: As2Connection,
+        crypto_mat: _ResolvedCryptoMaterial,
     ) -> Result[tuple[bytes, str | None], As2InboundError]:
-        """Executes the cryptographic pipeline sequentially: Decrypt -> Re-evaluate -> Verify -> MIC."""
-        current_entity = as2_msg.payload
-        is_encrypted = as2_msg.is_encrypted
-        is_signed = as2_msg.is_signed
+        decrypt_stage_res = self._decrypt_stage(
+            as2_msg=as2_msg,
+            original_headers=original_headers,
+            as2_connection=as2_connection,
+            crypto_mat=crypto_mat,
+        )
+        if decrypt_stage_res.is_err:
+            return Result.fail(decrypt_stage_res.unwrap_err())
+        current_entity, is_signed = decrypt_stage_res.unwrap()
 
-        # Decryption Step
-        if is_encrypted:
-            if not local_priv_key:
-                return Result.fail(
-                    As2InboundError.decryption_failed(
-                        reason="local private key is missing",
-                        as2_from=as2_msg.as2_from,
-                        as2_to=as2_msg.as2_to,
-                        message_id=as2_msg.message_id,
-                    )
+        if as2_connection.require_signed_inbound and not is_signed:
+            return Result.fail(
+                As2InboundError.insufficient_security(
+                    reason="signature_required_by_connection_policy",
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
                 )
-            decrypt_res = self._decrypt_entity(
-                current_entity, original_headers, local_priv_key, local_cert, as2_msg
             )
-            if decrypt_res.is_err:
-                return Result.fail(decrypt_res.unwrap_err())
-            current_entity = decrypt_res.unwrap()
 
-            if not is_signed:
-                parsed_inner = email.message_from_bytes(current_entity, policy=policy.HTTP)
-                inner_ct = parsed_inner.get_content_type()
-                if inner_ct in ("multipart/signed", "application/pkcs7-signature"):
-                    is_signed = True
-
-        # Verification Step
-        mic: str | None = None
-        if is_signed:
-            if not remote_cert:
-                return Result.fail(
-                    As2InboundError.authentication_failed(
-                        reason="remote public certificate is missing",
-                        as2_from=as2_msg.as2_from,
-                        as2_to=as2_msg.as2_to,
-                        message_id=as2_msg.message_id,
-                    )
-                )
-            if not is_encrypted:
-                verify_entity = self._reconstruct_smime_headers(original_headers) + current_entity
-            else:
-                verify_entity = current_entity
-
-            verify_res = self._verify_and_calculate_mic(verify_entity, remote_cert, as2_msg)
-            if verify_res.is_err:
-                return Result.fail(verify_res.unwrap_err())
-            mic, raw_signed_content = verify_res.unwrap()
-            current_entity = raw_signed_content
-        else:
+        if not is_signed:
             mic = calculate_mic(current_entity, "sha256")
-            logger.info(
-                "as2_mic_calculated_unsigned",
-                message_id=as2_msg.message_id,
-                mic=mic,
-            )
+            logger.info("as2_mic_calculated_unsigned", message_id=as2_msg.message_id, mic=mic)
+            return Result.ok((current_entity, mic))
 
-        return Result.ok((current_entity, mic))
+        if not crypto_mat.active_remote_signing_cert and not crypto_mat.prev_remote_signing_cert:
+            return Result.fail(
+                As2InboundError.authentication_failed(
+                    reason="remote signing certificate is missing",
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
+                )
+            )
+        verify_entity = (
+            self._reconstruct_smime_headers(original_headers) + current_entity
+            if not as2_msg.is_encrypted
+            else current_entity
+        )
+        verify_res = self._verify_with_rollover(
+            verify_entity=verify_entity,
+            crypto_mat=crypto_mat,
+            as2_msg=as2_msg,
+            tenant_id=as2_connection.tenant_id,
+            connection_id=as2_connection.id,
+        )
+        if verify_res.is_err:
+            return Result.fail(verify_res.unwrap_err())
+        mic, raw_signed_content = verify_res.unwrap()
+        return Result.ok((raw_signed_content, mic))
+
+    def _decrypt_with_rollover(
+        self,
+        *,
+        current_entity: bytes,
+        original_headers: Mapping[str, str],
+        active_local_priv_key: bytes,
+        crypto_mat: _ResolvedCryptoMaterial,
+        as2_msg: AS2Message,
+        tenant_id: str,
+        connection_id: str,
+    ) -> Result[bytes, As2InboundError]:
+        primary_res = self._decrypt_entity(
+            current_entity,
+            original_headers,
+            active_local_priv_key,
+            crypto_mat.active_local_cert,
+            as2_msg,
+        )
+        if primary_res.is_ok:
+            return primary_res
+
+        if crypto_mat.prev_local_priv_key is not None:
+            rollover_res = self._decrypt_entity(
+                current_entity,
+                original_headers,
+                crypto_mat.prev_local_priv_key,
+                crypto_mat.prev_local_cert,
+                as2_msg,
+            )
+            if rollover_res.is_ok:
+                logger.info(
+                    "as2_inbound_decrypted_with_rollover_key",
+                    tenant_id=tenant_id,
+                    as2_connection_id=connection_id,
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
+                )
+                return rollover_res
+
+        return primary_res
 
     def _decrypt_entity(
         self,
@@ -467,7 +607,6 @@ class ProcessInboundAs2MessageUseCase:
         except (ValueError, TypeError, KeyError) as exc:
             logger.debug("as2_decrypt_initial_attempt_failed_trying_fallback", error=str(exc))
 
-        # External Interoperability Fallback: prepend reconstructed S/MIME headers before retrying.
         smime_headers = self._reconstruct_smime_headers(original_headers)
         try:
             decrypted = self.crypto_service.decrypt(
@@ -502,17 +641,62 @@ class ProcessInboundAs2MessageUseCase:
             )
 
     def _reconstruct_smime_headers(self, headers: Mapping[str, str]) -> bytes:
+        lower_headers = {k.lower(): v for k, v in headers.items()}
         smime_headers = ""
         has_cte = False
         for header_name in ["content-type", "content-transfer-encoding", "content-disposition"]:
-            if header_name in headers:
+            if header_name in lower_headers:
                 if header_name == "content-transfer-encoding":
                     has_cte = True
-                smime_headers += f"{header_name.title()}: {headers[header_name]}\r\n"
+                smime_headers += f"{header_name.title()}: {lower_headers[header_name]}\r\n"
         if not has_cte:
             smime_headers += "Content-Transfer-Encoding: binary\r\n"
         smime_headers += "\r\n"
         return smime_headers.encode("latin-1")
+
+    def _verify_with_rollover(
+        self,
+        *,
+        verify_entity: bytes,
+        crypto_mat: _ResolvedCryptoMaterial,
+        as2_msg: AS2Message,
+        tenant_id: str,
+        connection_id: str,
+    ) -> Result[tuple[str, bytes], As2InboundError]:
+        primary_err: As2InboundError | None = None
+        if crypto_mat.active_remote_signing_cert is not None:
+            primary_res = self._verify_and_calculate_mic(
+                verify_entity, crypto_mat.active_remote_signing_cert, as2_msg
+            )
+            if primary_res.is_ok:
+                return primary_res
+            primary_err = primary_res.unwrap_err()
+
+        if crypto_mat.prev_remote_signing_cert is not None:
+            rollover_res = self._verify_and_calculate_mic(
+                verify_entity, crypto_mat.prev_remote_signing_cert, as2_msg
+            )
+            if rollover_res.is_ok:
+                logger.info(
+                    "as2_inbound_verified_with_rollover_cert",
+                    tenant_id=tenant_id,
+                    as2_connection_id=connection_id,
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
+                )
+                return rollover_res
+
+        if primary_err is not None:
+            return Result.fail(primary_err)
+        return Result.fail(
+            As2InboundError.authentication_failed(
+                reason="remote signing certificate verification failed",
+                as2_from=as2_msg.as2_from,
+                as2_to=as2_msg.as2_to,
+                message_id=as2_msg.message_id,
+            )
+        )
 
     def _verify_and_calculate_mic(
         self, verify_entity: bytes, remote_cert: bytes, as2_msg: AS2Message
@@ -585,7 +769,6 @@ class ProcessInboundAs2MessageUseCase:
         as2_to: str,
         message_id: str,
     ) -> Result[_ExtractedIsaMetadata, As2InboundError]:
-        """Lightweight ISA parser extracting Sender, Receiver, ST Transaction Type, and ISA13 Control No."""
         content = pure_edi_bytes.decode("ascii", errors="ignore")
         if not content.startswith("ISA"):
             return Result.fail(
@@ -617,78 +800,85 @@ class ProcessInboundAs2MessageUseCase:
             elements[13].strip() if len(elements) > 13 and elements[13].strip() else None
         )
 
-        st_match = re.search(rf"ST\{element_separator}(.*?)\{element_separator}", content)
+        seg_term = isa_segment[105] if len(isa_segment) >= 106 else "~"
+        escaped_sep = re.escape(element_separator)
+        escaped_term = re.escape(seg_term)
+        gs_match = re.search(
+            rf"(?:^|{escaped_term}|\r|\n)GS{escaped_sep}[^{escaped_sep}{escaped_term}\r\n]*{escaped_sep}([^{escaped_sep}{escaped_term}\r\n]+){escaped_sep}([^{escaped_sep}{escaped_term}\r\n]+)",
+            content,
+        )
+        gs_sender = gs_match.group(1).strip() if gs_match else None
+        gs_receiver = gs_match.group(2).strip() if gs_match else None
+
+        st_match = re.search(rf"ST{escaped_sep}(.*?){escaped_sep}", content)
         transaction_type = st_match.group(1).strip() if st_match else None
 
         return Result.ok(
             _ExtractedIsaMetadata(
                 isa_sender=isa_sender,
                 isa_receiver=isa_receiver,
+                gs_sender=gs_sender,
+                gs_receiver=gs_receiver,
                 transaction_type=transaction_type,
                 interchange_control_no=interchange_control_no,
             )
         )
 
-    async def _resolve_tenant_for_isa(
+    async def _resolve_tenant_inbound_route(
         self,
         *,
+        tenant_id: str,
+        trading_partner_id: str,
         isa_sender: str,
         isa_receiver: str,
+        gs_sender: str | None = None,
+        gs_receiver: str | None = None,
         transaction_type: str | None,
         as2_msg: AS2Message,
-    ) -> Result[tuple[str, IsaTenantResolution], As2InboundError]:
-        async with self.control_plane_uow:
-            resolution = await self.control_plane_uow.inbound_routes.resolve_tenant_by_isa(
-                isa_sender,
-                isa_receiver,
+    ) -> Result[InboundRouteResolution, As2InboundError]:
+        async with self.dp_factory.get_data_plane_uow(tenant_id, EDI_CONFIG_APP_ID) as dp_uow:
+            resolution = await dp_uow.inbound_routes.resolve_for_inbound(
+                tenant_id,
+                trading_partner_id=trading_partner_id,
+                isa_sender_id=isa_sender,
+                isa_receiver_id=isa_receiver,
+                gs_sender_id=gs_sender,
+                gs_receiver_id=gs_receiver,
                 transaction_type=transaction_type,
             )
 
-        match resolution.status:
-            case IsaResolutionStatus.ACTIVE if resolution.tenant_id:
-                return Result.ok((resolution.tenant_id, resolution))
-            case IsaResolutionStatus.INACTIVE if resolution.tenant_id:
-                return Result.ok((resolution.tenant_id, resolution))
-            case IsaResolutionStatus.AMBIGUOUS:
-                return Result.fail(
-                    As2InboundError.ambiguous_isa_route(
-                        isa_sender=isa_sender,
-                        isa_receiver=isa_receiver,
-                        matched_tenant_ids=resolution.matched_tenant_ids,
-                        as2_from=as2_msg.as2_from,
-                        as2_to=as2_msg.as2_to,
-                        message_id=as2_msg.message_id,
-                    )
+        if resolution.status == InboundRouteResolutionStatus.AMBIGUOUS:
+            return Result.fail(
+                As2InboundError.ambiguous_route(
+                    tenant_id=tenant_id,
+                    isa_sender=isa_sender,
+                    isa_receiver=isa_receiver,
+                    matched_route_ids=resolution.matched_route_ids,
+                    as2_from=as2_msg.as2_from,
+                    as2_to=as2_msg.as2_to,
+                    message_id=as2_msg.message_id,
                 )
-            case IsaResolutionStatus.PLATFORM_ONLY:
-                return Result.fail(
-                    As2InboundError.tenant_not_found(
-                        isa_sender=isa_sender,
-                        isa_receiver=isa_receiver,
-                        as2_from=as2_msg.as2_from,
-                        as2_to=as2_msg.as2_to,
-                        message_id=as2_msg.message_id,
-                        reason="route_owned_by_platform_sentinel",
-                    )
-                )
-            case _:
-                return Result.fail(
-                    As2InboundError.tenant_not_found(
-                        isa_sender=isa_sender,
-                        isa_receiver=isa_receiver,
-                        as2_from=as2_msg.as2_from,
-                        as2_to=as2_msg.as2_to,
-                        message_id=as2_msg.message_id,
-                    )
-                )
+            )
+        if resolution.status == InboundRouteResolutionStatus.DEFERRED_TO_CONTENT_RULE:
+            logger.info(
+                "as2_inbound_route_deferred_to_content_rule",
+                tenant_id=tenant_id,
+                trading_partner_id=trading_partner_id,
+                isa_sender=isa_sender,
+                isa_receiver=isa_receiver,
+                gs_sender=gs_sender,
+                gs_receiver=gs_receiver,
+                candidate_route_ids=list(resolution.matched_route_ids),
+                message_id=as2_msg.message_id,
+            )
+        return Result.ok(resolution)
 
     async def _save_inbound_message(
         self,
         *,
-        true_tenant_id: str,
+        tenant_id: str,
         isa_meta: _ExtractedIsaMetadata,
-        partnership: AS2Partnership,
-        remote_partner: AS2Partner,
+        as2_connection: As2Connection,
         as2_msg: AS2Message,
         pure_edi_bytes: bytes,
         routing_error: EdiError | None = None,
@@ -699,7 +889,9 @@ class ProcessInboundAs2MessageUseCase:
             isa_sender=isa_meta.isa_sender,
             isa_receiver=isa_meta.isa_receiver,
             transaction_type=isa_meta.transaction_type,
-            true_tenant_id=true_tenant_id,
+            tenant_id=tenant_id,
+            trading_partner_id=as2_connection.trading_partner_id,
+            as2_connection_id=as2_connection.id,
             routing_error_code=routing_error.code.value if routing_error else None,
             message_id=as2_msg.message_id,
         )
@@ -720,34 +912,37 @@ class ProcessInboundAs2MessageUseCase:
         msg_headers_json = json.dumps(as2_msg.headers)
 
         trace_id = generate_id(SystemIdPrefix.TRACE)
-        async with self.dp_factory.get_data_plane_uow(true_tenant_id, "edi") as dp_uow:
+        async with self.dp_factory.get_data_plane_uow(tenant_id, EDI_CONFIG_APP_ID) as dp_uow:
             edi_message_id = generate_id(DomainIdPrefix.EDI_MESSAGE)
             edi_message_aggregate = EdiMessage(
                 id=edi_message_id,
-                tenant_id=true_tenant_id,
+                tenant_id=tenant_id,
                 trace_id=trace_id,
                 original_trace_id=trace_id,
                 direction=Direction(EdiDirection.INBOUND.value),
                 connection_type=EdiConnectionType.AS2.value,
                 sender_id=isa_meta.isa_sender,
                 receiver_id=isa_meta.isa_receiver,
+                gs_sender_id=isa_meta.gs_sender,
+                gs_receiver_id=isa_meta.gs_receiver,
                 transaction_type=isa_meta.transaction_type,
                 interchange_control_no=isa_meta.interchange_control_no,
                 file_size_bytes=len(pure_edi_bytes),
                 as2_sender_id=as2_msg.as2_from,
                 as2_receiver_id=as2_msg.as2_to,
                 message_id=as2_msg.message_id,
-                mdn_mode=partnership.mdn_type,
+                mdn_mode=as2_connection.mdn_mode,
                 mdn_response=mdn_response,
                 file_name=file_name,
                 content_type=content_type,
-                signature_algorithm=partnership.signature_algorithm,
-                encryption_algorithm=partnership.encryption_algorithm,
+                signature_algorithm=as2_connection.signature_algorithm,
+                encryption_algorithm=as2_connection.encryption_algorithm,
                 status_message=None,
                 state=_INITIAL_MESSAGE_STATE,
                 msg_headers=msg_headers_json,
                 format_standard=format_standard,
-                trading_partner_id=remote_partner.id,
+                trading_partner_id=as2_connection.trading_partner_id,
+                as2_connection_id=as2_connection.id,
                 edi_data=pure_edi_bytes.decode("utf-8", errors="ignore"),
                 status=RecordStatus(MessageStatus.RECEIVED.value),
             )

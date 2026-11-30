@@ -1,5 +1,9 @@
+"""Global Control Plane SQLAlchemy ORM Models (`edi.*` schema)."""
+
+from __future__ import annotations
+
 from seedwork.utils import generate_id
-from sqlalchemy import CheckConstraint, ForeignKey, Index, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, ForeignKey, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import text
 
@@ -8,85 +12,214 @@ from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 
 from .base import EdiGlobalBase
 from .mixins import (
-    AS2PartnerMixin,
-    AS2PartnershipMixin,
+    As2ConnectionMixin,
+    EdiEnvelopeMixin,
     InboundRouteMixin,
-    OutboundEdiHeaderMixin,
+    LocalAs2ProfileMixin,
     OutboundRouteMixin,
-    SFTPPartnerMixin,
+    PartnerAccountMixin,
+    SftpConnectionMixin,
+    TradingPartnerMixin,
 )
 
 
-class AS2Partner(EdiGlobalBase, AS2PartnerMixin, TimestampMixin):
-    """
-    Global AS2 Partners (both our local gateway config, and remote shared configs).
-    """
+class LocalAs2Profile(EdiGlobalBase, LocalAs2ProfileMixin, TimestampMixin, SoftDeleteMixin):
+    """Tenant-owned Soopa-hosted AS2 station/mailbox."""
 
-    __tablename__ = "as2_partners"
+    __tablename__ = "local_as2_profiles"
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
 
     __table_args__ = (
-        UniqueConstraint("tenant_id", "as2_id", name="uq_tenant_as2_id"),
+        Index(
+            "uq_local_as2_profile_tenant_as2_id",
+            "tenant_id",
+            "as2_id",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        Index(
+            "uq_local_as2_default_per_env",
+            "tenant_id",
+            "environment",
+            unique=True,
+            postgresql_where=text("is_default = true AND deleted_at IS NULL"),
+        ),
         {"schema": "edi"},
     )
 
 
-class AS2Partnership(EdiGlobalBase, AS2PartnershipMixin, TimestampMixin):
-    """
-    OpenAS2 style Partnership (links Local Partner to Remote Partner)
-    and stores all MDN and Encryption properties.
-    """
+class TradingPartner(EdiGlobalBase, TradingPartnerMixin, TimestampMixin, SoftDeleteMixin):
+    """Protocol-agnostic external company identity."""
 
-    __tablename__ = "as2_partnerships"
+    __tablename__ = "trading_partners"
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
 
-    local_partner_id: Mapped[str] = mapped_column(
-        String(128), ForeignKey("edi.as2_partners.id", ondelete="CASCADE"), nullable=False
+    __table_args__ = (
+        Index(
+            "uq_trading_partner_tenant_name_active",
+            "tenant_id",
+            func.lower(text("name")),
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        {"schema": "edi"},
     )
-    remote_partner_id: Mapped[str] = mapped_column(
-        String(128), ForeignKey("edi.as2_partners.id", ondelete="CASCADE"), nullable=False
+
+
+class As2Connection(EdiGlobalBase, As2ConnectionMixin, TimestampMixin, SoftDeleteMixin):
+    """Bilateral AS2 transport channel linking a TradingPartner to a LocalAs2Profile."""
+
+    __tablename__ = "as2_connections"
+
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("edi.trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    local_profile_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("edi.local_as2_profiles.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
 
     __table_args__ = (
-        UniqueConstraint("local_partner_id", "remote_partner_id", name="uq_as2_partnership"),
+        Index(
+            "uq_as2_connection_tenant_local_remote",
+            "tenant_id",
+            "local_profile_id",
+            "remote_as2_id",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
         {"schema": "edi"},
     )
 
 
-class SFTPPartner(EdiGlobalBase, SFTPPartnerMixin, TimestampMixin, SoftDeleteMixin):
-    __tablename__ = "sftp_partners"
+class SftpConnection(EdiGlobalBase, SftpConnectionMixin, TimestampMixin, SoftDeleteMixin):
+    """SFTP transport channel attached to a TradingPartner."""
+
+    __tablename__ = "sftp_connections"
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("edi.trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = ({"schema": "edi"},)
 
 
 class InboundRoute(EdiGlobalBase, InboundRouteMixin, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "inbound_routes"
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("edi.trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    partner_account_id: Mapped[str | None] = mapped_column(
+        String(128),
+        ForeignKey("edi.partner_accounts.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
 
     webhook_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    as2_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("edi.as2_partners.id"), nullable=True
+    as2_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("edi.as2_connections.id", ondelete="RESTRICT"), nullable=True
     )
-    sftp_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("edi.sftp_partners.id"), nullable=True
+    sftp_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("edi.sftp_connections.id", ondelete="RESTRICT"), nullable=True
     )
 
     __table_args__ = (
         CheckConstraint(
-            "(webhook_id IS NOT NULL)::int + (as2_partner_id IS NOT NULL)::int + (sftp_partner_id IS NOT NULL)::int = 1",
+            "(webhook_id IS NOT NULL)::int + (as2_connection_id IS NOT NULL)::int + (sftp_connection_id IS NOT NULL)::int = 1",
             name="chk_inbound_routes_exactly_one_dest",
         ),
+        CheckConstraint(
+            "processing_mode != 'PASSTHROUGH' OR content_match_rule IS NULL",
+            name="chk_inbound_routes_content_rule_requires_transform",
+        ),
+        {"schema": "edi"},
+    )
+
+
+class EdiEnvelope(EdiGlobalBase, EdiEnvelopeMixin, TimestampMixin, SoftDeleteMixin):
+    """Multi-standard EDI interchange envelope profile (ANSI X12 & EDIFACT)."""
+
+    __tablename__ = "edi_envelopes"
+
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("edi.trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "standard IN ('X12', 'EDIFACT')",
+            name="chk_edi_envelopes_standard",
+        ),
+        CheckConstraint(
+            "usage_indicator IN ('P', 'T')",
+            name="chk_edi_envelopes_usage_indicator",
+        ),
+        CheckConstraint(
+            "standard != 'X12' OR (gs_sender_id IS NOT NULL AND gs_receiver_id IS NOT NULL AND syntax_identifier IS NULL)",
+            name="chk_edi_envelopes_x12_requires_gs",
+        ),
+        CheckConstraint(
+            "standard != 'EDIFACT' OR (syntax_identifier IS NOT NULL AND gs_sender_id IS NULL AND gs_receiver_id IS NULL)",
+            name="chk_edi_envelopes_edifact_requires_syntax",
+        ),
         Index(
-            "ix_inbound_routes_unique_active",
+            "uq_edi_envelopes_partner_name_active",
             "tenant_id",
-            "isa_sender_id",
-            "isa_receiver_id",
-            "transaction_type",
+            "trading_partner_id",
+            func.lower(text("name")),
             unique=True,
-            postgresql_where=text("active = true"),
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        {"schema": "edi"},
+    )
+
+
+class PartnerAccount(EdiGlobalBase, PartnerAccountMixin, TimestampMixin, SoftDeleteMixin):
+    """Pure agreed TMS business Account identity under a TradingPartner."""
+
+    __tablename__ = "partner_accounts"
+
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("edi.trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('ACTIVE', 'INACTIVE')",
+            name="chk_partner_accounts_status",
+        ),
+        Index(
+            "uq_partner_accounts_tenant_account_id_active",
+            "tenant_id",
+            func.lower(text("account_id")),
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
         ),
         {"schema": "edi"},
     )
@@ -96,41 +229,44 @@ class OutboundRoute(EdiGlobalBase, OutboundRouteMixin, TimestampMixin, SoftDelet
     __tablename__ = "outbound_routes"
 
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-
-    as2_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("edi.as2_partners.id"), nullable=True
+    trading_partner_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("edi.trading_partners.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
-    sftp_partner_id: Mapped[str | None] = mapped_column(
-        String(128), ForeignKey("edi.sftp_partners.id"), nullable=True
+    partner_account_id: Mapped[str | None] = mapped_column(
+        String(128),
+        ForeignKey("edi.partner_accounts.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    edi_envelope_id: Mapped[str | None] = mapped_column(
+        String(128),
+        ForeignKey("edi.edi_envelopes.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    as2_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("edi.as2_connections.id", ondelete="RESTRICT"), nullable=True
+    )
+    sftp_connection_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("edi.sftp_connections.id", ondelete="RESTRICT"), nullable=True
     )
 
     __table_args__ = (
         CheckConstraint(
-            "(webhook_id IS NOT NULL)::int + (as2_partner_id IS NOT NULL)::int + (sftp_partner_id IS NOT NULL)::int = 1",
+            "(as2_connection_id IS NOT NULL)::int + (sftp_connection_id IS NOT NULL)::int = 1",
             name="chk_outbound_routes_exactly_one_dest",
         ),
         Index(
-            "ix_outbound_routes_unique_trading_partner_id",
+            "ix_outbound_routes_unique_partner_account_txn",
             "tenant_id",
             "trading_partner_id",
+            text("COALESCE(partner_account_id, '')"),
+            "transaction_type",
             unique=True,
-            postgresql_where=text("active = true"),
-        ),
-        {"schema": "edi"},
-    )
-
-
-class OutboundEdiHeader(EdiGlobalBase, OutboundEdiHeaderMixin, TimestampMixin, SoftDeleteMixin):
-    __tablename__ = "outbound_edi_headers"
-
-    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-
-    __table_args__ = (
-        Index(
-            "ix_outbound_edi_headers_unique_trading_partner_id",
-            "tenant_id",
-            "trading_partner_id",
-            unique=True,
+            postgresql_where=text("active = true AND deleted_at IS NULL"),
         ),
         {"schema": "edi"},
     )

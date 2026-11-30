@@ -8,6 +8,7 @@ import {
   isHttpMethodValue,
   parseHttpMethod,
 } from '../lib/api-client';
+import { createSingleflightUnauthorizedHandler } from '../lib/session-recovery';
 
 describe('UCP Dashboard Scoped API Client & Context DI', () => {
   it('validates HTTP method strings via type guard without unsafe casts', () => {
@@ -139,5 +140,84 @@ describe('UCP Dashboard Scoped API Client & Context DI', () => {
     await expect(emptyBodyClient.get('/empty-error')).rejects.toThrow(
       'HTTP 500 Internal Server Error',
     );
+  });
+
+  it('invokes onUnauthorized exclusively on HTTP 401 responses', async () => {
+    let unauthorizedCount = 0;
+    const makeClient = (status: number) =>
+      createScopedUcpApiClient({
+        baseUrl: 'https://ucp.soopa.local/api/v1',
+        onUnauthorized: () => {
+          unauthorizedCount += 1;
+        },
+        fetchImpl: async () => new Response('error', { status }),
+      });
+
+    await expect(makeClient(401).get('/tenants')).rejects.toThrow();
+    expect(unauthorizedCount).toBe(1);
+
+    await expect(makeClient(403).get('/tenants')).rejects.toThrow();
+    await expect(makeClient(500).get('/tenants')).rejects.toThrow();
+    expect(unauthorizedCount).toBe(1);
+  });
+
+  it('deduplicates concurrent 401 triggers via singleflight recovery handler', async () => {
+    let renewAttempts = 0;
+    let clearCount = 0;
+    const handle = createSingleflightUnauthorizedHandler({
+      getCurrentToken: () => 'tok_stale',
+      attemptSilentRenew: async () => {
+        renewAttempts += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return null;
+      },
+      clearSession: async () => {
+        clearCount += 1;
+      },
+    });
+
+    await Promise.all([handle(), handle(), handle(), handle(), handle()]);
+    expect(renewAttempts).toBe(1);
+    expect(clearCount).toBe(1);
+  });
+
+  it('preserves session when silent renewal yields a new token', async () => {
+    let clearCount = 0;
+    const handle = createSingleflightUnauthorizedHandler({
+      getCurrentToken: () => 'tok_old',
+      attemptSilentRenew: async () => 'tok_fresh',
+      clearSession: async () => {
+        clearCount += 1;
+      },
+    });
+
+    await handle();
+    expect(clearCount).toBe(0);
+  });
+
+  it('evicts session when silent renewal returns identical rejected token or throws', async () => {
+    let clearSame = 0;
+    const sameTokenHandler = createSingleflightUnauthorizedHandler({
+      getCurrentToken: () => 'tok_bad',
+      attemptSilentRenew: async () => 'tok_bad',
+      clearSession: async () => {
+        clearSame += 1;
+      },
+    });
+    await sameTokenHandler();
+    expect(clearSame).toBe(1);
+
+    let clearThrown = 0;
+    const failingHandler = createSingleflightUnauthorizedHandler({
+      getCurrentToken: () => 'tok_bad',
+      attemptSilentRenew: async () => {
+        throw new Error('login_required');
+      },
+      clearSession: async () => {
+        clearThrown += 1;
+      },
+    });
+    await failingHandler();
+    expect(clearThrown).toBe(1);
   });
 });

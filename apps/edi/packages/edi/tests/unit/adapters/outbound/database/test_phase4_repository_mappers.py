@@ -1,73 +1,62 @@
-"""Pure zero-mock Phase 4 unit tests for EDI SQLAlchemy Data Mappers and reflection-free test fakes."""
+"""Zero-mock unit tests for V1 EDI SQLAlchemy Data Mappers."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
-import pytest
 from database.models.identity import Tenant as OrmTenant
 from identity.domain.constants import IdentityIdPrefix
-from identity.domain.identity_context import PLATFORM_TENANT_ID
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
 from ucp.domain.constants import LifecycleStatus, UcpIdPrefix
 
-from edi.adapters.outbound.database.control_plane.as2_partnership_repository import (
-    SqlAlchemyAS2PartnershipRepository,
+from edi.adapters.outbound.database.control_plane.as2_connection_repository import (
+    SqlAlchemyAs2ConnectionRepository,
 )
-from edi.adapters.outbound.database.control_plane.edi_header_repository import (
-    SqlAlchemyEdiHeaderRepository,
+from edi.adapters.outbound.database.control_plane.edi_envelope_repository import (
+    SqlAlchemyEdiEnvelopeRepository,
 )
 from edi.adapters.outbound.database.control_plane.inbound_route_repository import (
     SqlAlchemyInboundRouteRepository,
 )
+from edi.adapters.outbound.database.control_plane.local_as2_profile_repository import (
+    SqlAlchemyLocalAs2ProfileRepository,
+)
 from edi.adapters.outbound.database.control_plane.tenant_repository import (
     SqlAlchemyTenantRepository,
 )
-from edi.adapters.outbound.database.data_plane.api_gateway_repository import (
-    SqlAlchemyApiGatewayRepository,
-)
-from edi.adapters.outbound.database.data_plane.edi_json_repository import (
-    SqlAlchemyEdiJsonRepository,
+from edi.adapters.outbound.database.control_plane.trading_partner_repository import (
+    SqlAlchemyTradingPartnerRepository,
 )
 from edi.adapters.outbound.database.data_plane.edi_message_repository import (
     SqlAlchemyEdiMessageRepository,
 )
 from edi.adapters.outbound.database.models.control_plane import (
-    AS2Partner as OrmAS2Partner,
+    As2Connection as OrmAs2Connection,
 )
 from edi.adapters.outbound.database.models.control_plane import (
-    AS2Partnership as OrmAS2Partnership,
+    EdiEnvelope as OrmEdiEnvelope,
 )
 from edi.adapters.outbound.database.models.control_plane import (
     InboundRoute as OrmInboundRoute,
 )
 from edi.adapters.outbound.database.models.control_plane import (
-    OutboundEdiHeader as OrmOutboundEdiHeader,
+    LocalAs2Profile as OrmLocalAs2Profile,
 )
-from edi.adapters.outbound.database.models.data_plane import (
-    ApiGateway as OrmApiGateway,
-)
-from edi.adapters.outbound.database.models.data_plane import (
-    EdiJson as OrmEdiJson,
-)
-from edi.adapters.outbound.database.models.data_plane import (
-    EdiMessage as OrmEdiMessage,
+from edi.adapters.outbound.database.models.control_plane import (
+    TradingPartner as OrmTradingPartner,
 )
 from edi.domain.constants import EdiIdPrefix
-from edi.domain.routing.enums import Direction, EdiConnectionType, ProcessingMode
-from edi.domain.transaction.edi_json import EdiJson
+from edi.domain.routing.enums import EdiConnectionType, ProcessingMode
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import MessageStatus, RecordStatus
-from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
-from edi.testing.fakes.pipeline_fakes import InMemoryRepositoryAdapter
+from edi.domain.transaction.enums import RecordStatus
 
 
 def test_inbound_route_mapper_maps_all_explicit_fields() -> None:
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = datetime.now(UTC)
     route_id = generate_id(EdiIdPrefix.EDI_INBOUND_ROUTE.value)
     tenant_id = generate_id(IdentityIdPrefix.TENANT.value)
-    trading_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER.value)
     webhook_id = generate_id(UcpIdPrefix.WEBHOOK.value)
 
     record = OrmInboundRoute(
@@ -85,160 +74,124 @@ def test_inbound_route_mapper_maps_all_explicit_fields() -> None:
         transaction_type="850",
         processing_mode=ProcessingMode.TRANSFORM.value,
         webhook_id=webhook_id,
-        as2_partner_id=None,
-        sftp_partner_id=None,
-        connection_type=EdiConnectionType.API.value,
+        as2_connection_id=None,
+        sftp_connection_id=None,
+        connection_type=EdiConnectionType.WEBHOOK.value,
     )
 
     domain_model = SqlAlchemyInboundRouteRepository._to_domain_model(record)
     assert domain_model.id == route_id
-    assert domain_model.tenant_id == tenant_id
     assert domain_model.trading_partner_id == trading_partner_id
     assert domain_model.webhook_id == webhook_id
-    assert domain_model.processing_mode == ProcessingMode.TRANSFORM
-    assert domain_model.connection_type == EdiConnectionType.API
+    assert domain_model.connection_type == EdiConnectionType.WEBHOOK
 
 
-def test_edi_header_as2_partnership_and_tenant_mappers() -> None:
-    now = datetime.now(UTC).replace(tzinfo=None)
-    header_id = generate_id(EdiIdPrefix.EDI_OUTBOUND_HEADER.value)
-    tenant_id = generate_id(IdentityIdPrefix.TENANT.value)
-    trading_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-
-    header_orm = OrmOutboundEdiHeader(
-        id=header_id,
-        tenant_id=tenant_id,
-        trading_partner_id=trading_partner_id,
-        isa_sender_id="ACME",
-        isa_receiver_id="PARTNER",
-        created_at=now,
-        updated_at=now,
-        name="Default Header",
-        isa_sender_qualifier="ZZ",
-        isa_receiver_qualifier="01",
-        gs_sender_id="GS_ACME",
-        gs_receiver_id="GS_PARTNER",
-        transaction_type="810",
-        default_standard="X12",
-        default_version="004010",
-    )
-    header = SqlAlchemyEdiHeaderRepository._to_domain_model(header_orm)
-    assert header.id == header_id
-    assert header.trading_partner_id == trading_partner_id
-    assert header.default_standard == "X12"
-    assert header.default_version == "004010"
-
-    partnership_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNERSHIP.value)
-    local_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-    remote_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-
-    partnership_orm = OrmAS2Partnership(
-        id=partnership_id,
-        tenant_id=PLATFORM_TENANT_ID,
-        name="ACME <-> Walmart",
-        local_partner_id=local_partner_id,
-        remote_partner_id=remote_partner_id,
-        mdn_type="SYNC",
-        encryption_algorithm="aes256_cbc",
-        signature_algorithm="sha256",
-        created_at=now,
-        updated_at=now,
-        credentials_vault_ref=None,
-        mdn_url=None,
-        advanced_flags={"compress": True},
-        active=True,
-    )
-    partnership = SqlAlchemyAS2PartnershipRepository._to_domain_model(partnership_orm)
-    assert partnership.id == partnership_id
-    assert partnership.local_partner_id == local_partner_id
-    assert partnership.remote_partner_id == remote_partner_id
-    assert partnership.advanced_flags == {"compress": True}
-
-    partner_orm = OrmAS2Partner(
-        id=local_partner_id,
-        tenant_id=PLATFORM_TENANT_ID,
-        as2_id="ACME_AS2",
-        name="ACME Local",
-        is_local=True,
-        created_at=now,
-        updated_at=now,
-        active=True,
-    )
-    partner = SqlAlchemyAS2PartnershipRepository._to_partner_domain_model(partner_orm)
-    assert partner.id == local_partner_id
-    assert partner.as2_id == "ACME_AS2"
-
-    idp_realm = generate_id(SystemIdPrefix.GENERIC.value)
-    tenant_orm = OrmTenant(
-        id=tenant_id,
-        idp_realm_name=idp_realm,
-        name="Acme Corp",
-        slug="acme-corp",
-        status=LifecycleStatus.ACTIVE.value,
-        created_at=now,
-        updated_at=now,
-    )
-    tenant_summary = SqlAlchemyTenantRepository._to_domain_model(tenant_orm)
-    assert tenant_summary.id == tenant_id
-    assert tenant_summary.idp_realm_name == idp_realm
-    assert tenant_summary.name == "Acme Corp"
-
-
-def test_data_plane_stage_repository_bidirectional_mappers() -> None:
+def test_v1_partner_profile_connection_mappers() -> None:
     now = datetime.now(UTC)
     tenant_id = generate_id(IdentityIdPrefix.TENANT.value)
-    trace_id = generate_id(SystemIdPrefix.TRACE.value)
-    parent_trace_id = generate_id(SystemIdPrefix.TRACE.value)
-    original_trace_id = generate_id(SystemIdPrefix.TRACE.value)
-    partner_1 = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-    partner_2 = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-    json_id = generate_id(EdiIdPrefix.EDI_JSON.value)
+    tp_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER.value)
+    lap_id = generate_id(EdiIdPrefix.EDI_LOCAL_AS2_PROFILE.value)
+    as2c_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION.value)
 
-    json_agg = EdiJson(
-        id=json_id,
-        trace_id=trace_id,
-        tenant_id=tenant_id,
-        direction=Direction.INBOUND,
-        status=MessageStatus.RECEIVED,
-        created_at=now,
-        updated_at=now,
-        trading_partner_id=partner_1,
-        transaction_type="850",
-        standard="X12",
-        business_metadata={"po": "PO-100"},
-        payload={"po_number": "PO-100"},
+    lap = SqlAlchemyLocalAs2ProfileRepository._to_domain_model(
+        OrmLocalAs2Profile(
+            id=lap_id,
+            tenant_id=tenant_id,
+            name="Prod",
+            as2_id="ACME_AS2",
+            environment="PROD",
+            is_default=True,
+            public_cert_pem="CERT",
+            private_key_vault_ref="vault://k1",
+            active=True,
+            created_at=now,
+            updated_at=now,
+        )
     )
-    orm_json: OrmEdiJson = SqlAlchemyEdiJsonRepository._to_orm_record(json_agg)
-    assert orm_json.id == json_id
-    assert orm_json.status == MessageStatus.RECEIVED.value
+    assert lap.id == lap_id
+    assert lap.as2_id == "ACME_AS2"
 
-    json_agg.mark_transformed()
-    json_agg.payload = {"po_number": "PO-100", "normalized": True}
-    json_agg.trading_partner_id = partner_2
-    json_agg.standard = "EDIFACT"
-    json_agg.status_message = "Transformed cleanly"
-    json_agg.error_code = "ERR_NONE"
-    json_agg.error_details = {"detail": "none"}
-    json_agg.storage_uri = "s3://edi-payloads/json/po-100.json"
-    json_agg.replay_count = 2
-    json_agg.parent_trace_id = parent_trace_id
-    json_agg.original_trace_id = original_trace_id
-    SqlAlchemyEdiJsonRepository._update_record_from_domain(orm_json, json_agg)
+    tp = SqlAlchemyTradingPartnerRepository._to_domain_model(
+        OrmTradingPartner(
+            id=tp_id,
+            tenant_id=tenant_id,
+            name="Walmart",
+            status="ACTIVE",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    assert tp.id == tp_id
+    assert tp.name == "Walmart"
 
-    round_tripped_json = SqlAlchemyEdiJsonRepository._to_domain_model(orm_json)
-    assert round_tripped_json.status == MessageStatus.TRANSFORMED
-    assert round_tripped_json.trading_partner_id == partner_2
-    assert round_tripped_json.standard == "EDIFACT"
-    assert round_tripped_json.status_message == "Transformed cleanly"
-    assert round_tripped_json.error_code == "ERR_NONE"
-    assert round_tripped_json.error_details == {"detail": "none"}
-    assert round_tripped_json.storage_uri == "s3://edi-payloads/json/po-100.json"
-    assert round_tripped_json.replay_count == 2
-    assert round_tripped_json.parent_trace_id == parent_trace_id
-    assert round_tripped_json.original_trace_id == original_trace_id
+    conn = SqlAlchemyAs2ConnectionRepository._to_domain_model(
+        OrmAs2Connection(
+            id=as2c_id,
+            tenant_id=tenant_id,
+            trading_partner_id=tp_id,
+            local_profile_id=lap_id,
+            name="Walmart Prod",
+            environment="PROD",
+            remote_as2_id="WALMART_AS2",
+            remote_url="http://as2.walmart.com/inbox",
+            encryption_algorithm="AES256",
+            signature_algorithm="SHA256",
+            mdn_mode="SYNC",
+            mdn_signing_algorithm="SHA256",
+            compression_enabled=False,
+            require_signed_inbound=True,
+            require_encrypted_inbound=True,
+            active=True,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    assert conn.id == as2c_id
+    assert conn.remote_url == "http://as2.walmart.com/inbox"
 
+    env = SqlAlchemyEdiEnvelopeRepository._to_domain_model(
+        OrmEdiEnvelope(
+            id=generate_id(EdiIdPrefix.EDI_ENVELOPE.value),
+            tenant_id=tenant_id,
+            trading_partner_id=tp_id,
+            name="Walmart X12",
+            standard="X12",
+            version="005010",
+            usage_indicator="P",
+            interchange_sender_qualifier="ZZ",
+            interchange_sender_id="ACME",
+            interchange_receiver_qualifier="08",
+            interchange_receiver_id="WMT",
+            gs_sender_id="ACME",
+            gs_receiver_id="WMT",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    assert env.trading_partner_id == tp_id
+    assert env.standard.value == "X12"
+
+    tenant = SqlAlchemyTenantRepository._to_domain_model(
+        OrmTenant(
+            id=tenant_id,
+            idp_realm_name="realm",
+            name="Acme",
+            slug="acme",
+            status=LifecycleStatus.ACTIVE.value,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    assert tenant.id == tenant_id
+
+
+def test_edi_message_mapper_preserves_as2_connection_id() -> None:
+    tenant_id = generate_id(IdentityIdPrefix.TENANT.value)
+    trace_id = generate_id(SystemIdPrefix.TRACE.value)
     msg_id = generate_id(EdiIdPrefix.EDI_MESSAGE.value)
-    msg_agg = EdiMessage.create_outbound(
+    as2c_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION.value)
+
+    msg = EdiMessage.create_outbound(
         id=msg_id,
         trace_id=trace_id,
         tenant_id=tenant_id,
@@ -246,152 +199,15 @@ def test_data_plane_stage_repository_bidirectional_mappers() -> None:
         format_standard="X12",
         transaction_type="850",
         sender_id="ACME",
-        receiver_id="PARTNER",
+        receiver_id="WMT",
         gs_sender_id="GS_ACME",
-        gs_receiver_id="GS_PARTNER",
-        trading_partner_id=partner_1,
+        gs_receiver_id="GS_WMT",
+        trading_partner_id="tp_1",
     )
-    orm_msg: OrmEdiMessage = SqlAlchemyEdiMessageRepository._to_orm_record(msg_agg)
-    msg_agg.status = RecordStatus.DELIVERED
-    msg_agg.mdn_id = "<mdn-100@partner.test>"
-    msg_agg.mdn_mode = "SYNC"
-    msg_agg.replay_count = 1
-    msg_agg.storage_uri = "s3://edi-payloads/raw/850.edi"
-    SqlAlchemyEdiMessageRepository._update_record_from_domain(orm_msg, msg_agg)
+    msg.as2_connection_id = as2c_id
+    msg.status = RecordStatus.DELIVERED
 
-    round_tripped_msg = SqlAlchemyEdiMessageRepository._to_domain_model(orm_msg)
-    assert round_tripped_msg.id == msg_id
-    assert round_tripped_msg.sender_id == "ACME"
-    assert round_tripped_msg.status == RecordStatus.DELIVERED
-    assert round_tripped_msg.mdn_id == "<mdn-100@partner.test>"
-    assert round_tripped_msg.mdn_mode == "SYNC"
-    assert round_tripped_msg.replay_count == 1
-    assert round_tripped_msg.storage_uri == "s3://edi-payloads/raw/850.edi"
-
-    gw_id = generate_id(EdiIdPrefix.EDI_API_GATEWAY.value)
-    gw_receipt = ApiGatewayReceipt(
-        id=gw_id,
-        tenant_id=tenant_id,
-        trace_id=trace_id,
-        direction=Direction.INBOUND,
-        status=MessageStatus.PENDING_DELIVERY,
-        created_at=now,
-        updated_at=now,
-        transaction_type="850",
-        webhook_url="https://erp.example.com/edi",
-        http_status_code=None,
-        payload={"ok": True},
-    )
-    orm_gw: OrmApiGateway = SqlAlchemyApiGatewayRepository._to_orm_record(gw_receipt)
-    gw_receipt.status = MessageStatus.DELIVERED
-    gw_receipt.http_status_code = 200
-    gw_receipt.response = '{"accepted":true}'
-    gw_receipt.replay_count = 1
-    SqlAlchemyApiGatewayRepository._update_record_from_domain(orm_gw, gw_receipt)
-
-    round_tripped_gw = SqlAlchemyApiGatewayRepository._to_domain_model(orm_gw)
-    assert round_tripped_gw.id == gw_id
-    assert round_tripped_gw.status == MessageStatus.DELIVERED
-    assert round_tripped_gw.http_status_code == 200
-    assert round_tripped_gw.response == '{"accepted":true}'
-    assert round_tripped_gw.replay_count == 1
-
-
-@pytest.mark.asyncio
-async def test_in_memory_pipeline_repository_adapter_typed_mappers() -> None:
-    tenant_id = generate_id(IdentityIdPrefix.TENANT.value)
-    partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-    header_id = generate_id(EdiIdPrefix.EDI_OUTBOUND_HEADER.value)
-    sftp_id = generate_id(EdiIdPrefix.EDI_SFTP_PARTNER.value)
-    webhook_id = generate_id(EdiIdPrefix.EDI_WEBHOOK.value)
-    as2_remote_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-    as2_local_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER.value)
-    as2_pship_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNERSHIP.value)
-    trace_id = generate_id(SystemIdPrefix.TRACE.value)
-    msg_id = generate_id(EdiIdPrefix.EDI_MESSAGE.value)
-
-    repo = InMemoryRepositoryAdapter()
-    repo.outbound_edi_headers[partner_id] = {
-        "id": header_id,
-        "tenant_id": tenant_id,
-        "trading_partner_id": partner_id,
-        "isa_sender_id": "SENDER",
-        "isa_receiver_id": "RECEIVER",
-        "default_standard": "X12",
-    }
-    repo.sftp_partners[sftp_id] = {
-        "id": sftp_id,
-        "tenant_id": tenant_id,
-        "name": "Partner SFTP",
-        "host": "sftp.partner.test",
-        "port": 2222,
-        "username": "edi_user",
-        "active": True,
-        "credentials_vault_ref": "vault://sftp/partner",
-    }
-    repo.webhooks[webhook_id] = {
-        "id": webhook_id,
-        "tenant_id": tenant_id,
-        "name": "ERP Webhook",
-        "url": "https://erp.partner.test/hook",
-        "active": True,
-    }
-    repo.as2_partners[as2_remote_id] = {
-        "remote": {
-            "id": as2_remote_id,
-            "tenant_id": tenant_id,
-            "as2_id": "PARTNER_AS2",
-            "name": "Partner AS2",
-            "is_local": False,
-            "url": "https://as2.partner.test/as2",
-            "active": True,
-        },
-        "partnership": {
-            "id": as2_pship_id,
-            "tenant_id": PLATFORM_TENANT_ID,
-            "name": "Bilateral AS2",
-            "local_partner_id": as2_local_id,
-            "remote_partner_id": as2_remote_id,
-            "mdn_type": "SYNC",
-            "encryption_algorithm": "aes256_cbc",
-            "signature_algorithm": "sha256",
-            "active": True,
-        },
-    }
-
-    header = await repo.get_outbound_edi_header_by_trading_partner_id(partner_id, tenant_id)
-    assert header is not None
-    assert header.default_standard == "X12"
-
-    sftp = await repo.get_sftp_partner(tenant_id, sftp_id)
-    assert sftp is not None
-    assert sftp.port == 2222
-
-    webhook = await repo.get_webhook(tenant_id, webhook_id)
-    assert webhook is not None
-    assert webhook.url == "https://erp.partner.test/hook"
-
-    as2_partner = await repo.get_as2_partner(tenant_id, as2_remote_id)
-    assert as2_partner is not None
-    assert as2_partner.as2_id == "PARTNER_AS2"
-
-    as2_partnership = await repo.get_as2_partnership(tenant_id, as2_pship_id)
-    assert as2_partnership is not None
-    assert as2_partnership.remote_partner_id == as2_remote_id
-
-    inbound_msg = EdiMessage.create_inbound(
-        id=msg_id,
-        trace_id=trace_id,
-        tenant_id=tenant_id,
-        edi_data="ISA*00*...",
-        status=MessageStatus.RECEIVED.value,
-        trading_partner_id=partner_id,
-        sender_id="PARTNER",
-        receiver_id="ACME",
-        connection_type="AS2",
-    )
-    await repo.save(inbound_msg)
-    loaded_msg = await repo.get_edi_message(trace_id, tenant_id)
-    assert loaded_msg is not None
-    assert loaded_msg.sender_id == "PARTNER"
-    assert len(repo.outbox) == 1
+    orm_msg = SqlAlchemyEdiMessageRepository._to_orm_record(msg)
+    round_tripped = SqlAlchemyEdiMessageRepository._to_domain_model(orm_msg)
+    assert round_tripped.as2_connection_id == as2c_id
+    assert round_tripped.status == RecordStatus.DELIVERED

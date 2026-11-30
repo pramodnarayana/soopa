@@ -41,7 +41,7 @@ class SubscribeAppUseCase:
                 bound_logger.error("subscribe_app.app_not_found")
                 return Result.fail(AppNotFoundError.for_id(command.app_id))
 
-            sub_res = tenant.subscribe(command.app_id, app.idp_project_id)
+            sub_res = tenant.subscribe(command.app_id, app.idp_project_id, app_slug=app.slug)
             if sub_res.is_err:
                 err = sub_res.unwrap_err()
                 bound_logger.error(

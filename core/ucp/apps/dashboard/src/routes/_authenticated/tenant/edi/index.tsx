@@ -1,31 +1,37 @@
-import { DashboardProvider, EdiDashboardPage } from '@soopa/edi-ui';
-import { createFileRoute } from '@tanstack/react-router';
-import { useMemo } from 'react';
-import { useUcpApiClient } from '@/contexts/UcpApiClientContext';
-import { HttpDashboardRepository } from '@/lib/HttpDashboardRepository';
-import { useTenantContext } from '../../../../contexts/TenantContext';
+import { type DashboardTransactionsFilter, EdiDashboardPage } from '@soopa/edi-ui';
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
 
 export const Route = createFileRoute('/_authenticated/tenant/edi/')({
   component: EdiDashboard,
 });
 
 /**
- * EDI Dashboard route.
+ * Tenant EDI Operations Dashboard route.
  *
- * The subscription guard lives in the parent layout (edi.tsx).
- * This component is only rendered if the tenant is subscribed to EDI.
+ * The subscription guard and EdiUIProvider live in the parent layout (edi.tsx).
  */
 function EdiDashboard() {
-  const { tenantId } = useTenantContext();
-  const apiClient = useUcpApiClient();
-  const dashboardRepository = useMemo(
-    () => new HttpDashboardRepository(apiClient, tenantId),
-    [apiClient, tenantId],
-  );
+  const navigate = useNavigate();
+
+  const handleViewTransactions = (filter?: DashboardTransactionsFilter) => {
+    void navigate({
+      to: '/tenant/edi/transactions',
+      search: {
+        status: filter?.statuses?.[0],
+        direction: filter?.directions?.[0],
+        transactionType: filter?.transactionTypes?.[0],
+        timeRange: filter?.timeRange,
+      },
+    });
+  };
 
   return (
-    <DashboardProvider repository={dashboardRepository}>
-      <EdiDashboardPage />
-    </DashboardProvider>
+    <EdiDashboardPage
+      onViewTransactions={handleViewTransactions}
+      onTraceClick={(traceId) =>
+        void navigate({ to: '/tenant/edi/transactions/$traceId', params: { traceId } })
+      }
+      getTraceHref={(traceId) => `/tenant/edi/transactions/${traceId}`}
+    />
   );
 }

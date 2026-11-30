@@ -23,39 +23,131 @@ from edi.adapters.outbound.database.replication_registry import REPLICATION_GRAP
 from edi.domain.enums import EDI_CONFIG_APP_ID, EdiEventType
 from edi.domain.routing.enums import WebhookEventType
 
-_EDI_CONFIG_SYNC_EVENTS: dict[str, tuple[str, ConfigChangeAction]] = {
-    EdiEventType.edi_as2_partner_created.value: ("as2_partner", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_as2_partner_updated.value: ("as2_partner", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_as2_partner_deleted.value: ("as2_partner", ConfigChangeAction.DELETE),
-    EdiEventType.edi_as2_partnership_created.value: ("as2_partnership", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_as2_partnership_updated.value: ("as2_partnership", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_as2_partnership_deleted.value: ("as2_partnership", ConfigChangeAction.DELETE),
-    EdiEventType.edi_sftp_partner_created.value: ("sftp_partner", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_sftp_partner_updated.value: ("sftp_partner", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_sftp_partner_deleted.value: ("sftp_partner", ConfigChangeAction.DELETE),
-    WebhookEventType.webhook_created.value: ("webhook", ConfigChangeAction.UPSERT),
-    WebhookEventType.webhook_updated.value: ("webhook", ConfigChangeAction.UPSERT),
-    WebhookEventType.webhook_deleted.value: ("webhook", ConfigChangeAction.DELETE),
-    EdiEventType.edi_inbound_route_created.value: ("inbound_route", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_inbound_route_updated.value: ("inbound_route", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_inbound_route_deleted.value: ("inbound_route", ConfigChangeAction.DELETE),
-    EdiEventType.edi_outbound_route_created.value: ("outbound_route", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_outbound_route_updated.value: ("outbound_route", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_outbound_route_deleted.value: ("outbound_route", ConfigChangeAction.DELETE),
-    EdiEventType.edi_header_created.value: ("outbound_edi_header", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_header_updated.value: ("outbound_edi_header", ConfigChangeAction.UPSERT),
-    EdiEventType.edi_header_deleted.value: ("outbound_edi_header", ConfigChangeAction.DELETE),
+_EDI_CONFIG_SYNC_EVENTS: dict[str, tuple[str, ConfigChangeAction, str]] = {
+    EdiEventType.edi_local_as2_profile_created.value: (
+        "local_as2_profile",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_local_as2_profile_updated.value: (
+        "local_as2_profile",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_local_as2_profile_deleted.value: (
+        "local_as2_profile",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
+    EdiEventType.edi_trading_partner_created.value: (
+        "trading_partner",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_trading_partner_updated.value: (
+        "trading_partner",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_trading_partner_deleted.value: (
+        "trading_partner",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
+    EdiEventType.edi_as2_connection_created.value: (
+        "as2_connection",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_as2_connection_updated.value: (
+        "as2_connection",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_as2_connection_deleted.value: (
+        "as2_connection",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
+    EdiEventType.edi_sftp_connection_created.value: (
+        "sftp_connection",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_sftp_connection_updated.value: (
+        "sftp_connection",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_sftp_connection_deleted.value: (
+        "sftp_connection",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
+    WebhookEventType.webhook_created.value: ("webhook", ConfigChangeAction.UPSERT, "webhook_id"),
+    WebhookEventType.webhook_updated.value: ("webhook", ConfigChangeAction.UPSERT, "webhook_id"),
+    WebhookEventType.webhook_deleted.value: ("webhook", ConfigChangeAction.DELETE, "webhook_id"),
+    EdiEventType.edi_inbound_route_created.value: (
+        "inbound_route",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_inbound_route_updated.value: (
+        "inbound_route",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_inbound_route_deleted.value: (
+        "inbound_route",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
+    EdiEventType.edi_outbound_route_created.value: (
+        "outbound_route",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_outbound_route_updated.value: (
+        "outbound_route",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_outbound_route_deleted.value: (
+        "outbound_route",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
+    EdiEventType.edi_envelope_created.value: (
+        "edi_envelope",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_envelope_updated.value: (
+        "edi_envelope",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_envelope_deleted.value: (
+        "edi_envelope",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
+    EdiEventType.edi_partner_account_created.value: (
+        "partner_account",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_partner_account_updated.value: (
+        "partner_account",
+        ConfigChangeAction.UPSERT,
+        "resource_id",
+    ),
+    EdiEventType.edi_partner_account_deleted.value: (
+        "partner_account",
+        ConfigChangeAction.DELETE,
+        "resource_id",
+    ),
 }
-
-_RESOURCE_ID_KEYS: tuple[str, ...] = (
-    "partner_id",
-    "partnership_id",
-    "webhook_id",
-    "route_id",
-    "header_id",
-    "resource_id",
-    "id",
-)
 
 
 class _IdentifiableModel(Protocol):
@@ -72,14 +164,6 @@ def _normalize_changelog_value(value: object) -> JsonValue:
     if isinstance(value, (list, tuple)):
         return [_normalize_changelog_value(item) for item in value]
     return str(value)
-
-
-def _extract_resource_id(payload_dict: Mapping[str, object]) -> str:
-    for key in _RESOURCE_ID_KEYS:
-        val = payload_dict.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return ""
 
 
 class DomainEventCarrier(Protocol):
@@ -164,16 +248,17 @@ class GlobalSqlAlchemyRepository(PlatformBaseSqlAlchemyRepository):
         mapping = _EDI_CONFIG_SYNC_EVENTS.get(event_name)
         if mapping is None:
             return
-        entity_type, action = mapping
-        entity_id = _extract_resource_id(payload_dict)
-        if not entity_id:
+        entity_type, action, id_field = mapping
+        raw_entity_id = payload_dict.get(id_field)
+        if not isinstance(raw_entity_id, str) or not raw_entity_id:
             return
+        entity_id = raw_entity_id
 
         changelog_payload: JsonDict = {
             str(k): _normalize_changelog_value(v) for k, v in payload_dict.items()
         }
         if action == ConfigChangeAction.UPSERT and entity_type in REPLICATION_GRAPH:
-            await self.session.flush()
+            await self.flush()
             spec = REPLICATION_GRAPH[entity_type]
             cp_model = cast(type[_IdentifiableModel], spec.control_plane_model)
             row = (
