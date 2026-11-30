@@ -45,7 +45,29 @@ def resolve_and_validate_host(
                 f"Unparsable IP address '{ip_str}' for host '{clean_host}'"
             ) from exc
 
-        if not allow_local and not ip.is_global:
+        effective_ip = (
+            ip.ipv4_mapped
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
+            else ip
+        )
+
+        if (
+            effective_ip.is_link_local
+            or effective_ip.is_multicast
+            or effective_ip.is_unspecified
+            or effective_ip.is_reserved
+        ):
+            logger.error(
+                "sftp_ssrf_blocked",
+                host=clean_host,
+                resolved_ip=ip_str,
+                reason="restricted_range",
+            )
+            raise SftpHostValidationError(
+                f"SSRF blocked: host '{clean_host}' resolved to restricted address '{ip_str}'"
+            )
+
+        if not allow_local and not effective_ip.is_global:
             logger.error(
                 "sftp_ssrf_blocked",
                 host=clean_host,

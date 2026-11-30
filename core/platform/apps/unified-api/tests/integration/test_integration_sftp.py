@@ -4,6 +4,7 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from edi.adapters.outbound.sftp.paramiko_sftp_tester import ParamikoSftpTesterAdapter
 from fastapi import FastAPI
 
 from unified_api.adapters.inbound.http.dependencies.edi.services import get_sftp_tester
@@ -72,19 +73,40 @@ async def test_sftp_connections_crud_security_guards(
     )
     assert idor_create_res.status_code == 422
 
-    # 4. SSRF protection blocks loopback/private addresses
-    ssrf_res = await auth_client.post(
+    # 4a. SSRF protection ALWAYS blocks cloud metadata / link-local addresses (even with allow_local)
+    imds_res = await auth_client.post(
         f"{sftp_url}/test",
         json={
-            "host": "127.0.0.1",
+            "host": "169.254.169.254",
             "port": 22,
             "username": "testuser",
             "password": "ephemeral-test-value",
         },
     )
-    assert ssrf_res.status_code == 200
-    assert ssrf_res.json()["success"] is False
-    assert "SSRF blocked" in ssrf_res.json()["reason"]
+    assert imds_res.status_code == 200
+    assert imds_res.json()["success"] is False
+    assert "SSRF blocked" in imds_res.json()["reason"]
+
+    # 4b. Production SSRF posture (allow_local=False) blocks loopback/private addresses
+    edi_sub_app: FastAPI | None = app.state.edi_app
+    assert edi_sub_app is not None
+    strict_tester = ParamikoSftpTesterAdapter(allow_local=False)
+    edi_sub_app.dependency_overrides[get_sftp_tester] = lambda: strict_tester
+    try:
+        ssrf_res = await auth_client.post(
+            f"{sftp_url}/test",
+            json={
+                "host": "127.0.0.1",
+                "port": 22,
+                "username": "testuser",
+                "password": "ephemeral-test-value",
+            },
+        )
+        assert ssrf_res.status_code == 200
+        assert ssrf_res.json()["success"] is False
+        assert "SSRF blocked" in ssrf_res.json()["reason"]
+    finally:
+        edi_sub_app.dependency_overrides.pop(get_sftp_tester, None)
 
     # 5. Create SFTP Connection without credentials returns 422/400 validation error
     missing_creds = await auth_client.post(
@@ -130,8 +152,6 @@ async def test_sftp_connections_crud_security_guards(
     assert upd_res.json()["port"] == 2222
 
     # 8. Test Saved & Ad-Hoc SFTP Connection via injected stub tester
-    edi_sub_app: FastAPI | None = app.state.edi_app
-    assert edi_sub_app is not None
     stub_tester = _StubSftpTester(lambda: (True, None))
     edi_sub_app.dependency_overrides[get_sftp_tester] = lambda: stub_tester
     try:

@@ -92,19 +92,18 @@ async def test_provision_tenant_missing_identity_subject(
     auth_client: httpx.AsyncClient, monkeypatch
 ):
     """
-    Negative test case: Ensure a 400 is returned (with observability logs in the router)
-    if the IdentityContext lacks a subject ID.
+    Negative security test: the 4-Layer Local PDP must fail closed (403)
+    when the IdentityContext has an empty subject ID.
     """
-
     fake_identity = IdentityContext(
-        subject="",  # Missing subject
+        subject="",
         tenant_id=PLATFORM_TENANT_ID,
         organization_id=None,
         authorized_tenants={"some-tenant", PLATFORM_TENANT_ID},
         tenant_roles={PLATFORM_TENANT_ID: ["admin"]},
         roles=("platform_admin",),
         permissions=(),
-        claims={"is_m2m": True},
+        claims={"iss": "https://test.identity.local"},
         capabilities={"*"},
     )
 
@@ -120,5 +119,41 @@ async def test_provision_tenant_missing_identity_subject(
         "/api/v1/tenants",
         json={"name": "Negative Test Tenant"},
     )
-    assert res.status_code == 400
-    assert "creator ID missing" in res.json()["detail"]
+    assert res.status_code == 403
+    assert res.json()["detail"]["code"].startswith("DENIED_")
+
+
+@pytest.mark.asyncio
+async def test_provision_tenant_rejects_m2m_machine_identity(
+    auth_client: httpx.AsyncClient, monkeypatch
+):
+    """
+    Negative security test: M2M machine tokens must be denied platform:admin actions
+    by the 4-Layer Local PDP with DENIED_MACHINE_ACTION_FORBIDDEN.
+    """
+    fake_identity = IdentityContext(
+        subject="tok_m2m_test",
+        tenant_id=PLATFORM_TENANT_ID,
+        organization_id=None,
+        authorized_tenants={PLATFORM_TENANT_ID},
+        tenant_roles={},
+        roles=(),
+        permissions=(),
+        claims={"is_m2m": True},
+        capabilities={"*"},
+    )
+
+    async def fake_authenticate_api_key(*args, **kwargs):
+        return Result.ok(fake_identity)
+
+    monkeypatch.setattr(
+        "ucp.application.use_cases.authenticators.api_key_strategy.authenticate_api_key",
+        fake_authenticate_api_key,
+    )
+
+    res = await auth_client.post(
+        "/api/v1/tenants",
+        json={"name": "M2M Forbidden Tenant"},
+    )
+    assert res.status_code == 403
+    assert res.json()["detail"]["code"] == "DENIED_MACHINE_ACTION_FORBIDDEN"

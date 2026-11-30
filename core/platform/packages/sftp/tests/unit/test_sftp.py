@@ -51,6 +51,26 @@ def test_resolve_and_validate_host_allow_local() -> None:
     assert "127.0.0.1" in ips
 
 
+def test_resolve_and_validate_host_blocks_imds_even_when_allow_local() -> None:
+    with pytest.raises(SftpHostValidationError, match="SSRF blocked"):
+        resolve_and_validate_host("169.254.169.254", allow_local=True)
+
+
+def test_resolve_and_validate_host_blocks_unspecified_even_when_allow_local() -> None:
+    with pytest.raises(SftpHostValidationError, match="SSRF blocked"):
+        resolve_and_validate_host("::", allow_local=True)
+
+
+def test_resolve_and_validate_host_blocks_ipv4_mapped_imds_even_when_allow_local() -> None:
+    with pytest.raises(SftpHostValidationError, match="SSRF blocked"):
+        resolve_and_validate_host("::ffff:169.254.169.254", allow_local=True)
+
+
+def test_resolve_and_validate_host_blocks_reserved_even_when_allow_local() -> None:
+    with pytest.raises(SftpHostValidationError, match="SSRF blocked"):
+        resolve_and_validate_host("240.0.0.1", allow_local=True)
+
+
 def test_parse_client_private_key_rsa() -> None:
     pem = _generate_rsa_private_key_pem()
     pkey = parse_client_private_key(pem)
