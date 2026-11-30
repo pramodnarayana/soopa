@@ -70,10 +70,16 @@ class EdiControlPlaneSqsSettings(CleanBaseSettings):
         validation_alias="SQS_CONTROL_PLANE_JOBS_QUEUE_URL",
         description="The SQS queue URL for EDI Control Plane Jobs",
     )
+    platform_events_queue_url: str = Field(
+        default="db://edi-platform-events.fifo",
+        validation_alias="SQS_EDI_PLATFORM_EVENTS_QUEUE_URL",
+        description="The Pub/Sub queue URI for EDI consumption of platform lifecycle events",
+    )
 
     def pubsub_uris(self) -> dict[str, str | None]:
         return {
             "SQS_CONTROL_PLANE_JOBS_QUEUE_URL": self.control_plane_jobs_queue_url,
+            "SQS_EDI_PLATFORM_EVENTS_QUEUE_URL": self.platform_events_queue_url,
         }
 
 

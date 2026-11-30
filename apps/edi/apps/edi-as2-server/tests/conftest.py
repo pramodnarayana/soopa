@@ -1,13 +1,3 @@
-import uuid
-
-from secret_store.ports.secret_store_port import (
-    Category,
-    normalize_prefixed_category_ref,
-)
-from seedwork import generate_id
-
-from as2_server.main import app
-
 """
 Shared test fixtures for the AS2 Server integration tests.
 
@@ -15,7 +5,7 @@ Key fixtures:
   - sender_keypair / receiver_keypair: Real RSA-2048 keys + self-signed X.509 certs
   - signed_as2_payload: A real multipart/signed AS2 body
   - encrypted_as2_payload: A real enveloped PKCS#7 AS2 body
-  - as2_client: FastAPI AsyncClient wired with NoOp observability + faked DB
+  - as2_client: FastAPI AsyncClient wired with NoOp observability + faked DB + V1 tenant slug resolver
 """
 
 import asyncio
@@ -24,6 +14,7 @@ import datetime
 import os
 import subprocess
 import tempfile
+import uuid
 from collections.abc import AsyncGenerator
 from typing import NamedTuple
 
@@ -36,30 +27,28 @@ from cryptography.x509.oid import NameOID
 from database.provider import get_async_engine
 from database.testing import get_test_shard_url_async
 from dotenv import load_dotenv
-from edi.adapters.outbound.database.models.control_plane import (
-    AS2Partner,
-    AS2Partnership,
+from edi.adapters.outbound.database.models.data_plane import (
+    As2Connection,
     InboundRoute,
+    LocalAs2Profile,
+    TradingPartner,
 )
 from edi.adapters.outbound.security.smime_crypto_service import SmimeCryptoService
+from edi.ports.outbound.tenant_slug_resolver_port import TenantRoutingInfo
 from httpx import ASGITransport, AsyncClient
-from identity.domain.identity_context import PLATFORM_TENANT_ID
 from observability import NoOpLogger, NoOpMetrics, NoOpTracer, ObservabilityProvider
+from secret_store.ports.secret_store_port import (
+    Category,
+    normalize_prefixed_category_ref,
+)
+from seedwork import generate_id
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from as2_server.dependencies import get_global_session, get_session, get_vault_service
+from as2_server.dependencies import get_vault_service
+from as2_server.main import app
+from as2_server.settings import get_settings
 
 load_dotenv()
-
-"""
-Shared test fixtures for the AS2 Server integration tests.
-
-Key fixtures:
-  - sender_keypair / receiver_keypair: Real RSA-2048 keys + self-signed X.509 certs
-  - signed_as2_payload: A real multipart/signed AS2 body
-  - encrypted_as2_payload: A real enveloped PKCS#7 AS2 body
-  - as2_client: FastAPI AsyncClient wired with NoOp observability + faked DB
-"""
 
 
 @pytest.fixture(scope="session")
@@ -192,19 +181,16 @@ def _generate_keypair(as2_id: str) -> KeyPair:
 
 @pytest.fixture(scope="session")
 def sender_keypair() -> KeyPair:
-    """The Trading Partner (sender) key pair."""
     return _generate_keypair("PARTNER-AS2-ID")
 
 
 @pytest.fixture(scope="session")
 def receiver_keypair() -> KeyPair:
-    """Our server (receiver) key pair."""
     return _generate_keypair("SOOPAEDI-AS2-ID")
 
 
 @pytest.fixture(scope="session")
 def edi_payload() -> bytes:
-    """A minimal but realistic EDI X12 850 Purchase Order payload."""
     return (
         b"ISA*00*          *00*          *ZZ*PARTNER         *ZZ*SOOPAEDI       "
         b"*260101*1200*^*00501*000000001*0*P*:\n"
@@ -221,7 +207,6 @@ def edi_payload() -> bytes:
 
 @pytest.fixture(scope="session")
 def signed_as2_payload(sender_keypair: KeyPair, edi_payload: bytes) -> bytes:
-    """Creates a real S/MIME multipart/signed AS2 payload using the sender's private key."""
     with (
         tempfile.NamedTemporaryFile(delete=False, suffix=".pem") as key_f,
         tempfile.NamedTemporaryFile(delete=False, suffix=".pem") as cert_f,
@@ -262,7 +247,6 @@ def signed_as2_payload(sender_keypair: KeyPair, edi_payload: bytes) -> bytes:
 
 @pytest.fixture(scope="session")
 def encrypted_as2_payload(receiver_keypair: KeyPair, edi_payload: bytes) -> bytes:
-    """Creates a real S/MIME PKCS#7 enveloped payload encrypted to the receiver's public cert."""
     with (
         tempfile.NamedTemporaryFile(delete=False, suffix=".pem") as cert_f,
         tempfile.NamedTemporaryFile(delete=False) as in_f,
@@ -295,36 +279,24 @@ def encrypted_as2_payload(receiver_keypair: KeyPair, edi_payload: bytes) -> byte
 
 
 class ISALookupConfig:
-    """
-    Mutable container for controlling ISA lookup results per test.
-    Tests can set these to control what scalar_one_or_none/fetchall return.
-    """
-
     def __init__(self) -> None:
-
-        # Default: single match found (existing behavior)
         self.scalar_result = generate_id("id")
         self.fetchall_result = [(uuid.uuid4(),)]
         self.first_result = None
 
     def set_no_match(self) -> None:
-        """Configure ISA lookup to return no match."""
         self.scalar_result = None
         self.fetchall_result = []
         self.first_result = None
 
-    def set_single_match(self, tenant_id: str = None) -> None:
-        """Configure ISA lookup to return a single match."""
-
+    def set_single_match(self, tenant_id: str | None = None) -> None:
         tid = tenant_id if tenant_id else generate_id("id")
         self.scalar_result = tid
         self.fetchall_result = [(uuid.UUID(tid) if tenant_id else uuid.uuid4(),)]
         self.first_result = None
 
     def set_multiple_matches(self) -> None:
-        """Configure ISA lookup to return multiple matches (ambiguous)."""
-
-        self.scalar_result = None  # scalar_one_or_none won't be used for ambiguity check
+        self.scalar_result = None
         self.fetchall_result = [(uuid.uuid4(),), (uuid.uuid4(),)]
         self.first_result = None
 
@@ -336,11 +308,25 @@ class FakeTenantResolver:
     async def resolve_shard(self, tenant_id: str) -> tuple[str, str]:
         return ("test-shard", self._shard_dsn)
 
-    async def resolve_routing_config(self, tenant_id: str) -> dict:
+    async def resolve_routing_config(self, tenant_id: str) -> dict[str, object]:
         return {}
 
     async def get_tenant_db_url(self, tenant_id: str) -> str:
         return self._shard_dsn
+
+
+class FakeTenantSlugResolver:
+    def __init__(self, tenant_id: str = "test-tenant", slug: str = "acme") -> None:
+        self._tenant_id = tenant_id
+        self._slug = slug
+
+    async def resolve_by_slug(self, slug: str) -> TenantRoutingInfo | None:
+        if slug == self._slug:
+            return TenantRoutingInfo(tenant_id=self._tenant_id, slug=self._slug, status="active")
+        return None
+
+    async def get_slug_by_tenant_id(self, tenant_id: str) -> str | None:
+        return self._slug if tenant_id == self._tenant_id else None
 
 
 class FakeS3Storage:
@@ -382,90 +368,79 @@ async def as2_client(
     tenant_db_session,
     tenant_db_engine,
 ) -> AsyncGenerator[AsyncClient, None]:
-    """
-    FastAPI AsyncClient pre-configured with:
-    - NoOp observability (no infra required)
-    - Faked database session
-    - Sender's public cert available as a known Trading Partner
-    - ISA lookup results configurable via isa_lookup_config attribute
-    """
-    # Wire NoOp observability — tests run with zero telemetry infrastructure
     ObservabilityProvider.configure(
         tracer=NoOpTracer(),
         metrics=NoOpMetrics(),
         logger=NoOpLogger(),
     )
 
-    # Seed the AS2 Keypair into the global_db_session
-    tenant_id = PLATFORM_TENANT_ID
-    sender_partner = AS2Partner(
-        id=generate_id("as2p"),
+    tenant_id = "test-tenant"
+    local_profile = LocalAs2Profile(
+        id=generate_id("lap"),
         tenant_id=tenant_id,
-        name="Test Sender Partner",
-        as2_id=sender_keypair.as2_id,
-        public_cert_pem=sender_keypair.public_cert_pem.decode(),
-        is_local=False,
-        active=True,
-    )
-    receiver_partner = AS2Partner(
-        id=generate_id("as2p"),
-        tenant_id=tenant_id,
-        name="Test Receiver Partner",
+        name="Test Local AS2 Profile",
         as2_id=receiver_keypair.as2_id,
-        public_cert_pem=receiver_keypair.public_cert_pem.decode(),
-        is_local=True,
+        environment="PROD",
+        is_default=True,
         active=True,
+        public_cert_pem=receiver_keypair.public_cert_pem.decode(),
         private_key_vault_ref="fake-vault-ref",
     )
-    partnership = AS2Partnership(
-        id=generate_id("as2ps"),
+    trading_partner = TradingPartner(
+        id=generate_id("tp"),
         tenant_id=tenant_id,
-        name="Test AS2 Partnership",
-        local_partner_id=receiver_partner.id,
-        remote_partner_id=sender_partner.id,
+        name="Test Sender Partner",
+        status="ACTIVE",
+    )
+    tenant_db_session.add_all([local_profile, trading_partner])
+    await tenant_db_session.flush()
+
+    connection = As2Connection(
+        id=generate_id("as2c"),
+        tenant_id=tenant_id,
+        trading_partner_id=trading_partner.id,
+        local_profile_id=local_profile.id,
+        name="Test AS2 Connection",
+        environment="PROD",
+        remote_as2_id=sender_keypair.as2_id,
+        remote_url="https://partner.example.com/inbox",
+        remote_signing_cert_pem=sender_keypair.public_cert_pem.decode(),
+        require_signed_inbound=False,
+        require_encrypted_inbound=False,
         active=True,
     )
     inbound_route = InboundRoute(
         id=generate_id("route"),
-        tenant_id="test-tenant",
+        tenant_id=tenant_id,
+        trading_partner_id=trading_partner.id,
         name="Test AS2 Inbound Route",
         isa_sender_id="PARTNER",
         isa_receiver_id="SOOPAEDI",
         transaction_type="850",
-        as2_partner_id=sender_partner.id,
+        as2_connection_id=connection.id,
         active=True,
     )
-    global_db_session.add_all([sender_partner, receiver_partner, partnership, inbound_route])
-    await global_db_session.flush()
-
-    # Create configurable ISA lookup state
-    isa_lookup_config = ISALookupConfig()
-
-    async def override_get_global_session() -> AsyncGenerator[AsyncSession, None]:
-        yield global_db_session
-
-    async def override_get_session() -> AsyncGenerator[AsyncSession, None]:
-        yield tenant_db_session
+    tenant_db_session.add_all([connection, inbound_route])
+    await tenant_db_session.flush()
 
     app.state.s3_storage = FakeS3Storage()
-    app.dependency_overrides[get_session] = override_get_session
-    app.dependency_overrides[get_global_session] = override_get_global_session
-
     app.dependency_overrides[get_vault_service] = lambda: FakeHostVault(
         receiver_keypair.private_key_pem
     )
 
-    # Provide the fake db router and tenant resolver
     shard_dsn = str(tenant_db_engine.url)
     app.state.db_router = FakeDatabaseRouter(
         global_session=global_db_session, tenant_session=tenant_db_session
     )
     app.state.tenant_resolver = FakeTenantResolver(shard_dsn=shard_dsn)
+    app.state.tenant_slug_resolver = FakeTenantSlugResolver(tenant_id=tenant_id, slug="acme")
     app.state.crypto_service = SmimeCryptoService()
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # Attach the config to the client so tests can modify it
-        client.isa_lookup_config = isa_lookup_config
+    as2_base_domain = get_settings().as2_base_domain
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url=f"http://acme.{as2_base_domain}",
+    ) as client:
         yield client
 
         app.dependency_overrides.clear()

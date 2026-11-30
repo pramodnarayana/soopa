@@ -1,0 +1,19 @@
+"""Outbound Port for EDI Envelope persistence."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Protocol
+
+from edi.domain.routing.edi_envelope import EdiEnvelope
+
+
+class EdiEnvelopeRepositoryPort(Protocol):
+    async def save(self, aggregate: EdiEnvelope) -> None: ...
+    async def delete(self, aggregate: EdiEnvelope) -> None: ...
+    async def get_by_id(self, tenant_id: str, envelope_id: str) -> EdiEnvelope | None: ...
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[EdiEnvelope]: ...
+    async def list_by_partner(
+        self, tenant_id: str, trading_partner_id: str
+    ) -> Sequence[EdiEnvelope]: ...
+    async def is_in_use(self, tenant_id: str, envelope_id: str) -> bool: ...

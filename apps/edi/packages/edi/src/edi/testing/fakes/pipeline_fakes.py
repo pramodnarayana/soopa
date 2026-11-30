@@ -1,3 +1,7 @@
+"""In-memory Data Plane & Pipeline test fakes matching V1 EDI & AS2 Ports."""
+
+from __future__ import annotations
+
 import base64
 import hashlib
 import uuid
@@ -12,43 +16,83 @@ from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
 from strace.testing import InMemoryTraceRepository
 
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
-from edi.domain.partner.sftp.partner import SFTPPartner
-from edi.domain.routing.enums import EdiConnectionType, EdiDirection, ProcessingMode
+from edi.domain.partner.as2.connection import As2Connection
+from edi.domain.partner.as2.local_profile import LocalAs2Profile
+from edi.domain.partner.enums import (
+    PartnerAccountStatus,
+    PartnerEnvironment,
+    TradingPartnerStatus,
+)
+from edi.domain.partner.partner_account import PartnerAccount
+from edi.domain.partner.sftp.connection import SftpConnection
+from edi.domain.partner.trading_partner import TradingPartner
+from edi.domain.routing.constants import WILDCARD_TRANSACTION_TYPE
+from edi.domain.routing.content_match_rule import (
+    ContentMatchRule,
+    JsonPathRule,
+    SegmentQualifierRule,
+    parse_content_match_rule,
+)
+from edi.domain.routing.edi_envelope import EdiEnvelope
+from edi.domain.routing.enums import (
+    EdiConnectionType,
+    EdiDirection,
+    EdiEnvelopeStandard,
+    EdiUsageIndicator,
+    ProcessingMode,
+)
+from edi.domain.routing.inbound_resolution import (
+    InboundRouteCandidate,
+    InboundRouteResolution,
+    InboundRouteResolutionStatus,
+    resolve_inbound_route_candidates,
+)
 from edi.domain.routing.inbound_route import InboundRoute
-from edi.domain.routing.outbound_header import OutboundEdiHeader
-from edi.domain.routing.outbound_route import OutboundRoute
+from edi.domain.routing.outbound_route import OutboundRoute, select_outbound_route
 from edi.domain.routing.webhook import Webhook
+from edi.domain.transaction.dashboard import (
+    UNKNOWN_TRANSACTION_TYPE,
+    DashboardKpis,
+    DocumentTypeBreakdownItem,
+    StageFailureBreakdown,
+    TransactionDashboardCriteria,
+    TransactionDashboardSummary,
+    VolumeSeriesBucket,
+    compute_success_rate_pct,
+    fold_bucket_document_types,
+    get_bucket_step,
+    truncate_to_utc_bucket,
+)
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import MessageStatus
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
-from edi.domain.transaction.stage_filter import StageFilterCriterion
+from edi.domain.transaction.summary import (
+    TransactionListCriteria,
+    TransactionOverallStatus,
+    TransactionPage,
+    TransactionStageName,
+    TransactionSummary,
+)
 from edi.ports.outbound.api_gateway_repository import ApiGatewayRepositoryPort
 from edi.ports.outbound.storage_port import StoragePort
+from edi.ports.outbound.transaction_query_repository import TransactionQueryRepositoryPort
 from edi.ports.outbound.transformer_port import ParsedEdiMessage, TransformerPort
 
 if TYPE_CHECKING:
-    from edi.domain.routing.outbound_header import EdiEnvelopeHeaders
+    from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders
 
 
 def _opt_str(val: object) -> str | None:
-    if val is None:
-        return None
-    return str(val)
+    return None if val is None else str(val)
 
 
 def _opt_datetime(val: object) -> datetime | None:
-    if isinstance(val, datetime):
-        return val
-    return None
+    return val if isinstance(val, datetime) else None
 
 
 def _req_datetime(val: object, fallback: datetime) -> datetime:
-    if isinstance(val, datetime):
-        return val
-    return fallback
+    return val if isinstance(val, datetime) else fallback
 
 
 def _coerce_direction(val: object, default: EdiDirection = EdiDirection.INBOUND) -> EdiDirection:
@@ -91,6 +135,9 @@ def _edi_json_from_dict(data: dict[str, object] | None) -> EdiJson | None:
         parent_trace_id=_opt_str(data.get("parent_trace_id")),
         original_trace_id=_opt_str(data.get("original_trace_id")),
         trading_partner_id=_opt_str(data.get("trading_partner_id")),
+        partner_account_id=_opt_str(data.get("partner_account_id")),
+        account_id=_opt_str(data.get("account_id")),
+        account_name=_opt_str(data.get("account_name")),
         transaction_type=_opt_str(data.get("transaction_type")),
         standard=_opt_str(data.get("standard")),
         business_metadata=cast(dict[str, JsonValue], dict(raw_meta))
@@ -133,6 +180,7 @@ def _edi_message_from_dict(data: dict[str, object] | None) -> EdiMessage | None:
         gs_sender_id=_opt_str(data.get("gs_sender_id")),
         gs_receiver_id=_opt_str(data.get("gs_receiver_id")),
         trading_partner_id=_opt_str(data.get("trading_partner_id")),
+        as2_connection_id=_opt_str(data.get("as2_connection_id")),
         as2_sender_id=_opt_str(data.get("as2_sender_id")),
         as2_receiver_id=_opt_str(data.get("as2_receiver_id")),
         message_id=_opt_str(data.get("message_id")),
@@ -152,42 +200,123 @@ def _edi_message_from_dict(data: dict[str, object] | None) -> EdiMessage | None:
         else None,
         storage_uri=_opt_str(data.get("storage_uri")),
         interchange_control_no=_opt_str(data.get("interchange_control_no")),
+        envelope_version=_opt_str(data.get("envelope_version")),
+        usage_indicator=_opt_str(data.get("usage_indicator")),
         file_size_bytes=raw_size if isinstance(raw_size, int) else None,
     )
 
 
-def _outbound_edi_header_from_dict(
-    data: dict[str, object] | None,
-) -> OutboundEdiHeader | None:
+def _edi_envelope_from_dict(data: dict[str, object] | None) -> EdiEnvelope | None:
     if not data:
         return None
     now = datetime.now(UTC)
-    return OutboundEdiHeader(
-        id=str(data.get("id") or "hdr-fake"),
+    raw_standard = str(data.get("standard") or EdiEnvelopeStandard.X12.value).strip().upper()
+    std = EdiEnvelopeStandard(raw_standard)
+    raw_usage = (
+        str(data.get("usage_indicator") or EdiUsageIndicator.PRODUCTION.value).strip().upper()
+    )
+    usage = EdiUsageIndicator(raw_usage)
+    default_qual = "14" if std == EdiEnvelopeStandard.EDIFACT else "ZZ"
+    default_ver = "D96A" if std == EdiEnvelopeStandard.EDIFACT else "005010"
+    return EdiEnvelope(
+        id=str(data.get("id") or "edi_env_fake"),
         tenant_id=str(data.get("tenant_id") or ""),
         trading_partner_id=str(data.get("trading_partner_id") or ""),
-        isa_sender_id=str(data.get("isa_sender_id") or ""),
-        isa_receiver_id=str(data.get("isa_receiver_id") or ""),
-        created_at=_req_datetime(data.get("created_at"), now),
-        updated_at=_req_datetime(data.get("updated_at"), now),
-        name=_opt_str(data.get("name")),
-        isa_sender_qualifier=_opt_str(data.get("isa_sender_qualifier")),
-        isa_receiver_qualifier=_opt_str(data.get("isa_receiver_qualifier")),
+        name=str(data.get("name") or "Envelope"),
+        standard=std,
+        version=str(data.get("version") or default_ver),
+        usage_indicator=usage,
+        interchange_sender_qualifier=str(data.get("interchange_sender_qualifier") or default_qual),
+        interchange_sender_id=str(data.get("interchange_sender_id") or ""),
+        interchange_receiver_qualifier=str(
+            data.get("interchange_receiver_qualifier") or default_qual
+        ),
+        interchange_receiver_id=str(data.get("interchange_receiver_id") or ""),
         gs_sender_id=_opt_str(data.get("gs_sender_id")),
         gs_receiver_id=_opt_str(data.get("gs_receiver_id")),
-        transaction_type=_opt_str(data.get("transaction_type")),
-        default_standard=_opt_str(data.get("default_standard")),
-        default_version=_opt_str(data.get("default_version")),
-        isa_control_version=_opt_str(data.get("isa_control_version")),
-        isa_usage_indicator=_opt_str(data.get("isa_usage_indicator")),
-        gs_version=_opt_str(data.get("gs_version")),
+        syntax_identifier=_opt_str(data.get("syntax_identifier")),
         segment_terminator=_opt_str(data.get("segment_terminator")),
         element_separator=_opt_str(data.get("element_separator")),
         subelement_separator=_opt_str(data.get("subelement_separator")),
+        created_at=_req_datetime(data.get("created_at"), now),
+        updated_at=_req_datetime(data.get("updated_at"), now),
     )
 
 
-def _sftp_partner_from_dict(data: dict[str, object] | None) -> SFTPPartner | None:
+def _local_as2_profile_from_dict(data: dict[str, object] | None) -> LocalAs2Profile | None:
+    if not data:
+        return None
+    now = datetime.now(UTC)
+    raw_env = data.get("environment", "PROD")
+    return LocalAs2Profile(
+        id=str(data.get("id") or "lap-fake"),
+        tenant_id=str(data.get("tenant_id") or ""),
+        name=str(data.get("name") or "Local AS2"),
+        as2_id=str(data.get("as2_id") or ""),
+        environment=PartnerEnvironment(str(raw_env)),
+        is_default=bool(data.get("is_default", True)),
+        public_cert_pem=str(data.get("public_cert_pem") or ""),
+        private_key_vault_ref=str(data.get("private_key_vault_ref") or ""),
+        prev_public_cert_pem=_opt_str(data.get("prev_public_cert_pem")),
+        prev_private_key_vault_ref=_opt_str(data.get("prev_private_key_vault_ref")),
+        active=bool(data.get("active", True)),
+        created_at=_req_datetime(data.get("created_at"), now),
+        updated_at=_req_datetime(data.get("updated_at"), now),
+    )
+
+
+def _trading_partner_from_dict(data: dict[str, object] | None) -> TradingPartner | None:
+    if not data:
+        return None
+    now = datetime.now(UTC)
+    raw_status = data.get("status", "ACTIVE")
+    return TradingPartner(
+        id=str(data.get("id") or "tp-fake"),
+        tenant_id=str(data.get("tenant_id") or ""),
+        name=str(data.get("name") or ""),
+        status=TradingPartnerStatus(str(raw_status)),
+        contact_name=_opt_str(data.get("contact_name")),
+        contact_email=_opt_str(data.get("contact_email")),
+        created_at=_req_datetime(data.get("created_at"), now),
+        updated_at=_req_datetime(data.get("updated_at"), now),
+        deleted_at=_opt_datetime(data.get("deleted_at")),
+    )
+
+
+def _as2_connection_from_dict(data: dict[str, object] | None) -> As2Connection | None:
+    if not data:
+        return None
+    now = datetime.now(UTC)
+    raw_env = data.get("environment", "PROD")
+    return As2Connection(
+        id=str(data.get("id") or "as2c-fake"),
+        tenant_id=str(data.get("tenant_id") or ""),
+        trading_partner_id=str(data.get("trading_partner_id") or ""),
+        local_profile_id=str(data.get("local_profile_id") or ""),
+        name=str(data.get("name") or ""),
+        environment=PartnerEnvironment(str(raw_env)),
+        remote_as2_id=str(data.get("remote_as2_id") or ""),
+        remote_url=str(data.get("remote_url") or ""),
+        remote_signing_cert_pem=_opt_str(data.get("remote_signing_cert_pem")),
+        prev_remote_signing_cert_pem=_opt_str(data.get("prev_remote_signing_cert_pem")),
+        remote_encryption_cert_pem=_opt_str(data.get("remote_encryption_cert_pem")),
+        prev_remote_encryption_cert_pem=_opt_str(data.get("prev_remote_encryption_cert_pem")),
+        encryption_algorithm=str(data.get("encryption_algorithm") or "AES256"),
+        signature_algorithm=str(data.get("signature_algorithm") or "SHA256"),
+        mdn_mode=str(data.get("mdn_mode") or "SYNC"),
+        mdn_signing_algorithm=str(data.get("mdn_signing_algorithm") or "SHA256"),
+        async_mdn_url=_opt_str(data.get("async_mdn_url")),
+        compression_enabled=bool(data.get("compression_enabled", False)),
+        require_signed_inbound=bool(data.get("require_signed_inbound", True)),
+        require_encrypted_inbound=bool(data.get("require_encrypted_inbound", True)),
+        outbound_auth_vault_ref=_opt_str(data.get("outbound_auth_vault_ref")),
+        active=bool(data.get("active", True)),
+        created_at=_req_datetime(data.get("created_at"), now),
+        updated_at=_req_datetime(data.get("updated_at"), now),
+    )
+
+
+def _sftp_connection_from_dict(data: dict[str, object] | None) -> SftpConnection | None:
     if not data:
         return None
     now = datetime.now(UTC)
@@ -196,10 +325,13 @@ def _sftp_partner_from_dict(data: dict[str, object] | None) -> SFTPPartner | Non
     raw_pwd = (
         data.get("password_encrypted") if "password_encrypted" in data else data.get("password")
     )
-    return SFTPPartner(
-        id=str(data.get("id") or "sftp-fake"),
+    raw_env = data.get("environment", "PROD")
+    return SftpConnection(
+        id=str(data.get("id") or "sftpc-fake"),
         tenant_id=str(data.get("tenant_id") or ""),
+        trading_partner_id=str(data.get("trading_partner_id") or ""),
         name=str(data.get("name") or ""),
+        environment=PartnerEnvironment(str(raw_env)),
         host=str(data.get("host") or ""),
         port=port,
         username=str(data.get("username") or ""),
@@ -231,54 +363,14 @@ def _webhook_from_dict(data: dict[str, object] | None) -> Webhook | None:
     )
 
 
-def _as2_partner_from_dict(data: dict[str, object] | None) -> AS2Partner | None:
-    if not data:
-        return None
-    now = datetime.now(UTC)
-    return AS2Partner(
-        id=str(data.get("id") or "as2p-fake"),
-        as2_id=str(data.get("as2_id") or ""),
-        name=str(data.get("name") or ""),
-        is_local=bool(data.get("is_local", False)),
-        created_at=_req_datetime(data.get("created_at"), now),
-        updated_at=_req_datetime(data.get("updated_at"), now),
-        tenant_id=_opt_str(data.get("tenant_id")),
-        public_cert_pem=_opt_str(data.get("public_cert_pem")),
-        public_cert_vault_ref=_opt_str(data.get("public_cert_vault_ref")),
-        private_key_vault_ref=_opt_str(data.get("private_key_vault_ref")),
-        prev_public_cert_pem=_opt_str(data.get("prev_public_cert_pem")),
-        prev_public_cert_vault_ref=_opt_str(data.get("prev_public_cert_vault_ref")),
-        prev_private_key_vault_ref=_opt_str(data.get("prev_private_key_vault_ref")),
-        url=_opt_str(data.get("url")),
-        active=bool(data.get("active", False)),
-    )
-
-
-def _as2_partnership_from_dict(
-    data: dict[str, object] | None,
-) -> AS2Partnership | None:
-    if not data:
-        return None
-    now = datetime.now(UTC)
-    raw_flags = data.get("advanced_flags")
-    return AS2Partnership(
-        id=str(data.get("id") or "as2s-fake"),
-        name=str(data.get("name") or ""),
-        local_partner_id=str(data.get("local_partner_id") or ""),
-        remote_partner_id=str(data.get("remote_partner_id") or ""),
-        mdn_type=str(data.get("mdn_type") or "SYNC"),
-        encryption_algorithm=str(data.get("encryption_algorithm") or "aes256_cbc"),
-        signature_algorithm=str(data.get("signature_algorithm") or "sha256"),
-        created_at=_req_datetime(data.get("created_at"), now),
-        updated_at=_req_datetime(data.get("updated_at"), now),
-        tenant_id=_opt_str(data.get("tenant_id")),
-        credentials_vault_ref=_opt_str(data.get("credentials_vault_ref")),
-        mdn_url=_opt_str(data.get("mdn_url")),
-        advanced_flags=cast(dict[str, JsonValue], dict(raw_flags))
-        if isinstance(raw_flags, dict)
-        else None,
-        active=bool(data.get("active", False)),
-    )
+def _parse_fake_content_rule(raw_rule: object) -> ContentMatchRule | None:
+    if isinstance(raw_rule, (SegmentQualifierRule, JsonPathRule)):
+        return raw_rule
+    if isinstance(raw_rule, dict):
+        res = parse_content_match_rule(cast(JsonDict, raw_rule))
+        if res.is_ok:
+            return res.unwrap()
+    return None
 
 
 def _inbound_route_from_dict(data: dict[str, object] | None) -> InboundRoute | None:
@@ -288,36 +380,28 @@ def _inbound_route_from_dict(data: dict[str, object] | None) -> InboundRoute | N
     raw_mode = data.get("processing_mode")
     raw_conn = data.get("connection_type")
     raw_dir = data.get("direction")
-    raw_created = data.get("created_at")
-    raw_updated = data.get("updated_at")
     return InboundRoute(
         id=str(data.get("id") or "route-fake"),
         tenant_id=str(data.get("tenant_id") or ""),
-        name=str(data["name"]) if data.get("name") is not None else None,
-        isa_sender_id=str(data.get("isa_sender_id") or ""),
-        isa_receiver_id=str(data.get("isa_receiver_id") or ""),
+        name=_opt_str(data.get("name")),
+        isa_sender_id=_opt_str(data.get("isa_sender_id")),
+        isa_receiver_id=_opt_str(data.get("isa_receiver_id")),
         active=bool(data.get("active", True)),
-        created_at=raw_created if isinstance(raw_created, datetime) else now,
-        updated_at=raw_updated if isinstance(raw_updated, datetime) else now,
-        trading_partner_id=str(data["trading_partner_id"])
-        if data.get("trading_partner_id") is not None
-        else None,
-        gs_sender_id=str(data["gs_sender_id"]) if data.get("gs_sender_id") is not None else None,
-        gs_receiver_id=str(data["gs_receiver_id"])
-        if data.get("gs_receiver_id") is not None
-        else None,
-        transaction_type=str(data["transaction_type"])
-        if data.get("transaction_type") is not None
-        else None,
+        created_at=_req_datetime(data.get("created_at"), now),
+        updated_at=_req_datetime(data.get("updated_at"), now),
+        trading_partner_id=str(data.get("trading_partner_id") or ""),
+        partner_account_id=_opt_str(data.get("partner_account_id")),
+        gs_sender_id=_opt_str(data.get("gs_sender_id")),
+        gs_receiver_id=_opt_str(data.get("gs_receiver_id")),
+        transaction_type=_opt_str(data.get("transaction_type")),
+        content_match_rule=_parse_fake_content_rule(data.get("content_match_rule")),
         processing_mode=ProcessingMode(str(raw_mode)) if raw_mode else None,
         direction=EdiDirection(str(raw_dir)) if raw_dir else EdiDirection.INBOUND,
-        webhook_id=str(data["webhook_id"]) if data.get("webhook_id") else None,
-        as2_partner_id=str(data["as2_partner_id"]) if data.get("as2_partner_id") else None,
-        sftp_partner_id=str(data["sftp_partner_id"]) if data.get("sftp_partner_id") else None,
+        webhook_id=_opt_str(data.get("webhook_id")),
+        as2_connection_id=_opt_str(data.get("as2_connection_id")),
+        sftp_connection_id=_opt_str(data.get("sftp_connection_id")),
         connection_type=EdiConnectionType(str(raw_conn)) if raw_conn else None,
-        destination_name=str(data["destination_name"])
-        if data.get("destination_name") is not None
-        else None,
+        destination_name=_opt_str(data.get("destination_name")),
     )
 
 
@@ -327,27 +411,40 @@ def _outbound_route_from_dict(data: dict[str, object] | None) -> OutboundRoute |
     now = datetime.now(UTC).replace(tzinfo=None)
     raw_conn = data.get("connection_type")
     raw_dir = data.get("direction")
-    wh_id = data.get("webhook_id") or data.get("webhook_partner_id")
-    raw_created = data.get("created_at")
-    raw_updated = data.get("updated_at")
     return OutboundRoute(
         id=str(data.get("id") or "route-fake"),
         tenant_id=str(data.get("tenant_id") or ""),
-        trading_partner_id=str(data["trading_partner_id"])
-        if data.get("trading_partner_id") is not None
-        else None,
-        name=str(data["name"]) if data.get("name") is not None else None,
+        trading_partner_id=str(data.get("trading_partner_id") or ""),
+        partner_account_id=_opt_str(data.get("partner_account_id")),
+        name=_opt_str(data.get("name")),
+        transaction_type=str(data.get("transaction_type") or WILDCARD_TRANSACTION_TYPE),
+        edi_envelope_id=_opt_str(data.get("edi_envelope_id")),
         active=bool(data.get("active", True)),
-        created_at=raw_created if isinstance(raw_created, datetime) else now,
-        updated_at=raw_updated if isinstance(raw_updated, datetime) else now,
+        created_at=_req_datetime(data.get("created_at"), now),
+        updated_at=_req_datetime(data.get("updated_at"), now),
         direction=EdiDirection(str(raw_dir)) if raw_dir else EdiDirection.OUTBOUND,
-        as2_partner_id=str(data["as2_partner_id"]) if data.get("as2_partner_id") else None,
-        sftp_partner_id=str(data["sftp_partner_id"]) if data.get("sftp_partner_id") else None,
-        webhook_id=str(wh_id) if wh_id else None,
+        as2_connection_id=_opt_str(data.get("as2_connection_id")),
+        sftp_connection_id=_opt_str(data.get("sftp_connection_id")),
         connection_type=EdiConnectionType(str(raw_conn)) if raw_conn else None,
-        destination_name=str(data["destination_name"])
-        if data.get("destination_name") is not None
-        else None,
+        destination_name=_opt_str(data.get("destination_name")),
+    )
+
+
+def _partner_account_from_dict(data: dict[str, object] | None) -> PartnerAccount | None:
+    if not data:
+        return None
+    now = datetime.now(UTC)
+    raw_status = data.get("status", PartnerAccountStatus.ACTIVE.value)
+    return PartnerAccount(
+        id=str(data.get("id") or "edi_acct_fake"),
+        tenant_id=str(data.get("tenant_id") or ""),
+        trading_partner_id=str(data.get("trading_partner_id") or ""),
+        account_id=str(data.get("account_id") or ""),
+        name=str(data.get("name") or ""),
+        status=PartnerAccountStatus(str(raw_status)),
+        created_at=_req_datetime(data.get("created_at"), now),
+        updated_at=_req_datetime(data.get("updated_at"), now),
+        deleted_at=_opt_datetime(data.get("deleted_at")),
     )
 
 
@@ -371,10 +468,7 @@ class InMemoryStorageAdapter(StoragePort):
     async def download(self, uri: str) -> bytes:
         if uri not in self.store:
             raise RuntimeError(f"URI not found in fake storage: {uri}")
-        val = self.store.get(uri)
-        if val is None:
-            raise FileNotFoundError()
-        return val
+        return self.store[uri]
 
     async def upload(self, payload: bytes, key_prefix: str, file_name: str) -> str:
         normalized_prefix = key_prefix.strip("/")
@@ -415,8 +509,9 @@ class FakeTransformerAdapter(TransformerPort):
         payload: dict[str, JsonValue] | list[dict[str, JsonValue]],
         standard: str,
         transaction_type: str,
-        edi_headers: "EdiEnvelopeHeaders",
+        edi_headers: EdiEnvelopeHeaders,
     ) -> bytes:
+        _ = edi_headers
         self.transform_json_calls.append(
             {"payload": payload, "standard": standard, "transaction_type": transaction_type}
         )
@@ -428,22 +523,21 @@ class InMemoryRepositoryAdapter:
         self.edi_messages: dict[str, dict[str, object]] = {}
         self.edi_json: dict[str, dict[str, object]] = {}
         self.outbound_routes: dict[str, dict[str, object]] = {}
-        self.outbound_edi_headers: dict[str, dict[str, object]] = {}
+        self.edi_envelopes: dict[str, dict[str, object]] = {}
         self.outbox: list[dict[str, object]] = []
         self.routes: list[dict[str, object]] = []
         self.webhooks: dict[str, dict[str, object]] = {}
-        self.sftp_partners: dict[str, dict[str, object]] = {}
-        self.as2_partners: dict[str, dict[str, object]] = {}
-        self.local_as2_partners: dict[str, dict[str, object]] = {}
-        self.outbox_repo: FakeDataPlaneOutboxRepository | None = (
-            None  # To be set by FakeDataPlaneUnitOfWork
-        )
+        self.local_as2_profiles: dict[str, dict[str, object]] = {}
+        self.trading_partners: dict[str, dict[str, object]] = {}
+        self.partner_accounts: dict[str, dict[str, object]] = {}
+        self.as2_connections: dict[str, dict[str, object]] = {}
+        self.sftp_connections: dict[str, dict[str, object]] = {}
+        self.outbox_repo: FakeDataPlaneOutboxRepository | None = None
 
     async def get_edi_json(self, trace_id: str, tenant_id: str | None = None) -> EdiJson | None:
         raw = self.edi_json.get(trace_id)
         if not raw:
             return None
-
         dto_data = dict(raw)
         if "edi_json" in dto_data:
             dto_data["payload"] = dto_data["edi_json"]
@@ -455,40 +549,51 @@ class InMemoryRepositoryAdapter:
     async def get_edi_jsons_by_trace_id(
         self, trace_id: str, tenant_id: str | None = None
     ) -> list[EdiJson]:
-        raw = self.edi_json.get(trace_id)
-        if not raw:
-            return []
+        model = await self.get_edi_json(trace_id, tenant_id=tenant_id)
+        return [model] if model is not None else []
 
-        dto_data = dict(raw)
-        if "edi_json" in dto_data:
-            dto_data["payload"] = dto_data["edi_json"]
-        model = _edi_json_from_dict(dto_data)
-        if model is None:
-            return []
-        if tenant_id and model.tenant_id and model.tenant_id != tenant_id:
-            return []
-        return [model]
+    async def list_by_tenant(self, tenant_id: str) -> list[EdiEnvelope]:
+        out: list[EdiEnvelope] = []
+        for raw in self.edi_envelopes.values():
+            env = _edi_envelope_from_dict(raw)
+            if env is not None and (not env.tenant_id or env.tenant_id == tenant_id):
+                out.append(env)
+        return out
 
-    async def get_outbound_edi_header_by_trading_partner_id(
-        self,
-        trading_partner_id: str,
-        tenant_id: str | None = None,
-    ) -> OutboundEdiHeader | None:
-        _ = tenant_id
-        data = self.outbound_edi_headers.get(trading_partner_id)
-        return _outbound_edi_header_from_dict(data)
+    async def list_by_partner(self, tenant_id: str, trading_partner_id: str) -> list[EdiEnvelope]:
+        out: list[EdiEnvelope] = []
+        for raw in self.edi_envelopes.values():
+            env = _edi_envelope_from_dict(raw)
+            if (
+                env is not None
+                and env.trading_partner_id == trading_partner_id
+                and (not env.tenant_id or env.tenant_id == tenant_id)
+            ):
+                out.append(env)
+        return out
 
     async def update_edi_json_routing_metadata(
         self,
         trace_id: str,
         *,
         trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        account_id: str | None = None,
+        account_name: str | None = None,
         standard: str | None = None,
+        record_id: str | None = None,
     ) -> None:
+        _ = record_id
         if trace_id in self.edi_json:
             target = self.edi_json[trace_id]
             if trading_partner_id is not None:
                 target["trading_partner_id"] = trading_partner_id
+            if partner_account_id is not None:
+                target["partner_account_id"] = partner_account_id
+            if account_id is not None:
+                target["account_id"] = account_id
+            if account_name is not None:
+                target["account_name"] = account_name
             if standard is not None:
                 target["standard"] = standard
 
@@ -529,22 +634,18 @@ class InMemoryRepositoryAdapter:
         if trace_id in self.edi_messages:
             self.edi_messages[trace_id]["status"] = aggregate.status
             self.edi_messages[trace_id]["connection_type"] = aggregate.connection_type
+            self.edi_messages[trace_id]["trading_partner_id"] = aggregate.trading_partner_id
+            self.edi_messages[trace_id]["as2_connection_id"] = aggregate.as2_connection_id
+            self.edi_messages[trace_id]["envelope_version"] = aggregate.envelope_version
+            self.edi_messages[trace_id]["usage_indicator"] = aggregate.usage_indicator
             self.edi_messages[trace_id]["error_code"] = aggregate.error_code
             self.edi_messages[trace_id]["status_message"] = aggregate.status_message
             self.edi_messages[trace_id]["error_details"] = aggregate.error_details
 
     async def save(self, aggregate: EdiMessage) -> list[EventEnvelope]:
-        trace_id = aggregate.trace_id
-        if not trace_id:
-            trace_id = str(uuid.uuid4())
-            aggregate.trace_id = trace_id
-
-        # Merge or create message
-        if trace_id not in self.edi_messages:
-            self.edi_messages[trace_id] = {}
-
-        # Serialize fields
-        msg = self.edi_messages[trace_id]
+        trace_id = aggregate.trace_id or str(uuid.uuid4())
+        aggregate.trace_id = trace_id
+        msg = self.edi_messages.setdefault(trace_id, {})
         msg["id"] = str(aggregate.id) if aggregate.id else str(uuid.uuid4())
         msg["trace_id"] = trace_id
         msg["tenant_id"] = aggregate.tenant_id
@@ -559,7 +660,10 @@ class InMemoryRepositoryAdapter:
         msg["gs_receiver_id"] = aggregate.gs_receiver_id
         msg["edi_data"] = aggregate.edi_data
         msg["trading_partner_id"] = aggregate.trading_partner_id
+        msg["as2_connection_id"] = aggregate.as2_connection_id
         msg["storage_uri"] = aggregate.storage_uri
+        msg["envelope_version"] = aggregate.envelope_version
+        msg["usage_indicator"] = aggregate.usage_indicator
 
         for event in aggregate.domain_events:
             event_type = event.event_name
@@ -583,21 +687,18 @@ class InMemoryRepositoryAdapter:
         return []
 
     async def save_json(self, aggregate: EdiJson) -> list[EventEnvelope]:
-        trace_id = aggregate.trace_id
-        if not trace_id:
-            trace_id = str(uuid.uuid4())
-            aggregate.trace_id = trace_id
-
-        if trace_id not in self.edi_json:
-            self.edi_json[trace_id] = {}
-
-        record = self.edi_json[trace_id]
+        trace_id = aggregate.trace_id or str(uuid.uuid4())
+        aggregate.trace_id = trace_id
+        record = self.edi_json.setdefault(trace_id, {})
         record["id"] = str(aggregate.id) if aggregate.id else str(uuid.uuid4())
         record["trace_id"] = trace_id
         record["tenant_id"] = aggregate.tenant_id
         record["direction"] = aggregate.direction.value if aggregate.direction else None
         record["status"] = aggregate.status.value if aggregate.status else None
         record["trading_partner_id"] = aggregate.trading_partner_id
+        record["partner_account_id"] = aggregate.partner_account_id
+        record["account_id"] = aggregate.account_id
+        record["account_name"] = aggregate.account_name
         record["transaction_type"] = aggregate.transaction_type
         record["standard"] = aggregate.standard
         record["business_metadata"] = aggregate.business_metadata
@@ -629,171 +730,216 @@ class InMemoryRepositoryAdapter:
     ) -> EdiMessage | None:
         _ = tenant_id
         raw = self.edi_messages.get(trace_id)
-        if raw:
-            # Shallow-copy so mutations inside the domain model (or test assertions)
-            # don't bleed back into the fake store and cause inter-test coupling.
-            msg = dict(raw)
-
-            # Auto-fill required fields if missing
-            if "id" not in msg:
-                msg["id"] = uuid.uuid4()
-            if "tenant_id" not in msg:
-                msg["tenant_id"] = "1"
-            if "created_at" not in msg:
-                msg["created_at"] = datetime.now(UTC)
-            if "updated_at" not in msg:
-                msg["updated_at"] = datetime.now(UTC)
-            if "status" not in msg:
-                msg["status"] = MessageStatus.RECEIVED
-            if not msg.get("direction"):
-                msg["direction"] = "INBOUND"
-
-            # Convert non-UUID trace_id to a valid UUID string (deterministic hash)
-            try:
-                uuid.UUID(str(msg.get("trace_id", trace_id)))
-                msg["trace_id"] = str(msg.get("trace_id", trace_id))
-            except ValueError:
-                # Safe: Test fake only generates dummy hash
-                hashed = hashlib.md5(
-                    str(msg.get("trace_id", trace_id)).encode(), usedforsecurity=False
-                ).hexdigest()
-                msg["trace_id"] = str(uuid.UUID(hashed))
-
-            return _edi_message_from_dict(msg)
-        return None
+        if not raw:
+            return None
+        msg = dict(raw)
+        msg.setdefault("id", uuid.uuid4())
+        msg.setdefault("tenant_id", "1")
+        msg.setdefault("created_at", datetime.now(UTC))
+        msg.setdefault("updated_at", datetime.now(UTC))
+        msg.setdefault("status", MessageStatus.RECEIVED)
+        if not msg.get("direction"):
+            msg["direction"] = "INBOUND"
+        try:
+            uuid.UUID(str(msg.get("trace_id", trace_id)))
+            msg["trace_id"] = str(msg.get("trace_id", trace_id))
+        except ValueError:
+            hashed = hashlib.md5(
+                str(msg.get("trace_id", trace_id)).encode(), usedforsecurity=False
+            ).hexdigest()
+            msg["trace_id"] = str(uuid.UUID(hashed))
+        return _edi_message_from_dict(msg)
 
     async def update_edi_message_status(self, trace_id: str, status: MessageStatus) -> None:
         if trace_id in self.edi_messages:
             self.edi_messages[trace_id]["status"] = status.value
 
+    async def resolve_for_inbound(
+        self,
+        tenant_id: str,
+        *,
+        trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        isa_sender_id: str | None = None,
+        isa_receiver_id: str | None = None,
+        gs_sender_id: str | None = None,
+        gs_receiver_id: str | None = None,
+        transaction_type: str | None = None,
+        payload: JsonValue = None,
+    ) -> InboundRouteResolution:
+        candidates = [
+            InboundRouteCandidate(
+                route_id=str(r.get("id") or f"route-{idx}"),
+                tenant_id=str(r.get("tenant_id") or tenant_id),
+                name=_opt_str(r.get("name")),
+                active=bool(r.get("active", True)),
+                trading_partner_id=str(r.get("trading_partner_id") or ""),
+                partner_account_id=_opt_str(r.get("partner_account_id")),
+                isa_sender_id=_opt_str(r.get("isa_sender_id")),
+                isa_receiver_id=_opt_str(r.get("isa_receiver_id")),
+                gs_sender_id=_opt_str(r.get("gs_sender_id")),
+                gs_receiver_id=_opt_str(r.get("gs_receiver_id")),
+                transaction_type=_opt_str(r.get("transaction_type")),
+                content_match_rule=_parse_fake_content_rule(r.get("content_match_rule")),
+            )
+            for idx, r in enumerate(self.routes)
+            if r.get("direction", "INBOUND") == "INBOUND" and r.get("tenant_id") == tenant_id
+        ]
+        return resolve_inbound_route_candidates(
+            candidates,
+            trading_partner_id=trading_partner_id,
+            partner_account_id=partner_account_id,
+            isa_sender=isa_sender_id,
+            isa_receiver=isa_receiver_id,
+            gs_sender=gs_sender_id,
+            gs_receiver=gs_receiver_id,
+            transaction_type=transaction_type,
+            payload=payload,
+        )
+
+    async def list_inbound_routes(self, tenant_id: str) -> list[InboundRoute]:
+        result: list[InboundRoute] = []
+        for r in self.routes:
+            if r.get("direction") == "OUTBOUND":
+                continue
+            if r.get("tenant_id") != tenant_id:
+                continue
+            route = _inbound_route_from_dict(r)
+            if route is not None:
+                result.append(route)
+        return result
+
     async def get_inbound_route(
         self,
-        isa_sender_id: str,
-        isa_receiver_id: str,
+        isa_sender_id: str | None,
+        isa_receiver_id: str | None,
         tenant_id: str,
         transaction_type: str | None = None,
+        trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        gs_sender_id: str | None = None,
+        gs_receiver_id: str | None = None,
+        payload: JsonValue = None,
     ) -> InboundRoute | None:
-        candidates = [
-            r
-            for r in self.routes
-            if r.get("isa_sender_id") == isa_sender_id
-            and r.get("isa_receiver_id") == isa_receiver_id
-            and r.get("tenant_id") == tenant_id
-            and r.get("transaction_type") in (transaction_type, "*")
-            and r.get("active", True) is True
-        ]
-        exact_match = next(
-            (r for r in candidates if r.get("transaction_type") == transaction_type), None
+        res = await self.resolve_for_inbound(
+            tenant_id,
+            trading_partner_id=trading_partner_id,
+            partner_account_id=partner_account_id,
+            isa_sender_id=isa_sender_id,
+            isa_receiver_id=isa_receiver_id,
+            gs_sender_id=gs_sender_id,
+            gs_receiver_id=gs_receiver_id,
+            transaction_type=transaction_type,
+            payload=payload,
         )
-        wildcard_match = next((r for r in candidates if r.get("transaction_type") == "*"), None)
-        data = exact_match or wildcard_match
-        return _inbound_route_from_dict(data)
+        if res.status != InboundRouteResolutionStatus.ACTIVE or not res.route_id:
+            return None
+        for idx, r in enumerate(self.routes):
+            rid = str(r.get("id") or f"route-{idx}")
+            if rid == res.route_id and r.get("tenant_id") == tenant_id:
+                return _inbound_route_from_dict(r)
+        return None
 
     async def get_outbound_route_by_trading_partner_id(
-        self, tenant_id: str, trading_partner_id: str
+        self,
+        tenant_id: str,
+        trading_partner_id: str,
+        *,
+        transaction_type: str | None = None,
+        partner_account_id: str | None = None,
     ) -> OutboundRoute | None:
-        candidates = [
+        raw_candidates = [
             r
             for r in self.routes
             if r.get("direction") == "OUTBOUND"
             and r.get("tenant_id") == tenant_id
+            and r.get("active", True) is True
             and (
                 r.get("trading_partner_id") == trading_partner_id
-                or r.get("sftp_partner_id") == trading_partner_id
-                or r.get("as2_partner_id") == trading_partner_id
-                or r.get("webhook_partner_id") == trading_partner_id
+                or r.get("sftp_connection_id") == trading_partner_id
+                or r.get("as2_connection_id") == trading_partner_id
             )
         ]
-        if candidates:
-            return _outbound_route_from_dict(candidates[0])
-        return None
-
-    async def get_sftp_partner(self, tenant_id: str, partner_id: str) -> SFTPPartner | None:
-        _ = tenant_id
-        data = self.sftp_partners.get(partner_id)
-        return _sftp_partner_from_dict(data)
-
-    async def get_sftp_partners_by_ids(self, tenant_id: str, ids: list[str]) -> list[SFTPPartner]:
-        _ = tenant_id
-        results: list[SFTPPartner] = []
-        for pid in ids:
-            model = _sftp_partner_from_dict(self.sftp_partners.get(pid))
-            if model is not None:
-                results.append(model)
-        return results
+        routes = [
+            route for r in raw_candidates if (route := _outbound_route_from_dict(r)) is not None
+        ]
+        return select_outbound_route(
+            routes,
+            transaction_type=transaction_type,
+            partner_account_id=partner_account_id,
+        )
 
     async def get_webhook(self, tenant_id: str, partner_id: str) -> Webhook | None:
         _ = tenant_id
-        data = self.webhooks.get(partner_id)
-        return _webhook_from_dict(data)
+        return _webhook_from_dict(self.webhooks.get(partner_id))
 
-    async def get_as2_partner(self, tenant_id: str, partner_id: str) -> AS2Partner | None:
+    async def get_by_id(self, tenant_id: str, entity_id: str) -> object | None:
         _ = tenant_id
-        data = self.as2_partners.get(partner_id)
-        if data:
-            remote_data = data.get("remote") or data
-            return _as2_partner_from_dict(remote_data) if isinstance(remote_data, dict) else None
+        if entity_id in self.edi_envelopes:
+            return _edi_envelope_from_dict(self.edi_envelopes[entity_id])
+        if entity_id in self.trading_partners:
+            return _trading_partner_from_dict(self.trading_partners[entity_id])
+        if entity_id in self.as2_connections:
+            return _as2_connection_from_dict(self.as2_connections[entity_id])
+        if entity_id in self.sftp_connections:
+            return _sftp_connection_from_dict(self.sftp_connections[entity_id])
+        if entity_id in self.local_as2_profiles:
+            return _local_as2_profile_from_dict(self.local_as2_profiles[entity_id])
         return None
 
-    async def get_as2_partner_by_as2_id(self, tenant_id: str, as2_id: str) -> AS2Partner | None:
+    async def get_with_local_profile(
+        self, tenant_id: str, connection_id: str
+    ) -> tuple[As2Connection, LocalAs2Profile] | None:
         _ = tenant_id
-        for data in self.as2_partners.values():
-            if not isinstance(data, dict):
-                continue
-            remote_data = data.get("remote") or data
-            if isinstance(remote_data, dict) and remote_data.get("as2_id") == as2_id:
-                return _as2_partner_from_dict(remote_data)
-        return None
+        raw_conn = self.as2_connections.get(connection_id)
+        if not raw_conn:
+            return None
+        conn = _as2_connection_from_dict(raw_conn)
+        if conn is None:
+            return None
+        raw_prof = self.local_as2_profiles.get(conn.local_profile_id)
+        prof = _local_as2_profile_from_dict(raw_prof)
+        if prof is None:
+            return None
+        return (conn, prof)
 
-    async def get_as2_partners_by_ids(self, tenant_id: str, ids: list[str]) -> list[AS2Partner]:
-        results: list[AS2Partner] = []
-        for pid in ids:
-            partner = await self.get_as2_partner(tenant_id, pid)
-            if partner is not None:
-                results.append(partner)
-        return results
-
-    async def get_as2_partnership(
-        self, tenant_id: str, partnership_id: str
-    ) -> AS2Partnership | None:
-        _ = tenant_id
-        for data in self.as2_partners.values():
-            if not isinstance(data, dict):
+    async def get_by_as2_headers(
+        self, *, tenant_id: str, local_as2_id: str, remote_as2_id: str
+    ) -> tuple[As2Connection, LocalAs2Profile] | None:
+        for raw_conn in self.as2_connections.values():
+            conn = _as2_connection_from_dict(raw_conn)
+            if conn is None or conn.tenant_id != tenant_id or not conn.active:
                 continue
-            partnership_data = data.get("partnership")
-            if isinstance(partnership_data, dict) and partnership_data.get("id") == partnership_id:
-                return _as2_partnership_from_dict(partnership_data)
-        return None
-
-    async def get_as2_partnerships_by_remote_partner_id(
-        self, tenant_id: str, remote_partner_id: str, active: bool | None = None
-    ) -> list[AS2Partnership]:
-        _ = tenant_id
-        results = []
-        for data in self.as2_partners.values():
-            if not isinstance(data, dict):
+            if conn.remote_as2_id != remote_as2_id:
                 continue
-            partnership_data = data.get("partnership")
+            partner = _trading_partner_from_dict(self.trading_partners.get(conn.trading_partner_id))
             if (
-                isinstance(partnership_data, dict)
-                and partnership_data.get("remote_partner_id") == remote_partner_id
+                partner is None
+                or partner.tenant_id != tenant_id
+                or partner.status != TradingPartnerStatus.ACTIVE
             ):
-                if active is not None and partnership_data.get("active") != active:
-                    continue
-                model = _as2_partnership_from_dict(partnership_data)
-                if model:
-                    results.append(model)
-        return results
+                continue
+            prof = _local_as2_profile_from_dict(self.local_as2_profiles.get(conn.local_profile_id))
+            if prof and prof.tenant_id == tenant_id and prof.active and prof.as2_id == local_as2_id:
+                return (conn, prof)
+        return None
 
-
-# ---------------------------------------------------------------------------
-# Delivery Port Fakes — single source of truth for all test files (DRY)
-# ---------------------------------------------------------------------------
+    async def list_connections(
+        self, tenant_id: str, *, trading_partner_id: str | None = None
+    ) -> list[As2Connection]:
+        res: list[As2Connection] = []
+        for raw in self.as2_connections.values():
+            conn = _as2_connection_from_dict(raw)
+            if (
+                conn
+                and conn.tenant_id == tenant_id
+                and (trading_partner_id is None or conn.trading_partner_id == trading_partner_id)
+            ):
+                res.append(conn)
+        return res
 
 
 class FakeHttpDeliveryAdapter:
-    """Records all webhook delivery calls. Configurable response status code."""
-
     def __init__(self, status_code: int = 200) -> None:
         self.delivered: list[dict[str, object]] = []
         self.status_code = status_code
@@ -817,8 +963,6 @@ class FakeHttpDeliveryAdapter:
 
 
 class FakeSftpDeliveryAdapter:
-    """Records all SFTP delivery calls. Always succeeds."""
-
     def __init__(self) -> None:
         self.delivered: list[dict[str, object]] = []
         self.raise_on_deliver = False
@@ -852,8 +996,6 @@ class FakeSftpDeliveryAdapter:
 
 
 class FakeAS2DeliveryAdapter:
-    """Records all AS2 delivery calls. Returns a minimal sync MDN response."""
-
     def __init__(
         self,
         status_code: int = 200,
@@ -901,8 +1043,6 @@ class FakeAS2DeliveryAdapter:
 
 
 class FakeVault:
-    """Returns pre-seeded secrets by reference key. Raises KeyError on unknown refs."""
-
     def __init__(self, secrets: dict[str, str] | None = None) -> None:
         self.secrets: dict[str, str] = secrets or {}
 
@@ -911,28 +1051,27 @@ class FakeVault:
             raise KeyError(f"FakeVault: unknown secret ref '{ref}'")
         return self.secrets[ref]
 
+    async def retrieve_secret(self, ref: str) -> bytes:
+        return (await self.get_secret(ref)).encode("utf-8")
+
+    async def store_private_key(self, private_key_pem: bytes, category: str = "as2_key") -> str:
+        ref = f"vault://{category}/{uuid.uuid4().hex}"
+        self.secrets[ref] = private_key_pem.decode("utf-8")
+        return ref
+
+    async def delete_secret(self, ref: str) -> None:
+        self.secrets.pop(ref, None)
+
 
 class NullVault:
-    """Always raises — use when tests must assert that Vault is never called."""
-
     async def get_secret(self, ref: str) -> str:
         raise AssertionError(f"NullVault.get_secret called unexpectedly with ref='{ref}'")
 
 
-# ---------------------------------------------------------------------------
-# Unit of Work Fakes — for testing Application Use Cases
-# ---------------------------------------------------------------------------
-
-
 class FakeDataPlaneOutboxRepository:
-    """
-    In-memory implementation of DataPlaneOutboxRepositoryPort.
-    Provides full leasing semantics so tests can assert on outbox side-effects.
-    """
-
     def __init__(self) -> None:
         self.events: list[dict[str, object]] = []
-        self.leased: dict[str, str] = {}  # key_str -> owner_token
+        self.leased: dict[str, str] = {}
         self.processed: set[str] = set()
         self.failed: set[str] = set()
 
@@ -943,7 +1082,6 @@ class FakeDataPlaneOutboxRepository:
         payload: dict[str, JsonValue],
         idempotency_key: str | None = None,
     ) -> EventEnvelope:
-        # Only deduplicate when idempotency_key is explicitly provided (not None)
         if idempotency_key is not None:
             for existing in self.events:
                 if existing["idempotency_key"] == idempotency_key:
@@ -975,12 +1113,12 @@ class FakeDataPlaneOutboxRepository:
         )
 
     async def mark_completed(self, event_id: str, worker_id: str | None = None) -> None:
+        _ = worker_id
         self.processed.add(event_id)
 
     async def claim_delivery_outbox_event(self, key_str: str) -> str | None:
         if key_str in self.processed or key_str in self.leased:
             return None
-
         owner_token = generate_id(SystemIdPrefix.GENERIC)
         self.leased[key_str] = owner_token
         return owner_token
@@ -997,8 +1135,6 @@ class FakeDataPlaneOutboxRepository:
 
 
 class FakeEdiMessageRepository:
-    """Single-aggregate EdiMessageRepositoryPort test double backed by InMemoryRepositoryAdapter."""
-
     def __init__(self, backing: InMemoryRepositoryAdapter) -> None:
         self._backing = backing
 
@@ -1017,32 +1153,24 @@ class FakeEdiMessageRepository:
                 results.append(msg)
         return results
 
-    async def list_edi_messages(
+    async def list_by_original_trace_id(
         self,
         tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
         limit: int = 50,
-        offset: int = 0,
-        partner_id: str | None = None,
-        transaction_type: str | None = None,
-        direction: str | None = None,
     ) -> Sequence[EdiMessage]:
-        _ = (partner_id, transaction_type, direction)
         items: list[EdiMessage] = []
         for trace_id in list(self._backing.edi_messages.keys()):
             msg = await self._backing.get_edi_message(trace_id, tenant_id=tenant_id)
-            if msg is not None and msg.tenant_id == tenant_id:
+            if (
+                msg is not None
+                and msg.tenant_id == tenant_id
+                and msg.original_trace_id == original_trace_id
+                and msg.direction == direction
+            ):
                 items.append(msg)
-        return items[offset : offset + limit]
-
-    async def explorer_list_edi_messages(
-        self,
-        tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
-        limit: int = 50,
-        offset: int = 0,
-    ) -> Sequence[EdiMessage]:
-        _ = filters
-        return await self.list_edi_messages(tenant_id, limit=limit, offset=offset)
+        return items[:limit]
 
     async def save(self, aggregate: EdiMessage) -> Sequence[EventEnvelope]:
         return await self._backing.save(aggregate)
@@ -1064,10 +1192,7 @@ class FakeEdiMessageRepository:
         transaction_type: str | None,
     ) -> None:
         await self._backing.update_edi_message_metadata(
-            trace_id,
-            gs_sender_id or "",
-            gs_receiver_id or "",
-            transaction_type=transaction_type,
+            trace_id, gs_sender_id or "", gs_receiver_id or "", transaction_type=transaction_type
         )
 
     async def update_edi_message_status(self, trace_id: str, status: MessageStatus) -> None:
@@ -1087,8 +1212,6 @@ class FakeEdiMessageRepository:
 
 
 class FakeEdiJsonRepository:
-    """Single-aggregate EdiJsonRepositoryPort test double backed by InMemoryRepositoryAdapter."""
-
     def __init__(self, backing: InMemoryRepositoryAdapter) -> None:
         self._backing = backing
 
@@ -1106,33 +1229,24 @@ class FakeEdiJsonRepository:
         _ = (tenant_id, idempotency_key)
         return None
 
-    async def list_edi_json(self, tenant_id: str, key: str, value: str) -> Sequence[EdiJson]:
+    async def list_by_original_trace_id(
+        self,
+        tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
+        limit: int = 50,
+    ) -> Sequence[EdiJson]:
         results: list[EdiJson] = []
         for trace_id in list(self._backing.edi_json.keys()):
             model = await self._backing.get_edi_json(trace_id, tenant_id=tenant_id)
             if (
                 model is not None
                 and model.tenant_id == tenant_id
-                and model.business_metadata
-                and model.business_metadata.get(key) == value
+                and model.original_trace_id == original_trace_id
+                and model.direction == direction
             ):
                 results.append(model)
-        return results
-
-    async def explorer_list_edi_json(
-        self,
-        tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
-        limit: int = 50,
-        offset: int = 0,
-    ) -> Sequence[EdiJson]:
-        _ = filters
-        results: list[EdiJson] = []
-        for trace_id in list(self._backing.edi_json.keys()):
-            model = await self._backing.get_edi_json(trace_id, tenant_id=tenant_id)
-            if model is not None and model.tenant_id == tenant_id:
-                results.append(model)
-        return results[offset : offset + limit]
+        return results[:limit]
 
     async def save(self, aggregate: EdiJson) -> Sequence[EventEnvelope]:
         return await self._backing.save_json(aggregate)
@@ -1145,12 +1259,20 @@ class FakeEdiJsonRepository:
         trace_id: str,
         *,
         trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        account_id: str | None = None,
+        account_name: str | None = None,
         standard: str | None = None,
+        record_id: str | None = None,
     ) -> None:
         await self._backing.update_edi_json_routing_metadata(
             trace_id,
             trading_partner_id=trading_partner_id,
+            partner_account_id=partner_account_id,
+            account_id=account_id,
+            account_name=account_name,
             standard=standard,
+            record_id=record_id,
         )
 
     async def update_edi_json_status(self, trace_id: str, status: MessageStatus) -> None:
@@ -1166,12 +1288,302 @@ class FakeEdiJsonRepository:
                 ) + 1
 
 
-class FakeDataPlaneUnitOfWork:
-    """
-    In-memory Unit of Work satisfying the DataPlaneUnitOfWorkPort protocol.
-    Wires FakeDataPlaneOutboxRepository and single-aggregate stage repositories together.
-    """
+class FakeDataPlaneEdiEnvelopeRepository:
+    def __init__(self, backing: InMemoryRepositoryAdapter) -> None:
+        self._backing = backing
 
+    async def get_by_id(self, tenant_id: str, envelope_id: str) -> EdiEnvelope | None:
+        raw = self._backing.edi_envelopes.get(envelope_id)
+        if not raw:
+            return None
+        env = _edi_envelope_from_dict(raw)
+        if env is not None and env.tenant_id and env.tenant_id != tenant_id:
+            return None
+        return env
+
+    async def list_by_tenant(self, tenant_id: str) -> list[EdiEnvelope]:
+        return await self._backing.list_by_tenant(tenant_id)
+
+    async def list_by_partner(self, tenant_id: str, trading_partner_id: str) -> list[EdiEnvelope]:
+        return await self._backing.list_by_partner(tenant_id, trading_partner_id)
+
+
+class InMemoryPartnerAccountRepository:
+    def __init__(self, backing: InMemoryRepositoryAdapter) -> None:
+        self._backing = backing
+
+    async def save(self, account: PartnerAccount) -> None:
+        self._backing.partner_accounts[account.id] = {
+            "id": account.id,
+            "tenant_id": account.tenant_id,
+            "trading_partner_id": account.trading_partner_id,
+            "account_id": account.account_id,
+            "name": account.name,
+            "status": account.status.value,
+            "created_at": account.created_at,
+            "updated_at": account.updated_at,
+            "deleted_at": account.deleted_at,
+        }
+
+    async def delete(self, account: PartnerAccount) -> None:
+        if account.id in self._backing.partner_accounts:
+            self._backing.partner_accounts[account.id]["deleted_at"] = datetime.now(UTC)
+
+    async def get_by_id(self, tenant_id: str, partner_account_id: str) -> PartnerAccount | None:
+        raw = self._backing.partner_accounts.get(partner_account_id)
+        acct = _partner_account_from_dict(raw)
+        if acct is None or acct.deleted_at is not None:
+            return None
+        if acct.tenant_id and acct.tenant_id != tenant_id:
+            return None
+        return acct
+
+    async def get_by_account_id(self, tenant_id: str, account_id: str) -> PartnerAccount | None:
+        norm = account_id.strip().lower()
+        for raw in self._backing.partner_accounts.values():
+            acct = _partner_account_from_dict(raw)
+            if (
+                acct is not None
+                and acct.deleted_at is None
+                and (not acct.tenant_id or acct.tenant_id == tenant_id)
+                and acct.account_id.strip().lower() == norm
+            ):
+                return acct
+        return None
+
+    async def list_accounts(
+        self, tenant_id: str, *, trading_partner_id: str | None = None
+    ) -> list[PartnerAccount]:
+        results: list[PartnerAccount] = []
+        for raw in self._backing.partner_accounts.values():
+            acct = _partner_account_from_dict(raw)
+            if (
+                acct is not None
+                and acct.deleted_at is None
+                and (not acct.tenant_id or acct.tenant_id == tenant_id)
+                and (trading_partner_id is None or acct.trading_partner_id == trading_partner_id)
+            ):
+                results.append(acct)
+        return results
+
+    async def is_in_use(self, tenant_id: str, partner_account_id: str) -> bool:
+        return any(
+            r.get("tenant_id") == tenant_id and r.get("partner_account_id") == partner_account_id
+            for r in self._backing.routes
+        )
+
+
+class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
+    def __init__(self) -> None:
+        self.items: list[TransactionSummary] = []
+
+    async def list_transactions(self, criteria: TransactionListCriteria) -> TransactionPage:
+        filtered = list(self.items)
+        if criteria.directions:
+            allowed = {d.upper() for d in criteria.directions}
+            filtered = [i for i in filtered if i.direction.upper() in allowed]
+        if criteria.statuses:
+            allowed_statuses = set(criteria.statuses)
+            filtered = [i for i in filtered if i.overall_status in allowed_statuses]
+        if criteria.trading_partner_ids:
+            allowed_partners = set(criteria.trading_partner_ids)
+            filtered = [i for i in filtered if i.trading_partner_id in allowed_partners]
+        if criteria.transaction_types:
+            allowed_types = set(criteria.transaction_types)
+            filtered = [i for i in filtered if i.transaction_type in allowed_types]
+        if criteria.created_after is not None:
+            filtered = [
+                i for i in filtered if i.created_at.astimezone(UTC) >= criteria.created_after
+            ]
+        if criteria.created_before is not None:
+            filtered = [
+                i for i in filtered if i.created_at.astimezone(UTC) < criteria.created_before
+            ]
+        if criteria.search and criteria.search.strip():
+            q = criteria.search.strip().lower()
+            filtered = [
+                i
+                for i in filtered
+                if q in i.trace_id.lower()
+                or (i.business_reference and q in i.business_reference.lower())
+                or (i.trading_partner_name and q in i.trading_partner_name.lower())
+                or (i.account_id and q in i.account_id.lower())
+                or (i.sender_id and q in i.sender_id.lower())
+            ]
+        total = len(filtered)
+        page_items = tuple(filtered[criteria.offset : criteria.offset + criteria.limit])
+        return TransactionPage(
+            items=page_items,
+            total_count=total,
+            limit=criteria.limit,
+            offset=criteria.offset,
+        )
+
+    async def get_dashboard_summary(
+        self, criteria: TransactionDashboardCriteria
+    ) -> TransactionDashboardSummary:
+        in_window = [
+            item
+            for item in self.items
+            if criteria.created_after <= item.created_at.astimezone(UTC) <= criteria.created_before
+        ]
+        delivered = sum(
+            1 for i in in_window if i.overall_status == TransactionOverallStatus.DELIVERED
+        )
+        failed = sum(1 for i in in_window if i.overall_status == TransactionOverallStatus.FAILED)
+        in_progress = sum(
+            1 for i in in_window if i.overall_status == TransactionOverallStatus.IN_PROGRESS
+        )
+        stalled = sum(
+            1
+            for i in in_window
+            if i.overall_status == TransactionOverallStatus.IN_PROGRESS
+            and i.created_at.astimezone(UTC) <= criteria.stalled_cutoff
+        )
+        inbound = sum(1 for i in in_window if i.direction.upper() == EdiDirection.INBOUND.value)
+        outbound = sum(1 for i in in_window if i.direction.upper() == EdiDirection.OUTBOUND.value)
+        replayed = sum(1 for i in in_window if i.replay_count > 0)
+
+        kpis = DashboardKpis(
+            total_transactions=len(in_window),
+            inbound_count=inbound,
+            outbound_count=outbound,
+            delivered_count=delivered,
+            failed_count=failed,
+            in_progress_count=in_progress,
+            stalled_count=stalled,
+            replayed_count=replayed,
+            success_rate_pct=compute_success_rate_pct(delivered, failed),
+            failed_by_stage=StageFailureBreakdown(
+                ingest=sum(1 for i in in_window if i.failed_stage == TransactionStageName.INGEST),
+                transform=sum(
+                    1 for i in in_window if i.failed_stage == TransactionStageName.TRANSFORM
+                ),
+                delivery=sum(
+                    1 for i in in_window if i.failed_stage == TransactionStageName.DELIVERY
+                ),
+            ),
+        )
+
+        by_doc: dict[str, list[TransactionSummary]] = {}
+        for item in in_window:
+            key = (item.transaction_type or "").strip() or UNKNOWN_TRANSACTION_TYPE
+            by_doc.setdefault(key, []).append(item)
+
+        sorted_docs = sorted(
+            by_doc.items(),
+            key=lambda kv: (-len(kv[1]), kv[0]),
+        )
+        doc_types = tuple(
+            DocumentTypeBreakdownItem(
+                transaction_type=doc_type,
+                total_count=len(doc_items),
+                inbound_count=sum(
+                    1 for i in doc_items if i.direction.upper() == EdiDirection.INBOUND.value
+                ),
+                outbound_count=sum(
+                    1 for i in doc_items if i.direction.upper() == EdiDirection.OUTBOUND.value
+                ),
+                delivered_count=sum(
+                    1 for i in doc_items if i.overall_status == TransactionOverallStatus.DELIVERED
+                ),
+                failed_count=sum(
+                    1 for i in doc_items if i.overall_status == TransactionOverallStatus.FAILED
+                ),
+                in_progress_count=sum(
+                    1 for i in doc_items if i.overall_status == TransactionOverallStatus.IN_PROGRESS
+                ),
+            )
+            for doc_type, doc_items in sorted_docs[: criteria.doc_type_limit]
+        )
+        top_chart_doc_types = tuple(
+            doc_type for doc_type, _ in sorted_docs[: criteria.chart_doc_type_limit]
+        )
+
+        by_bucket: dict[datetime, list[TransactionSummary]] = {}
+        for item in in_window:
+            bucket_dt = truncate_to_utc_bucket(item.created_at, criteria.granularity)
+            by_bucket.setdefault(bucket_dt, []).append(item)
+
+        bucket_step = get_bucket_step(criteria.granularity)
+        volume_buckets: list[VolumeSeriesBucket] = []
+        for bucket_start in criteria.bucket_starts:
+            bucket_items = by_bucket.get(bucket_start, [])
+            doc_counts: dict[str, int] = {}
+            for item in bucket_items:
+                key = (item.transaction_type or "").strip() or UNKNOWN_TRANSACTION_TYPE
+                doc_counts[key] = doc_counts.get(key, 0) + 1
+            volume_buckets.append(
+                VolumeSeriesBucket(
+                    bucket_start=bucket_start,
+                    bucket_end=bucket_start + bucket_step,
+                    total=len(bucket_items),
+                    inbound=sum(
+                        1 for i in bucket_items if i.direction.upper() == EdiDirection.INBOUND.value
+                    ),
+                    outbound=sum(
+                        1
+                        for i in bucket_items
+                        if i.direction.upper() == EdiDirection.OUTBOUND.value
+                    ),
+                    delivered=sum(
+                        1
+                        for i in bucket_items
+                        if i.overall_status == TransactionOverallStatus.DELIVERED
+                    ),
+                    failed=sum(
+                        1
+                        for i in bucket_items
+                        if i.overall_status == TransactionOverallStatus.FAILED
+                    ),
+                    in_progress=sum(
+                        1
+                        for i in bucket_items
+                        if i.overall_status == TransactionOverallStatus.IN_PROGRESS
+                    ),
+                    by_document_type=fold_bucket_document_types(
+                        doc_counts,
+                        top_doc_types=top_chart_doc_types,
+                    ),
+                )
+            )
+
+        attention_items = sorted(
+            [
+                i
+                for i in in_window
+                if i.overall_status == TransactionOverallStatus.FAILED
+                or (
+                    i.overall_status == TransactionOverallStatus.IN_PROGRESS
+                    and i.created_at.astimezone(UTC) <= criteria.stalled_cutoff
+                )
+            ],
+            key=lambda i: (
+                0 if i.overall_status == TransactionOverallStatus.FAILED else 1,
+                -i.created_at.timestamp(),
+            ),
+        )[: criteria.recent_limit]
+
+        recent_items = sorted(
+            in_window,
+            key=lambda i: -i.created_at.timestamp(),
+        )[: criteria.recent_limit]
+
+        return TransactionDashboardSummary(
+            window=criteria.window,
+            granularity=criteria.granularity,
+            window_start=criteria.created_after,
+            window_end=criteria.created_before,
+            stalled_threshold_minutes=criteria.stalled_threshold_minutes,
+            kpis=kpis,
+            volume_series=tuple(volume_buckets),
+            document_types=doc_types,
+            attention_transactions=tuple(attention_items),
+            recent_transactions=tuple(recent_items),
+        )
+
+
+class FakeDataPlaneUnitOfWork:
     def __init__(
         self,
         repository: InMemoryRepositoryAdapter | None = None,
@@ -1181,13 +1593,16 @@ class FakeDataPlaneUnitOfWork:
         self.edi_messages = FakeEdiMessageRepository(self.repository)
         self.edi_jsons = FakeEdiJsonRepository(self.repository)
         self.api_gateway_receipts = FakeApiGatewayRepository()
+        self.transactions = FakeTransactionQueryRepository()
         self.traces = InMemoryTraceRepository()
         self.outbound_routes = self.repository
         self.inbound_routes = self.repository
-        self.edi_headers = self.repository
-        self.as2_partners = self.repository
-        self.as2_partnerships = self.repository
-        self.sftp_partners = self.repository
+        self.edi_envelopes = FakeDataPlaneEdiEnvelopeRepository(self.repository)
+        self.partner_accounts = InMemoryPartnerAccountRepository(self.repository)
+        self.local_as2_profiles = self.repository
+        self.trading_partners = self.repository
+        self.as2_connections = self.repository
+        self.sftp_connections = self.repository
         self.webhooks = self.repository
         self.outbox = outbox or FakeDataPlaneOutboxRepository()
         self.repository.outbox_repo = self.outbox
@@ -1195,7 +1610,7 @@ class FakeDataPlaneUnitOfWork:
         self.rolled_back = False
         self.processed_idempotency_keys: set[tuple[str, str]] = set()
 
-    async def __aenter__(self) -> "FakeDataPlaneUnitOfWork":
+    async def __aenter__(self) -> FakeDataPlaneUnitOfWork:
         return self
 
     async def __aexit__(
@@ -1237,13 +1652,15 @@ class FakeControlPlaneUnitOfWork:
         self.repository = repository
         self.inbound_routes = repository
         self.outbound_routes = repository
-        self.edi_headers = repository
+        self.edi_envelopes = repository
         self.webhooks = repository
-        self.as2_partners = repository
-        self.sftp_partners = repository
-        self.as2_partnerships = repository
+        self.local_as2_profiles = repository
+        self.trading_partners = repository
+        self.partner_accounts = InMemoryPartnerAccountRepository(repository)
+        self.as2_connections = repository
+        self.sftp_connections = repository
 
-    async def __aenter__(self) -> "FakeControlPlaneUnitOfWork":
+    async def __aenter__(self) -> FakeControlPlaneUnitOfWork:
         return self
 
     async def __aexit__(
@@ -1296,15 +1713,11 @@ class FakeApiGatewayRepository(ApiGatewayRepositoryPort):
                 trace_id=trace_id,
                 direction=EdiDirection(str(raw_dir)) if raw_dir else EdiDirection.INBOUND,
                 status=MessageStatus(str(raw_status)) if raw_status else MessageStatus.PENDING,
-                transaction_type=str(data["transaction_type"])
-                if data.get("transaction_type") is not None
-                else None,
-                webhook_url=str(data["webhook_url"])
-                if data.get("webhook_url") is not None
-                else None,
+                transaction_type=_opt_str(data.get("transaction_type")),
+                webhook_url=_opt_str(data.get("webhook_url")),
                 http_status_code=raw_http if isinstance(raw_http, int) else None,
                 payload=data.get("payload"),
-                response=str(data["response"]) if data.get("response") is not None else None,
+                response=_opt_str(data.get("response")),
             )
         ]
 

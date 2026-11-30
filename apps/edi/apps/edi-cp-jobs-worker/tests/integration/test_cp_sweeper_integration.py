@@ -21,10 +21,12 @@ async def test_cp_sweeper_fetches_and_processes_events(db_router: DatabaseRouter
     async for test_session in db_router.get_global_session():
         builder = ControlPlaneOutboxBuilder(session=test_session)
         event1 = await builder.create(
-            event_type=EdiEventType.edi_as2_partner_created.value, status=OutboxStatus.PROCESSING
+            event_type=EdiEventType.edi_trading_partner_created.value,
+            status=OutboxStatus.PROCESSING,
         )
         event2 = await builder.create(
-            event_type=EdiEventType.edi_as2_partner_updated.value, status=OutboxStatus.PROCESSING
+            event_type=EdiEventType.edi_trading_partner_updated.value,
+            status=OutboxStatus.PROCESSING,
         )
 
         event1.lease_expires_at = datetime.now(UTC) - timedelta(minutes=10)
@@ -59,8 +61,10 @@ async def test_cp_sweeper_fetches_and_processes_events(db_router: DatabaseRouter
     assert len(messages_received) >= 2
 
     assert any(
-        b.get("event_type") == EdiEventType.edi_as2_partner_created.value for b in messages_received
+        b.get("event_type") == EdiEventType.edi_trading_partner_created.value
+        for b in messages_received
     )
     assert any(
-        b.get("event_type") == EdiEventType.edi_as2_partner_updated.value for b in messages_received
+        b.get("event_type") == EdiEventType.edi_trading_partner_updated.value
+        for b in messages_received
     )

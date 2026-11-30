@@ -1,44 +1,51 @@
+"""Unit of Work Ports for EDI Control Plane and Sharded Data Plane."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Protocol
 
 from strace.ports import TraceRepositoryPort
 
 from edi.ports.outbound.api_gateway_repository import ApiGatewayRepositoryPort
-from edi.ports.outbound.as2_partner_repository import AS2TradingPartnerRepositoryPort
-from edi.ports.outbound.as2_partnership_repository import AS2PartnershipRepositoryPort
+from edi.ports.outbound.as2_connection_repository import As2ConnectionRepositoryPort
 from edi.ports.outbound.control_plane_outbox_repository_port import (
     ControlPlaneOutboxRepositoryPort,
 )
 from edi.ports.outbound.data_plane_outbox_repository_port import DataPlaneOutboxRepositoryPort
-from edi.ports.outbound.edi_header_repository import EdiHeaderRepositoryPort
+from edi.ports.outbound.edi_envelope_repository import EdiEnvelopeRepositoryPort
 from edi.ports.outbound.edi_json_repository import EdiJsonRepositoryPort
 from edi.ports.outbound.edi_message_repository import EdiMessageRepositoryPort
 from edi.ports.outbound.inbound_route_repository import InboundRouteRepositoryPort
+from edi.ports.outbound.local_as2_profile_repository import LocalAs2ProfileRepositoryPort
 from edi.ports.outbound.outbound_route_repository import OutboundRouteRepositoryPort
+from edi.ports.outbound.partner_account_repository import PartnerAccountRepositoryPort
 from edi.ports.outbound.settings_repository import SettingsRepositoryPort
-from edi.ports.outbound.sftp_repository import SFTPPartnerRepositoryPort
+from edi.ports.outbound.sftp_connection_repository import SftpConnectionRepositoryPort
 from edi.ports.outbound.tenant_repository import TenantRepositoryPort
+from edi.ports.outbound.trading_partner_repository import TradingPartnerRepositoryPort
+from edi.ports.outbound.transaction_query_repository import TransactionQueryRepositoryPort
 from edi.ports.outbound.webhook_repository import WebhookRepositoryPort
 
 
 class ControlPlaneUnitOfWorkPort(Protocol):
-    """
-    Unit of Work Port for the Control Plane (Global Schema).
-    Exposes abstract repository interfaces.
-    """
+    """Unit of Work Port for the Control Plane (Global Schema)."""
 
-    as2_partners: AS2TradingPartnerRepositoryPort
-    as2_partnerships: AS2PartnershipRepositoryPort
+    local_as2_profiles: LocalAs2ProfileRepositoryPort
+    trading_partners: TradingPartnerRepositoryPort
+    partner_accounts: PartnerAccountRepositoryPort
+    as2_connections: As2ConnectionRepositoryPort
+    sftp_connections: SftpConnectionRepositoryPort
     inbound_routes: InboundRouteRepositoryPort
     outbound_routes: OutboundRouteRepositoryPort
-    sftp_partners: SFTPPartnerRepositoryPort
     tenants: TenantRepositoryPort
-    edi_headers: EdiHeaderRepositoryPort
+    edi_envelopes: EdiEnvelopeRepositoryPort
     settings: SettingsRepositoryPort
     control_plane_outbox: ControlPlaneOutboxRepositoryPort
     webhooks: WebhookRepositoryPort
 
-    async def __aenter__(self) -> "ControlPlaneUnitOfWorkPort": ...
+    async def __aenter__(self) -> ControlPlaneUnitOfWorkPort: ...
 
     async def __aexit__(
         self,
@@ -51,28 +58,30 @@ class ControlPlaneUnitOfWorkPort(Protocol):
 
     async def rollback(self) -> None: ...
 
+    def add_post_commit_hook(self, hook: Callable[[], Awaitable[None]]) -> None: ...
+
 
 class DataPlaneUnitOfWorkPort(Protocol):
-    """
-    Unit of Work Port for the Data Plane (Tenant Schema).
-    Exposes abstract repository interfaces.
-    """
+    """Unit of Work Port for the Data Plane (Tenant Schema)."""
 
     edi_messages: EdiMessageRepositoryPort
     edi_jsons: EdiJsonRepositoryPort
     api_gateway_receipts: ApiGatewayRepositoryPort
+    transactions: TransactionQueryRepositoryPort
     traces: TraceRepositoryPort
     outbox: DataPlaneOutboxRepositoryPort
 
+    local_as2_profiles: LocalAs2ProfileRepositoryPort
+    trading_partners: TradingPartnerRepositoryPort
+    partner_accounts: PartnerAccountRepositoryPort
+    as2_connections: As2ConnectionRepositoryPort
+    sftp_connections: SftpConnectionRepositoryPort
     inbound_routes: InboundRouteRepositoryPort
     outbound_routes: OutboundRouteRepositoryPort
-    sftp_partners: SFTPPartnerRepositoryPort
-    as2_partners: AS2TradingPartnerRepositoryPort
-    as2_partnerships: AS2PartnershipRepositoryPort
     webhooks: WebhookRepositoryPort
-    edi_headers: EdiHeaderRepositoryPort
+    edi_envelopes: EdiEnvelopeRepositoryPort
 
-    async def __aenter__(self) -> "DataPlaneUnitOfWorkPort": ...
+    async def __aenter__(self) -> DataPlaneUnitOfWorkPort: ...
 
     async def __aexit__(
         self,

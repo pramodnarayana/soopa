@@ -1,4 +1,4 @@
-"""Unit tests for first-class ISA routing, inactive-route persistence, and secret retrieval errors."""
+"""Unit Tests for Host-Routed Multi-Tenant Inbound AS2 Processing & Dual-Key Rollover."""
 
 from __future__ import annotations
 
@@ -7,258 +7,398 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
-from identity.domain.identity_context import PLATFORM_TENANT_ID
-from secret_store.testing.fakes.in_memory_vault import InMemoryVaultAdapter
 
+from edi.adapters.outbound.security.certificates import CryptographyCertificateGeneratorAdapter
 from edi.adapters.outbound.security.smime_crypto_service import SmimeCryptoService
 from edi.application.use_cases.process_inbound_as2_message_use_case import (
-    InboundAs2DataPlaneUoWPort,
     ProcessInboundAs2Command,
     ProcessInboundAs2MessageUseCase,
 )
-from edi.domain.exceptions import EdiErrorCode, OrchestrationError, RouteNotActiveEdiError
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
-from edi.domain.routing.inbound_route import InboundRoute
-from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import MessageStatus
-from edi.testing.fakes.api_fakes import FakeControlPlaneUnitOfWork
+from edi.domain.exceptions import EdiErrorCode
+from edi.domain.partner.as2.builder import build_outbound_message
+from edi.domain.partner.as2.connection import As2Connection
+from edi.domain.partner.as2.local_profile import LocalAs2Profile
+from edi.domain.partner.enums import PartnerEnvironment, TradingPartnerStatus
+from edi.domain.routing.enums import EdiConnectionType
+from edi.testing.fakes.api_fakes import FakeTenantSlugResolver
+from edi.testing.fakes.pipeline_fakes import FakeDataPlaneUnitOfWork, FakeVault
 
-_SAMPLE_X12_PAYLOAD = (
-    b"ISA*00*          *00*          *ZZ*LOGIFLOW       *ZZ*GLTP           "
-    b"*261126*1526*U*00401*000000001*0*T*>~"
-    b"GS*PO*LOGIFLOW*GLTP*20261126*1526*1*X*004010~"
-    b"ST*850*0001~SE*2*0001~GE*1*1~IEA*1*000000001~"
+SAMPLE_X12 = (
+    b"ISA*00*          *00*          *ZZ*WALMART        *ZZ*GREATLAKES     "
+    b"*260101*1200*U*00401*000000001*0*P*>~"
+    b"GS*PO*WALMART*GREATLAKES*20260101*1200*1*X*004010~"
+    b"ST*850*0001~BEG*00*SA*PO123**20260101~SE*3*0001~GE*1*1~IEA*1*000000001~"
 )
 
 
-class _RecordingEdiMessageRepo:
+class _FakeDataPlaneFactory:
     def __init__(self) -> None:
-        self.saved: list[EdiMessage] = []
+        self.uows: dict[str, FakeDataPlaneUnitOfWork] = {}
 
-    async def save(self, aggregate: EdiMessage) -> None:
-        self.saved.append(aggregate)
-
-
-class _RecordingDataPlaneUoW:
-    def __init__(self) -> None:
-        self.edi_messages = _RecordingEdiMessageRepo()
-        self.committed = False
-
-    async def commit(self) -> None:
-        self.committed = True
-
-
-class _RecordingDataPlaneFactory:
-    def __init__(self) -> None:
-        self.requested_tenants: list[str] = []
-        self.uow = _RecordingDataPlaneUoW()
+    def get_uow(self, tenant_id: str) -> FakeDataPlaneUnitOfWork:
+        return self.uows.setdefault(tenant_id, FakeDataPlaneUnitOfWork())
 
     @asynccontextmanager
     async def get_data_plane_uow(
-        self, tenant_id: str, app_slug: str = "edi"
-    ) -> AsyncIterator[InboundAs2DataPlaneUoWPort]:
-        self.requested_tenants.append(tenant_id)
-        yield self.uow
+        self, tenant_id: str, app_slug: str
+    ) -> AsyncIterator[FakeDataPlaneUnitOfWork]:
+        _ = app_slug
+        yield self.get_uow(tenant_id)
 
 
-def _seed_partnership(
-    cp_uow: FakeControlPlaneUnitOfWork,
+def _sync_profile_to_dp(dp_uow: FakeDataPlaneUnitOfWork, profile: LocalAs2Profile) -> None:
+    dp_uow.repository.local_as2_profiles[profile.id] = {
+        "id": profile.id,
+        "tenant_id": profile.tenant_id,
+        "name": profile.name,
+        "as2_id": profile.as2_id,
+        "environment": profile.environment.value,
+        "is_default": profile.is_default,
+        "public_cert_pem": profile.public_cert_pem,
+        "private_key_vault_ref": profile.private_key_vault_ref,
+        "prev_public_cert_pem": profile.prev_public_cert_pem,
+        "prev_private_key_vault_ref": profile.prev_private_key_vault_ref,
+        "active": profile.active,
+        "created_at": profile.created_at,
+        "updated_at": profile.updated_at,
+    }
+
+
+def _sync_connection_to_dp(dp_uow: FakeDataPlaneUnitOfWork, conn: As2Connection) -> None:
+    dp_uow.repository.as2_connections[conn.id] = {
+        "id": conn.id,
+        "tenant_id": conn.tenant_id,
+        "trading_partner_id": conn.trading_partner_id,
+        "local_profile_id": conn.local_profile_id,
+        "name": conn.name,
+        "environment": conn.environment.value,
+        "remote_as2_id": conn.remote_as2_id,
+        "remote_url": conn.remote_url,
+        "remote_signing_cert_pem": conn.remote_signing_cert_pem,
+        "prev_remote_signing_cert_pem": conn.prev_remote_signing_cert_pem,
+        "remote_encryption_cert_pem": conn.remote_encryption_cert_pem,
+        "prev_remote_encryption_cert_pem": conn.prev_remote_encryption_cert_pem,
+        "encryption_algorithm": conn.encryption_algorithm,
+        "signature_algorithm": conn.signature_algorithm,
+        "mdn_mode": conn.mdn_mode,
+        "mdn_signing_algorithm": conn.mdn_signing_algorithm,
+        "async_mdn_url": conn.async_mdn_url,
+        "compression_enabled": conn.compression_enabled,
+        "require_signed_inbound": conn.require_signed_inbound,
+        "require_encrypted_inbound": conn.require_encrypted_inbound,
+        "outbound_auth_vault_ref": conn.outbound_auth_vault_ref,
+        "active": conn.active,
+        "created_at": conn.created_at,
+        "updated_at": conn.updated_at,
+    }
+
+
+def _seed_tenant_as2(
+    dp_factory: _FakeDataPlaneFactory,
+    vault: FakeVault,
+    slug_resolver: FakeTenantSlugResolver,
     *,
-    local_private_key_ref: str | None = None,
-) -> None:
+    require_encrypted: bool = True,
+    require_signed: bool = True,
+    environment: PartnerEnvironment = PartnerEnvironment.PROD,
+    partner_status: TradingPartnerStatus = TradingPartnerStatus.ACTIVE,
+) -> tuple[bytes, bytes, bytes, bytes, LocalAs2Profile, As2Connection]:
+    gen = CryptographyCertificateGeneratorAdapter()
+    local_priv, local_cert = gen.generate_self_signed_cert("GREATLAKES_AS2")
+    remote_priv, remote_cert = gen.generate_self_signed_cert("WALMART_AS2")
+
+    slug_resolver.register("ten_gl", "great-lakes", status="active")
+    vault.secrets["vault://local/v1"] = local_priv.decode("utf-8")
+
+    dp_uow = dp_factory.get_uow("ten_gl")
     now = datetime.now(UTC)
-    local_partner = AS2Partner(
-        id="edi_as2_tp_local",
-        tenant_id=PLATFORM_TENANT_ID,
-        name="Flowwolf Local",
-        as2_id="FLOWWOLF_LOCAL_AS2",
-        is_local=True,
-        active=True,
-        private_key_vault_ref=local_private_key_ref,
-        created_at=now,
-        updated_at=now,
-    )
-    remote_partner = AS2Partner(
-        id="edi_as2_tp_remote",
-        tenant_id=PLATFORM_TENANT_ID,
-        name="Open AS2",
-        as2_id="OPEN_AS2",
-        is_local=False,
-        active=True,
-        created_at=now,
-        updated_at=now,
-    )
-    partnership = AS2Partnership(
-        id="edi_as2_pship_1",
-        tenant_id=PLATFORM_TENANT_ID,
-        name="Flowwolf Local - OpenAS2",
-        local_partner_id=local_partner.id,
-        remote_partner_id=remote_partner.id,
-        mdn_type="sync",
-        encryption_algorithm="aes256",
-        signature_algorithm="sha256",
+    dp_uow.repository.trading_partners["tp_wmt"] = {
+        "id": "tp_wmt",
+        "tenant_id": "ten_gl",
+        "name": "Walmart",
+        "status": partner_status.value,
+        "created_at": now,
+        "updated_at": now,
+    }
+    profile = LocalAs2Profile(
+        id="lap_gl",
+        tenant_id="ten_gl",
+        name="Prod" if environment == PartnerEnvironment.PROD else "Test",
+        as2_id="GREATLAKES_AS2",
+        environment=environment,
+        is_default=True,
+        public_cert_pem=local_cert.decode("utf-8"),
+        private_key_vault_ref="vault://local/v1",
         active=True,
         created_at=now,
         updated_at=now,
     )
-    cp_uow.as2_partners.partners[local_partner.id] = local_partner
-    cp_uow.as2_partners.partners[remote_partner.id] = remote_partner
-    cp_uow.as2_partnerships.partnerships[partnership.id] = partnership
+    _sync_profile_to_dp(dp_uow, profile)
 
-
-def _sample_command() -> ProcessInboundAs2Command:
-    return ProcessInboundAs2Command(
-        headers={
-            "as2-from": "OPEN_AS2",
-            "as2-to": "FLOWWOLF_LOCAL_AS2",
-            "message-id": "<msg-isa-test@openas2>",
-            "content-type": "application/edi-x12",
-        },
-        body_bytes=_SAMPLE_X12_PAYLOAD,
+    conn = As2Connection(
+        id="as2c_wmt",
+        tenant_id="ten_gl",
+        trading_partner_id="tp_wmt",
+        local_profile_id="lap_gl",
+        name="Walmart Prod",
+        environment=environment,
+        remote_as2_id="WALMART_AS2",
+        remote_url="https://as2.walmart.com/inbox",
+        remote_signing_cert_pem=remote_cert.decode("utf-8"),
+        require_encrypted_inbound=require_encrypted,
+        require_signed_inbound=require_signed,
+        active=True,
+        created_at=now,
+        updated_at=now,
     )
+    _sync_connection_to_dp(dp_uow, conn)
+
+    dp_uow.repository.routes.append(
+        {
+            "id": "in_route_1",
+            "tenant_id": "ten_gl",
+            "direction": "INBOUND",
+            "name": "Walmart All Inbound",
+            "trading_partner_id": "tp_wmt",
+            "transaction_type": "*",
+            "webhook_id": "wh_1",
+            "connection_type": EdiConnectionType.WEBHOOK.value,
+            "active": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    return local_priv, local_cert, remote_priv, remote_cert, profile, conn
 
 
 @pytest.mark.asyncio
-async def test_inactive_inbound_route_saves_received_message_and_returns_processed_mdn() -> None:
-    cp_uow = FakeControlPlaneUnitOfWork()
-    _seed_partnership(cp_uow)
-    now = datetime.now(UTC)
-    cp_uow.inbound_routes.inbound_routes["edi_inb_rt_inactive"] = InboundRoute(
-        id="edi_inb_rt_inactive",
-        tenant_id="iam_ten_customer_1",
-        name="Logiflow To Greatlakes",
-        isa_sender_id="LOGIFLOW",
-        isa_receiver_id="GLTP",
-        transaction_type="850",
-        active=False,
-        created_at=now,
-        updated_at=now,
-    )
-
-    dp_factory = _RecordingDataPlaneFactory()
+async def test_inbound_rejects_invalid_host_header() -> None:
+    dp_factory = _FakeDataPlaneFactory()
+    vault = FakeVault()
+    slug_resolver = FakeTenantSlugResolver()
     use_case = ProcessInboundAs2MessageUseCase(
-        control_plane_uow=cp_uow,
-        dp_factory=dp_factory,
-        secret_store=InMemoryVaultAdapter(),
-        crypto_service=SmimeCryptoService(),
+        dp_factory, vault, SmimeCryptoService(), slug_resolver
     )
 
-    result = await use_case.process_inbound_message(_sample_command())
-    assert result.is_ok
-    processed = result.unwrap()
-
-    # Remote TP receives a valid RFC 4130 processed MDN (NOT an error MDN)
-    assert b"processed" in processed.mdn_body
-    assert b"error:" not in processed.mdn_body
-
-    # First-class RouteNotActiveEdiError attached with ISA pair and route details
-    assert isinstance(processed.routing_error, RouteNotActiveEdiError)
-    assert processed.routing_error.code == EdiErrorCode.ROUTE_NOT_ACTIVE
-    assert "Route Not Active" in processed.routing_error.message
-    assert "LOGIFLOW" in processed.routing_error.message
-    assert "GLTP" in processed.routing_error.message
-    assert "Logiflow To Greatlakes" in processed.routing_error.message
-
-    # Payload durably persisted in the owning tenant's shard with full metadata and status=RECEIVED
-    assert dp_factory.requested_tenants == ["iam_ten_customer_1"]
-    assert dp_factory.uow.committed is True
-    assert len(dp_factory.uow.edi_messages.saved) == 1
-
-    saved_msg = dp_factory.uow.edi_messages.saved[0]
-    assert saved_msg.status == MessageStatus.RECEIVED
-    assert saved_msg.transaction_type == "850"
-    assert saved_msg.interchange_control_no == "000000001"
-    assert saved_msg.file_size_bytes == len(_SAMPLE_X12_PAYLOAD)
-    assert saved_msg.error_code == EdiErrorCode.ROUTE_NOT_ACTIVE.value
-    assert saved_msg.status_message is not None
-    assert "Route Not Active" in saved_msg.status_message
-    assert "LOGIFLOW" in saved_msg.status_message
-    assert "GLTP" in saved_msg.status_message
-    assert saved_msg.edi_data == _SAMPLE_X12_PAYLOAD.decode("utf-8")
-    # Held before transform until route is activated and replayed
-    assert saved_msg.domain_events == []
-    assert len(saved_msg.trace_events) == 1
-    trace_meta = saved_msg.trace_events[0].metadata
-    assert trace_meta is not None
-    assert trace_meta["error_code"] == EdiErrorCode.ROUTE_NOT_ACTIVE.value
-
-
-@pytest.mark.asyncio
-async def test_missing_inbound_route_returns_first_class_error_with_isa_pair() -> None:
-    cp_uow = FakeControlPlaneUnitOfWork()
-    _seed_partnership(cp_uow)
-    dp_factory = _RecordingDataPlaneFactory()
-
-    use_case = ProcessInboundAs2MessageUseCase(
-        control_plane_uow=cp_uow,
-        dp_factory=dp_factory,
-        secret_store=InMemoryVaultAdapter(),
-        crypto_service=SmimeCryptoService(),
-    )
-
-    result = await use_case.process_inbound_message(_sample_command())
-    assert result.is_err
-    err = result.unwrap_err()
-    assert err.code == EdiErrorCode.AS2_TENANT_NOT_FOUND
-    assert "LOGIFLOW" in err.message
-    assert "GLTP" in err.message
-    assert err.details["isa_sender"] == "LOGIFLOW"
-    assert err.details["isa_receiver"] == "GLTP"
-    assert dp_factory.requested_tenants == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route_active", [True, False])
-async def test_ambiguous_multi_tenant_isa_pair_never_leaks_to_any_shard(
-    route_active: bool,
-) -> None:
-    cp_uow = FakeControlPlaneUnitOfWork()
-    _seed_partnership(cp_uow)
-    now = datetime.now(UTC)
-    for idx in (1, 2):
-        cp_uow.inbound_routes.inbound_routes[f"edi_inb_rt_{idx}"] = InboundRoute(
-            id=f"edi_inb_rt_{idx}",
-            tenant_id=f"iam_ten_customer_{idx}",
-            name=f"Route {idx}",
-            isa_sender_id="LOGIFLOW",
-            isa_receiver_id="GLTP",
-            transaction_type="850",
-            active=route_active,
-            created_at=now,
-            updated_at=now,
+    res = await use_case.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers={"as2-from": "WALMART_AS2", "as2-to": "GREATLAKES_AS2", "message-id": "<1>"},
+            body_bytes=SAMPLE_X12,
+            host_header="evil.example.com",
+            as2_base_domain="as2.flowwolf.io",
         )
-
-    dp_factory = _RecordingDataPlaneFactory()
-    use_case = ProcessInboundAs2MessageUseCase(
-        control_plane_uow=cp_uow,
-        dp_factory=dp_factory,
-        secret_store=InMemoryVaultAdapter(),
-        crypto_service=SmimeCryptoService(),
     )
-
-    result = await use_case.process_inbound_message(_sample_command())
-    assert result.is_err
-    err = result.unwrap_err()
-    assert err.code == EdiErrorCode.AS2_AMBIGUOUS_ISA_ROUTE
-    assert "LOGIFLOW" in err.message
-    assert "GLTP" in err.message
-    assert err.details["matched_tenant_ids"] == ["iam_ten_customer_1", "iam_ten_customer_2"]
-    assert dp_factory.requested_tenants == []
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_INVALID_HOST_HEADER
 
 
 @pytest.mark.asyncio
-async def test_missing_secret_in_vault_raises_orchestration_error_not_raw_value_error() -> None:
-    cp_uow = FakeControlPlaneUnitOfWork()
-    _seed_partnership(cp_uow, local_private_key_ref="as2_key/missing_key_ref")
-    dp_factory = _RecordingDataPlaneFactory()
-
+async def test_inbound_rejects_unknown_tenant_slug() -> None:
+    dp_factory = _FakeDataPlaneFactory()
+    vault = FakeVault()
+    slug_resolver = FakeTenantSlugResolver()
     use_case = ProcessInboundAs2MessageUseCase(
-        control_plane_uow=cp_uow,
-        dp_factory=dp_factory,
-        secret_store=InMemoryVaultAdapter(),
-        crypto_service=SmimeCryptoService(),
+        dp_factory, vault, SmimeCryptoService(), slug_resolver
     )
 
-    with pytest.raises(OrchestrationError, match="local_private_key"):
-        await use_case.process_inbound_message(_sample_command())
+    res = await use_case.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers={"as2-from": "WALMART_AS2", "as2-to": "GREATLAKES_AS2", "message-id": "<1>"},
+            body_bytes=SAMPLE_X12,
+            host_header="unknown-tenant.as2.flowwolf.io",
+            as2_base_domain="as2.flowwolf.io",
+        )
+    )
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_TENANT_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_inbound_enforces_security_policy_when_unencrypted() -> None:
+    dp_factory = _FakeDataPlaneFactory()
+    vault = FakeVault()
+    slug_resolver = FakeTenantSlugResolver()
+    _seed_tenant_as2(dp_factory, vault, slug_resolver, require_encrypted=True, require_signed=True)
+
+    use_case = ProcessInboundAs2MessageUseCase(
+        dp_factory, vault, SmimeCryptoService(), slug_resolver
+    )
+    res = await use_case.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers={
+                "as2-from": "WALMART_AS2",
+                "as2-to": "GREATLAKES_AS2",
+                "message-id": "<msg-plain>",
+                "content-type": "application/edi-x12",
+            },
+            body_bytes=SAMPLE_X12,
+            host_header="great-lakes.as2.flowwolf.io",
+            as2_base_domain="as2.flowwolf.io",
+        )
+    )
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_INSUFFICIENT_SECURITY
+
+
+@pytest.mark.asyncio
+async def test_inbound_dual_key_rollover_decrypts_with_prev_key_verifies_with_prev_cert() -> None:
+    dp_factory = _FakeDataPlaneFactory()
+    vault = FakeVault()
+    slug_resolver = FakeTenantSlugResolver()
+    crypto = SmimeCryptoService()
+    gen = CryptographyCertificateGeneratorAdapter()
+
+    _old_local_priv, old_local_cert, old_remote_priv, old_remote_cert, profile, conn = (
+        _seed_tenant_as2(dp_factory, vault, slug_resolver)
+    )
+
+    # Rotate BOTH local keypair AND remote signing cert so v1 keys sit in prev_* rollover slots
+    new_local_priv, new_local_cert = gen.generate_self_signed_cert("GREATLAKES_AS2_V2")
+    vault.secrets["vault://local/v2"] = new_local_priv.decode("utf-8")
+    profile.rotate_certificate(
+        public_cert_pem=new_local_cert.decode("utf-8"),
+        private_key_vault_ref="vault://local/v2",
+    )
+
+    _new_remote_priv, new_remote_cert = gen.generate_self_signed_cert("WALMART_AS2_V2")
+    conn.rotate_remote_signing_cert(cert_pem=new_remote_cert.decode("utf-8"))
+
+    # Simulate Config Sync replicating the rotated snapshots to the tenant Data Plane shard
+    dp_uow = dp_factory.get_uow("ten_gl")
+    _sync_profile_to_dp(dp_uow, profile)
+    _sync_connection_to_dp(dp_uow, conn)
+
+    # Partner sends message signed with OLD remote key and encrypted with OLD local cert!
+    outbound = build_outbound_message(
+        payload=SAMPLE_X12,
+        as2_from="WALMART_AS2",
+        as2_to="GREATLAKES_AS2",
+        sign_fn=lambda data: crypto.sign(
+            data, private_key_pem=old_remote_priv, public_cert_pem=old_remote_cert
+        ),
+        encrypt_fn=lambda data: crypto.encrypt(
+            data, public_cert_pem=old_local_cert, algorithm="AES256"
+        ),
+        message_id="<rollover-msg-1>",
+    )
+
+    use_case = ProcessInboundAs2MessageUseCase(dp_factory, vault, crypto, slug_resolver)
+    res = await use_case.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers=outbound.headers,
+            body_bytes=outbound.body,
+            host_header="great-lakes.as2.flowwolf.io",
+            as2_base_domain="as2.flowwolf.io",
+        )
+    )
+    assert res.is_ok
+    processed = res.unwrap()
+    assert processed.tenant_id == "ten_gl"
+    assert processed.trading_partner_id == "tp_wmt"
+    assert processed.as2_connection_id == "as2c_wmt"
+    assert processed.routing_error is None
+    assert b"processed" in processed.mdn_body
+
+
+@pytest.mark.asyncio
+async def test_inbound_rejects_test_host_targeting_prod_profile() -> None:
+    dp_factory = _FakeDataPlaneFactory()
+    vault = FakeVault()
+    slug_resolver = FakeTenantSlugResolver()
+    _seed_tenant_as2(
+        dp_factory,
+        vault,
+        slug_resolver,
+        require_encrypted=False,
+        require_signed=False,
+        environment=PartnerEnvironment.PROD,
+    )
+
+    use_case = ProcessInboundAs2MessageUseCase(
+        dp_factory, vault, SmimeCryptoService(), slug_resolver
+    )
+    res = await use_case.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers={
+                "as2-from": "WALMART_AS2",
+                "as2-to": "GREATLAKES_AS2",
+                "message-id": "<msg-cross-env-1>",
+                "content-type": "application/edi-x12",
+            },
+            body_bytes=SAMPLE_X12,
+            host_header="great-lakes.test.as2.flowwolf.io",
+            as2_base_domain="as2.flowwolf.io",
+        )
+    )
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_CONNECTION_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_inbound_accepts_test_host_targeting_test_profile() -> None:
+    dp_factory = _FakeDataPlaneFactory()
+    vault = FakeVault()
+    slug_resolver = FakeTenantSlugResolver()
+    _seed_tenant_as2(
+        dp_factory,
+        vault,
+        slug_resolver,
+        require_encrypted=False,
+        require_signed=False,
+        environment=PartnerEnvironment.TEST,
+    )
+
+    use_case = ProcessInboundAs2MessageUseCase(
+        dp_factory, vault, SmimeCryptoService(), slug_resolver
+    )
+    res = await use_case.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers={
+                "as2-from": "WALMART_AS2",
+                "as2-to": "GREATLAKES_AS2",
+                "message-id": "<msg-test-env-1>",
+                "content-type": "application/edi-x12",
+            },
+            body_bytes=SAMPLE_X12,
+            host_header="great-lakes.test.as2.flowwolf.io",
+            as2_base_domain="as2.flowwolf.io",
+        )
+    )
+    assert res.is_ok
+    processed = res.unwrap()
+    assert processed.tenant_id == "ten_gl"
+    assert processed.as2_connection_id == "as2c_wmt"
+
+
+@pytest.mark.asyncio
+async def test_inbound_rejects_as2_message_when_trading_partner_inactive() -> None:
+    dp_factory = _FakeDataPlaneFactory()
+    vault = FakeVault()
+    slug_resolver = FakeTenantSlugResolver()
+    _seed_tenant_as2(
+        dp_factory,
+        vault,
+        slug_resolver,
+        require_encrypted=False,
+        require_signed=False,
+        partner_status=TradingPartnerStatus.INACTIVE,
+    )
+
+    use_case = ProcessInboundAs2MessageUseCase(
+        dp_factory, vault, SmimeCryptoService(), slug_resolver
+    )
+    res = await use_case.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers={
+                "as2-from": "WALMART_AS2",
+                "as2-to": "GREATLAKES_AS2",
+                "message-id": "<msg-inactive-partner-1>",
+                "content-type": "application/edi-x12",
+            },
+            body_bytes=SAMPLE_X12,
+            host_header="great-lakes.as2.flowwolf.io",
+            as2_base_domain="as2.flowwolf.io",
+        )
+    )
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_CONNECTION_NOT_FOUND

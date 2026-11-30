@@ -24,16 +24,17 @@ from database.models.identity import UserRole as UserRoleORM
 from database.provider import get_async_engine
 from edi.adapters.outbound.database.models.data_plane import TenantBase
 from identity.adapters.outbound.database.user_repository import SqlAlchemyUserRepository
+from identity.domain.authorization import M2M_ALLOWED_CAPABILITIES
 from identity.domain.constants import IdentityIdPrefix, MembershipScope, MembershipStatus
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from ip.engine.adapters.outbound.database.models.base import IpGlobalBase, IpTenantBase
 from orchestration.adapters.outbound.database.models import WorkflowBase
 from secret_store import SecretStoreBackend, SecretStorePort, SecretStoreProvider
 from seedwork import generate_id
+from seedwork.domain.exceptions import Result
 from sharding.domain.constants import DatabaseShardStatus
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from ucp.application.use_cases import api_key_authenticator
 from ucp.domain.constants import LifecycleStatus
 from ucp_models.sharding import DatabaseShard as UcpDatabaseShard
 from ucp_models.sharding import ShardRegistry as UcpShardRegistry
@@ -52,39 +53,6 @@ _IP_MODEL_MODULES = (
     _ip_cp_models,
     _ip_dp_models,
 )
-
-
-def fake_build_machine_identity(client_id: str, tenant_id: str) -> IdentityContext:
-    return IdentityContext(
-        subject=f"machine_{client_id}",
-        tenant_id=tenant_id,
-        organization_id=None,
-        authorized_tenants={tenant_id},
-        roles=("m2m_api_client", "PlatformAdmin"),
-        permissions=(),
-        claims={"client_id": client_id, "is_m2m": True},
-        capabilities={
-            "platform:admin",
-            "tenant:admin",
-            "tenant_settings:read",
-            "tenant_settings:write",
-            "users:read",
-            "users:write",
-            "roles:read",
-            "roles:write",
-            "api_keys:read",
-            "api_keys:write",
-            "webhooks:read",
-            "webhooks:write",
-        },
-    )
-
-
-@pytest.fixture(autouse=True)
-def patch_m2m_identity(monkeypatch):
-    monkeypatch.setattr(
-        api_key_authenticator, "_build_machine_identity", fake_build_machine_identity
-    )
 
 
 @pytest.fixture(scope="session")
@@ -440,6 +408,7 @@ async def seeded_api_token(db_session_factory):
             name="Integration Test Token",
             client_id=client_id,
             secret_hash=secret_hash,
+            scopes=sorted(M2M_ALLOWED_CAPABILITIES),
             active=True,
         )
         session.add(token)
@@ -487,7 +456,7 @@ async def auth_client(app, seeded_api_token, monkeypatch):
     )
 
     async def fake_authenticate_api_key(*args, **kwargs):
-        return fake_identity
+        return Result.ok(fake_identity)
 
     monkeypatch.setattr(
         "ucp.application.use_cases.authenticators.api_key_strategy.authenticate_api_key",

@@ -13,7 +13,7 @@ from edi.adapters.outbound.pipeline.sftp import ParamikoSftpClient
 
 @pytest.mark.asyncio
 async def test_paramiko_sftp_delivery_adapter():
-    adapter = ParamikoSftpClient()
+    adapter = ParamikoSftpClient(allow_local=True)
 
     # In docker-compose, atmoz/sftp is configured with: testuser:pass:1001
 

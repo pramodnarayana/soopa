@@ -9,6 +9,31 @@ from seedwork.domain.exceptions import Result
 
 from ucp.domain.exceptions import InvalidTenantNameError, InvalidTenantSlugError, UcpError
 
+RESERVED_TENANT_SLUGS: frozenset[str] = frozenset(
+    {
+        "admin",
+        "api",
+        "app",
+        "as2",
+        "dashboard",
+        "identity",
+        "mail",
+        "openas2",
+        "platform",
+        "prod",
+        "production",
+        "staging",
+        "status",
+        "test",
+        "www",
+    }
+)
+
+
+def is_reserved_tenant_slug(slug: str) -> bool:
+    """Return True if the normalized slug collides with a reserved platform DNS label."""
+    return slug.strip().lower() in RESERVED_TENANT_SLUGS
+
 
 def try_generate_slug(name: str) -> Result[str, UcpError]:
     """Pure Result-returning variant of generate_slug for first-class error handling."""
@@ -58,26 +83,21 @@ def generate_slug(name: str) -> str:
 
 
 def generate_unique_slug(name: str, existing_slugs: set[str]) -> str:
-    """Generate a slug that is guaranteed not to collide with ``existing_slugs``.
+    """Generate a slug guaranteed not to collide with ``existing_slugs`` or reserved DNS labels.
 
-    If the base slug is already taken, a numeric suffix is appended:
-        acme-corp → acme-corp-2 → acme-corp-3 → …
-
-    Args:
-        name: Human-readable tenant name.
-        existing_slugs: Set of slugs already present in the database.
-
-    Returns:
-        A unique, URL-safe slug string.
+    If the base slug is already taken or reserved, a numeric suffix is appended:
+        acme-corp -> acme-corp-2 -> acme-corp-3 -> ...
+        test -> test-2
     """
     base = generate_slug(name)
-    if base not in existing_slugs:
+    unavailable = {s.strip().lower() for s in existing_slugs} | RESERVED_TENANT_SLUGS
+    if base not in unavailable:
         return base
 
     counter = 2
     while True:
         candidate = f"{base}-{counter}"
-        if candidate not in existing_slugs:
+        if candidate not in unavailable:
             return candidate
         counter += 1
 

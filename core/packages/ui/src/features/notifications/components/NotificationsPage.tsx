@@ -1,191 +1,379 @@
-import {
-  type ColumnDef,
-  getCoreRowModel,
-  getExpandedRowModel,
-  type Row,
-  useReactTable,
-} from '@tanstack/react-table';
-import { Bell, Check, Clock } from 'lucide-react';
-import React from 'react';
+import type { ColumnDef, Row } from '@tanstack/react-table';
+import { Bell, Check, CheckCheck, ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
+import type React from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { Badge } from '../../../components/ui/badge';
 import { Button } from '../../../components/ui/button';
-import { DataTable } from '../../../components/ui/data-table';
-import { type FieldDef, QueryBuilder, useClientFilter } from '../../../components/ui/query-builder';
+import { CopyableCodeCell } from '../../../components/ui/copyable-code-cell';
+import { DataTable, DataTableColumnHeader } from '../../../components/ui/data-table';
+import { DataTableFacetedFilter } from '../../../components/ui/data-table-faceted-filter';
+import { PageHeader } from '../../../components/ui/page-header';
 import {
   type InAppNotification,
   type NotificationContext,
-  NotificationSeverity,
+  useMarkAllNotificationsAsRead,
   useMarkNotificationAsRead,
   useNotifications,
 } from '../api/useNotifications';
+import {
+  formatRelativeNotificationTime,
+  formatUtcNotificationTimestamp,
+  getNotificationSeverityMeta,
+} from '../notificationConstants';
+import {
+  buildNotificationReadStatusOptions,
+  buildNotificationSeverityOptions,
+  filterNotifications,
+  formatInboxSummary,
+} from '../notificationFilters';
+import { NotificationSeverityBadge } from './NotificationPrimitives';
 
-const availableFields: FieldDef[] = [
-  { id: 'title', label: 'Title', type: 'text' },
-  { id: 'body', label: 'Message', type: 'text' },
-  {
-    id: 'is_read',
-    label: 'Read Status',
-    type: 'boolean',
-    operators: ['eq'],
-  },
-  {
-    id: 'severity',
-    label: 'Severity',
-    type: 'enum',
-    operators: ['eq', 'neq'],
-    options: [
-      { label: 'Info', value: NotificationSeverity.INFO },
-      { label: 'High', value: NotificationSeverity.HIGH },
-      { label: 'Urgent', value: NotificationSeverity.URGENT },
-    ],
-  },
-];
+export type NotificationsPageProps = NotificationContext;
 
-function renderExpandedNotificationRow(row: Row<InAppNotification>): React.ReactNode {
-  const notification = row.original;
-  const date = new Date(notification.created_at);
-
+function NotificationExpandedDetail({
+  notification,
+  onMarkAsRead,
+  isMarking,
+}: {
+  readonly notification: InAppNotification;
+  readonly onMarkAsRead: (id: string) => void;
+  readonly isMarking: boolean;
+}) {
   return (
-    <div className="flex flex-col gap-6 bg-slate-50/50 p-8" onClick={(e) => e.stopPropagation()}>
-      <div className="grid grid-cols-4 gap-4">
-        <div className="col-span-1 text-sm font-semibold text-slate-500">ID</div>
-        <div className="col-span-3 font-mono text-sm text-slate-700">{notification.id}</div>
-
-        <div className="col-span-1 text-sm font-semibold text-slate-500">Severity</div>
-        <div className="col-span-3 text-sm text-slate-700 capitalize">{notification.severity}</div>
-
-        <div className="col-span-1 text-sm font-semibold text-slate-500">Received</div>
-        <div className="col-span-3 text-sm text-slate-700">{date.toLocaleString()}</div>
-
-        <div className="col-span-1 text-sm font-semibold text-slate-500">Message</div>
-        <div className="col-span-3 text-sm whitespace-pre-wrap text-slate-700">
-          {notification.body}
+    <div className="space-y-4 bg-muted/25 px-6 py-5" onClick={(e) => e.stopPropagation()}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <p className="text-sm font-semibold text-foreground">{notification.title}</p>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <NotificationSeverityBadge severity={notification.severity} />
+            <span className="font-mono tabular-nums">
+              {formatUtcNotificationTimestamp(notification.created_at)}
+            </span>
+          </div>
         </div>
+
+        {!notification.is_read ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 gap-1.5 text-xs"
+            disabled={isMarking}
+            onClick={() => onMarkAsRead(notification.id)}
+          >
+            <Check aria-hidden="true" className="h-3.5 w-3.5" />
+            Mark as Read
+          </Button>
+        ) : null}
+      </div>
+
+      <div className="rounded-md border border-border bg-card p-3.5 text-sm leading-relaxed whitespace-pre-wrap text-foreground">
+        {notification.body}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span className="font-medium">Notification ID:</span>
+        <CopyableCodeCell value={notification.id} label="notification ID" />
       </div>
     </div>
   );
 }
 
-export const NotificationsPage: React.FC<NotificationContext> = (props) => {
-  const { data: notifications = [], isLoading, isError } = useNotifications(props);
-  const markAsRead = useMarkNotificationAsRead(props);
+export function NotificationsPage({
+  tenantId,
+  userId,
+  accessToken,
+  apiUrl,
+  httpClient,
+  logger,
+}: NotificationsPageProps) {
+  const ctx = useMemo<NotificationContext>(
+    () => ({ tenantId, userId, accessToken, apiUrl, httpClient, logger }),
+    [accessToken, apiUrl, httpClient, logger, tenantId, userId],
+  );
+  const { data: rawNotifications, isLoading, isFetching, error, refetch } = useNotifications(ctx);
+  const notifications = useMemo(() => rawNotifications ?? [], [rawNotifications]);
 
-  const handleMarkAsRead = (e: React.MouseEvent, id: string): void => {
-    e.stopPropagation();
-    markAsRead.mutate(id, {
-      onSuccess: (result) => {
-        if (!result.ok) {
-          toast.error(result.error.message || 'Failed to mark notification as read');
+  const markAsRead = useMarkNotificationAsRead(ctx);
+  const markAllAsRead = useMarkAllNotificationsAsRead(ctx);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [readStatusFilter, setReadStatusFilter] = useState<Set<string>>(() => new Set());
+  const [severityFilter, setSeverityFilter] = useState<Set<string>>(() => new Set());
+
+  const unreadIds = useMemo(
+    () => notifications.filter((n) => !n.is_read).map((n) => n.id),
+    [notifications],
+  );
+  const readStatusOptions = useMemo(
+    () => buildNotificationReadStatusOptions(notifications),
+    [notifications],
+  );
+  const severityOptions = useMemo(
+    () => buildNotificationSeverityOptions(notifications),
+    [notifications],
+  );
+  const filteredNotifications = useMemo(
+    () => filterNotifications(notifications, { searchQuery, readStatusFilter, severityFilter }),
+    [notifications, readStatusFilter, searchQuery, severityFilter],
+  );
+  const summary = useMemo(() => formatInboxSummary(notifications), [notifications]);
+
+  const hasActiveFilters =
+    readStatusFilter.size > 0 || severityFilter.size > 0 || searchQuery.trim().length > 0;
+  const controlsDisabled = isLoading || Boolean(error);
+
+  const clearFilters = () => {
+    setSearchQuery('');
+    setReadStatusFilter(new Set());
+    setSeverityFilter(new Set());
+  };
+
+  const markAsReadMutate = markAsRead.mutate;
+  const handleMarkAsRead = useCallback(
+    (id: string): void => {
+      markAsReadMutate(id, {
+        onSuccess: (result) => {
+          if (!result.ok) {
+            toast.error(result.error.message || 'Failed to mark notification as read');
+          }
+        },
+        onError: () => {
+          toast.error('Failed to mark notification as read');
+        },
+      });
+    },
+    [markAsReadMutate],
+  );
+
+  const handleMarkAllAsRead = (): void => {
+    if (unreadIds.length === 0) return;
+    markAllAsRead.mutate(unreadIds, {
+      onSuccess: (outcome) => {
+        if (outcome.failedIds.length > 0) {
+          toast.error(
+            `Marked ${outcome.succeededCount} as read; ${outcome.failedIds.length} failed.`,
+          );
+          return;
         }
+        toast.success(
+          `Marked ${outcome.succeededCount} notification${outcome.succeededCount === 1 ? '' : 's'} as read`,
+        );
+      },
+      onError: () => {
+        toast.error('Failed to mark notifications as read');
       },
     });
   };
 
-  const { filters, setFilters, filteredData } = useClientFilter(notifications);
-
-  const columns: ColumnDef<InAppNotification>[] = [
-    {
-      accessorKey: 'severity',
-      header: 'Severity',
-      cell: ({ row }) => <Badge>{row.original.severity}</Badge>,
-    },
-    {
-      accessorKey: 'title',
-      header: 'Message',
-      cell: ({ row }) => (
-        <div className="flex max-w-xl flex-col gap-1.5">
-          <span
-            className={`text-base ${!row.original.is_read ? 'font-semibold text-slate-900' : 'font-medium text-slate-700'}`}
-          >
-            {row.original.title}
-          </span>
-          <span className="line-clamp-1 text-sm text-slate-500">{row.original.body}</span>
-        </div>
-      ),
-    },
-    {
-      accessorKey: 'created_at',
-      header: 'Received',
-      cell: ({ row }) => {
-        const date = new Date(row.original.created_at);
-        return (
-          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-600">
-            <Clock className="h-4 w-4" />
-            {date.toLocaleString()}
+  const columns = useMemo<readonly ColumnDef<InAppNotification, unknown>[]>(
+    () => [
+      {
+        id: 'expand',
+        header: '',
+        enableSorting: false,
+        cell: ({ row }) => (
+          <div className="flex items-center justify-center text-muted-foreground">
+            {row.getIsExpanded() ? (
+              <ChevronDown aria-hidden="true" className="h-4 w-4" />
+            ) : (
+              <ChevronRight aria-hidden="true" className="h-4 w-4" />
+            )}
           </div>
-        );
-      },
-    },
-    {
-      id: 'actions',
-      header: 'Status',
-      cell: ({ row }) =>
-        row.original.is_read ? (
-          <Badge variant="outline">Read</Badge>
-        ) : (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={(e) => handleMarkAsRead(e, row.original.id)}
-          >
-            <Check className="mr-1.5 h-4 w-4" />
-            Mark as Read
-          </Button>
         ),
-    },
-  ];
+        meta: {
+          headerClassName: 'w-9 px-2',
+          cellClassName: 'w-9 px-2',
+        },
+      },
+      {
+        id: 'severity',
+        accessorFn: (row) => getNotificationSeverityMeta(row.severity).sortWeight,
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Severity" />,
+        cell: ({ row }) => <NotificationSeverityBadge severity={row.original.severity} />,
+        meta: {
+          headerClassName: 'w-28',
+          cellClassName: 'w-28',
+        },
+      },
+      {
+        id: 'title',
+        accessorKey: 'title',
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Message" />,
+        cell: ({ row }) => {
+          const item = row.original;
+          const severityMeta = getNotificationSeverityMeta(item.severity);
+          return (
+            <div className="flex min-w-0 items-start gap-2.5">
+              <span
+                className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                  item.is_read ? 'bg-transparent' : severityMeta.dotClassName
+                }`}
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <p
+                  className={`truncate text-sm ${
+                    item.is_read
+                      ? 'font-normal text-muted-foreground'
+                      : 'font-semibold text-foreground'
+                  }`}
+                >
+                  {item.title}
+                </p>
+                <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">{item.body}</p>
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        id: 'created_at',
+        accessorKey: 'created_at',
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Received" />,
+        cell: ({ row }) => (
+          <span
+            className="whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums"
+            title={formatUtcNotificationTimestamp(row.original.created_at)}
+          >
+            {formatRelativeNotificationTime(row.original.created_at)}
+          </span>
+        ),
+        meta: {
+          headerClassName: 'w-32 text-right',
+          cellClassName: 'w-32 text-right',
+        },
+      },
+      {
+        id: 'status',
+        accessorFn: (row) => (row.is_read ? 1 : 0),
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Status" />,
+        cell: ({ row }) =>
+          row.original.is_read ? (
+            <Badge
+              variant="outline"
+              className="border-border bg-muted/40 text-xs font-normal text-muted-foreground"
+            >
+              Read
+            </Badge>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 text-xs"
+              disabled={markAsRead.isPending && markAsRead.variables === row.original.id}
+              onClick={() => handleMarkAsRead(row.original.id)}
+            >
+              <Check aria-hidden="true" className="h-3.5 w-3.5" />
+              Mark Read
+            </Button>
+          ),
+        meta: {
+          stopRowClick: true,
+          headerClassName: 'w-32 text-right',
+          cellClassName: 'w-32 text-right',
+        },
+      },
+    ],
+    [handleMarkAsRead, markAsRead.isPending, markAsRead.variables],
+  );
 
-  const table = useReactTable({
-    data: filteredData,
-    columns,
-    getCoreRowModel: getCoreRowModel(),
-    getExpandedRowModel: getExpandedRowModel(),
-    getRowCanExpand: () => true,
-  });
+  const renderExpandedRow = useCallback(
+    (row: Row<InAppNotification>): React.ReactNode => (
+      <NotificationExpandedDetail
+        notification={row.original}
+        onMarkAsRead={handleMarkAsRead}
+        isMarking={markAsRead.isPending && markAsRead.variables === row.original.id}
+      />
+    ),
+    [handleMarkAsRead, markAsRead.isPending, markAsRead.variables],
+  );
+
+  const filterResetKey = `${searchQuery}|${[...readStatusFilter].sort().join(',')}|${[...severityFilter].sort().join(',')}`;
 
   return (
-    <div className="animate-in fade-in slide-in-from-bottom-4 flex flex-col gap-10 pb-12 duration-700 ease-out">
-      <section className="flex flex-col gap-2 border-b border-slate-200/60 pb-6">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <h2 className="flex items-center gap-3 text-3xl font-bold tracking-tight text-slate-900">
-              <Bell className="h-8 w-8 text-indigo-600" />
-              Notifications
-            </h2>
+    <div className="flex w-full flex-col gap-6 pb-12">
+      <PageHeader
+        title="Notifications"
+        description={summary}
+        actions={
+          <div className="flex items-center gap-2">
+            {unreadIds.length > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 text-xs"
+                disabled={markAllAsRead.isPending}
+                onClick={handleMarkAllAsRead}
+              >
+                <CheckCheck aria-hidden="true" className="h-3.5 w-3.5" />
+                Mark All Read ({unreadIds.length})
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              disabled={isFetching}
+              onClick={() => void refetch()}
+              aria-label="Refresh notifications"
+            >
+              <RefreshCw
+                aria-hidden="true"
+                className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`}
+              />
+              Refresh
+            </Button>
           </div>
-        </div>
-        <p className="mt-1 text-sm text-slate-500">View and manage all system alerts and events.</p>
-      </section>
+        }
+      />
 
-      <div>
-        <div className="mb-4 flex justify-end">
-          <QueryBuilder fields={availableFields} rules={filters} onChange={setFilters} />
-        </div>
-        <div className="overflow-hidden rounded-2xl border border-slate-200/60 bg-white shadow-sm">
-          {isError ? (
-            <div className="flex flex-col items-center justify-center py-12 text-red-600">
-              <Bell className="mb-3 h-12 w-12 opacity-20" />
-              <p className="text-lg font-semibold">Failed to load notifications</p>
-              <p className="mt-1 text-sm text-red-500">
-                Please try refreshing the page or contact support if the issue persists.
-              </p>
-            </div>
-          ) : (
-            <DataTable
-              table={table}
-              columnsLength={columns.length}
-              dataLength={filteredData.length}
-              isLoading={isLoading}
-              emptyIcon={<Bell className="h-8 w-8 opacity-50" />}
-              emptyTitle="No Notifications"
-              emptyDescription="You're all caught up!"
-              renderExpandedRow={renderExpandedNotificationRow}
+      <DataTable
+        columns={columns}
+        data={filteredNotifications}
+        totalUnfilteredCount={notifications.length}
+        getRowId={(row) => row.id}
+        ariaLabel="Notifications inbox"
+        variant="grid"
+        isLoading={isLoading}
+        errorMessage={error ? error.message || 'Failed to load notifications.' : null}
+        onRetry={() => void refetch()}
+        searchValue={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchPlaceholder="Search notifications by title, message, or ID..."
+        searchAriaLabel="Search notifications"
+        filterSlot={
+          <>
+            <DataTableFacetedFilter
+              title="Status"
+              options={readStatusOptions}
+              selectedValues={readStatusFilter}
+              onChange={setReadStatusFilter}
+              disabled={controlsDisabled}
             />
-          )}
-        </div>
-      </div>
+            <DataTableFacetedFilter
+              title="Severity"
+              options={severityOptions}
+              selectedValues={severityFilter}
+              onChange={setSeverityFilter}
+              disabled={controlsDisabled}
+            />
+          </>
+        }
+        hasActiveFilters={hasActiveFilters}
+        onClearFilters={clearFilters}
+        filterResetKey={filterResetKey}
+        initialSorting={[{ id: 'created_at', desc: true }]}
+        renderExpandedRow={renderExpandedRow}
+        emptyIcon={<Bell aria-hidden="true" className="h-6 w-6 text-muted-foreground" />}
+        emptyTitle="No notifications"
+        emptyDescription="You're all caught up. System and EDI alerts will appear here as they occur."
+        noMatchesTitle="No notifications match your filters"
+      />
     </div>
   );
-};
+}

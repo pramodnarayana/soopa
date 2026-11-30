@@ -27,9 +27,10 @@ class As2ServerSettings(CommonSettings):
     sqs: EdiDataPlaneSqsSettings = Field(
         default_factory=lambda: typing.cast(EdiDataPlaneSqsSettings, {})
     )
-    as2_receive_url: str = Field(
-        validation_alias="AS2_RECEIVE_URL",
-        description="The fully-qualified absolute URL for AS2 payload ingress",
+    as2_base_domain: str = Field(
+        default="as2.localhost",
+        validation_alias="AS2_BASE_DOMAIN",
+        description="Wildcard base domain for Host-routed tenant AS2 ingress (e.g., as2.soopa.io)",
     )
 
 

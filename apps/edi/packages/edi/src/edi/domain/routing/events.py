@@ -22,12 +22,12 @@ class OutboundRouteEventType(StrEnum):
     edi_outbound_route_deleted = "edi.outbound_route.deleted"
 
 
-class HeaderEventType(StrEnum):
-    """Event types for EDI header lifecycle."""
+class EnvelopeEventType(StrEnum):
+    """Event types for EDI envelope lifecycle."""
 
-    edi_header_created = "edi.header.created"
-    edi_header_updated = "edi.header.updated"
-    edi_header_deleted = "edi.header.deleted"
+    edi_envelope_created = "edi.envelope.created"
+    edi_envelope_updated = "edi.envelope.updated"
+    edi_envelope_deleted = "edi.envelope.deleted"
 
 
 @dataclass(frozen=True)
@@ -109,39 +109,39 @@ class OutboundRouteDeletedEvent(DomainEvent):
 
 
 @dataclass(frozen=True)
-class EdiHeaderCreatedEvent(DomainEvent):
+class EdiEnvelopeCreatedEvent(DomainEvent):
     tenant_id: str
-    header_id: str
+    envelope_id: str
 
     @property
     def event_name(self) -> str:
-        return HeaderEventType.edi_header_created.value
+        return EnvelopeEventType.edi_envelope_created.value
 
     def get_routing_tenant_id(self) -> str | None:
         return self.tenant_id
 
 
 @dataclass(frozen=True)
-class EdiHeaderUpdatedEvent(DomainEvent):
+class EdiEnvelopeUpdatedEvent(DomainEvent):
     tenant_id: str
-    header_id: str
+    envelope_id: str
 
     @property
     def event_name(self) -> str:
-        return HeaderEventType.edi_header_updated.value
+        return EnvelopeEventType.edi_envelope_updated.value
 
     def get_routing_tenant_id(self) -> str | None:
         return self.tenant_id
 
 
 @dataclass(frozen=True)
-class EdiHeaderDeletedEvent(DomainEvent):
+class EdiEnvelopeDeletedEvent(DomainEvent):
     tenant_id: str
-    header_id: str
+    envelope_id: str
 
     @property
     def event_name(self) -> str:
-        return HeaderEventType.edi_header_deleted.value
+        return EnvelopeEventType.edi_envelope_deleted.value
 
     def get_routing_tenant_id(self) -> str | None:
         return self.tenant_id

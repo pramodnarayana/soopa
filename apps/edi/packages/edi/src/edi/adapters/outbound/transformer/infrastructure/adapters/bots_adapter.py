@@ -72,7 +72,7 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
         except ValueError as e:
             error_msg = str(e)
             parsed_errors = [line.strip() for line in error_msg.split("\n") if line.strip()]
-            logger.warning("bots_adapter.validation_failed", error=error_msg)
+            logger.error("bots_adapter.validation_failed", error=error_msg)
             raise TransformationError(f"AST generation failed: {e}", errors=parsed_errors) from e
         except Exception as e:
             logger.exception("bots_adapter.system_error")
@@ -105,10 +105,12 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
 
     def _extract_x12_metadata(
         self, ast_dict: JsonDict
-    ) -> tuple[str, str, str, list[TransactionSet]]:
+    ) -> tuple[str, str, str, str | None, str | None, list[TransactionSet]]:
         sender_id: str | None = None
         receiver_id: str | None = None
         interchange_control_number: str | None = None
+        envelope_version: str | None = None
+        usage_indicator: str | None = None
         transactions = []
 
         for isa_node in self._get_list_of_dicts(ast_dict, "interchange_ISA"):
@@ -117,15 +119,26 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
                 sender_id = self._get_str(isa, "ISA06")
                 receiver_id = self._get_str(isa, "ISA08")
                 interchange_control_number = self._get_str(isa, "ISA13")
+                isa_version = self._get_str(isa, "ISA12") or None
+                isa_usage = self._get_str(isa, "ISA15") or None
+                if isa_usage:
+                    usage_indicator = isa_usage.upper()
+                if isa_version and not envelope_version:
+                    envelope_version = isa_version
 
                 for gs_node in self._get_list_of_dicts(isa_node, "group_GS"):
                     gs_record = self._get_dict(gs_node, "GS")
                     gs_sender: str | None = None
                     gs_receiver: str | None = None
+                    gs_version: str | None = None
                     if gs_record:
                         gs_sender = self._get_str(gs_record, "GS02")
                         gs_receiver = self._get_str(gs_record, "GS03")
+                        gs_version = self._get_str(gs_record, "GS08") or None
+                        if gs_version:
+                            envelope_version = gs_version
 
+                    txn_version = gs_version or isa_version
                     for st_node in self._get_list_of_dicts(gs_node, "transaction_ST"):
                         st_record = self._get_dict(st_node, "ST")
                         if st_record:
@@ -140,6 +153,7 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
                                     control_number=self._get_str(st_record, "ST02") or "",
                                     gs_sender_id=gs_sender,
                                     gs_receiver_id=gs_receiver,
+                                    envelope_version=txn_version,
                                     data=st_node,
                                 )
                             )
@@ -151,14 +165,23 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
         if not interchange_control_number:
             raise InvalidMessageFormatError("Invalid X12 Envelope: Missing ISA control number")
 
-        return sender_id, receiver_id, interchange_control_number, transactions
+        return (
+            sender_id,
+            receiver_id,
+            interchange_control_number,
+            envelope_version,
+            usage_indicator,
+            transactions,
+        )
 
     def _extract_edifact_metadata(
         self, ast_dict: JsonDict
-    ) -> tuple[str, str, str, list[TransactionSet]]:
+    ) -> tuple[str, str, str, str | None, str | None, list[TransactionSet]]:
         sender_id: str | None = None
         receiver_id: str | None = None
         interchange_control_number: str | None = None
+        envelope_version: str | None = None
+        usage_indicator: str | None = None
         transactions = []
 
         for unb_node in self._get_list_of_dicts(ast_dict, "interchange_UNB"):
@@ -167,6 +190,11 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
                 sender_id = self._get_str(unb, "S002.0004")
                 receiver_id = self._get_str(unb, "S003.0010")
                 interchange_control_number = self._get_str(unb, "0020")
+                test_flag = self._get_str(unb, "0035")
+                usage_indicator = "T" if test_flag == "1" else "P"
+                syntax_ver = self._get_str(unb, "S001.0002") or None
+                if syntax_ver and not envelope_version:
+                    envelope_version = syntax_ver
 
             for unh_node in self._get_list_of_dicts(unb_node, "transaction_UNH"):
                 unh = self._get_dict(unh_node, "UNH")
@@ -177,10 +205,16 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
                         raise InvalidMessageFormatError(
                             "Missing transaction type (UNH02.01) in EDIFACT payload"
                         )
+                    ver_part = self._get_str(unh02, "UNH02.02") if unh02 else ""
+                    rel_part = self._get_str(unh02, "UNH02.03") if unh02 else ""
+                    txn_version = f"{ver_part}{rel_part}" or envelope_version
+                    if ver_part or rel_part:
+                        envelope_version = txn_version
                     transactions.append(
                         TransactionSet(
                             transaction_type=txn_type,
                             control_number=self._get_str(unh, "UNH01") or "",
+                            envelope_version=txn_version,
                             data=unh_node,
                         )
                     )
@@ -192,7 +226,14 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
         if not interchange_control_number:
             raise InvalidMessageFormatError("Invalid EDIFACT Envelope: Missing UNB control number")
 
-        return sender_id, receiver_id, interchange_control_number, transactions
+        return (
+            sender_id,
+            receiver_id,
+            interchange_control_number,
+            envelope_version,
+            usage_indicator,
+            transactions,
+        )
 
     async def transform(
         self,
@@ -233,12 +274,21 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
                     f"Unsupported EDI standard for metadata extraction: {editype}"
                 )
 
-            sender_id, receiver_id, interchange_control_number, transactions = extractor(ast_dict)
+            (
+                sender_id,
+                receiver_id,
+                interchange_control_number,
+                envelope_version,
+                usage_indicator,
+                transactions,
+            ) = extractor(ast_dict)
 
             return ParsedEdiPayload(
                 sender_id=sender_id,
                 receiver_id=receiver_id,
                 interchange_control_number=interchange_control_number,
+                envelope_version=envelope_version,
+                usage_indicator=usage_indicator,
                 transactions=transactions,
             )
         except TransformationError:

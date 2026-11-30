@@ -11,10 +11,12 @@ services:
     container_name: openas2_testing_partner
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "greatlakes.as2.localhost:host-gateway"
+      - "greatlakes.test.as2.localhost:host-gateway"
     ports:
       - "10080:10080"
     volumes:
-      - ./data/outbox:/opt/openas2/data/outbox
+      - ./data:/opt/openas2/data
     restart: unless-stopped
     networks:
       soopa_mono_default:

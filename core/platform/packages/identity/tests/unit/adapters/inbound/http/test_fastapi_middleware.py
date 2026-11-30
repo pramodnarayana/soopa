@@ -1,16 +1,14 @@
-from types import SimpleNamespace
-from typing import Any
-
 import pytest
 from fastapi import HTTPException
 
 from identity.adapters.inbound.http.fastapi_middleware import (
     _HeadersProtocol,
+    _IdentityStateProtocol,
     attach_identity_to_request,
     identity_dependency,
     require_identity,
 )
-from identity.application.authenticate_use_case import AuthenticationError
+from identity.domain.exceptions import IdentityErrorCode
 from identity.domain.identity_context import IdentityContext, TokenClaims
 from identity.testing.fakes.fake_token_verifier import FakeTokenVerifier
 
@@ -27,10 +25,14 @@ class FakeHeaders:
 _: _HeadersProtocol = FakeHeaders({})
 
 
+class FakeRequestState:
+    identity: IdentityContext | None
+
+
 class FakeRequest:
     def __init__(self, headers: dict[str, str] | None = None) -> None:
         self.headers: _HeadersProtocol = FakeHeaders(headers or {})
-        self.state: Any = SimpleNamespace()
+        self.state: _IdentityStateProtocol = FakeRequestState()
 
 
 @pytest.fixture
@@ -84,20 +86,22 @@ def test_require_identity(fake_verifier: FakeTokenVerifier) -> None:
 async def test_attach_identity_to_request(fake_verifier: FakeTokenVerifier) -> None:
     fake_request = FakeRequest(headers={"authorization": "Bearer valid"})
 
-    await attach_identity_to_request(fake_request, fake_verifier)
+    res = await attach_identity_to_request(fake_request, fake_verifier)
 
+    assert res.is_ok
     assert hasattr(fake_request.state, "identity")
     assert isinstance(fake_request.state.identity, IdentityContext)
     assert fake_request.state.identity.subject == "user-1"
 
 
 @pytest.mark.asyncio
-async def test_attach_identity_to_request_raises_auth_error(
+async def test_attach_identity_to_request_returns_error_result_on_invalid_token(
     fake_verifier: FakeTokenVerifier,
 ) -> None:
     fake_request = FakeRequest(headers={"authorization": "Bearer invalid"})
 
-    with pytest.raises(AuthenticationError):
-        await attach_identity_to_request(fake_request, fake_verifier)
+    res = await attach_identity_to_request(fake_request, fake_verifier)
 
+    assert res.is_err
+    assert res.unwrap_err().code == IdentityErrorCode.INVALID_TOKEN
     assert not hasattr(fake_request.state, "identity")

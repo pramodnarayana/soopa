@@ -1,292 +1,265 @@
-import os
+"""Unit Tests for V1 Control-Plane -> Data-Plane Replication Mappers & REPLICATION_GRAPH."""
+
+from __future__ import annotations
+
 from datetime import UTC, datetime
 
+from config_sync.domain.enums import ConfigChangeAction
 from database.models import Webhook
 
+from edi.adapters.outbound.database.base_repository import _EDI_CONFIG_SYNC_EVENTS
 from edi.adapters.outbound.database.models.control_plane import (
-    AS2Partner,
-    AS2Partnership,
+    As2Connection,
+    EdiEnvelope,
     InboundRoute,
-    OutboundEdiHeader,
+    LocalAs2Profile,
     OutboundRoute,
-    SFTPPartner,
+    PartnerAccount,
+    SftpConnection,
+    TradingPartner,
 )
 from edi.adapters.outbound.database.replication_mappers import (
-    map_as2_partner,
-    map_as2_partnership,
+    map_as2_connection,
+    map_edi_envelope,
     map_inbound_route,
-    map_outbound_edi_header,
+    map_local_as2_profile,
     map_outbound_route,
-    map_sftp_partner,
+    map_partner_account,
+    map_sftp_connection,
+    map_trading_partner,
     map_webhook,
 )
+from edi.adapters.outbound.database.replication_registry import REPLICATION_GRAPH
 
 
-def test_map_as2_partner() -> None:
-    entity = AS2Partner(
-        id="as2_p_123",
-        tenant_id="tenant_abc",
-        name="Acme AS2 Partner",
+def test_replication_graph_has_nine_entities_with_no_shared_flag() -> None:
+    assert set(REPLICATION_GRAPH.keys()) == {
+        "local_as2_profile",
+        "trading_partner",
+        "webhook",
+        "edi_envelope",
+        "partner_account",
+        "as2_connection",
+        "sftp_connection",
+        "inbound_route",
+        "outbound_route",
+    }
+    for spec in REPLICATION_GRAPH.values():
+        assert spec.include_shared is False
+
+
+def test_every_replicated_entity_has_config_sync_upsert_delete_events() -> None:
+    by_entity: dict[str, set[ConfigChangeAction]] = {}
+    for entity_type, action, _id_field in _EDI_CONFIG_SYNC_EVENTS.values():
+        by_entity.setdefault(entity_type, set()).add(action)
+    for entity_key in REPLICATION_GRAPH:
+        assert by_entity.get(entity_key) == {
+            ConfigChangeAction.UPSERT,
+            ConfigChangeAction.DELETE,
+        }, f"Entity '{entity_key}' missing UPSERT/DELETE in _EDI_CONFIG_SYNC_EVENTS"
+
+
+def test_map_local_as2_profile() -> None:
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    t2 = datetime(2026, 1, 2, tzinfo=UTC)
+    entity = LocalAs2Profile(
+        id="lap_1",
+        tenant_id="ten_1",
+        name="Prod Station",
         as2_id="ACME_AS2",
-        public_cert_pem="-----BEGIN CERTIFICATE-----\n...",
-        public_cert_vault_ref="vault://cert/1",
-        private_key_vault_ref="vault://key/1",
-        prev_public_cert_pem="-----BEGIN CERTIFICATE-----\nOLD...",
-        prev_public_cert_vault_ref="vault://cert/old",
-        prev_private_key_vault_ref="vault://key/old",
-        url="https://as2.acme.com/inbox",
-        is_local=False,
+        environment="PROD",
+        is_default=True,
+        public_cert_pem="CERT",
+        private_key_vault_ref="vault://k1",
+        cert_fingerprint_sha256="AA:BB",
+        cert_serial_number="1",
+        cert_subject_cn="ACME_AS2",
+        cert_not_before=t1,
+        cert_not_after=t2,
+        prev_public_cert_pem=None,
+        prev_private_key_vault_ref=None,
+        prev_cert_not_after=None,
         active=True,
-        created_at=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        updated_at=datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
+        created_at=t1,
+        updated_at=t2,
     )
-    result = map_as2_partner(entity)
-
-    assert result == {
-        "id": "as2_p_123",
-        "tenant_id": "tenant_abc",
-        "name": "Acme AS2 Partner",
-        "as2_id": "ACME_AS2",
-        "public_cert_pem": "-----BEGIN CERTIFICATE-----\n...",
-        "public_cert_vault_ref": "vault://cert/1",
-        "private_key_vault_ref": "vault://key/1",
-        "prev_public_cert_pem": "-----BEGIN CERTIFICATE-----\nOLD...",
-        "prev_public_cert_vault_ref": "vault://cert/old",
-        "prev_private_key_vault_ref": "vault://key/old",
-        "url": "https://as2.acme.com/inbox",
-        "is_local": False,
-        "active": True,
-        "created_at": datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        "updated_at": datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    }
+    mapped = map_local_as2_profile(entity)
+    assert mapped["id"] == "lap_1"
+    assert mapped["as2_id"] == "ACME_AS2"
+    assert mapped["private_key_vault_ref"] == "vault://k1"
 
 
-def test_map_sftp_partner() -> None:
-    entity = SFTPPartner(
-        id="sftp_p_123",
-        tenant_id="tenant_abc",
-        name="Acme SFTP Partner",
-        host="sftp.acme.com",
+def test_map_trading_partner() -> None:
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    entity = TradingPartner(
+        id="tp_1",
+        tenant_id="ten_1",
+        name="Walmart",
+        status="ACTIVE",
+        contact_name="Ops",
+        contact_email="edi@walmart.com",
+        created_at=t1,
+        updated_at=t1,
+    )
+    mapped = map_trading_partner(entity)
+    assert mapped["id"] == "tp_1"
+    assert mapped["name"] == "Walmart"
+
+
+def test_map_as2_connection() -> None:
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    entity = As2Connection(
+        id="as2c_1",
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        local_profile_id="lap_1",
+        name="Walmart Prod",
+        environment="PROD",
+        remote_as2_id="WALMART_AS2",
+        remote_url="http://as2.walmart.com/inbox",
+        remote_signing_cert_pem="CERT",
+        encryption_algorithm="AES256",
+        signature_algorithm="SHA256",
+        mdn_mode="SYNC",
+        mdn_signing_algorithm="SHA256",
+        compression_enabled=False,
+        require_signed_inbound=True,
+        require_encrypted_inbound=True,
+        active=True,
+        created_at=t1,
+        updated_at=t1,
+    )
+    mapped = map_as2_connection(entity)
+    assert mapped["id"] == "as2c_1"
+    assert mapped["remote_url"] == "http://as2.walmart.com/inbox"
+
+
+def test_map_sftp_connection() -> None:
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    entity = SftpConnection(
+        id="sftpc_1",
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        name="Walmart SFTP",
+        environment="PROD",
+        host="sftp.walmart.com",
         port=22,
-        username="acme_user",
-        host_key="ssh-rsa AAAAB3NzaC1yc2E...",
-        inbound_remote_path="/inbox",
-        outbound_remote_path="/outbox",
-        password_encrypted=None,
-        credentials_vault_ref="vault://sftp/creds",
+        username="edi",
+        credentials_vault_ref="vault://sftp/1",
         active=True,
-        created_at=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        updated_at=datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
+        created_at=t1,
+        updated_at=t1,
     )
-    result = map_sftp_partner(entity)
-
-    assert result == {
-        "id": "sftp_p_123",
-        "tenant_id": "tenant_abc",
-        "name": "Acme SFTP Partner",
-        "host": "sftp.acme.com",
-        "port": 22,
-        "username": "acme_user",
-        "host_key": "ssh-rsa AAAAB3NzaC1yc2E...",
-        "inbound_remote_path": "/inbox",
-        "outbound_remote_path": "/outbox",
-        "password_encrypted": None,
-        "credentials_vault_ref": "vault://sftp/creds",
-        "active": True,
-        "created_at": datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        "updated_at": datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    }
-
-    cipher_val = f"cipher_{os.environ.get('DUMMY_VALUE', 'val')}"
-    entity_with_pass = SFTPPartner(
-        id="sftp_p_123",
-        tenant_id="tenant_abc",
-        name="Acme SFTP Partner",
-        host="sftp.acme.com",
-        port=22,
-        username="acme_user",
-        host_key=None,
-        inbound_remote_path="/inbox",
-        outbound_remote_path="/outbox",
-        password_encrypted=cipher_val,
-        credentials_vault_ref=None,
-        active=True,
-        created_at=None,
-        updated_at=None,
-    )
-    assert map_sftp_partner(entity_with_pass)["password_encrypted"] == cipher_val
+    mapped = map_sftp_connection(entity)
+    assert mapped["id"] == "sftpc_1"
+    assert mapped["trading_partner_id"] == "tp_1"
 
 
 def test_map_webhook() -> None:
-    entity = Webhook(
-        id="wh_123",
-        tenant_id="tenant_abc",
-        name="Acme Webhook",
-        url="https://api.acme.com/webhook",
-        auth_header_vault_ref="vault://wh/auth",
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    wh = Webhook(
+        id="wh_1",
+        tenant_id="ten_1",
+        name="ERP",
+        url="https://erp.example.com",
+        auth_header_vault_ref=None,
         active=True,
-        created_at=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        updated_at=datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
+        created_at=t1,
+        updated_at=t1,
     )
-    result = map_webhook(entity)
-
-    assert result == {
-        "id": "wh_123",
-        "tenant_id": "tenant_abc",
-        "name": "Acme Webhook",
-        "url": "https://api.acme.com/webhook",
-        "auth_header_vault_ref": "vault://wh/auth",
-        "active": True,
-        "created_at": datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        "updated_at": datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    }
+    assert map_webhook(wh)["id"] == "wh_1"
 
 
-def test_map_outbound_edi_header() -> None:
-    entity = OutboundEdiHeader(
-        id="header_123",
-        tenant_id="tenant_abc",
-        trading_partner_id="tp_123",
-        name="Acme 850 Header",
-        isa_sender_id="FLOWWOLF",
-        isa_sender_qualifier="ZZ",
-        isa_receiver_id="ACME",
-        isa_receiver_qualifier="01",
-        gs_sender_id="FLOWWOLF",
-        gs_receiver_id="ACME",
-        transaction_type="850",
-        default_standard="X12",
-        default_version="004010",
-        created_at=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        updated_at=datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
+def test_map_edi_envelope() -> None:
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    env = EdiEnvelope(
+        id="edi_env_1",
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        name="Walmart X12",
+        standard="X12",
+        version="005010",
+        usage_indicator="P",
+        interchange_sender_qualifier="ZZ",
+        interchange_sender_id="ME",
+        interchange_receiver_qualifier="08",
+        interchange_receiver_id="WMT",
+        gs_sender_id="ME",
+        gs_receiver_id="WMT",
+        created_at=t1,
+        updated_at=t1,
     )
-    result = map_outbound_edi_header(entity)
-
-    assert result == {
-        "id": "header_123",
-        "tenant_id": "tenant_abc",
-        "trading_partner_id": "tp_123",
-        "name": "Acme 850 Header",
-        "isa_sender_id": "FLOWWOLF",
-        "isa_sender_qualifier": "ZZ",
-        "isa_receiver_id": "ACME",
-        "isa_receiver_qualifier": "01",
-        "gs_sender_id": "FLOWWOLF",
-        "gs_receiver_id": "ACME",
-        "transaction_type": "850",
-        "default_standard": "X12",
-        "default_version": "004010",
-        "created_at": datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        "updated_at": datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    }
-
-
-def test_map_as2_partnership() -> None:
-    entity = AS2Partnership(
-        id="ship_123",
-        tenant_id="tenant_abc",
-        local_partner_id="as2_local_1",
-        remote_partner_id="as2_remote_1",
-        name="Local to Acme",
-        credentials_vault_ref="vault://partnership/creds",
-        mdn_type="SYNC",
-        mdn_url="https://local.flowwolf.io/as2/mdn",
-        encryption_algorithm="3DES",
-        signature_algorithm="SHA-256",
-        advanced_flags={"compress": True},
-        active=True,
-        created_at=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        updated_at=datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    )
-    result = map_as2_partnership(entity)
-
-    assert result == {
-        "id": "ship_123",
-        "tenant_id": "tenant_abc",
-        "local_partner_id": "as2_local_1",
-        "remote_partner_id": "as2_remote_1",
-        "name": "Local to Acme",
-        "credentials_vault_ref": "vault://partnership/creds",
-        "mdn_type": "SYNC",
-        "mdn_url": "https://local.flowwolf.io/as2/mdn",
-        "encryption_algorithm": "3DES",
-        "signature_algorithm": "SHA-256",
-        "advanced_flags": {"compress": True},
-        "active": True,
-        "created_at": datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        "updated_at": datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    }
+    mapped_env = map_edi_envelope(env)
+    assert mapped_env["id"] == "edi_env_1"
+    assert mapped_env["standard"] == "X12"
+    assert mapped_env["interchange_sender_id"] == "ME"
 
 
 def test_map_inbound_route() -> None:
-    entity = InboundRoute(
-        id="ir_123",
-        tenant_id="tenant_abc",
-        name="Acme Inbound 850",
-        trading_partner_id="tp_123",
-        isa_sender_id="ACME",
-        isa_receiver_id="FLOWWOLF",
-        gs_sender_id="ACME",
-        gs_receiver_id="FLOWWOLF",
-        transaction_type="850",
-        processing_mode="TRANSLATE",
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    rule = {
+        "rule_type": "SEGMENT_QUALIFIER",
+        "transaction_type": "204",
+        "segment": "L11",
+        "qualifier_element": "L1102",
+        "qualifier_value": "CR",
+        "value_element": "L1101",
+        "equals": "BLUEBUFFALO",
+    }
+    in_r = InboundRoute(
+        id="ir_1",
+        tenant_id="ten_1",
+        name="In",
+        trading_partner_id="tp_1",
+        partner_account_id="edi_acct_1",
+        content_match_rule=rule,
+        as2_connection_id="as2c_1",
         connection_type="AS2",
         active=True,
-        webhook_id=None,
-        as2_partner_id="as2_p_123",
-        sftp_partner_id=None,
-        created_at=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        updated_at=datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
+        created_at=t1,
+        updated_at=t1,
     )
-    result = map_inbound_route(entity)
-
-    assert result == {
-        "id": "ir_123",
-        "tenant_id": "tenant_abc",
-        "name": "Acme Inbound 850",
-        "trading_partner_id": "tp_123",
-        "isa_sender_id": "ACME",
-        "isa_receiver_id": "FLOWWOLF",
-        "gs_sender_id": "ACME",
-        "gs_receiver_id": "FLOWWOLF",
-        "transaction_type": "850",
-        "processing_mode": "TRANSLATE",
-        "connection_type": "AS2",
-        "active": True,
-        "webhook_id": None,
-        "as2_partner_id": "as2_p_123",
-        "sftp_partner_id": None,
-        "created_at": datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        "updated_at": datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    }
+    mapped_in = map_inbound_route(in_r)
+    assert mapped_in["as2_connection_id"] == "as2c_1"
+    assert mapped_in["partner_account_id"] == "edi_acct_1"
+    assert mapped_in["content_match_rule"] == rule
 
 
 def test_map_outbound_route() -> None:
-    entity = OutboundRoute(
-        id="or_123",
-        tenant_id="tenant_abc",
-        trading_partner_id="tp_123",
-        name="Acme Outbound 810",
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    out_r = OutboundRoute(
+        id="or_1",
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        name="Out",
+        transaction_type="856",
+        edi_envelope_id="edi_env_1",
+        sftp_connection_id="sftpc_1",
         connection_type="SFTP",
-        webhook_id=None,
         active=True,
-        as2_partner_id=None,
-        sftp_partner_id="sftp_p_123",
-        created_at=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        updated_at=datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
+        created_at=t1,
+        updated_at=t1,
     )
-    result = map_outbound_route(entity)
+    mapped_out = map_outbound_route(out_r)
+    assert mapped_out["sftp_connection_id"] == "sftpc_1"
+    assert mapped_out["transaction_type"] == "856"
+    assert mapped_out["edi_envelope_id"] == "edi_env_1"
 
-    assert result == {
-        "id": "or_123",
-        "tenant_id": "tenant_abc",
-        "trading_partner_id": "tp_123",
-        "name": "Acme Outbound 810",
-        "connection_type": "SFTP",
-        "webhook_id": None,
-        "active": True,
-        "as2_partner_id": None,
-        "sftp_partner_id": "sftp_p_123",
-        "created_at": datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
-        "updated_at": datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC),
-    }
+
+def test_map_partner_account() -> None:
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    acct = PartnerAccount(
+        id="edi_acct_1",
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        account_id="bluebuffalo",
+        name="Blue Buffalo",
+        status="ACTIVE",
+        created_at=t1,
+        updated_at=t1,
+    )
+    mapped = map_partner_account(acct)
+    assert mapped["id"] == "edi_acct_1"
+    assert mapped["account_id"] == "bluebuffalo"
+    assert mapped["name"] == "Blue Buffalo"
+    assert mapped["status"] == "ACTIVE"

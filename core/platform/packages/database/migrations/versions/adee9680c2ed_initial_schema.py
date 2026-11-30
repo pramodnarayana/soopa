@@ -640,36 +640,18 @@ def upgrade() -> None:
         op.f("ix_ucp_webhooks_tenant_id"), "webhooks", ["tenant_id"], unique=False, schema="ucp"
     )
     op.create_table(
-        "api_keys",
-        sa.Column("id", sa.String(length=128), nullable=False),
-        sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("key_hash", sa.String(), nullable=False),
-        sa.Column("name", sa.String(), nullable=False),
-        sa.Column("scopes", postgresql.ARRAY(sa.String()), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("active", sa.Boolean(), server_default="true", nullable=False),
-        sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("deleted_by", sa.String(), nullable=True),
-        sa.ForeignKeyConstraint(["tenant_id"], ["identity.tenants.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("key_hash"),
-        schema="identity",
-    )
-    op.create_index(
-        op.f("ix_identity_api_keys_tenant_id"),
-        "api_keys",
-        ["tenant_id"],
-        unique=False,
-        schema="identity",
-    )
-    op.create_table(
         "api_tokens",
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
         sa.Column("client_id", sa.String(length=64), nullable=False),
         sa.Column("secret_hash", sa.String(length=64), nullable=False),
+        sa.Column(
+            "scopes",
+            postgresql.ARRAY(sa.String()),
+            server_default=sa.text("'{}'::varchar[]"),
+            nullable=False,
+        ),
         sa.Column("last_used_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("active", sa.Boolean(), nullable=False),
@@ -1083,34 +1065,43 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        INSERT INTO identity.capabilities (code, domain, resource, action, display_name, description, is_sensitive, created_at, updated_at)
+        INSERT INTO identity.capabilities (code, domain, resource, action, display_name, description, is_sensitive, machine_allowed, created_at, updated_at)
         VALUES
-            ('platform:admin', 'platform', 'platform', 'admin', 'Platform Administration', 'Full administrative control over the entire platform.', TRUE, NOW(), NOW()),
-            ('platform:impersonate', 'platform', 'platform', 'impersonate', 'Break-Glass Support Impersonation', 'Audited time-boxed customer support impersonation with mandatory MFA and ticket reference.', TRUE, NOW(), NOW()),
-            ('tenant:admin', 'tenant', 'tenant', 'admin', 'Tenant Administration', 'Full administrative control over a specific tenant.', TRUE, NOW(), NOW()),
-            ('tenant_settings:read', 'tenant', 'settings', 'read', 'View Tenant Settings', 'View configuration and general settings for the tenant.', FALSE, NOW(), NOW()),
-            ('tenant_settings:write', 'tenant', 'settings', 'write', 'Manage Tenant Settings', 'Update configuration and general settings for the tenant.', FALSE, NOW(), NOW()),
-            ('users:read', 'identity', 'users', 'read', 'View Users', 'View user accounts and tenant memberships.', FALSE, NOW(), NOW()),
-            ('users:write', 'identity', 'users', 'write', 'Manage Users', 'Create, update, or deactivate tenant users.', FALSE, NOW(), NOW()),
-            ('roles:read', 'identity', 'roles', 'read', 'View Roles', 'View system and custom roles and their assigned capabilities.', FALSE, NOW(), NOW()),
-            ('roles:write', 'identity', 'roles', 'write', 'Manage Roles', 'Create, modify, and assign custom roles.', FALSE, NOW(), NOW()),
-            ('api_keys:read', 'identity', 'api_keys', 'read', 'View API Keys', 'Inspect configured API keys and tokens.', FALSE, NOW(), NOW()),
-            ('api_keys:write', 'identity', 'api_keys', 'write', 'Manage API Keys', 'Generate or revoke API keys and tokens.', TRUE, NOW(), NOW()),
-            ('webhooks:read', 'integration', 'webhooks', 'read', 'View Webhooks', 'View outgoing webhook subscriptions and delivery logs.', FALSE, NOW(), NOW()),
-            ('webhooks:write', 'integration', 'webhooks', 'write', 'Manage Webhooks', 'Configure webhook endpoints and subscriptions.', FALSE, NOW(), NOW()),
-            ('invoices:read', 'billing', 'invoices', 'read', 'View Invoices', 'View billing invoices and payment receipts.', FALSE, NOW(), NOW()),
-            ('invoices:write', 'billing', 'invoices', 'write', 'Manage Invoices', 'Update billing and invoice settings.', FALSE, NOW(), NOW()),
-            ('ip:records:canonical:read', 'ip', 'records:canonical', 'read', 'View Canonical Records (L3) & GEM', 'View business-ready normalized data and global entity identity crosswalks.', FALSE, NOW(), NOW()),
-            ('ip:records:raw:read', 'ip', 'records:raw', 'read', 'View Raw Wire (L1) & Staging (L2)', 'Inspect raw incoming payload streams and universal staging replicas.', TRUE, NOW(), NOW()),
-            ('ip:traces:read', 'ip', 'traces', 'read', 'View Traces & Waterfalls', 'Inspect integration pipeline execution traces, waterfalls, and status logs.', FALSE, NOW(), NOW()),
-            ('ip:sync:trigger', 'ip', 'sync', 'execute', 'Trigger Batch Sync', 'Execute on-demand batch synchronization jobs between external apps and canonical models.', FALSE, NOW(), NOW()),
-            ('ip:flows:read', 'ip', 'flows', 'read', 'View Integration Flows', 'View integration flow diagrams, stages, and transformations.', FALSE, NOW(), NOW()),
-            ('ip:flows:write', 'ip', 'flows', 'write', 'Manage Integration Flows', 'Author, edit, and publish integration flow pipelines.', FALSE, NOW(), NOW()),
-            ('ip:flows:execute', 'ip', 'flows', 'execute', 'Execute Integration Flows', 'Manually trigger execution runs of integration flows.', FALSE, NOW(), NOW())
+            ('platform:admin', 'platform', 'platform', 'admin', 'Platform Administration', 'Full administrative control over the entire platform.', TRUE, FALSE, NOW(), NOW()),
+            ('platform:impersonate', 'platform', 'platform', 'impersonate', 'Break-Glass Support Impersonation', 'Audited time-boxed customer support impersonation with mandatory MFA and ticket reference.', TRUE, FALSE, NOW(), NOW()),
+            ('tenant:admin', 'tenant', 'tenant', 'admin', 'Tenant Administration', 'Full administrative control over a specific tenant.', TRUE, FALSE, NOW(), NOW()),
+            ('tenant_settings:read', 'tenant', 'settings', 'read', 'View Tenant Settings', 'View configuration and general settings for the tenant.', FALSE, FALSE, NOW(), NOW()),
+            ('tenant_settings:write', 'tenant', 'settings', 'write', 'Manage Tenant Settings', 'Update configuration and general settings for the tenant.', FALSE, FALSE, NOW(), NOW()),
+            ('users:read', 'identity', 'users', 'read', 'View Users', 'View user accounts and tenant memberships.', FALSE, FALSE, NOW(), NOW()),
+            ('users:write', 'identity', 'users', 'write', 'Manage Users', 'Create, update, or deactivate tenant users.', FALSE, FALSE, NOW(), NOW()),
+            ('roles:read', 'identity', 'roles', 'read', 'View Roles', 'View system and custom roles and their assigned capabilities.', FALSE, FALSE, NOW(), NOW()),
+            ('roles:write', 'identity', 'roles', 'write', 'Manage Roles', 'Create, modify, and assign custom roles.', FALSE, FALSE, NOW(), NOW()),
+            ('api_keys:read', 'identity', 'api_keys', 'read', 'View API Keys', 'Inspect configured API keys and tokens.', FALSE, FALSE, NOW(), NOW()),
+            ('api_keys:write', 'identity', 'api_keys', 'write', 'Manage API Keys', 'Generate or revoke API keys and tokens.', TRUE, FALSE, NOW(), NOW()),
+            ('webhooks:read', 'integration', 'webhooks', 'read', 'View Webhooks', 'View outgoing webhook subscriptions and delivery logs.', FALSE, TRUE, NOW(), NOW()),
+            ('webhooks:write', 'integration', 'webhooks', 'write', 'Manage Webhooks', 'Configure webhook endpoints and subscriptions.', FALSE, TRUE, NOW(), NOW()),
+            ('invoices:read', 'billing', 'invoices', 'read', 'View Invoices', 'View billing invoices and payment receipts.', FALSE, TRUE, NOW(), NOW()),
+            ('invoices:write', 'billing', 'invoices', 'write', 'Manage Invoices', 'Update billing and invoice settings.', FALSE, FALSE, NOW(), NOW()),
+            ('ip:records:canonical:read', 'ip', 'records:canonical', 'read', 'View Canonical Records (L3) & GEM', 'View business-ready normalized data and global entity identity crosswalks.', FALSE, TRUE, NOW(), NOW()),
+            ('ip:records:raw:read', 'ip', 'records:raw', 'read', 'View Raw Wire (L1) & Staging (L2)', 'Inspect raw incoming payload streams and universal staging replicas.', TRUE, TRUE, NOW(), NOW()),
+            ('ip:traces:read', 'ip', 'traces', 'read', 'View Traces & Waterfalls', 'Inspect integration pipeline execution traces, waterfalls, and status logs.', FALSE, TRUE, NOW(), NOW()),
+            ('ip:sync:trigger', 'ip', 'sync', 'execute', 'Trigger Batch Sync', 'Execute on-demand batch synchronization jobs between external apps and canonical models.', FALSE, TRUE, NOW(), NOW()),
+            ('ip:flows:read', 'ip', 'flows', 'read', 'View Integration Flows', 'View integration flow diagrams, stages, and transformations.', FALSE, TRUE, NOW(), NOW()),
+            ('ip:flows:write', 'ip', 'flows', 'write', 'Manage Integration Flows', 'Author, edit, and publish integration flow pipelines.', FALSE, TRUE, NOW(), NOW()),
+            ('ip:flows:execute', 'ip', 'flows', 'execute', 'Execute Integration Flows', 'Manually trigger execution runs of integration flows.', FALSE, TRUE, NOW(), NOW()),
+            ('edi:as2:read', 'edi', 'as2', 'read', 'View EDI AS2 Configuration', 'View local AS2 stations, certificates, endpoint URLs, and bilateral AS2 connections.', FALSE, TRUE, NOW(), NOW()),
+            ('edi:as2:write', 'edi', 'as2', 'write', 'Manage EDI AS2 Configuration', 'Provision AS2 stations, rotate X.509 certificates, and manage bilateral AS2 connections.', TRUE, TRUE, NOW(), NOW()),
+            ('edi:partners:read', 'edi', 'partners', 'read', 'View EDI Trading Partners', 'View EDI trading partner profiles and SFTP transport connections.', FALSE, TRUE, NOW(), NOW()),
+            ('edi:partners:write', 'edi', 'partners', 'write', 'Manage EDI Trading Partners', 'Create, onboard, update, and remove EDI trading partners and SFTP transport connections.', FALSE, TRUE, NOW(), NOW()),
+            ('edi:routes:read', 'edi', 'routes', 'read', 'View EDI Routes', 'View inbound and outbound EDI message routing rules.', FALSE, TRUE, NOW(), NOW()),
+            ('edi:routes:write', 'edi', 'routes', 'write', 'Manage EDI Routes', 'Create, update, and delete inbound and outbound EDI routing rules.', FALSE, TRUE, NOW(), NOW()),
+            ('edi:transactions:read', 'edi', 'transactions', 'read', 'View EDI Transactions', 'Inspect inbound and outbound EDI interchanges, payloads, delivery receipts, and trace timelines.', FALSE, TRUE, NOW(), NOW()),
+            ('edi:transactions:write', 'edi', 'transactions', 'write', 'Send, Replay & Modify EDI Transactions', 'Submit outbound EDI JSON messages and trigger single, bulk, or modify-and-replay interventions on EDI interchanges.', TRUE, TRUE, NOW(), NOW())
         ON CONFLICT (code) DO UPDATE SET
             display_name = EXCLUDED.display_name,
             description = EXCLUDED.description,
             is_sensitive = EXCLUDED.is_sensitive,
+            machine_allowed = EXCLUDED.machine_allowed,
             updated_at = NOW();
         """
     )
@@ -1119,8 +1110,8 @@ def upgrade() -> None:
         INSERT INTO identity.roles (id, tenant_id, name, description, capabilities, created_at, updated_at)
         VALUES
             ('rol_97f48b1115b74100', 'ten_000000000000000000000000', 'PlatformAdmin', 'Full access to the entire platform.', ARRAY['platform:admin'], NOW(), NOW()),
-            ('rol_a62f2225bf70bfac', 'ten_000000000000000000000000', 'TenantAdmin', 'Full access to manage a specific tenant.', ARRAY['tenant:admin', 'tenant_settings:read', 'tenant_settings:write', 'users:read', 'users:write', 'roles:read', 'roles:write', 'api_keys:read', 'api_keys:write', 'webhooks:read', 'webhooks:write', 'invoices:read', 'invoices:write'], NOW(), NOW()),
-            ('rol_1d55e88863640224', 'ten_000000000000000000000000', 'Viewer', 'Read-only access to a specific tenant.', ARRAY['tenant_settings:read', 'users:read', 'roles:read', 'api_keys:read', 'webhooks:read', 'invoices:read', 'ip:records:canonical:read', 'ip:traces:read'], NOW(), NOW()),
+            ('rol_a62f2225bf70bfac', 'ten_000000000000000000000000', 'TenantAdmin', 'Full access to manage a specific tenant.', ARRAY['tenant:admin', 'tenant_settings:read', 'tenant_settings:write', 'users:read', 'users:write', 'roles:read', 'roles:write', 'api_keys:read', 'api_keys:write', 'webhooks:read', 'webhooks:write', 'invoices:read', 'invoices:write', 'edi:as2:read', 'edi:as2:write', 'edi:partners:read', 'edi:partners:write', 'edi:routes:read', 'edi:routes:write', 'edi:transactions:read', 'edi:transactions:write'], NOW(), NOW()),
+            ('rol_1d55e88863640224', 'ten_000000000000000000000000', 'Viewer', 'Read-only access to a specific tenant.', ARRAY['tenant_settings:read', 'users:read', 'roles:read', 'api_keys:read', 'webhooks:read', 'invoices:read', 'ip:records:canonical:read', 'ip:traces:read', 'edi:as2:read', 'edi:partners:read', 'edi:routes:read', 'edi:transactions:read'], NOW(), NOW()),
             ('rol_c58e771032bf4aa1', 'ten_000000000000000000000000', 'CustomerSupport', 'Customer Support with diagnostic access including L1, L2, L3 records and Traces.', ARRAY['ip:records:canonical:read', 'ip:records:raw:read', 'ip:traces:read', 'ip:sync:trigger', 'ip:flows:read'], NOW(), NOW()),
             ('rol_e93f882143cc5bb2', 'ten_000000000000000000000000', 'Customer', 'Customer role with restricted view (L3 normalized data, GEM crosswalk, and Traces only).', ARRAY['ip:records:canonical:read', 'ip:traces:read', 'ip:flows:read'], NOW(), NOW())
         ON CONFLICT (tenant_id, name) DO UPDATE SET
@@ -1197,8 +1188,6 @@ def downgrade() -> None:
         op.f("ix_identity_api_tokens_tenant_id"), table_name="api_tokens", schema="identity"
     )
     op.drop_table("api_tokens", schema="identity")
-    op.drop_index(op.f("ix_identity_api_keys_tenant_id"), table_name="api_keys", schema="identity")
-    op.drop_table("api_keys", schema="identity")
     op.drop_index(op.f("ix_ucp_webhooks_tenant_id"), table_name="webhooks", schema="ucp")
     op.drop_table("webhooks", schema="ucp")
     op.drop_table("api_idempotency", schema="ucp")

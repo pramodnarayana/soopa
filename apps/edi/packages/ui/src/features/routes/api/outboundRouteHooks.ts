@@ -1,7 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEdiNetwork } from '../../../contexts/EdiNetworkContext';
 import { useTenantId } from '../../../contexts/TenantContext';
-import type { CreateOutboundRoutePayload, OutboundRouteItem, UpdateRoutePayload } from '../types';
+import type {
+  CreateOutboundRoutePayload,
+  OutboundRouteItem,
+  UpdateOutboundRoutePayload,
+} from '../types';
 
 export function useOutboundRoutesQuery() {
   const api = useEdiNetwork();
@@ -12,6 +16,7 @@ export function useOutboundRoutesQuery() {
       const res = await api.get<OutboundRouteItem[]>('outbound-routes');
       return res.data;
     },
+    enabled: Boolean(tenantId),
   });
 }
 
@@ -34,13 +39,52 @@ export function useUpdateOutboundRouteMutation() {
   const api = useEdiNetwork();
   const queryClient = useQueryClient();
   const tenantId = useTenantId();
+  const queryKey = ['outbound-routes', tenantId] as const;
+  const mutationKey = ['update-outbound-route', tenantId] as const;
 
   return useMutation({
-    mutationFn: async ({ routeId, payload }: { routeId: string; payload: UpdateRoutePayload }) => {
+    mutationKey,
+    mutationFn: async ({
+      routeId,
+      payload,
+    }: {
+      routeId: string;
+      payload: UpdateOutboundRoutePayload;
+    }) => {
       await api.patch(`outbound-routes/${routeId}`, payload);
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['outbound-routes', tenantId] });
+    onMutate: async ({ routeId, payload }) => {
+      await queryClient.cancelQueries({ queryKey });
+      const current = queryClient.getQueryData<OutboundRouteItem[]>(queryKey);
+      const previousRoute = current?.find((r) => r.route_id === routeId);
+      if (current) {
+        queryClient.setQueryData<OutboundRouteItem[]>(
+          queryKey,
+          current.map((r) =>
+            r.route_id === routeId
+              ? {
+                  ...r,
+                  ...(payload.active !== undefined ? { active: payload.active } : {}),
+                  ...(payload.name !== undefined ? { name: payload.name } : {}),
+                }
+              : r,
+          ),
+        );
+      }
+      return { previousRoute };
+    },
+    onError: (_err, { routeId }, ctx) => {
+      if (ctx?.previousRoute) {
+        const rollbackRoute = ctx.previousRoute;
+        queryClient.setQueryData<OutboundRouteItem[]>(queryKey, (current) =>
+          current?.map((r) => (r.route_id === routeId ? rollbackRoute : r)),
+        );
+      }
+    },
+    onSettled: () => {
+      if (queryClient.isMutating({ mutationKey }) <= 1) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
     },
   });
 }

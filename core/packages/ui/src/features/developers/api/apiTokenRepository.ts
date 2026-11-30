@@ -1,13 +1,17 @@
 import type { ApiProblem, HttpClientPort, Result } from '../../../network';
-import type { ApiToken, ApiTokenCreated, CreateApiTokenPayload } from '../types';
+import type {
+  ApiToken,
+  ApiTokenCreated,
+  ApiTokenScopeOption,
+  CreateApiTokenPayload,
+  UpdateApiTokenPayload,
+} from '../types';
 
 export interface ApiTokenRepositoryPort {
   getAll(signal?: AbortSignal): Promise<Result<ApiToken[], ApiProblem>>;
+  getGrantableScopes(signal?: AbortSignal): Promise<Result<ApiTokenScopeOption[], ApiProblem>>;
   create(payload: CreateApiTokenPayload): Promise<Result<ApiTokenCreated, ApiProblem>>;
-  update(
-    id: string,
-    data: { readonly name?: string; readonly active?: boolean },
-  ): Promise<Result<void, ApiProblem>>;
+  update(id: string, data: UpdateApiTokenPayload): Promise<Result<void, ApiProblem>>;
   delete(id: string): Promise<Result<void, ApiProblem>>;
 }
 
@@ -30,14 +34,17 @@ export class HttpApiTokenRepository implements ApiTokenRepositoryPort {
     return this.httpClient.get<ApiToken[]>(this.basePath, { signal });
   }
 
+  public getGrantableScopes(
+    signal?: AbortSignal,
+  ): Promise<Result<ApiTokenScopeOption[], ApiProblem>> {
+    return this.httpClient.get<ApiTokenScopeOption[]>(`${this.basePath}/scopes`, { signal });
+  }
+
   public create(payload: CreateApiTokenPayload): Promise<Result<ApiTokenCreated, ApiProblem>> {
     return this.httpClient.post<ApiTokenCreated>(this.basePath, payload);
   }
 
-  public update(
-    id: string,
-    data: { readonly name?: string; readonly active?: boolean },
-  ): Promise<Result<void, ApiProblem>> {
+  public update(id: string, data: UpdateApiTokenPayload): Promise<Result<void, ApiProblem>> {
     return this.httpClient.patch<void>(`${this.basePath}/${encodeURIComponent(id)}`, data);
   }
 

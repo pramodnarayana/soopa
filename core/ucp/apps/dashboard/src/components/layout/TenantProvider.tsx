@@ -1,8 +1,10 @@
 import { NotificationBell } from '@soopa/ui';
+import { useNavigate } from '@tanstack/react-router';
 import { LogOut } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useAuth } from 'react-oidc-context';
 import { TenantContext } from '../../contexts/TenantContext';
+import { useOnSignOut } from '../../contexts/UcpApiClientContext';
 import { useGetTenant } from '../../domains/tenants/api/queries';
 import { useAuthUser } from '../../hooks/useAuthUser';
 import { getApiUrl } from '../../lib/config';
@@ -17,7 +19,9 @@ export interface TenantProviderProps {
 }
 
 export function TenantProvider({ children }: TenantProviderProps) {
+  const navigate = useNavigate();
   const auth = useAuth();
+  const onSignOut = useOnSignOut();
   const token = auth.user?.access_token ?? '';
   // Single source of truth: canonical subject and authorized tenant scope come
   // exclusively from `GET /api/v1/auth/me` (never decoded from raw JWTs in the browser).
@@ -30,26 +34,45 @@ export function TenantProvider({ children }: TenantProviderProps) {
   if (isAuthUserLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-muted/40">
-        <div className="h-10 w-10 animate-spin rounded-full border-4 border-indigo-100 border-t-indigo-600" />
+        <div className="h-10 w-10 animate-spin rounded-full border-4 border-muted border-t-primary" />
       </div>
     );
   }
 
   if (!tenantId) {
+    const errorCode = authUser?.errorCode;
+    const errorMessage =
+      authUser?.errorMessage ??
+      'Your account is not properly configured. Please contact your administrator.';
+
     return (
       <div className="flex min-h-screen items-center justify-center bg-muted/40">
-        <div className="max-w-md rounded-lg border border-border bg-card p-6 shadow-xs">
+        <div
+          role="alert"
+          className="max-w-md rounded-lg border border-border bg-card p-6 shadow-xs"
+        >
           <h1 className="mb-2 text-lg font-semibold text-foreground">Configuration Error</h1>
-          <p className="mb-4 text-sm text-muted-foreground">
-            Your account is not properly configured. Please contact your administrator.
-          </p>
-          <button
-            type="button"
-            onClick={() => void auth.signoutRedirect()}
-            className="inline-flex h-9 items-center justify-center rounded-md bg-primary px-3.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-          >
-            Sign Out
-          </button>
+          {errorCode ? (
+            <p className="mb-2 inline-block rounded bg-destructive/10 px-2 py-0.5 font-mono text-xs font-medium text-destructive">
+              {errorCode}
+            </p>
+          ) : null}
+          <p className="mb-4 text-sm text-muted-foreground">{errorMessage}</p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (onSignOut) {
+                  onSignOut();
+                } else {
+                  void auth.signoutRedirect();
+                }
+              }}
+              className="inline-flex h-9 items-center justify-center rounded-md bg-primary px-3.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+            >
+              Sign Out
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -93,7 +116,13 @@ export function TenantProvider({ children }: TenantProviderProps) {
       </div>
       <button
         type="button"
-        onClick={() => void auth.signoutRedirect()}
+        onClick={() => {
+          if (onSignOut) {
+            onSignOut();
+          } else {
+            void auth.signoutRedirect();
+          }
+        }}
         aria-label="Sign out"
         className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
@@ -106,10 +135,11 @@ export function TenantProvider({ children }: TenantProviderProps) {
 
   const headerContent = (
     <NotificationBell
-      tenantId={tenant?.id ?? ''}
+      tenantId={finalTenantId}
       userId={canonicalUserId}
       accessToken={token}
       apiUrl={getApiUrl('/api/v1/notifications')}
+      onViewAll={() => void navigate({ to: '/tenant/notifications' })}
     />
   );
 

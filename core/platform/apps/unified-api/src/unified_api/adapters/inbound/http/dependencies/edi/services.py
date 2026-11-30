@@ -12,9 +12,11 @@ from edi.bootstrap.session import get_global_session
 from edi.domain.transaction.enums import ReplayCheckpoint
 from edi.ports.outbound.as2_tester import AS2TesterPort
 from edi.ports.outbound.certificate_generator_port import CertificateGeneratorPort
+from edi.ports.outbound.certificate_inspector_port import CertificateInspectorPort
 from edi.ports.outbound.edi_ast_codec_port import EdiAstCodecPort
 from edi.ports.outbound.sftp_tester import SftpTesterPort
 from edi.ports.outbound.tenant_repository import TenantRepositoryPort
+from edi.ports.outbound.tenant_slug_resolver_port import TenantSlugResolverPort
 from fastapi import Depends
 from outbox.ports.outbox_publisher_port import OutboxPublisherPort
 from secret_store.ports.secret_store_port import SecretStorePort
@@ -51,6 +53,22 @@ def get_certificate_generator(
     ),
 ) -> CertificateGeneratorPort:
     return certificate_generator
+
+
+@inject
+def get_certificate_inspector(
+    certificate_inspector: CertificateInspectorPort = Depends(
+        Provide[Container.certificate_inspector]
+    ),
+) -> CertificateInspectorPort:
+    return certificate_inspector
+
+
+@inject
+def get_tenant_slug_resolver(
+    tenant_slug_resolver: TenantSlugResolverPort = Depends(Provide[Container.tenant_slug_resolver]),
+) -> TenantSlugResolverPort:
+    return tenant_slug_resolver
 
 
 @inject

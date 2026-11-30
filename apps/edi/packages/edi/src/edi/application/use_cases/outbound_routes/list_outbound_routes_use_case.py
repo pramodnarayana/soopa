@@ -1,75 +1,69 @@
+"""Use Case for listing tenant-scoped Outbound Routes with resolved destination display metadata."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
 import structlog
 
-from edi.domain.routing.enums import EdiConnectionType, EdiDirection
+from edi.domain.routing.enums import EdiConnectionType
 from edi.domain.routing.outbound_route import OutboundRoute
-from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort as ControlPlaneUnitOfWork
+from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
 
+__all__ = ["ListOutboundRoutesUseCase", "OutboundRouteReadModel"]
+
+
+@dataclass(frozen=True)
+class OutboundRouteReadModel:
+    """Co-located CQRS Read Model wrapping the hydrated OutboundRoute with destination display info."""
+
+    route: OutboundRoute
+    connection_type: EdiConnectionType | None
+    destination_name: str
+
 
 class ListOutboundRoutesUseCase:
-    def __init__(self, uow: ControlPlaneUnitOfWork) -> None:
+    def __init__(self, uow: ControlPlaneUnitOfWorkPort) -> None:
         self.uow = uow
 
     async def execute(
         self, tenant_id: str, limit: int = 100, offset: int = 0
-    ) -> list[OutboundRoute]:
+    ) -> list[OutboundRouteReadModel]:
         outbound = await self.uow.outbound_routes.list_outbound_routes(tenant_id, limit, offset)
+        as2_conns = await self.uow.as2_connections.list_connections(tenant_id)
+        sftp_conns = await self.uow.sftp_connections.list_connections(tenant_id)
 
-        as2_ids: set[str] = set()
-        sftp_ids: set[str] = set()
-
-        for out_r in outbound:
-            if out_r.as2_partner_id:
-                as2_ids.add(out_r.as2_partner_id)
-            if out_r.sftp_partner_id:
-                sftp_ids.add(out_r.sftp_partner_id)
-
-        as2_partners = (
-            await self.uow.as2_partners.get_as2_partners_by_ids(tenant_id, list(as2_ids))
-            if as2_ids
-            else []
-        )
-        as2_names = {p.id: p.name for p in as2_partners}
-
-        sftp_partners = (
-            await self.uow.sftp_partners.get_sftp_partners_by_ids(tenant_id, list(sftp_ids))
-            if sftp_ids
-            else []
-        )
-        sftp_names = {p.id: p.name for p in sftp_partners}
-
-        results: list[OutboundRoute] = []
+        as2_names = {c.id: c.name for c in as2_conns}
+        sftp_names = {c.id: c.name for c in sftp_conns}
 
         def _resolve_destination(
             r: OutboundRoute,
         ) -> tuple[EdiConnectionType | None, str]:
-            if r.as2_partner_id:
-                return EdiConnectionType.AS2, as2_names.get(r.as2_partner_id, str(r.as2_partner_id))
-            if r.sftp_partner_id:
-                return EdiConnectionType.SFTP, sftp_names.get(
-                    r.sftp_partner_id, str(r.sftp_partner_id)
+            if r.as2_connection_id:
+                return EdiConnectionType.AS2, as2_names.get(
+                    r.as2_connection_id, r.as2_connection_id
                 )
+            if r.sftp_connection_id:
+                return EdiConnectionType.SFTP, sftp_names.get(
+                    r.sftp_connection_id, r.sftp_connection_id
+                )
+            logger.error(
+                "outbound_route_destination_unresolvable",
+                route_id=r.id,
+                tenant_id=tenant_id,
+            )
             return None, "Unknown"
 
-        for out_r in outbound:
-            _dest_type, _dest_name = _resolve_destination(out_r)
-
+        results: list[OutboundRouteReadModel] = []
+        for route in outbound:
+            dest_type, dest_name = _resolve_destination(route)
             results.append(
-                OutboundRoute(
-                    id=out_r.id,
-                    tenant_id=tenant_id,
-                    trading_partner_id=out_r.trading_partner_id,
-                    name=out_r.name,
-                    active=out_r.active,
-                    created_at=out_r.created_at,
-                    updated_at=out_r.updated_at,
-                    as2_partner_id=str(out_r.as2_partner_id) if out_r.as2_partner_id else None,
-                    sftp_partner_id=str(out_r.sftp_partner_id) if out_r.sftp_partner_id else None,
-                    direction=EdiDirection.OUTBOUND,
-                    connection_type=_dest_type,
-                    destination_name=_dest_name,
+                OutboundRouteReadModel(
+                    route=route,
+                    connection_type=dest_type,
+                    destination_name=dest_name,
                 )
             )
-
         return results

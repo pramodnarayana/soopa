@@ -28,14 +28,32 @@ class EdiErrorCode(StrEnum):
     ROUTE_NOT_ACTIVE = "ROUTE_NOT_ACTIVE"
     INVALID_MATCHING_CRITERIA = "INVALID_MATCHING_CRITERIA"
     ROUTE_NOT_FOUND = "ROUTE_NOT_FOUND"
-    HEADER_NOT_FOUND = "HEADER_NOT_FOUND"
+    OUTBOUND_ROUTE_ALREADY_EXISTS = "OUTBOUND_ROUTE_ALREADY_EXISTS"
+    ENVELOPE_NOT_FOUND = "ENVELOPE_NOT_FOUND"
+    ENVELOPE_ALREADY_EXISTS = "ENVELOPE_ALREADY_EXISTS"
+    ENVELOPE_IN_USE = "ENVELOPE_IN_USE"
 
-    # Partner & Partnership Invariants
+    # Partner, Profile & Connection Invariants
+    LOCAL_AS2_PROFILE_NOT_FOUND = "LOCAL_AS2_PROFILE_NOT_FOUND"
+    LOCAL_AS2_PROFILE_ALREADY_EXISTS = "LOCAL_AS2_PROFILE_ALREADY_EXISTS"
+    LOCAL_AS2_PROFILE_IN_USE = "LOCAL_AS2_PROFILE_IN_USE"
+    TRADING_PARTNER_NOT_FOUND = "TRADING_PARTNER_NOT_FOUND"
+    TRADING_PARTNER_ALREADY_EXISTS = "TRADING_PARTNER_ALREADY_EXISTS"
+    TRADING_PARTNER_IN_USE = "TRADING_PARTNER_IN_USE"
+    ACCOUNT_NOT_FOUND = "ACCOUNT_NOT_FOUND"
+    ACCOUNT_ALREADY_EXISTS = "ACCOUNT_ALREADY_EXISTS"
+    ACCOUNT_IN_USE = "ACCOUNT_IN_USE"
+    INVALID_CONTENT_MATCH_RULE = "INVALID_CONTENT_MATCH_RULE"
+    AS2_CONNECTION_NOT_FOUND = "AS2_CONNECTION_NOT_FOUND"
+    AS2_CONNECTION_ALREADY_EXISTS = "AS2_CONNECTION_ALREADY_EXISTS"
+    AS2_CONNECTION_IN_USE = "AS2_CONNECTION_IN_USE"
+    SFTP_CONNECTION_NOT_FOUND = "SFTP_CONNECTION_NOT_FOUND"
+    SFTP_CONNECTION_IN_USE = "SFTP_CONNECTION_IN_USE"
     PARTNER_NOT_FOUND = "PARTNER_NOT_FOUND"
     PARTNER_ALREADY_EXISTS = "PARTNER_ALREADY_EXISTS"
     PARTNER_IN_USE = "PARTNER_IN_USE"
-    PARTNERSHIP_NOT_FOUND = "PARTNERSHIP_NOT_FOUND"
     INVALID_CERTIFICATE_ACTION = "INVALID_CERTIFICATE_ACTION"
+    INVALID_CERTIFICATE = "INVALID_CERTIFICATE"
     MISSING_CERTIFICATE = "MISSING_CERTIFICATE"
     PARTNER_ALREADY_ACTIVE = "PARTNER_ALREADY_ACTIVE"
     PARTNER_ALREADY_INACTIVE = "PARTNER_ALREADY_INACTIVE"
@@ -48,11 +66,13 @@ class EdiErrorCode(StrEnum):
 
     # Inbound AS2 Protocol & Routing Invariants
     AS2_PARSE_FAILED = "AS2_PARSE_FAILED"
+    AS2_INVALID_HOST_HEADER = "AS2_INVALID_HOST_HEADER"
     AS2_DECRYPTION_FAILED = "AS2_DECRYPTION_FAILED"
     AS2_AUTHENTICATION_FAILED = "AS2_AUTHENTICATION_FAILED"
     AS2_INTEGRITY_FAILED = "AS2_INTEGRITY_FAILED"
+    AS2_INSUFFICIENT_SECURITY = "AS2_INSUFFICIENT_SECURITY"
     AS2_TENANT_NOT_FOUND = "AS2_TENANT_NOT_FOUND"
-    AS2_AMBIGUOUS_ISA_ROUTE = "AS2_AMBIGUOUS_ISA_ROUTE"
+    AS2_AMBIGUOUS_ROUTE = "AS2_AMBIGUOUS_ROUTE"
 
 
 class As2MdnDispositionModifier(StrEnum):
@@ -156,19 +176,70 @@ class As2InboundError(EdiError):
         )
 
     @classmethod
-    def partnership_not_found(
-        cls, *, as2_from: str, as2_to: str, message_id: str
-    ) -> As2InboundError:
-        msg = f"AS2 partnership not configured for AS2-From='{as2_from}' -> AS2-To='{as2_to}'."
+    def invalid_host_header(cls, *, host: str, reason: str) -> As2InboundError:
         return cls(
-            code=EdiErrorCode.PARTNERSHIP_NOT_FOUND,
+            code=EdiErrorCode.AS2_INVALID_HOST_HEADER,
+            message=f"Invalid AS2 Host header '{host}': {reason}",
+            external_message="Unknown or invalid AS2 tenant host.",
+            mdn_modifier=As2MdnDispositionModifier.AUTHENTICATION_FAILED,
+            details={"host": host, "reason": reason},
+        )
+
+    @classmethod
+    def tenant_slug_not_found(cls, *, tenant_slug: str) -> As2InboundError:
+        return cls(
+            code=EdiErrorCode.AS2_TENANT_NOT_FOUND,
+            message=f"No active tenant found for AS2 host slug '{tenant_slug}'.",
+            external_message="Unknown or inactive AS2 tenant endpoint.",
+            mdn_modifier=As2MdnDispositionModifier.AUTHENTICATION_FAILED,
+            details={"tenant_slug": tenant_slug},
+        )
+
+    @classmethod
+    def connection_not_found(
+        cls,
+        *,
+        tenant_id: str,
+        as2_from: str,
+        as2_to: str,
+        message_id: str,
+    ) -> As2InboundError:
+        msg = f"AS2 connection not configured for AS2-From='{as2_from}' -> AS2-To='{as2_to}'."
+        return cls(
+            code=EdiErrorCode.AS2_CONNECTION_NOT_FOUND,
             message=msg,
             external_message=msg,
+            mdn_modifier=As2MdnDispositionModifier.AUTHENTICATION_FAILED,
+            details={
+                "tenant_id": tenant_id,
+                "as2_from": as2_from,
+                "as2_to": as2_to,
+                "message_id": message_id,
+            },
+        )
+
+    @classmethod
+    def insufficient_security(
+        cls,
+        *,
+        reason: str,
+        as2_from: str,
+        as2_to: str,
+        message_id: str,
+    ) -> As2InboundError:
+        return cls(
+            code=EdiErrorCode.AS2_INSUFFICIENT_SECURITY,
+            message=(
+                f"AS2 inbound security policy violated for AS2-From='{as2_from}' -> "
+                f"AS2-To='{as2_to}': {reason}"
+            ),
+            external_message=f"Insufficient message security: {reason}",
             mdn_modifier=As2MdnDispositionModifier.INSUFFICIENT_MESSAGE_SECURITY,
             details={
                 "as2_from": as2_from,
                 "as2_to": as2_to,
                 "message_id": message_id,
+                "reason": reason,
             },
         )
 
@@ -246,59 +317,32 @@ class As2InboundError(EdiError):
         )
 
     @classmethod
-    def tenant_not_found(
+    def ambiguous_route(
         cls,
         *,
+        tenant_id: str,
         isa_sender: str,
         isa_receiver: str,
-        as2_from: str,
-        as2_to: str,
-        message_id: str,
-        reason: str = "no_matching_inbound_route",
-    ) -> As2InboundError:
-        external = (
-            f"No active tenant inbound route found for ISA pair '{isa_sender}' -> '{isa_receiver}'."
-        )
-        return cls(
-            code=EdiErrorCode.AS2_TENANT_NOT_FOUND,
-            message=external,
-            external_message=external,
-            mdn_modifier=As2MdnDispositionModifier.UNEXPECTED_PROCESSING_ERROR,
-            details={
-                "isa_sender": isa_sender,
-                "isa_receiver": isa_receiver,
-                "as2_from": as2_from,
-                "as2_to": as2_to,
-                "message_id": message_id,
-                "reason": reason,
-            },
-        )
-
-    @classmethod
-    def ambiguous_isa_route(
-        cls,
-        *,
-        isa_sender: str,
-        isa_receiver: str,
-        matched_tenant_ids: tuple[str, ...],
+        matched_route_ids: tuple[str, ...],
         as2_from: str,
         as2_to: str,
         message_id: str,
     ) -> As2InboundError:
         return cls(
-            code=EdiErrorCode.AS2_AMBIGUOUS_ISA_ROUTE,
+            code=EdiErrorCode.AS2_AMBIGUOUS_ROUTE,
             message=(
-                f"Ambiguous ISA pair '{isa_sender}' -> '{isa_receiver}' matched "
-                f"{len(matched_tenant_ids)} active tenants: {list(matched_tenant_ids)}."
+                f"Ambiguous inbound route within tenant '{tenant_id}' for ISA pair "
+                f"'{isa_sender}' -> '{isa_receiver}': matched {list(matched_route_ids)}."
             ),
             external_message=(
                 f"Ambiguous routing configuration for ISA pair '{isa_sender}' -> '{isa_receiver}'."
             ),
             mdn_modifier=As2MdnDispositionModifier.UNEXPECTED_PROCESSING_ERROR,
             details={
+                "tenant_id": tenant_id,
                 "isa_sender": isa_sender,
                 "isa_receiver": isa_receiver,
-                "matched_tenant_ids": list(matched_tenant_ids),
+                "matched_route_ids": list(matched_route_ids),
                 "as2_from": as2_from,
                 "as2_to": as2_to,
                 "message_id": message_id,
@@ -322,16 +366,79 @@ class RouteNotFoundEdiError(EdiRoutingError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class HeaderNotFoundEdiError(EdiRoutingError):
-    """Returned when an outbound EDI header does not exist."""
+class EnvelopeNotFoundEdiError(EdiRoutingError):
+    """Returned when an EDI envelope does not exist."""
 
-    code: EdiErrorCode = EdiErrorCode.HEADER_NOT_FOUND
+    code: EdiErrorCode = EdiErrorCode.ENVELOPE_NOT_FOUND
 
     @classmethod
-    def for_id(cls, header_id: str, tenant_id: str) -> HeaderNotFoundEdiError:
+    def for_id(cls, envelope_id: str, tenant_id: str) -> EnvelopeNotFoundEdiError:
         return cls(
-            message=f"Outbound EDI header '{header_id}' not found.",
-            details={"header_id": header_id, "tenant_id": tenant_id},
+            message=f"EDI envelope '{envelope_id}' not found.",
+            details={"envelope_id": envelope_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvelopeAlreadyExistsEdiError(EdiRoutingError):
+    """Returned when an active EDI envelope with the same name already exists for a partner."""
+
+    code: EdiErrorCode = EdiErrorCode.ENVELOPE_ALREADY_EXISTS
+
+    @classmethod
+    def for_name(
+        cls, name: str, trading_partner_id: str, tenant_id: str
+    ) -> EnvelopeAlreadyExistsEdiError:
+        return cls(
+            message=(
+                f"An active EDI envelope named '{name}' already exists for trading partner "
+                f"'{trading_partner_id}'."
+            ),
+            details={
+                "name": name,
+                "trading_partner_id": trading_partner_id,
+                "tenant_id": tenant_id,
+            },
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class OutboundRouteAlreadyExistsEdiError(EdiRoutingError):
+    """Returned when an active outbound route already exists for (partner, transaction_type)."""
+
+    code: EdiErrorCode = EdiErrorCode.OUTBOUND_ROUTE_ALREADY_EXISTS
+
+    @classmethod
+    def for_partner_transaction(
+        cls, trading_partner_id: str, transaction_type: str, tenant_id: str
+    ) -> OutboundRouteAlreadyExistsEdiError:
+        return cls(
+            message=(
+                f"An active outbound route already exists for trading partner "
+                f"'{trading_partner_id}' and document type '{transaction_type}'."
+            ),
+            details={
+                "trading_partner_id": trading_partner_id,
+                "transaction_type": transaction_type,
+                "tenant_id": tenant_id,
+            },
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvelopeInUseEdiError(EdiRoutingError):
+    """Returned when an EDI envelope is referenced by active outbound routes."""
+
+    code: EdiErrorCode = EdiErrorCode.ENVELOPE_IN_USE
+
+    @classmethod
+    def for_id(cls, envelope_id: str, tenant_id: str) -> EnvelopeInUseEdiError:
+        return cls(
+            message=(
+                f"EDI envelope '{envelope_id}' for tenant '{tenant_id}' is referenced by "
+                "one or more outbound routes and cannot be deleted."
+            ),
+            details={"envelope_id": envelope_id, "tenant_id": tenant_id},
         )
 
 
@@ -392,16 +499,254 @@ class PartnerInUseEdiError(EdiPartnerError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class PartnershipNotFoundEdiError(EdiPartnerError):
-    """Returned when an AS2 Partnership does not exist."""
+class LocalAs2ProfileNotFoundEdiError(EdiPartnerError):
+    """Returned when a tenant's Local AS2 Profile does not exist."""
 
-    code: EdiErrorCode = EdiErrorCode.PARTNERSHIP_NOT_FOUND
+    code: EdiErrorCode = EdiErrorCode.LOCAL_AS2_PROFILE_NOT_FOUND
 
     @classmethod
-    def for_id(cls, partnership_id: str, tenant_id: str) -> PartnershipNotFoundEdiError:
+    def for_id(cls, profile_id: str, tenant_id: str) -> LocalAs2ProfileNotFoundEdiError:
         return cls(
-            message=f"AS2 partnership '{partnership_id}' not found.",
-            details={"partnership_id": partnership_id, "tenant_id": tenant_id},
+            message=f"Local AS2 profile '{profile_id}' not found for tenant '{tenant_id}'.",
+            details={"profile_id": profile_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocalAs2ProfileAlreadyExistsEdiError(EdiPartnerError):
+    """Returned when a tenant already has a Local AS2 Profile with the given AS2 ID."""
+
+    code: EdiErrorCode = EdiErrorCode.LOCAL_AS2_PROFILE_ALREADY_EXISTS
+
+    @classmethod
+    def for_as2_id(cls, as2_id: str, tenant_id: str) -> LocalAs2ProfileAlreadyExistsEdiError:
+        return cls(
+            message=f"Local AS2 profile with AS2 ID '{as2_id}' already exists for tenant '{tenant_id}'.",
+            details={"as2_id": as2_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocalAs2ProfileInUseEdiError(EdiPartnerError):
+    """Returned when a Local AS2 Profile cannot be deleted because active AS2 connections reference it."""
+
+    code: EdiErrorCode = EdiErrorCode.LOCAL_AS2_PROFILE_IN_USE
+
+    @classmethod
+    def for_id(cls, profile_id: str, tenant_id: str) -> LocalAs2ProfileInUseEdiError:
+        return cls(
+            message=(
+                f"Local AS2 profile '{profile_id}' for tenant '{tenant_id}' is referenced by "
+                "one or more AS2 connections and cannot be deleted."
+            ),
+            details={"profile_id": profile_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TradingPartnerNotFoundEdiError(EdiPartnerError):
+    """Returned when a TradingPartner does not exist."""
+
+    code: EdiErrorCode = EdiErrorCode.TRADING_PARTNER_NOT_FOUND
+
+    @classmethod
+    def for_id(cls, partner_id: str, tenant_id: str) -> TradingPartnerNotFoundEdiError:
+        return cls(
+            message=f"Trading partner '{partner_id}' not found for tenant '{tenant_id}'.",
+            details={"trading_partner_id": partner_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TradingPartnerAlreadyExistsEdiError(EdiPartnerError):
+    """Returned when a TradingPartner with the same name already exists for a tenant."""
+
+    code: EdiErrorCode = EdiErrorCode.TRADING_PARTNER_ALREADY_EXISTS
+
+    @classmethod
+    def for_name(cls, name: str, tenant_id: str) -> TradingPartnerAlreadyExistsEdiError:
+        return cls(
+            message=f"Trading partner '{name}' already exists for tenant '{tenant_id}'.",
+            details={"name": name, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TradingPartnerInUseEdiError(EdiPartnerError):
+    """Returned when a TradingPartner has active connections or routes and cannot be deleted."""
+
+    code: EdiErrorCode = EdiErrorCode.TRADING_PARTNER_IN_USE
+
+    @classmethod
+    def for_id(cls, partner_id: str, tenant_id: str) -> TradingPartnerInUseEdiError:
+        return cls(
+            message=(
+                f"Trading partner '{partner_id}' for tenant '{tenant_id}' has active connections, "
+                "accounts, envelopes, or routes and cannot be deleted."
+            ),
+            details={"trading_partner_id": partner_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PartnerAccountNotFoundEdiError(EdiPartnerError):
+    """Returned when a PartnerAccount does not exist."""
+
+    code: EdiErrorCode = EdiErrorCode.ACCOUNT_NOT_FOUND
+
+    @classmethod
+    def for_id(cls, partner_account_id: str, tenant_id: str) -> PartnerAccountNotFoundEdiError:
+        return cls(
+            message=f"Partner account '{partner_account_id}' not found for tenant '{tenant_id}'.",
+            details={"partner_account_id": partner_account_id, "tenant_id": tenant_id},
+        )
+
+    @classmethod
+    def for_account_id(cls, account_id: str, tenant_id: str) -> PartnerAccountNotFoundEdiError:
+        return cls(
+            message=f"Account '{account_id}' not found for tenant '{tenant_id}'.",
+            details={"account_id": account_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PartnerAccountAlreadyExistsEdiError(EdiPartnerError):
+    """Returned when a PartnerAccount violates uniqueness on account_id or edi_envelope_id."""
+
+    code: EdiErrorCode = EdiErrorCode.ACCOUNT_ALREADY_EXISTS
+
+    @classmethod
+    def for_account_id(cls, account_id: str, tenant_id: str) -> PartnerAccountAlreadyExistsEdiError:
+        return cls(
+            message=f"Account ID '{account_id}' already exists for tenant '{tenant_id}'.",
+            details={"account_id": account_id, "tenant_id": tenant_id},
+        )
+
+    @classmethod
+    def for_envelope(
+        cls, edi_envelope_id: str, tenant_id: str
+    ) -> PartnerAccountAlreadyExistsEdiError:
+        return cls(
+            message=(
+                f"EDI envelope '{edi_envelope_id}' is already bound to another ENVELOPE-mode "
+                f"partner account for tenant '{tenant_id}'."
+            ),
+            details={"edi_envelope_id": edi_envelope_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PartnerAccountInUseEdiError(EdiPartnerError):
+    """Returned when a PartnerAccount is referenced by active routes and cannot be deleted."""
+
+    code: EdiErrorCode = EdiErrorCode.ACCOUNT_IN_USE
+
+    @classmethod
+    def for_id(cls, partner_account_id: str, tenant_id: str) -> PartnerAccountInUseEdiError:
+        return cls(
+            message=(
+                f"Partner account '{partner_account_id}' for tenant '{tenant_id}' is referenced "
+                "by one or more active routes and cannot be deleted."
+            ),
+            details={"partner_account_id": partner_account_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvalidContentMatchRuleEdiError(EdiRoutingError):
+    """Returned when an InboundRoute ContentMatchRule violates structural or mode invariants."""
+
+    code: EdiErrorCode = EdiErrorCode.INVALID_CONTENT_MATCH_RULE
+
+    @classmethod
+    def with_message(
+        cls, message: str, details: JsonDict | None = None
+    ) -> InvalidContentMatchRuleEdiError:
+        return cls(message=message, details=details or {})
+
+
+@dataclass(frozen=True, kw_only=True)
+class As2ConnectionNotFoundEdiError(EdiPartnerError):
+    """Returned when an As2Connection does not exist."""
+
+    code: EdiErrorCode = EdiErrorCode.AS2_CONNECTION_NOT_FOUND
+
+    @classmethod
+    def for_id(cls, connection_id: str, tenant_id: str) -> As2ConnectionNotFoundEdiError:
+        return cls(
+            message=f"AS2 connection '{connection_id}' not found for tenant '{tenant_id}'.",
+            details={"as2_connection_id": connection_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class As2ConnectionAlreadyExistsEdiError(EdiPartnerError):
+    """Returned when an As2Connection already exists for the same (local_profile_id, remote_as2_id)."""
+
+    code: EdiErrorCode = EdiErrorCode.AS2_CONNECTION_ALREADY_EXISTS
+
+    @classmethod
+    def for_pair(
+        cls, *, local_profile_id: str, remote_as2_id: str, tenant_id: str
+    ) -> As2ConnectionAlreadyExistsEdiError:
+        return cls(
+            message=(
+                f"AS2 connection for remote AS2 ID '{remote_as2_id}' on local profile "
+                f"'{local_profile_id}' already exists for tenant '{tenant_id}'."
+            ),
+            details={
+                "local_profile_id": local_profile_id,
+                "remote_as2_id": remote_as2_id,
+                "tenant_id": tenant_id,
+            },
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class As2ConnectionInUseEdiError(EdiPartnerError):
+    """Returned when an As2Connection is referenced by active routes."""
+
+    code: EdiErrorCode = EdiErrorCode.AS2_CONNECTION_IN_USE
+
+    @classmethod
+    def for_id(cls, connection_id: str, tenant_id: str) -> As2ConnectionInUseEdiError:
+        return cls(
+            message=(
+                f"AS2 connection '{connection_id}' for tenant '{tenant_id}' is referenced by "
+                "one or more routes and cannot be deleted."
+            ),
+            details={"as2_connection_id": connection_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SftpConnectionNotFoundEdiError(EdiPartnerError):
+    """Returned when an SftpConnection does not exist."""
+
+    code: EdiErrorCode = EdiErrorCode.SFTP_CONNECTION_NOT_FOUND
+
+    @classmethod
+    def for_id(cls, connection_id: str, tenant_id: str) -> SftpConnectionNotFoundEdiError:
+        return cls(
+            message=f"SFTP connection '{connection_id}' not found for tenant '{tenant_id}'.",
+            details={"sftp_connection_id": connection_id, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SftpConnectionInUseEdiError(EdiPartnerError):
+    """Returned when an SftpConnection is referenced by active routes."""
+
+    code: EdiErrorCode = EdiErrorCode.SFTP_CONNECTION_IN_USE
+
+    @classmethod
+    def for_id(cls, connection_id: str, tenant_id: str) -> SftpConnectionInUseEdiError:
+        return cls(
+            message=(
+                f"SFTP connection '{connection_id}' for tenant '{tenant_id}' is referenced by "
+                "one or more routes and cannot be deleted."
+            ),
+            details={"sftp_connection_id": connection_id, "tenant_id": tenant_id},
         )
 
 
@@ -487,100 +832,6 @@ class InvalidMessageError(DomainError):
     """
 
 
-class PartnerNotFoundError(DomainError):
-    """Raised by repository/worker adapters when an AS2 Trading Partner is not found."""
-
-    def __init__(self, partner_id: str, tenant_id: str):
-        self._partner_id = partner_id
-        self._tenant_id = tenant_id
-        super().__init__(
-            message=f"AS2 Partner '{partner_id}' not found for tenant '{tenant_id}'.",
-            code=ErrorCode.NOT_FOUND,
-            details={"partner_id": partner_id, "tenant_id": tenant_id},
-        )
-
-    @property
-    def partner_id(self) -> str:
-        return self._partner_id
-
-    @property
-    def tenant_id(self) -> str:
-        return self._tenant_id
-
-
-class PartnerAlreadyExistsError(DomainError):
-    """Raised by repository adapters when a unique AS2 ID constraint is violated."""
-
-    def __init__(self, as2_id: str, tenant_id: str):
-        self._as2_id = as2_id
-        self._tenant_id = tenant_id
-        super().__init__(
-            message=f"AS2 Partner with AS2 ID '{as2_id}' already exists for tenant '{tenant_id}'.",
-            code=ErrorCode.CONFLICT,
-            details={"as2_id": as2_id, "tenant_id": tenant_id},
-        )
-
-    @property
-    def as2_id(self) -> str:
-        return self._as2_id
-
-    @property
-    def tenant_id(self) -> str:
-        return self._tenant_id
-
-
-class PartnerInUseError(DomainError):
-    """Raised by repository adapters when a foreign-key constraint blocks partner deletion."""
-
-    def __init__(self, partner_id: str, tenant_id: str):
-        self._partner_id = partner_id
-        self._tenant_id = tenant_id
-        super().__init__(
-            message=f"AS2 Partner '{partner_id}' for tenant '{tenant_id}' is in use and cannot be deleted.",
-            code=ErrorCode.CONFLICT,
-            details={"partner_id": partner_id, "tenant_id": tenant_id},
-        )
-
-    @property
-    def partner_id(self) -> str:
-        return self._partner_id
-
-    @property
-    def tenant_id(self) -> str:
-        return self._tenant_id
-
-
-class SftpPartnerAlreadyExistsError(DomainError):
-    """Raised by repository adapters when an SFTP partner unique constraint is violated."""
-
-    def __init__(self, name: str, tenant_id: str) -> None:
-        self._name = name
-        self._tenant_id = tenant_id
-        super().__init__(
-            message=f"SFTP Partner '{name}' already exists for tenant '{tenant_id}'.",
-            code=ErrorCode.CONFLICT,
-            details={"name": name, "tenant_id": tenant_id},
-        )
-
-
-class PartnershipAlreadyExistsError(DomainError):
-    """Raised by repository adapters when an active AS2 partnership already exists."""
-
-    def __init__(self, tenant_id: str, local_partner_id: str, remote_partner_id: str) -> None:
-        super().__init__(
-            message=(
-                f"An active partnership already exists between '{local_partner_id}' "
-                f"and '{remote_partner_id}' for tenant '{tenant_id}'."
-            ),
-            code=ErrorCode.CONFLICT,
-            details={
-                "tenant_id": tenant_id,
-                "local_partner_id": local_partner_id,
-                "remote_partner_id": remote_partner_id,
-            },
-        )
-
-
 class InvalidCertificateActionError(DomainError):
     """Raised when an invalid certificate rotation action is provided."""
 
@@ -626,6 +877,39 @@ class RouteNotFoundError(DomainError):
             code=ErrorCode.NOT_FOUND,
             details={"direction": direction, "sender_id": sender_id, "receiver_id": receiver_id},
         )
+
+
+class TradingPartnerInactiveError(DomainError):
+    """Raised in pipeline workers when the owning TradingPartner is inactive or missing."""
+
+    def __init__(self, trading_partner_id: str, tenant_id: str, *, status: str = "INACTIVE"):
+        self._trading_partner_id = trading_partner_id
+        self._tenant_id = tenant_id
+        self._status = status
+        super().__init__(
+            message=(
+                f"Trading partner '{trading_partner_id}' for tenant '{tenant_id}' is not active "
+                f"(status='{status}')."
+            ),
+            code=ErrorCode.VALIDATION_FAILED,
+            details={
+                "trading_partner_id": trading_partner_id,
+                "tenant_id": tenant_id,
+                "status": status,
+            },
+        )
+
+    @property
+    def trading_partner_id(self) -> str:
+        return self._trading_partner_id
+
+    @property
+    def tenant_id(self) -> str:
+        return self._tenant_id
+
+    @property
+    def status(self) -> str:
+        return self._status
 
 
 class TraceNotFoundError(DomainError):
@@ -695,6 +979,11 @@ class EdiTransformationError(DomainError):
 
 
 __all__ = [
+    "As2ConnectionAlreadyExistsEdiError",
+    "As2ConnectionInUseEdiError",
+    "As2ConnectionNotFoundEdiError",
+    "As2InboundError",
+    "As2MdnDispositionModifier",
     "DomainError",
     "EdiError",
     "EdiErrorCode",
@@ -702,33 +991,40 @@ __all__ = [
     "EdiRoutingError",
     "EdiTransformationError",
     "EdiValidationError",
-    "HeaderNotFoundEdiError",
+    "EnvelopeAlreadyExistsEdiError",
+    "EnvelopeInUseEdiError",
+    "EnvelopeNotFoundEdiError",
     "IdempotencyConflictError",
     "InvalidCertificateActionEdiError",
     "InvalidCertificateActionError",
     "InvalidMessageError",
     "InvalidMessageFormatError",
     "InvalidPayloadEdiError",
+    "LocalAs2ProfileAlreadyExistsEdiError",
+    "LocalAs2ProfileInUseEdiError",
+    "LocalAs2ProfileNotFoundEdiError",
     "MissingCertificateEdiError",
     "MissingCertificateError",
     "MissingRoutingInformationError",
     "OrchestrationError",
+    "OutboundRouteAlreadyExistsEdiError",
     "OutboundRouteNotFoundError",
     "PartnerAlreadyExistsEdiError",
-    "PartnerAlreadyExistsError",
     "PartnerInUseEdiError",
-    "PartnerInUseError",
     "PartnerNotFoundEdiError",
-    "PartnerNotFoundError",
-    "PartnershipAlreadyExistsError",
-    "PartnershipNotFoundEdiError",
     "ResourceNotFoundError",
     "Result",
+    "RouteNotActiveEdiError",
     "RouteNotFoundEdiError",
     "RouteNotFoundError",
-    "SftpPartnerAlreadyExistsError",
+    "SftpConnectionInUseEdiError",
+    "SftpConnectionNotFoundEdiError",
     "TraceNotFoundEdiError",
     "TraceNotFoundError",
+    "TradingPartnerAlreadyExistsEdiError",
+    "TradingPartnerInUseEdiError",
+    "TradingPartnerInactiveError",
+    "TradingPartnerNotFoundEdiError",
     "UnresolvableConnectionTypeError",
     "UnresolvableTransactionTypeError",
     "VaultError",

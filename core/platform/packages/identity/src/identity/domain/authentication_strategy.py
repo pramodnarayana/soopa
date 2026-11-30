@@ -1,5 +1,8 @@
 from abc import ABC, abstractmethod
 
+from seedwork.domain.exceptions import Result
+
+from identity.domain.exceptions import IdentityError
 from identity.domain.identity_context import IdentityContext
 
 
@@ -17,8 +20,8 @@ class AuthenticationStrategyPort(ABC):
         """
 
     @abstractmethod
-    async def authenticate(self, token: str) -> IdentityContext:
+    async def authenticate(self, token: str) -> Result[IdentityContext, IdentityError]:
         """
-        Validates the token and returns the normalized IdentityContext.
-        Raises AuthenticationError or HTTPException on failure.
+        Validates the token and returns a first-class Result containing either
+        the normalized IdentityContext or a structured IdentityError.
         """

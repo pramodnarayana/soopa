@@ -6,6 +6,8 @@ import {
   LayoutDashboard,
   LayoutGrid,
   Settings,
+  ShieldCheck,
+  Users,
   Workflow,
   Wrench,
 } from 'lucide-react';
@@ -37,8 +39,9 @@ function TenantSidebar({ subscriptions }: { subscriptions: string[] }) {
             EDI
           </div>
           <NavItem icon={LayoutDashboard} label="EDI Dashboard" to="/tenant/edi" exact />
+          <NavItem icon={ShieldCheck} label="My AS2 Profile" to="/tenant/edi/as2-profile" />
+          <NavItem icon={Users} label="Trading Partners" to="/tenant/edi/partners" />
           <NavItem icon={ArrowLeftRight} label="Transactions" to="/tenant/edi/transactions" />
-          <NavItem icon={Settings} label="EDI Setup" to="/tenant/edi/setup" />
           <NavItem icon={Wrench} label="EDI Tool" to="/tenant/edi/tool" />
         </div>
       )}

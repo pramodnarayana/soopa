@@ -1,222 +1,205 @@
+"""Unit tests for V1 FakeControlPlaneUnitOfWork & SFTP/AS2/Profile repositories."""
+
+from __future__ import annotations
+
 import os
 from datetime import UTC, datetime
 
 import pytest
 
-from edi.application.use_cases.inbound_routes.create_inbound_route_use_case import (
-    CreateInboundRouteCmd,
+from edi.application.use_cases.sftp_connections.create_sftp_connection_use_case import (
+    CreateSftpConnectionCmd,
+    CreateSftpConnectionUseCase,
 )
-from edi.application.use_cases.inbound_routes.update_inbound_route_use_case import (
-    UpdateInboundRouteCmd,
+from edi.application.use_cases.sftp_connections.update_sftp_connection_use_case import (
+    UpdateSftpConnectionCmd,
+    UpdateSftpConnectionUseCase,
 )
-from edi.application.use_cases.outbound_routes.create_outbound_route_use_case import (
-    CreateOutboundRouteCmd,
-)
-from edi.application.use_cases.outbound_routes.update_outbound_route_use_case import (
-    UpdateOutboundRouteCmd,
-)
-from edi.application.use_cases.sftp_partners.create_sftp_partner_use_case import (
-    CreateSFTPPartnerCmd,
-)
-from edi.application.use_cases.sftp_partners.update_sftp_partner_use_case import (
-    UpdateSFTPPartnerCmd,
-    UpdateSFTPPartnerUseCase,
-)
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
+from edi.domain.partner.as2.connection import As2Connection
+from edi.domain.partner.as2.local_profile import LocalAs2Profile
+from edi.domain.partner.enums import TradingPartnerStatus
+from edi.domain.partner.trading_partner import TradingPartner
+from edi.domain.routing.edi_envelope import EdiEnvelope
 from edi.testing.fakes.api_fakes import FakeControlPlaneUnitOfWork
 
 
-def make_as2_partner(partner_id: str, as2_id: str, tenant_id: str = "tenant-1") -> AS2Partner:
-    now = datetime.now(UTC)
-    return AS2Partner(
-        id=partner_id,
-        tenant_id=tenant_id,
-        as2_id=as2_id,
-        name=as2_id,
-        is_local=as2_id == "LOCAL",
-        active=True,
-        created_at=now,
-        updated_at=now,
-    )
-
-
-@pytest.mark.asyncio
-async def test_route_mutations_reject_a_different_tenant():
-    uow = FakeControlPlaneUnitOfWork()
-    inbound_id = await uow.inbound_routes.create_inbound_route(
-        "tenant-1",
-        CreateInboundRouteCmd(
-            isa_sender_id="sender",
-            isa_receiver_id="receiver",
-            transaction_type="850",
-        ),
-    )
-    outbound_id = await uow.outbound_routes.create_outbound_route(
-        "tenant-1",
-        CreateOutboundRouteCmd(
-            isa_sender_id="sender",
-            isa_receiver_id="receiver",
-            transaction_type="850",
-        ),
-    )
-
-    assert not await uow.inbound_routes.update_inbound_route(
-        "tenant-2", inbound_id, UpdateInboundRouteCmd(name="changed")
-    )
-    assert not await uow.inbound_routes.delete_inbound_route("tenant-2", inbound_id)
-    assert not await uow.outbound_routes.update_outbound_route(
-        "tenant-2", outbound_id, UpdateOutboundRouteCmd(name="changed")
-    )
-    assert not await uow.outbound_routes.delete_outbound_route("tenant-2", outbound_id)
-    assert inbound_id in uow.inbound_routes.inbound_routes
-    assert outbound_id in uow.outbound_routes.outbound_routes
-
-
-@pytest.mark.asyncio
-async def test_save_serializes_and_clears_aggregate_domain_events():
-    uow = FakeControlPlaneUnitOfWork()
-    partner = make_as2_partner("local-id", "LOCAL")
-    partner.update(name="LOCAL_UPDATED", idempotency_key="request-1")
-
-    await uow.as2_partners.save(partner)
-
-    assert partner.domain_events == []
-    assert len(uow.as2_partners.outbox.outbox_events) == 1
-    event = uow.as2_partners.outbox.outbox_events[0]
-    assert event.tenant_id == "tenant-1"
-    assert event.event_type == "edi.as2_partner.updated"
-    assert event.idempotency_key == "request-1"
-    assert event.payload == {
-        "idempotency_key": "request-1",
-        "tenant_id": "tenant-1",
-        "event_type": "edi.as2_partner.updated",
-        "resource_id": "local-id",
-    }
-
-
-@pytest.mark.asyncio
-async def test_get_partnership_by_as2_ids_resolves_partners_and_partnership():
-    uow = FakeControlPlaneUnitOfWork()
-    local = make_as2_partner("local-id", "LOCAL")
-    remote = make_as2_partner("remote-id", "REMOTE")
-    now = datetime.now(UTC)
-    partnership = AS2Partnership(
-        id="partnership-id",
-        tenant_id="tenant-1",
-        name="partnership",
-        local_partner_id=local.id,
-        remote_partner_id=remote.id,
-        mdn_type="SYNC",
-        encryption_algorithm="AES256",
-        signature_algorithm="SHA256",
-        active=True,
-        created_at=now,
-        updated_at=now,
-    )
-    await uow.as2_partners.save(local)
-    await uow.as2_partners.save(remote)
-    await uow.as2_partnerships.save(partnership)
-
-    result = await uow.as2_partnerships.get_partnership_by_as2_ids("remote", "local")
-
-    assert result == (partnership, local, remote)
-
-
-@pytest.mark.asyncio
-async def test_get_partnership_by_as2_ids_rejects_cross_tenant_partners():
-    uow = FakeControlPlaneUnitOfWork()
-    local = make_as2_partner("local-id", "LOCAL", tenant_id="tenant-1")
-    remote = make_as2_partner("remote-id", "REMOTE", tenant_id="tenant-2")
-    now = datetime.now(UTC)
-    partnership = AS2Partnership(
-        id="partnership-id",
-        tenant_id="tenant-1",
-        name="partnership",
-        local_partner_id=local.id,
-        remote_partner_id=remote.id,
-        mdn_type="SYNC",
-        encryption_algorithm="AES256",
-        signature_algorithm="SHA256",
-        active=True,
-        created_at=now,
-        updated_at=now,
-    )
-    await uow.as2_partners.save(local)
-    await uow.as2_partners.save(remote)
-    await uow.as2_partnerships.save(partnership)
-
-    assert await uow.as2_partnerships.get_partnership_by_as2_ids("remote", "local") is None
-
-
-class FakeFieldEncryption:
+class _FakeFieldEncryption:
     def encrypt_str(self, text: str) -> str:
         return f"encrypted:{text}"
 
     def decrypt_str(self, ciphertext: str) -> str:
-        if ciphertext.startswith("encrypted:"):
-            return ciphertext[10:]
-        return ciphertext
+        return ciphertext[10:] if ciphertext.startswith("encrypted:") else ciphertext
 
     def encrypt_dict(self, data: dict[str, object]) -> bytes:
+        _ = data
         return b"{}"
 
     def decrypt_dict(self, encrypted_bytes: bytes) -> dict[str, object]:
+        _ = encrypted_bytes
         return {}
 
 
 @pytest.mark.asyncio
-async def test_update_sftp_password_maps_to_encrypted_field():
+async def test_fake_save_serializes_clears_aggregate_domain_events() -> None:
     uow = FakeControlPlaneUnitOfWork()
-    partner_id = await uow.sftp_partners.create_sftp_partner(
-        "tenant-1",
-        CreateSFTPPartnerCmd(name="SFTP", host="sftp.example.com", username="user"),
-    )
-    use_case = UpdateSFTPPartnerUseCase(
-        uow=uow,
-        field_encryption=FakeFieldEncryption(),
-    )
+    partner = TradingPartner.create(
+        tenant_id="tenant-1",
+        name="Walmart",
+        idempotency_key="req-1",
+    ).unwrap()
 
-    res = await use_case.update_sftp_partner(
-        "tenant-1",
-        partner_id,
-        UpdateSFTPPartnerCmd(password=os.environ.get("DUMMY_PASSWORD", "secret")),
-    )
-    assert res.is_ok
-    partner = res.unwrap()
+    await uow.trading_partners.save(partner)
 
-    assert partner.password_encrypted == f"encrypted:{os.environ.get('DUMMY_PASSWORD', 'secret')}"
-    assert "password" not in type(partner).__dataclass_fields__
+    assert partner.domain_events == []
+    assert len(uow.outbox.outbox_events) == 1
+    event = uow.outbox.outbox_events[0]
+    assert event.tenant_id == "tenant-1"
+    assert event.event_type == "edi.trading_partner.created"
+    assert event.idempotency_key == "req-1"
 
 
 @pytest.mark.asyncio
-async def test_save_finalizes_idempotency_reservation_in_fake_outbox() -> None:
+async def test_fake_as2_connection_header_lookup_enforces_tenant_isolation() -> None:
     uow = FakeControlPlaneUnitOfWork()
-    await uow.control_plane_outbox.create_reservation(
-        tenant_id="tenant-1",
-        idempotency_key="idem-42",
-        fingerprint="fp-abc",
-    )
-    partner = AS2Partner.create(
+    now = datetime.now(UTC)
+    partner = TradingPartner(
+        id="tp_1",
         tenant_id="tenant-1",
         name="Remote Partner",
-        as2_id="REMOTE_42",
-        is_local=False,
-        url="https://remote.example.com/as2",
-        public_cert_pem="-----BEGIN CERTIFICATE-----\ncert\n-----END CERTIFICATE-----",
-        idempotency_key="idem-42",
+        status=TradingPartnerStatus.ACTIVE,
+        created_at=now,
+        updated_at=now,
+    )
+    profile = LocalAs2Profile(
+        id="lap_1",
+        tenant_id="tenant-1",
+        name="Prod",
+        as2_id="LOCAL_AS2",
+        public_cert_pem="CERT",
+        private_key_vault_ref="vault://k",
+        active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    conn = As2Connection(
+        id="as2c_1",
+        tenant_id="tenant-1",
+        trading_partner_id="tp_1",
+        local_profile_id="lap_1",
+        name="Remote",
+        remote_as2_id="REMOTE_AS2",
+        remote_url="https://remote.example.com/inbox",
+        active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    await uow.trading_partners.save(partner)
+    await uow.local_as2_profiles.save(profile)
+    await uow.as2_connections.save(conn)
+
+    found = await uow.as2_connections.get_by_as2_headers(
+        tenant_id="tenant-1", local_as2_id="LOCAL_AS2", remote_as2_id="REMOTE_AS2"
+    )
+    assert found == (conn, profile)
+
+    other = await uow.as2_connections.get_by_as2_headers(
+        tenant_id="tenant-2", local_as2_id="LOCAL_AS2", remote_as2_id="REMOTE_AS2"
+    )
+    assert other is None
+
+
+@pytest.mark.asyncio
+async def test_fake_as2_connection_header_lookup_rejects_inactive_trading_partner() -> None:
+    uow = FakeControlPlaneUnitOfWork()
+    now = datetime.now(UTC)
+    partner = TradingPartner(
+        id="tp_inactive",
+        tenant_id="tenant-1",
+        name="Paused Partner",
+        status=TradingPartnerStatus.INACTIVE,
+        created_at=now,
+        updated_at=now,
+    )
+    profile = LocalAs2Profile(
+        id="lap_1",
+        tenant_id="tenant-1",
+        name="Prod",
+        as2_id="LOCAL_AS2",
+        public_cert_pem="CERT",
+        private_key_vault_ref="vault://k",
+        active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    conn = As2Connection(
+        id="as2c_1",
+        tenant_id="tenant-1",
+        trading_partner_id="tp_inactive",
+        local_profile_id="lap_1",
+        name="Remote",
+        remote_as2_id="REMOTE_AS2",
+        remote_url="https://remote.example.com/inbox",
+        active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    await uow.trading_partners.save(partner)
+    await uow.local_as2_profiles.save(profile)
+    await uow.as2_connections.save(conn)
+
+    found = await uow.as2_connections.get_by_as2_headers(
+        tenant_id="tenant-1", local_as2_id="LOCAL_AS2", remote_as2_id="REMOTE_AS2"
+    )
+    assert found is None
+
+
+@pytest.mark.asyncio
+async def test_fake_trading_partner_has_active_dependencies_detects_edi_envelope() -> None:
+    uow = FakeControlPlaneUnitOfWork()
+    partner = TradingPartner.create(tenant_id="tenant-1", name="Acme").unwrap()
+    await uow.trading_partners.save(partner)
+
+    envelope = EdiEnvelope.create(
+        tenant_id="tenant-1",
+        trading_partner_id=partner.id,
+        name="Acme X12",
+        standard="X12",
+        interchange_sender_id="ACME",
+        interchange_receiver_id="LOCAL",
+        gs_sender_id="ACME_GS",
+        gs_receiver_id="LOCAL_GS",
+    ).unwrap()
+    await uow.edi_envelopes.save(envelope)
+
+    assert await uow.trading_partners.has_active_dependencies("tenant-1", partner.id) is True
+
+
+@pytest.mark.asyncio
+async def test_sftp_connection_password_maps_to_encrypted_field() -> None:
+    uow = FakeControlPlaneUnitOfWork()
+    tp = TradingPartner.create(tenant_id="tenant-1", name="Acme").unwrap()
+    await uow.trading_partners.save(tp)
+
+    cipher = _FakeFieldEncryption()
+    create_uc = CreateSftpConnectionUseCase(uow=uow, field_encryption=cipher)
+    initial_secret = os.environ.get("DUMMY_INITIAL_PASSWORD", "initial_secret")
+    created = (
+        await create_uc.execute(
+            "tenant-1",
+            CreateSftpConnectionCmd(
+                trading_partner_id=tp.id,
+                name="Acme SFTP",
+                host="sftp.acme.com",
+                username="edi",
+                password=initial_secret,
+            ),
+        )
     ).unwrap()
 
-    await uow.as2_partners.save(partner)
-
-    finalized = await uow.control_plane_outbox.get_event_by_idempotency_key("idem-42")
-    assert finalized is not None
-    assert finalized.id == "reservation_idem-42"
-    assert finalized.event_type == "edi.as2_partner.created"
-    assert finalized.payload == {
-        "fingerprint": "fp-abc",
-        "idempotency_key": "idem-42",
-        "tenant_id": "tenant-1",
-        "event_type": "edi.as2_partner.created",
-        "resource_id": partner.id,
-    }
+    update_uc = UpdateSftpConnectionUseCase(uow=uow, field_encryption=cipher)
+    secret = os.environ.get("DUMMY_PASSWORD", "rotated_secret")
+    updated = (
+        await update_uc.execute("tenant-1", created.id, UpdateSftpConnectionCmd(password=secret))
+    ).unwrap()
+    assert updated.password_encrypted == f"encrypted:{secret}"
+    assert "password" not in type(updated).__dataclass_fields__

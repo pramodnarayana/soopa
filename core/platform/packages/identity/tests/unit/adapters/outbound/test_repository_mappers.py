@@ -122,12 +122,14 @@ def test_api_token_repository_bidirectional_mappers() -> None:
     assert orm_record.id == token_id
     assert orm_record.tenant_id == tenant_id
     assert orm_record.client_id == client_id
+    assert orm_record.scopes == list(token.scopes)
 
     mapped = SqlAlchemyApiTokenRepository._to_domain_model(orm_record)
     assert mapped.id == token_id
     assert mapped.tenant_id == tenant_id
     assert mapped.name == "ERP Production Key"
     assert mapped.client_id == client_id
+    assert mapped.scopes == token.scopes
 
 
 @pytest.mark.asyncio
@@ -146,6 +148,7 @@ async def test_sqlalchemy_api_token_repository_get_by_client_id_excludes_expired
                     name VARCHAR(255) NOT NULL,
                     client_id VARCHAR(64) NOT NULL UNIQUE,
                     secret_hash VARCHAR(64) NOT NULL,
+                    scopes TEXT NOT NULL DEFAULT '[]',
                     last_used_at TIMESTAMP NULL,
                     expires_at TIMESTAMP NULL,
                     active BOOLEAN NOT NULL,
@@ -153,6 +156,30 @@ async def test_sqlalchemy_api_token_repository_get_by_client_id_excludes_expired
                     updated_at TIMESTAMP NOT NULL,
                     deleted_at TIMESTAMP NULL,
                     deleted_by VARCHAR(128) NULL
+                )
+                """
+            )
+        )
+        await setup_session.execute(
+            text(
+                """
+                CREATE TABLE identity.outbox (
+                    id VARCHAR(128) PRIMARY KEY,
+                    tenant_id VARCHAR(128) NOT NULL,
+                    idempotency_key VARCHAR(255) NOT NULL UNIQUE,
+                    event_type VARCHAR(100) NOT NULL,
+                    trace_id VARCHAR(128) NULL,
+                    correlation_id VARCHAR(255) NULL,
+                    lane VARCHAR(32) NOT NULL DEFAULT 'realtime',
+                    payload TEXT NOT NULL,
+                    status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    published_at TIMESTAMP NULL,
+                    error_reason TEXT NULL,
+                    created_at TIMESTAMP NOT NULL,
+                    updated_at TIMESTAMP NOT NULL,
+                    owner_token VARCHAR(128) NULL,
+                    lease_expires_at TIMESTAMP NULL
                 )
                 """
             )
@@ -205,6 +232,33 @@ async def test_sqlalchemy_api_token_repository_get_by_client_id_excludes_expired
         assert fetched_unbounded is not None
         assert fetched_unbounded.id == unbounded.id
 
+        # Verify domain events were drained transactionally into identity.outbox
+        outbox_rows = (
+            (await setup_session.execute(text("SELECT event_type FROM identity.outbox")))
+            .scalars()
+            .all()
+        )
+        assert len(outbox_rows) == 3
+        assert all(ev == "api_token.created" for ev in outbox_rows)
+
+        # Verify throttled record_last_used persists first write and skips immediate rewrite
+        first_touch = await repo.record_last_used(
+            valid.id, used_at=now, min_interval=timedelta(minutes=5)
+        )
+        second_touch = await repo.record_last_used(
+            valid.id, used_at=now + timedelta(seconds=30), min_interval=timedelta(minutes=5)
+        )
+        later_touch = await repo.record_last_used(
+            valid.id, used_at=now + timedelta(minutes=6), min_interval=timedelta(minutes=5)
+        )
+        await setup_session.commit()
+        assert first_touch is True
+        assert second_touch is False
+        assert later_touch is True
+        refreshed = await repo.get_by_id(valid.id, tenant_id)
+        assert refreshed is not None
+        assert refreshed.last_used_at == now + timedelta(minutes=6)
+
     await provider.engine.dispose()
 
 
@@ -217,6 +271,9 @@ def test_capability_repository_mapper() -> None:
         display_name="View Canonical Records",
         description="Allows inspecting canonical L3 normalized records.",
         is_sensitive=False,
+        requires_mfa=True,
+        machine_allowed=False,
+        tier_scope="PLATFORM",
     )
 
     domain_model = SqlAlchemyCapabilityRepository._to_domain_model(orm_cap)
@@ -227,6 +284,9 @@ def test_capability_repository_mapper() -> None:
     assert domain_model.display_name == "View Canonical Records"
     assert domain_model.description == "Allows inspecting canonical L3 normalized records."
     assert domain_model.is_sensitive is False
+    assert domain_model.requires_mfa is True
+    assert domain_model.machine_allowed is False
+    assert domain_model.tier_scope == "PLATFORM"
 
 
 @pytest.mark.asyncio

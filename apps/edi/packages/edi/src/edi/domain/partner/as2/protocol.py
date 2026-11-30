@@ -21,6 +21,33 @@ from seedwork import generate_random_hex
 from edi.domain.partner.as2.messages import AS2MDN, AS2Message, MDNResponse
 
 
+def evaluate_mdn_disposition(
+    raw_disposition: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """Evaluate an RFC 4130 MDN Disposition header string.
+
+    Returns ``(is_success, normalized_disposition, error_reason)``.
+    Per RFC 4130 §7.5.3, a disposition of ``...; processed`` without any
+    ``/error:`` or ``/failed`` modifier represents successful delivery.
+    """
+    if not raw_disposition or not raw_disposition.strip():
+        return False, None, "Empty MDN disposition received."
+
+    normalized = raw_disposition.strip()
+    after_semi = normalized.split(";", 1)[1].strip() if ";" in normalized else normalized
+    lowered = after_semi.lower()
+
+    if lowered == "processed" or (
+        lowered.startswith("processed")
+        and "/error" not in lowered
+        and "/failed" not in lowered
+        and "failed" not in lowered
+    ):
+        return True, "processed", None
+
+    return False, after_semi, normalized
+
+
 def calculate_mic(payload: bytes, mic_alg: str = "sha256") -> str:
     """Calculates the Message Integrity Check (MIC) for an AS2 payload.
 

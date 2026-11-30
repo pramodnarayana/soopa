@@ -1,267 +1,252 @@
-import base64
+"""End-to-end V1 inbound EDI pipeline test: AS2 intake -> Transform -> Delivery routing."""
+
+from __future__ import annotations
+
 import contextlib
 import datetime
+import functools
+from collections.abc import AsyncIterator
 
-import httpx
 import pytest
-
-from edi.testing.fakes.pipeline_fakes import FakeOutboxPublisher
-
-pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-import structlog
-from aiohttp import web
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-from database.models import Webhook
 from seedwork import generate_id
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from storage import PlatformStorageSettings, StorageBackend
 
-from edi.adapters.outbound.database.models.control_plane import (
-    AS2Partner,
-    AS2Partnership,
+from edi.adapters.outbound.security.smime import encrypt_payload, sign_payload
+from edi.adapters.outbound.security.smime_crypto_service import SmimeCryptoService
+from edi.application.use_cases.pipeline.compute_transform_use_case import (
+    ComputeTransformCommand,
+    ComputeTransformUseCase,
 )
-from edi.adapters.outbound.database.models.control_plane import (
-    InboundRoute as ControlPlaneInboundRoute,
-)
-from edi.adapters.outbound.database.models.data_plane import (
-    EdiMessage,
-)
-from edi.adapters.outbound.database.models.data_plane import (
-    InboundRoute as DataPlaneInboundRoute,
-)
-from edi.adapters.outbound.database.models.data_plane import (
-    Webhook as DataPlaneWebhook,
-)
-from edi.adapters.outbound.pipeline.storage import PlatformStorageAdapter
-from edi.adapters.outbound.transformer.bots_transformer_adapter import BotsTransformerAdapter
-from edi.application.use_cases.pipeline.compute_transform_use_case import ComputeTransformUseCase
 from edi.application.use_cases.pipeline.delivery_router_use_case import DeliveryRouterUseCase
-from edi.application.use_cases.pipeline.delivery_use_case import DeliveryUseCase
-from edi.bootstrap.container import create_edi_data_plane_uow
+from edi.application.use_cases.process_inbound_as2_message_use_case import (
+    ProcessInboundAs2Command,
+    ProcessInboundAs2MessageUseCase,
+)
 from edi.domain.partner.as2.builder import build_outbound_message
-from edi.testing.fakes.pipeline_fakes import FakeTransformerAdapter
+from edi.domain.routing.enums import ProcessingMode
+from edi.domain.transaction.enums import PipelineEventType
+from edi.ports.outbound.tenant_slug_resolver_port import TenantRoutingInfo
+from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
+from edi.testing.fakes.pipeline_fakes import (
+    FakeDataPlaneUnitOfWork,
+    FakeOutboxPublisher,
+    FakeTransformerAdapter,
+    FakeVault,
+)
 
-logger = structlog.get_logger(__name__)
+pytestmark = pytest.mark.asyncio
 
-# --- Test Data Generation ---
+EDI_PAYLOAD = (
+    b"ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       "
+    b"*210101*1200*U*00401*000000001*0*T*:~"
+    b"GS*PO*SENDER*RECEIVER*20210101*1200*1*X*004010~"
+    b"ST*850*0001~BEG*00*NE*456**20210101~SE*3*0001~GE*1*1~IEA*1*000000001~"
+)
 
 
-def generate_self_signed_cert() -> tuple[bytes, bytes]:
+class _StaticSlugResolver:
+    def __init__(self, tenant_id: str, slug: str) -> None:
+        self._tenant_id = tenant_id
+        self._slug = slug
+
+    async def resolve_by_slug(self, slug: str) -> TenantRoutingInfo | None:
+        if slug == self._slug:
+            return TenantRoutingInfo(tenant_id=self._tenant_id, slug=self._slug, status="active")
+        return None
+
+    async def get_slug_by_tenant_id(self, tenant_id: str) -> str | None:
+        return self._slug if tenant_id == self._tenant_id else None
+
+
+class _FakeDataPlaneFactory:
+    def __init__(self, uow: FakeDataPlaneUnitOfWork) -> None:
+        self._uow = uow
+
+    @contextlib.asynccontextmanager
+    async def get_data_plane_uow(
+        self, tenant_id: str, app_slug: str
+    ) -> AsyncIterator[DataPlaneUnitOfWorkPort]:
+        _ = (tenant_id, app_slug)
+        yield self._uow
+
+
+def _generate_self_signed_cert() -> tuple[bytes, bytes]:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    subject = issuer = x509.Name(
-        [
-            x509.NameAttribute(NameOID.COMMON_NAME, "test_cert"),
-        ]
-    )
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test_cert")])
+    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
         .issuer_name(issuer)
         .public_key(private_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.UTC).replace(tzinfo=None))
-        .not_valid_after(
-            datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(days=10)
-        )
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=10))
         .sign(private_key, hashes.SHA256())
     )
-
     private_bytes = private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.TraditionalOpenSSL,
         encryption_algorithm=serialization.NoEncryption(),
     )
-    cert_bytes = cert.public_bytes(serialization.Encoding.PEM)
-    return private_bytes, cert_bytes
+    return private_bytes, cert.public_bytes(serialization.Encoding.PEM)
 
 
-EDI_PAYLOAD = b"ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *210101*1200*U*00401*000000001*0*T*:~GS*PO*SENDER*RECEIVER*20210101*1200*1*X*004010~ST*850*0001~BEG*00*NE*456**20210101~SE*3*0001~GE*1*1~IEA*1*000000001~"
+async def test_inbound_as2_to_delivery_command_e2e() -> None:
+    """Proves V1 inbound AS2 intake, X12->JSON transform, and webhook delivery routing."""
+    tenant_id = "ten_e2e"
+    now = datetime.datetime.now(datetime.UTC)
+    uow = FakeDataPlaneUnitOfWork()
+    vault = FakeVault()
 
+    local_priv, local_cert = _generate_self_signed_cert()
+    remote_priv, remote_cert = _generate_self_signed_cert()
+    local_priv_ref = await vault.store_private_key(local_priv)
 
-@pytest.mark.skip(reason="Needs real DB fixtures for E2E")
-async def test_inbound_flow_e2e(
-    session: AsyncSession,
-    global_session: AsyncSession,
-    client: httpx.AsyncClient,
-    override_get_secret_store,
-) -> None:
-    """
-    E2E Test:
-    1. Start dummy Webhook Receiver.
-    2. Configure Webhook & InboundRoute in DB.
-    3. Send AS2 Payload.
-    4. Wait for Delivery and assert Webhook Receiver got JSON.
-    """
+    local_profile_id = generate_id("lap")
+    partner_id = generate_id("tp")
+    connection_id = generate_id("as2c")
+    webhook_id = generate_id("wh")
+    inbound_route_id = generate_id("edi_ib_rt")
 
-    received_webhook_payloads = []
+    uow.repository.local_as2_profiles[local_profile_id] = {
+        "id": local_profile_id,
+        "tenant_id": tenant_id,
+        "name": "E2E Local AS2",
+        "as2_id": "RECEIVER",
+        "environment": "PROD",
+        "public_cert_pem": local_cert.decode("utf-8"),
+        "private_key_vault_ref": local_priv_ref,
+        "is_default": True,
+        "active": True,
+        "created_at": now,
+        "updated_at": now,
+    }
+    uow.repository.trading_partners[partner_id] = {
+        "id": partner_id,
+        "tenant_id": tenant_id,
+        "name": "E2E Sender Partner",
+        "status": "ACTIVE",
+        "created_at": now,
+        "updated_at": now,
+    }
+    uow.repository.as2_connections[connection_id] = {
+        "id": connection_id,
+        "tenant_id": tenant_id,
+        "trading_partner_id": partner_id,
+        "local_profile_id": local_profile_id,
+        "name": "E2E AS2 Connection",
+        "environment": "PROD",
+        "remote_as2_id": "SENDER",
+        "remote_url": "https://sender.example.com/inbox",
+        "remote_signing_cert_pem": remote_cert.decode("utf-8"),
+        "require_signed_inbound": True,
+        "require_encrypted_inbound": True,
+        "active": True,
+        "created_at": now,
+        "updated_at": now,
+    }
+    uow.repository.webhooks[webhook_id] = {
+        "id": webhook_id,
+        "tenant_id": tenant_id,
+        "name": "E2E Webhook",
+        "url": "https://erp.example.com/webhook",
+        "active": True,
+        "created_at": now,
+        "updated_at": now,
+    }
+    uow.repository.routes.append(
+        {
+            "id": inbound_route_id,
+            "tenant_id": tenant_id,
+            "trading_partner_id": partner_id,
+            "name": "E2E Inbound Route",
+            "isa_sender_id": "SENDER",
+            "isa_receiver_id": "RECEIVER",
+            "transaction_type": "850",
+            "webhook_id": webhook_id,
+            "processing_mode": ProcessingMode.TRANSFORM.value,
+            "active": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
 
-    async def webhook_handler(request: web.Request) -> web.Response:
-        data = await request.json()
-        received_webhook_payloads.append(data)
-        return web.json_response({"status": "ok"})
+    # 1. Build signed + encrypted AS2 message and ingest via ProcessInboundAs2MessageUseCase
+    sign_fn = functools.partial(
+        sign_payload, private_key_pem=remote_priv, public_cert_pem=remote_cert
+    )
+    encrypt_fn = functools.partial(encrypt_payload, public_cert_pem=local_cert, algorithm="AES256")
+    msg = build_outbound_message(
+        payload=EDI_PAYLOAD,
+        as2_from="SENDER",
+        as2_to="RECEIVER",
+        sign_fn=sign_fn,
+        encrypt_fn=encrypt_fn,
+    )
 
-    app = web.Application()
-    app.router.add_post("/webhook", webhook_handler)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 9999)
-    await site.start()
+    inbound_uc = ProcessInboundAs2MessageUseCase(
+        dp_factory=_FakeDataPlaneFactory(uow),
+        secret_store=vault,
+        crypto_service=SmimeCryptoService(),
+        tenant_slug_resolver=_StaticSlugResolver(tenant_id=tenant_id, slug="acme"),
+    )
+    intake_res = await inbound_uc.process_inbound_message(
+        ProcessInboundAs2Command(
+            headers={k.lower(): v for k, v in msg.headers.items()},
+            body_bytes=msg.body,
+            host_header="acme.as2.soopa.local",
+            as2_base_domain="as2.soopa.local",
+        )
+    )
+    assert intake_res.is_ok
+    assert b"processed" in intake_res.unwrap().mdn_body
 
-    try:
-        tenant_id = 0
+    stored_messages = list(uow.repository.edi_messages.values())
+    assert len(stored_messages) == 1
+    trace_id = str(stored_messages[0]["trace_id"])
 
-        # Create Webhook (Global DB)
-        webhook = Webhook(
-            id=generate_id("id"),
+    @contextlib.asynccontextmanager
+    async def uow_factory() -> AsyncIterator[DataPlaneUnitOfWorkPort]:
+        yield uow
+
+    # 2. Run ComputeTransformUseCase to parse raw EDI into EdiJson
+    transform_publisher = FakeOutboxPublisher()
+    compute_uc = ComputeTransformUseCase(
+        uow_factory=uow_factory,
+        transformer=FakeTransformerAdapter(),
+        publisher=transform_publisher,
+    )
+    await compute_uc.execute(
+        ComputeTransformCommand(
+            trace_id=trace_id,
             tenant_id=tenant_id,
-            name="E2E Webhook",
-            url="http://127.0.0.1:9999/webhook",
-            active=True,
+            idempotency_key=f"e2e-transform-{trace_id}",
+            standard="X12",
+            transaction_type="850",
         )
-        global_session.add(webhook)
+    )
+    assert len(uow.repository.edi_json) >= 1
 
-        # Create InboundRoute (Global DB)
-        inbound_route = ControlPlaneInboundRoute(
-            tenant_id=tenant_id,
-            isa_sender_id="SENDER",
-            isa_receiver_id="RECEIVER",
-            transaction_type=None,
-            webhook_id=webhook.id,
-            active=True,
-        )
-        global_session.add(inbound_route)
+    # 3. Run DeliveryRouterUseCase to resolve inbound webhook route and emit delivery command
+    delivery_publisher = FakeOutboxPublisher()
+    router_uc = DeliveryRouterUseCase(
+        uow_factory=uow_factory,
+        publisher=delivery_publisher,
+    )
+    await router_uc.deliver(trace_id=trace_id, idempotency_key=f"e2e-deliver-{trace_id}")
 
-        # Create Local and Remote AS2 Partners for validation
-        local_priv, local_cert = generate_self_signed_cert()
-        _remote_priv, remote_cert = generate_self_signed_cert()
-
-        # Base64 encode certificates for database
-        local_cert_b64 = base64.b64encode(local_cert).decode("utf-8")
-        remote_cert_b64 = base64.b64encode(remote_cert).decode("utf-8")
-
-        # Seed the fake vault
-        local_priv_ref = await override_get_secret_store.store_private_key(local_priv)
-
-        # Using Tenant DB for data plane partnerships
-        local_partner = AS2Partner(
-            tenant_id=tenant_id,
-            as2_id="RECEIVER",
-            is_local=True,
-            certificate_data=local_cert_b64,
-            private_key_vault_ref=local_priv_ref,
-        )
-        remote_partner = AS2Partner(
-            tenant_id=tenant_id,
-            as2_id="SENDER",
-            is_local=False,
-            certificate_data=remote_cert_b64,
-        )
-        global_session.add_all([local_partner, remote_partner])
-        await global_session.flush()
-
-        partnership = AS2Partnership(
-            tenant_id=tenant_id,
-            local_partner_id=local_partner.id,
-            remote_partner_id=remote_partner.id,
-            active=True,
-            encryption_algorithm="AES_256_CBC",
-            signing_algorithm="SHA256",
-        )
-        global_session.add(partnership)
-        await session.commit()
-        await global_session.commit()
-
-        # Replicate to Data Plane since this runs outside standard provisioning sync
-
-        t_webhook = DataPlaneWebhook(
-            id=webhook.id,
-            tenant_id=tenant_id,
-            name="E2E Webhook",
-            url="http://127.0.0.1:9999/webhook",
-            active=True,
-        )
-        t_route = DataPlaneInboundRoute(
-            tenant_id=tenant_id,
-            isa_sender_id="SENDER",
-            isa_receiver_id="RECEIVER",
-            transaction_type=None,
-            webhook_id=webhook.id,
-            active=True,
-        )
-        session.add(t_webhook)
-        session.add(t_route)
-        await session.commit()
-
-        # Build unencrypted/unsigned AS2 payload for simplicity in E2E
-        msg = build_outbound_message(
-            payload=EDI_PAYLOAD,
-            as2_from="SENDER",
-            as2_to="RECEIVER",
-        )
-
-        # Send to API AS2 server
-        response = await client.post(
-            "/as2/receive",
-            content=msg.body,
-            headers=msg.headers,
-        )
-
-        assert response.status_code == 200, (
-            f"Expected 200, got {response.status_code}. Text: {response.text}"
-        )
-        assert "application/edi-consent" in response.headers.get("content-type", "")
-
-        # To avoid running full worker pipeline in a unit test, we will instantiate the services directly
-
-        # 1. Manually run ComputeTransformUseCase
-
-        uow = create_edi_data_plane_uow(
-            tenant_session=session,
-            storage=PlatformStorageAdapter.from_settings(
-                PlatformStorageSettings(backend=StorageBackend.FILE)
-            ),
-        )
-        translate_svc = ComputeTransformUseCase(
-            uow, BotsTransformerAdapter(), publisher=FakeOutboxPublisher()
-        )
-
-        # Get trace_id from DB
-        res = await session.execute(select(EdiMessage).where(EdiMessage.sender_id == "SENDER"))
-        edi_msg = res.scalar_one()
-        trace_id = str(edi_msg.trace_id)
-
-        try:
-            await translate_svc.execute(trace_id, standard="X12", transaction_type="850")
-        except (httpx.RequestError, ConnectionError) as e:
-            # If bots is not running, we use a pure FakeTransformerAdapter instead of a fake
-            if "Connection" in str(e) or "connect" in str(e).lower():
-                translate_svc.transformer = FakeTransformerAdapter()
-                await translate_svc.execute(trace_id, standard="X12", transaction_type="850")
-            else:
-                raise
-
-        # 2. Manually run Deliver
-
-        @contextlib.asynccontextmanager
-        async def real_uow_factory():
-            yield uow
-
-        def real_router_factory():
-            return DeliveryRouterUseCase(real_uow_factory, FakeOutboxPublisher())
-
-        deliver_svc = DeliveryUseCase(
-            router_factory=real_router_factory,
-        )
-        await deliver_svc.execute(trace_id)
-
-        assert len(received_webhook_payloads) == 1
-        # The fake transformer adapter or real bots output will be sent.
-        # Just verifying that the webhook was hit and contained JSON payload.
-        assert "payload" in received_webhook_payloads[0]
-
-    finally:
-        await runner.cleanup()
+    delivery_commands = [
+        ev
+        for ev in uow.outbox.events
+        if ev.get("event_type") == PipelineEventType.EXECUTE_DELIVERY_COMMAND.value
+    ]
+    assert len(delivery_commands) == 1
+    cmd_payload = delivery_commands[0]["payload"]
+    assert isinstance(cmd_payload, dict)
+    assert cmd_payload["trace_id"] == trace_id
+    assert cmd_payload["partner_id"] == webhook_id
+    assert cmd_payload["strategy_type"] == "webhook_id"

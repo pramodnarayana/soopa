@@ -17,8 +17,8 @@ class RouteDestination:
     """Immutable Domain Value Object encapsulating a route's egress target.
 
     Guarantees mutual exclusivity by construction: a route has at most one
-    target destination (`WEBHOOK`, `AS2`, or `SFTP`) with its associated
-    logical `connection_type` and optional display name.
+    target destination (`WEBHOOK`, `AS2` connection, or `SFTP` connection) with its
+    associated logical `connection_type` and optional display name.
     """
 
     target_id: str
@@ -45,9 +45,11 @@ class RouteDestination:
         )
 
     @classmethod
-    def for_as2(cls, as2_partner_id: str, destination_name: str | None = None) -> RouteDestination:
+    def for_as2(
+        cls, as2_connection_id: str, destination_name: str | None = None
+    ) -> RouteDestination:
         return cls(
-            target_id=as2_partner_id,
+            target_id=as2_connection_id,
             target_type=OutboundRouteType.AS2,
             connection_type=EdiConnectionType.AS2,
             destination_name=destination_name,
@@ -55,10 +57,10 @@ class RouteDestination:
 
     @classmethod
     def for_sftp(
-        cls, sftp_partner_id: str, destination_name: str | None = None
+        cls, sftp_connection_id: str, destination_name: str | None = None
     ) -> RouteDestination:
         return cls(
-            target_id=sftp_partner_id,
+            target_id=sftp_connection_id,
             target_type=OutboundRouteType.SFTP,
             connection_type=EdiConnectionType.SFTP,
             destination_name=destination_name,
@@ -69,16 +71,16 @@ class RouteDestination:
         cls,
         *,
         webhook_id: str | None = None,
-        as2_partner_id: str | None = None,
-        sftp_partner_id: str | None = None,
+        as2_connection_id: str | None = None,
+        sftp_connection_id: str | None = None,
         connection_type: EdiConnectionType | None = None,
         destination_name: str | None = None,
     ) -> Result[RouteDestination, EdiRoutingError]:
         """Validate mutual exclusivity and construct a RouteDestination Value Object."""
         targets = [
             (webhook_id, OutboundRouteType.WEBHOOK, EdiConnectionType.WEBHOOK),
-            (as2_partner_id, OutboundRouteType.AS2, EdiConnectionType.AS2),
-            (sftp_partner_id, OutboundRouteType.SFTP, EdiConnectionType.SFTP),
+            (as2_connection_id, OutboundRouteType.AS2, EdiConnectionType.AS2),
+            (sftp_connection_id, OutboundRouteType.SFTP, EdiConnectionType.SFTP),
         ]
         non_empty = [
             (str(tid), ttype, ctype)
@@ -90,11 +92,14 @@ class RouteDestination:
             return Result.fail(
                 EdiRoutingError(
                     code=EdiErrorCode.INVALID_DESTINATION_MUTUAL_EXCLUSIVITY,
-                    message="At most one active destination (webhook_id, as2_partner_id, sftp_partner_id) may be specified.",
+                    message=(
+                        "At most one active destination "
+                        "(webhook_id, as2_connection_id, sftp_connection_id) may be specified."
+                    ),
                     details={
                         "webhook_id": webhook_id,
-                        "as2_partner_id": as2_partner_id,
-                        "sftp_partner_id": sftp_partner_id,
+                        "as2_connection_id": as2_connection_id,
+                        "sftp_connection_id": sftp_connection_id,
                     },
                 )
             )
@@ -123,15 +128,15 @@ class RouteDestination:
         cls,
         *,
         webhook_id: str | None = None,
-        as2_partner_id: str | None = None,
-        sftp_partner_id: str | None = None,
+        as2_connection_id: str | None = None,
+        sftp_connection_id: str | None = None,
         connection_type: EdiConnectionType | None = None,
         destination_name: str | None = None,
     ) -> RouteDestination | None:
         """Hydrate optional database record targets into a RouteDestination if any target exists."""
         targets = [
-            (as2_partner_id, OutboundRouteType.AS2, EdiConnectionType.AS2),
-            (sftp_partner_id, OutboundRouteType.SFTP, EdiConnectionType.SFTP),
+            (as2_connection_id, OutboundRouteType.AS2, EdiConnectionType.AS2),
+            (sftp_connection_id, OutboundRouteType.SFTP, EdiConnectionType.SFTP),
             (webhook_id, OutboundRouteType.WEBHOOK, EdiConnectionType.WEBHOOK),
         ]
         non_empty = [

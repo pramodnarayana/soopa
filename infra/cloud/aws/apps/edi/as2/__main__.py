@@ -16,7 +16,7 @@ from infra_seedwork import load_autoscaling_config_from_pulumi
 from infra_seedwork.ecs import provision_fargate_service
 from infra_seedwork.env import queue_env_vars_to_ecs_format
 from infra_seedwork.messaging import build_database_pubsub_env_vars
-from infra_seedwork.network import provision_target_group_and_rule
+from infra_seedwork.network import attach_listener_rule, provision_target_group_and_rule
 from infra_seedwork.topology import load_topology
 
 _env = pulumi.get_stack()
@@ -25,7 +25,8 @@ _TAGS = {"ManagedBy": "pulumi", "Component": "edi-as2", "Environment": _env}
 
 # ── Stack References ──────────────────────────────────────────────────────────
 config = pulumi.Config()
-edi_environment = config.get("edi_environment") or "T"
+_raw_edi_env = config.get("edi_environment")
+edi_environment = _raw_edi_env if _raw_edi_env is not None else "T"
 foundation_stack_ref = config.get("foundation_stack") or f"organization/foundation/{_env}"
 platform_stack_ref = config.get("platform_stack") or f"organization/platform/{_env}"
 data_stack_ref = config.get("data_stack") or f"organization/data/{_env}"
@@ -48,7 +49,10 @@ app_sg_id = foundation.require_output("app_sg_id")
 ecs_cluster_arn = platform.require_output("ecs_cluster_arn")
 ecr_repository_url = platform.require_output("ecr_repository_url")
 main_alb_listener_arn = platform.require_output("main_alb_listener_arn")
+main_alb_http_listener_arn = platform.require_output("main_alb_http_listener_arn")
 staging_domain = platform.require_output("staging_domain")
+as2_base_domain = platform.require_output("as2_base_domain")
+as2_wildcard_domain = platform.require_output("as2_wildcard_domain")
 namespace_name = platform.require_output("cloud_map_namespace_name")
 db_encryption_key_secret_arn = platform.require_output("db_encryption_key_secret_arn")
 
@@ -150,15 +154,31 @@ app_mount_points = [{"sourceVolume": "secrets", "containerPath": "/mnt/secrets",
 app_depends_on = [{"containerName": "edi-secrets-sidecar", "condition": "START"}]
 volumes = [aws.ecs.TaskDefinitionVolumeArgs(name="secrets")]
 
-# ── ALB Target Group ──────────────────────────────────────────────────────────
+# ── ALB Target Group & Dual HTTPS/HTTP Forwarding Rules ───────────────────────
+# Forward both *.as2.<domain>/inbox (Production) and *.test.as2.<domain>/inbox (Test)
+# on BOTH HTTPS:443 and HTTP:80 directly to edi-as2-server without 301 redirects so
+# RFC 4130 AS2 HTTP partners do not lose POST bodies.
+as2_test_wildcard_domain = pulumi.Output.concat("*.test.", as2_base_domain)
+as2_host_headers = [as2_wildcard_domain, as2_test_wildcard_domain]
+
 as2_tg = provision_target_group_and_rule(
     name=f"{_prefix}as2",
     vpc_id=vpc_id,
     listener_arn=main_alb_listener_arn,
     priority=405,
-    path_pattern="/as2/*",
-    host_header=pulumi.Output.concat("edi.", staging_domain),
+    path_pattern="/inbox",
+    host_header=as2_host_headers,
     port=8001,
+    tags=_TAGS,
+)
+
+attach_listener_rule(
+    name=f"{_prefix}as2-http-rule",
+    listener_arn=main_alb_http_listener_arn,
+    target_group_arn=as2_tg.arn,
+    priority=405,
+    path_pattern="/inbox",
+    host_header=as2_host_headers,
     tags=_TAGS,
 )
 
@@ -168,7 +188,7 @@ as2_env_vars: pulumi.Output = pulumi.Output.all(
     global_db_host=global_db_endpoint,
     edi_db_host=edi_shard_db_endpoint,
     public_base_url=pulumi.Output.concat("https://api.", staging_domain),
-    as2_receive_url=pulumi.Output.concat("https://edi.", staging_domain, "/as2/inbox"),
+    as2_base_domain=as2_base_domain,
     identity_issuer=pulumi.Output.concat("https://identity.", staging_domain),
     s3_bucket=as2_payloads_bucket_name,
 ).apply(
@@ -181,7 +201,7 @@ as2_env_vars: pulumi.Output = pulumi.Output.all(
             "GLOBAL_DB_HOST": args["global_db_host"],
             "EDI_DB_HOST": args["edi_db_host"],
             "PUBLIC_BASE_URL": args["public_base_url"],
-            "AS2_RECEIVE_URL": args["as2_receive_url"],
+            "AS2_BASE_DOMAIN": args["as2_base_domain"],
             "IDENTITY_ISSUER": args["identity_issuer"],
             "S3_BUCKET": args["s3_bucket"],
         },
@@ -248,5 +268,6 @@ as2_server = provision_fargate_service(
     autoscaling_config=autoscaling_config,
 )
 
-# DNS Record moved to routing stack
-pulumi.export("edi_domain", pulumi.Output.concat("edi.", staging_domain))
+# DNS Record managed by routing stack (*.as2.<domain>)
+pulumi.export("as2_base_domain", as2_base_domain)
+pulumi.export("as2_wildcard_domain", as2_wildcard_domain)

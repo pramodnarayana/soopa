@@ -1,6 +1,6 @@
 from identity.application.authenticate_use_case import (
-    AuthenticationError,
+    AuthenticateCommand,
     authenticate_bearer_token,
 )
 
-__all__ = ["AuthenticationError", "authenticate_bearer_token"]
+__all__ = ["AuthenticateCommand", "authenticate_bearer_token"]

@@ -59,6 +59,7 @@ class TenantProvisionedEvent(DomainEvent):
 class AppSubscribedEvent(DomainEvent):
     tenant_id: str
     app_id: str
+    app_slug: str | None = None
     idp_project_id: str | None = None
 
     @property

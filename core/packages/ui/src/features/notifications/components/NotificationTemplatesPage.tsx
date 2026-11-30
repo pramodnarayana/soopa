@@ -1,634 +1,332 @@
-/**
- * NotificationTemplatesPage
- *
- * Two-panel split layout:
- * - Left: Table of existing (event_type, channel) templates.
- * - Right: Monaco Editor + live preview pane.
- */
-
-import { type ColumnDef, getCoreRowModel, useReactTable } from '@tanstack/react-table';
-import DOMPurify from 'dompurify';
-import { Bell, Eye, FileText, Mail, MessageSquare, Plus, Save, Trash2 } from 'lucide-react';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { ColumnDef } from '@tanstack/react-table';
+import { ChevronRight, FileText, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
-import { MonacoCodeEditor } from '../../../components/code-editor';
-import { Badge } from '../../../components/ui/badge';
 import { Button } from '../../../components/ui/button';
-import { DataTable } from '../../../components/ui/data-table';
+import { CopyableCodeCell } from '../../../components/ui/copyable-code-cell';
+import { DataTable, DataTableColumnHeader } from '../../../components/ui/data-table';
+import { DataTableFacetedFilter } from '../../../components/ui/data-table-faceted-filter';
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '../../../components/ui/dialog';
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '../../../components/ui/dropdown-menu';
+import { PageHeader } from '../../../components/ui/page-header';
+import { StatusSwitchCell } from '../../../components/ui/status-switch-cell';
 import {
   type NotificationConfigContext,
   type NotificationTemplate,
-  type PreviewResult,
-  useDeleteTemplate,
-  usePreviewTemplate,
+  toUpsertTemplateInput,
   useTemplates,
   useUpsertTemplate,
 } from '../api/useNotificationConfig';
+import {
+  buildTemplateChannelOptions,
+  buildTemplateStatusOptions,
+  filterTemplates,
+  formatTemplatesSummary,
+} from '../notificationFilters';
+import { NotificationChannelBadge } from './NotificationPrimitives';
+import {
+  DeleteTemplateDialog,
+  NotificationTemplateStudioView,
+} from './NotificationTemplateStudioView';
 
-const ALL_CHANNELS = ['EMAIL', 'IN_APP', 'SLACK'] as const;
-type Channel = (typeof ALL_CHANNELS)[number];
+export type NotificationTemplatesPageProps = NotificationConfigContext;
 
-const CHANNEL_SET = new Set<string>(ALL_CHANNELS);
+type TemplateView =
+  | { readonly kind: 'list' }
+  | { readonly kind: 'create' }
+  | { readonly kind: 'edit'; readonly templateId: string };
 
-function toChannel(candidate?: string): Channel {
-  if (candidate && CHANNEL_SET.has(candidate)) {
-    return candidate as Channel;
-  }
-  return 'IN_APP';
-}
-
-const CHANNEL_ICONS: Record<Channel, React.ElementType> = {
-  EMAIL: Mail,
-  IN_APP: Bell,
-  SLACK: MessageSquare,
-};
-
-const DEFAULT_TEMPLATE = `Hello {{ user_name }},
-
-{% if event_type == "invoice.payment_failed" %}
-Your payment of {{ amount }} has failed. Please update your payment details.
-{% else %}
-You have a new notification regarding your account.
-{% endif %}
-
-Regards,
-The Soopa Team`;
-
-function parseMockPayloadJson(raw: string): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function TemplatePreviewOutput({
-  channel,
-  previewError,
-  previewResult,
-}: {
-  readonly channel: Channel;
-  readonly previewError: string | null;
-  readonly previewResult: PreviewResult | null;
-}) {
-  if (previewError) {
-    return (
-      <div className="rounded-lg border border-red-200 bg-red-50 p-3 font-mono text-sm text-red-600">
-        {previewError}
-      </div>
-    );
-  }
-  if (!previewResult) {
-    return (
-      <div className="flex h-full items-center justify-center text-sm text-slate-400">
-        Rendering preview…
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-col gap-4">
-      {previewResult.rendered_subject && (
-        <div className="border-b border-slate-200 pb-3">
-          <div className="mb-1 text-xs font-semibold tracking-wider text-slate-400 uppercase">
-            Subject
-          </div>
-          <div className="text-sm font-semibold text-slate-900">
-            {previewResult.rendered_subject}
-          </div>
-        </div>
-      )}
-      <div>
-        <div className="mb-2 text-xs font-semibold tracking-wider text-slate-400 uppercase">
-          Body
-        </div>
-        {channel === 'EMAIL' ? (
-          <div
-            className="max-w-none space-y-2 rounded border border-slate-200 bg-white p-4 text-sm leading-relaxed text-slate-700 shadow-sm"
-            dangerouslySetInnerHTML={{
-              __html: DOMPurify.sanitize(previewResult.rendered_body),
-            }}
-          />
-        ) : (
-          <pre className="rounded border border-slate-200 bg-white p-4 font-sans text-sm whitespace-pre-wrap text-slate-700 shadow-sm">
-            {previewResult.rendered_body}
-          </pre>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function ChannelSelectorTabs({
-  channel,
-  disabled,
-  onSelect,
-}: {
-  readonly channel: Channel;
-  readonly disabled: boolean;
-  readonly onSelect: (next: Channel) => void;
-}) {
-  return (
-    <div className="flex justify-center border-b border-slate-200 pb-4">
-      <div className="flex w-fit gap-2 rounded-lg border border-slate-200 bg-slate-100/50 p-1 shadow-inner">
-        {ALL_CHANNELS.map((ch) => {
-          const Icon = CHANNEL_ICONS[ch];
-          const isActive = channel === ch;
-          return (
-            <Button
-              key={ch}
-              type="button"
-              variant={isActive ? 'outline' : 'ghost'}
-              disabled={disabled}
-              onClick={() => onSelect(ch)}
-              className={`gap-2 px-6 py-2.5 text-sm font-semibold ${
-                isActive ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
-              }`}
-            >
-              <Icon className="h-4 w-4" />
-              {ch.replace('_', ' ')}
-            </Button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-interface InitialTemplateForm {
-  readonly name: string;
-  readonly eventType: string;
-  readonly channel: Channel;
-  readonly subject: string;
-  readonly body: string;
-}
-
-function deriveInitialTemplateForm(template: NotificationTemplate | null): InitialTemplateForm {
-  if (!template) {
-    return {
-      name: '',
-      eventType: '',
-      channel: 'IN_APP',
-      subject: '',
-      body: DEFAULT_TEMPLATE,
-    };
-  }
-  return {
-    name: template.name,
-    eventType: template.event_type,
-    channel: toChannel(template.channel),
-    subject: template.subject_template ?? '',
-    body: template.body_template,
-  };
-}
-
-function TemplateMetadataFields({
-  name,
-  eventType,
-  channel,
-  subject,
-  isEditingExisting,
-  onNameChange,
-  onEventTypeChange,
-  onSubjectChange,
-}: {
-  readonly name: string;
-  readonly eventType: string;
-  readonly channel: Channel;
-  readonly subject: string;
-  readonly isEditingExisting: boolean;
-  readonly onNameChange: (next: string) => void;
-  readonly onEventTypeChange: (next: string) => void;
-  readonly onSubjectChange: (next: string) => void;
-}) {
-  return (
-    <div className="grid grid-cols-3 gap-6">
-      <div className="flex flex-col gap-1.5">
-        <label className="text-xs font-semibold tracking-wider text-slate-500 uppercase">
-          Template Name
-        </label>
-        <input
-          type="text"
-          value={name}
-          onChange={(e) => onNameChange(e.target.value)}
-          placeholder="e.g. Invoice Payment Failed - Email"
-          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 focus:outline-none"
-        />
-      </div>
-      <div className="flex flex-col gap-1.5">
-        <label className="text-xs font-semibold tracking-wider text-slate-500 uppercase">
-          Event Type
-        </label>
-        <input
-          type="text"
-          value={eventType}
-          onChange={(e) => onEventTypeChange(e.target.value)}
-          disabled={isEditingExisting}
-          placeholder="e.g. invoice.payment_failed"
-          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
-        />
-      </div>
-      {channel === 'EMAIL' ? (
-        <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-semibold tracking-wider text-slate-500 uppercase">
-            Subject Line{' '}
-            <span className="font-normal text-slate-400 normal-case">(Jinja2 supported)</span>
-          </label>
-          <input
-            type="text"
-            value={subject}
-            onChange={(e) => onSubjectChange(e.target.value)}
-            placeholder="e.g. Payment failed for invoice {{ invoice_id }}"
-            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 focus:outline-none"
-          />
-        </div>
-      ) : (
-        <div />
-      )}
-    </div>
-  );
-}
-
-function TemplateEditorPanel({
-  template,
-  onClose,
+function TemplateStatusSwitch({
   ctx,
+  template,
 }: {
-  readonly template: NotificationTemplate | null;
-  readonly onClose: () => void;
   readonly ctx: NotificationConfigContext;
+  readonly template: NotificationTemplate;
 }) {
-  const initialForm = deriveInitialTemplateForm(template);
-  const [name, setName] = useState(initialForm.name);
-  const [eventType, setEventType] = useState(initialForm.eventType);
-  const [channel, setChannel] = useState<Channel>(initialForm.channel);
-  const [subject, setSubject] = useState(initialForm.subject);
-  const [body, setBody] = useState(initialForm.body);
-  const [mockPayload, setMockPayload] = useState(
-    '{\n  "user_name": "Alice",\n  "amount": "$500"\n}',
-  );
-  const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const upsertMutation = useUpsertTemplate(ctx);
 
-  const upsert = useUpsertTemplate(ctx);
-  const { mutate: previewMutate } = usePreviewTemplate(ctx);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const runPreview = useCallback(
-    (currentBody: string, currentSubject: string, currentPayload: string) => {
-      const parsedPayload = parseMockPayloadJson(currentPayload);
-      if (!parsedPayload) {
-        setPreviewError('Mock payload must be valid JSON object');
-        return;
-      }
-      setPreviewError(null);
-      previewMutate(
-        {
-          body_template: currentBody,
-          subject_template: currentSubject || undefined,
-          mock_payload: parsedPayload,
-        },
-        {
-          onSuccess: (result) => {
-            if (result.ok) {
-              setPreviewResult(result.value);
-              setPreviewError(null);
-            } else {
-              setPreviewError(result.error.message);
-            }
-          },
-        },
-      );
-    },
-    [previewMutate],
-  );
-
-  useEffect(() => {
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
-    }
-    debounceRef.current = setTimeout(() => runPreview(body, subject, mockPayload), 600);
-    return () => {
-      if (debounceRef.current) {
-        clearTimeout(debounceRef.current);
-      }
-    };
-  }, [body, subject, mockPayload, runPreview]);
-
-  const handleSave = (): void => {
-    if (!name.trim()) {
-      toast.error('Template name is required');
-      return;
-    }
-    if (!eventType.trim()) {
-      toast.error('Event type is required');
-      return;
-    }
-    upsert.mutate(
-      {
-        name: name.trim(),
-        event_type: eventType.trim(),
-        channel,
-        subject_template: subject || null,
-        body_template: body,
-        is_active: true,
-      },
-      {
-        onSuccess: (result) => {
-          if (!result.ok) {
-            toast.error(result.error.message || 'Failed to save template');
-            return;
-          }
-          toast.success('Template saved');
-          onClose();
-        },
-      },
-    );
-  };
-
-  const isEditingExisting = Boolean(template);
-  const dialogHeading = isEditingExisting
-    ? 'Edit Notification Template'
-    : 'New Notification Template';
-  const saveButtonLabel = upsert.isPending ? 'Saving…' : 'Save';
-
-  return (
-    <Dialog open={true} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-6xl gap-0 overflow-hidden bg-slate-50 p-0">
-        <div className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
-          <div className="flex items-center gap-4">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-100 bg-indigo-50">
-              <FileText className="h-5 w-5 text-indigo-600" />
-            </div>
-            <div>
-              <DialogTitle className="text-xl font-bold text-slate-900">
-                {dialogHeading}
-              </DialogTitle>
-              <DialogDescription className="mt-0.5 text-sm">
-                Design Jinja2 templates and preview them with mock data.
-              </DialogDescription>
-            </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <Button type="button" onClick={handleSave} disabled={upsert.isPending}>
-              <Save className="h-4 w-4" />
-              {saveButtonLabel}
-            </Button>
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-6 p-6">
-          <ChannelSelectorTabs
-            channel={channel}
-            disabled={isEditingExisting}
-            onSelect={setChannel}
-          />
-
-          <TemplateMetadataFields
-            name={name}
-            eventType={eventType}
-            channel={channel}
-            subject={subject}
-            isEditingExisting={isEditingExisting}
-            onNameChange={setName}
-            onEventTypeChange={setEventType}
-            onSubjectChange={setSubject}
-          />
-
-          <div className="grid min-h-96 grid-cols-2 gap-6">
-            <div className="flex h-full flex-col gap-2">
-              <label className="text-xs font-semibold tracking-wider text-slate-500 uppercase">
-                Template Body{' '}
-                <span className="font-normal text-slate-400 normal-case">(Jinja2)</span>
-              </label>
-              <div className="flex-1 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-                <MonacoCodeEditor
-                  language="html"
-                  height="100%"
-                  value={body}
-                  onChange={setBody}
-                  className="rounded-none border-0"
-                />
-              </div>
-            </div>
-
-            <div className="flex h-full flex-col gap-2">
-              <label className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-slate-500 uppercase">
-                <Eye className="h-3.5 w-3.5" /> Live Preview
-              </label>
-              <div className="flex h-full flex-col gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
-                    Mock Data (JSON)
-                  </label>
-                  <textarea
-                    value={mockPayload}
-                    onChange={(e) => setMockPayload(e.target.value)}
-                    rows={4}
-                    className="resize-none rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-700 focus:border-indigo-300 focus:outline-none"
-                  />
-                </div>
-
-                <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-                  <label className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
-                    Rendered Output
-                  </label>
-                  <div className="flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-4">
-                    <TemplatePreviewOutput
-                      channel={channel}
-                      previewError={previewError}
-                      previewResult={previewResult}
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-export const NotificationTemplatesPage: React.FC<NotificationConfigContext> = (props) => {
-  const { data: templates = [], isLoading } = useTemplates(props);
-  const remove = useDeleteTemplate(props);
-  const [editing, setEditing] = useState<NotificationTemplate | 'new' | null>(null);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-  const [templateToDelete, setTemplateToDelete] = useState<NotificationTemplate | null>(null);
-
-  const handleDeleteClick = (tmpl: NotificationTemplate): void => {
-    setTemplateToDelete(tmpl);
-    setDeleteDialogOpen(true);
-  };
-
-  const handleDeleteConfirm = (): void => {
-    if (!templateToDelete) {
-      return;
-    }
-    remove.mutate(templateToDelete.id, {
+  const handleToggle = (nextActive: boolean): void => {
+    upsertMutation.mutate(toUpsertTemplateInput(template, { is_active: nextActive }), {
       onSuccess: (result) => {
         if (!result.ok) {
-          toast.error(result.error.message || 'Failed to delete template');
-          return;
+          toast.error(`Failed to update "${template.name}": ${result.error.message}`);
         }
-        toast.success('Template deleted');
-        setDeleteDialogOpen(false);
-        setTemplateToDelete(null);
+      },
+      onError: () => {
+        toast.error(`Failed to update "${template.name}"`);
       },
     });
   };
 
-  const columns: ColumnDef<NotificationTemplate>[] = [
-    {
-      accessorKey: 'name',
-      header: 'Name',
-      cell: ({ row }) => (
-        <span className="text-sm font-semibold text-slate-900">{row.original.name}</span>
-      ),
-    },
-    {
-      accessorKey: 'event_type',
-      header: 'Event Type',
-      cell: ({ row }) => (
-        <span className="font-mono text-sm font-medium text-slate-600">
-          {row.original.event_type}
-        </span>
-      ),
-    },
-    {
-      accessorKey: 'channel',
-      header: 'Channel',
-      cell: ({ row }) => {
-        const ch = toChannel(row.original.channel);
-        const Icon = CHANNEL_ICONS[ch];
-        return (
-          <Badge>
-            <Icon className="h-3.5 w-3.5" />
-            {ch.replace('_', ' ')}
-          </Badge>
-        );
-      },
-    },
-    {
-      accessorKey: 'is_active',
-      header: 'Status',
-      cell: ({ row }) =>
-        row.original.is_active ? (
-          <Badge variant="default">Active</Badge>
-        ) : (
-          <Badge variant="secondary">Inactive</Badge>
-        ),
-    },
-    {
-      id: 'actions',
-      header: '',
-      cell: ({ row }) => (
-        <div className="flex justify-end gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setEditing(row.original)}
-          >
-            Edit
-          </Button>
-          <Button
-            type="button"
-            variant="destructive"
-            size="sm"
-            onClick={() => handleDeleteClick(row.original)}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      ),
-    },
-  ];
+  return (
+    <StatusSwitchCell
+      checked={template.is_active}
+      disabled={upsertMutation.isPending}
+      label={`Toggle active status for ${template.name}`}
+      onToggle={handleToggle}
+    />
+  );
+}
 
-  const table = useReactTable({
-    data: templates,
-    columns,
-    getCoreRowModel: getCoreRowModel(),
-  });
+export function NotificationTemplatesPage({
+  tenantId,
+  accessToken,
+  apiUrl,
+  httpClient,
+  logger,
+}: NotificationTemplatesPageProps) {
+  const ctx = useMemo<NotificationConfigContext>(
+    () => ({ tenantId, accessToken, apiUrl, httpClient, logger }),
+    [accessToken, apiUrl, httpClient, logger, tenantId],
+  );
+  const { data: rawTemplates, isLoading, error, refetch } = useTemplates(ctx);
+  const templates = useMemo(() => rawTemplates ?? [], [rawTemplates]);
+
+  const [view, setView] = useState<TemplateView>({ kind: 'list' });
+  const [searchQuery, setSearchQuery] = useState('');
+  const [channelFilter, setChannelFilter] = useState<Set<string>>(() => new Set());
+  const [statusFilter, setStatusFilter] = useState<Set<string>>(() => new Set());
+  const [deleteTarget, setDeleteTarget] = useState<NotificationTemplate | null>(null);
+
+  const channelOptions = useMemo(() => buildTemplateChannelOptions(templates), [templates]);
+  const statusOptions = useMemo(() => buildTemplateStatusOptions(templates), [templates]);
+  const filteredTemplates = useMemo(
+    () => filterTemplates(templates, { searchQuery, channelFilter, statusFilter }),
+    [channelFilter, searchQuery, statusFilter, templates],
+  );
+  const summary = useMemo(() => formatTemplatesSummary(templates), [templates]);
+
+  const activeEditTemplate = useMemo(
+    () => (view.kind === 'edit' ? (templates.find((t) => t.id === view.templateId) ?? null) : null),
+    [templates, view],
+  );
+
+  const hasActiveFilters =
+    channelFilter.size > 0 || statusFilter.size > 0 || searchQuery.trim().length > 0;
+  const controlsDisabled = isLoading || Boolean(error);
+
+  const clearFilters = () => {
+    setSearchQuery('');
+    setChannelFilter(new Set());
+    setStatusFilter(new Set());
+  };
+
+  const columns = useMemo<readonly ColumnDef<NotificationTemplate, unknown>[]>(
+    () => [
+      {
+        id: 'name',
+        accessorKey: 'name',
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Template" />,
+        cell: ({ row }) => (
+          <div className="min-w-0">
+            <p className="truncate text-sm font-medium text-foreground">{row.original.name}</p>
+            {row.original.subject_template ? (
+              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                {row.original.subject_template}
+              </p>
+            ) : null}
+          </div>
+        ),
+      },
+      {
+        id: 'event_type',
+        accessorKey: 'event_type',
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Event Type" />,
+        cell: ({ row }) => <CopyableCodeCell value={row.original.event_type} label="event type" />,
+        meta: {
+          stopRowClick: true,
+        },
+      },
+      {
+        id: 'channel',
+        accessorKey: 'channel',
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Channel" />,
+        cell: ({ row }) => <NotificationChannelBadge channel={row.original.channel} />,
+        meta: {
+          headerClassName: 'w-32',
+          cellClassName: 'w-32',
+        },
+      },
+      {
+        id: 'is_active',
+        accessorKey: 'is_active',
+        header: ({ column }) => <DataTableColumnHeader column={column} label="Status" />,
+        cell: ({ row }) => <TemplateStatusSwitch ctx={ctx} template={row.original} />,
+        meta: {
+          stopRowClick: true,
+          headerClassName: 'w-32',
+          cellClassName: 'w-32',
+        },
+      },
+      {
+        id: 'actions',
+        header: '',
+        enableSorting: false,
+        cell: ({ row }) => {
+          const tmpl = row.original;
+          return (
+            <div className="flex items-center justify-end gap-1">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                    aria-label={`Actions for ${tmpl.name}`}
+                  >
+                    <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onClick={() => setView({ kind: 'edit', templateId: tmpl.id })}>
+                    <Pencil aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
+                    Edit in Studio
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    className="text-destructive focus:text-destructive"
+                    onClick={() => setDeleteTarget(tmpl)}
+                  >
+                    <Trash2 aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
+                    Delete Template
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <ChevronRight aria-hidden="true" className="h-4 w-4 text-muted-foreground/50" />
+            </div>
+          );
+        },
+        meta: {
+          stopRowClick: true,
+          headerClassName: 'w-20',
+          cellClassName: 'w-20',
+        },
+      },
+    ],
+    [ctx],
+  );
+
+  if (view.kind === 'create') {
+    return (
+      <NotificationTemplateStudioView
+        key="new-template"
+        ctx={ctx}
+        template={null}
+        onBack={() => setView({ kind: 'list' })}
+      />
+    );
+  }
+
+  if (view.kind === 'edit' && activeEditTemplate) {
+    return (
+      <>
+        <NotificationTemplateStudioView
+          key={activeEditTemplate.id}
+          ctx={ctx}
+          template={activeEditTemplate}
+          onBack={() => setView({ kind: 'list' })}
+          onRequestDelete={setDeleteTarget}
+        />
+        <DeleteTemplateDialog
+          ctx={ctx}
+          template={deleteTarget}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          onDeleted={() => setView({ kind: 'list' })}
+        />
+      </>
+    );
+  }
+
+  const filterResetKey = `${searchQuery}|${[...channelFilter].sort().join(',')}|${[...statusFilter].sort().join(',')}`;
 
   return (
-    <div className="animate-in fade-in slide-in-from-bottom-4 flex flex-col gap-10 pb-12 duration-700 ease-out">
-      <section className="flex flex-col gap-2 border-b border-slate-200/60 pb-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="flex items-center gap-3 text-3xl font-bold tracking-tight text-slate-900">
-              <FileText className="h-8 w-8 text-indigo-600" />
-              Notification Templates
-            </h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Design Jinja2 templates for each event type and delivery channel.
-            </p>
-          </div>
-          <Button type="button" onClick={() => setEditing('new')}>
-            <Plus className="h-4 w-4" />
+    <div className="flex w-full flex-col gap-6 pb-12">
+      <PageHeader
+        title="Notification Templates"
+        description={summary}
+        actions={
+          <Button
+            type="button"
+            size="sm"
+            className="gap-1.5"
+            onClick={() => setView({ kind: 'create' })}
+          >
+            <Plus aria-hidden="true" className="h-3.5 w-3.5" />
             New Template
           </Button>
-        </div>
-      </section>
+        }
+      />
 
-      {editing && (
-        <TemplateEditorPanel
-          key={editing === 'new' ? 'new-template' : editing.id}
-          template={editing === 'new' ? null : editing}
-          onClose={() => setEditing(null)}
-          ctx={props}
-        />
-      )}
+      <DataTable
+        columns={columns}
+        data={filteredTemplates}
+        totalUnfilteredCount={templates.length}
+        getRowId={(row) => row.id}
+        ariaLabel="Notification templates"
+        variant="grid"
+        isLoading={isLoading}
+        errorMessage={error ? error.message || 'Failed to load notification templates.' : null}
+        onRetry={() => void refetch()}
+        searchValue={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchPlaceholder="Search templates by name or event type..."
+        searchAriaLabel="Search notification templates"
+        filterSlot={
+          <>
+            <DataTableFacetedFilter
+              title="Channel"
+              options={channelOptions}
+              selectedValues={channelFilter}
+              onChange={setChannelFilter}
+              disabled={controlsDisabled}
+            />
+            <DataTableFacetedFilter
+              title="Status"
+              options={statusOptions}
+              selectedValues={statusFilter}
+              onChange={setStatusFilter}
+              disabled={controlsDisabled}
+            />
+          </>
+        }
+        hasActiveFilters={hasActiveFilters}
+        onClearFilters={clearFilters}
+        filterResetKey={filterResetKey}
+        initialSorting={[{ id: 'name', desc: false }]}
+        onRowClick={(row) => setView({ kind: 'edit', templateId: row.id })}
+        emptyIcon={<FileText aria-hidden="true" className="h-6 w-6 text-muted-foreground" />}
+        emptyTitle="No notification templates"
+        emptyDescription="Create a Jinja2 template to customize email, in-app, and Slack alert messages."
+        emptyAction={
+          <Button
+            type="button"
+            size="sm"
+            className="gap-1.5"
+            onClick={() => setView({ kind: 'create' })}
+          >
+            <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+            New Template
+          </Button>
+        }
+        noMatchesTitle="No templates match your filters"
+      />
 
-      <div className="overflow-hidden rounded-2xl border border-slate-200/60 bg-white shadow-sm">
-        <DataTable
-          table={table}
-          columnsLength={columns.length}
-          dataLength={templates.length}
-          isLoading={isLoading}
-          emptyIcon={<FileText className="h-8 w-8 opacity-50" />}
-          emptyTitle="No Templates"
-          emptyDescription="Create a template to begin customising your notification messages."
-        />
-      </div>
-
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Delete Template</DialogTitle>
-            <DialogDescription>
-              Are you sure you want to delete the template for{' '}
-              <strong>{templateToDelete?.event_type}</strong> on{' '}
-              <strong>{templateToDelete?.channel}</strong>? This action cannot be undone.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setDeleteDialogOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              onClick={handleDeleteConfirm}
-              disabled={remove.isPending}
-            >
-              {remove.isPending ? 'Deleting...' : 'Delete'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <DeleteTemplateDialog
+        ctx={ctx}
+        template={deleteTarget}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        onDeleted={() => setDeleteTarget(null)}
+      />
     </div>
   );
-};
+}

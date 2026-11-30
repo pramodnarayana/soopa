@@ -10,7 +10,8 @@ from config_sync.ports.config_apply_sink_port import ConfigApplySinkPort
 from config_sync.provider import ConfigSyncProvider
 from database.router import DatabaseRouter
 from dotenv import load_dotenv
-from edi.adapters.outbound.config_sync import EdiShardConfigSink
+from edi.adapters.outbound.config_sync import EdiConfigSink
+from edi.adapters.outbound.database.replication_registry import REPLICATION_GRAPH
 from edi.adapters.outbound.database.tenant_resolver import SqlAlchemyTenantResolver
 from edi.domain.enums import EDI_CONFIG_APP_ID
 from observability import ObservabilityProvider
@@ -53,10 +54,11 @@ class EdiConfigSyncWorkerModule(LaunchableWorker):
         )
 
         def _create_sink(tenant_id: str) -> ConfigApplySinkPort:
-            return EdiShardConfigSink(
+            return EdiConfigSink(
                 db_router=db_router,
                 tenant_port=tenant_resolver,
                 tenant_id=tenant_id,
+                replication_graph=REPLICATION_GRAPH,
             )
 
         self._watch_manager = ConfigSyncProvider.create_multi_tenant_watch_manager(

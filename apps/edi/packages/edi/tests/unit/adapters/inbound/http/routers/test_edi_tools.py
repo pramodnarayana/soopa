@@ -1,7 +1,11 @@
 import json
+from collections.abc import Awaitable, Callable
 
 import pytest
+from fastapi import Request, Response
 from fastapi.testclient import TestClient
+from identity.domain.authorization import Capability
+from identity.domain.identity_context import IdentityContext
 
 from edi.module import create_edi_app
 from tests.test_settings import get_test_settings
@@ -9,9 +13,37 @@ from tests.test_settings import get_test_settings
 
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
-
     app = create_edi_app(settings=get_test_settings())
+    identity = IdentityContext(
+        subject="usr_edi_tools",
+        tenant_id="ten_tools",
+        organization_id=None,
+        authorized_tenants={"ten_tools"},
+        roles=("Viewer",),
+        permissions=(),
+        claims={},
+        capabilities={Capability.EDI_TRANSACTIONS_READ.value},
+    )
+
+    @app.middleware("http")
+    async def _attach_identity(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request.state.identity = identity
+        return await call_next(request)
+
     return TestClient(app)
+
+
+def test_transform_rejects_unauthenticated_request() -> None:
+    app = create_edi_app(settings=get_test_settings())
+    unauth_client = TestClient(app)
+    response = unauth_client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "EDI_TO_JSON", "payload": SAMPLE_X12.decode("utf-8")},
+    )
+    assert response.status_code == 401
 
 
 SAMPLE_X12 = b"""ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *210101*1200*U*00401*000000001*0*P*>~

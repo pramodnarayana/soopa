@@ -1,15 +1,21 @@
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Self
 
 from identity.domain.api_token import ApiToken
-from identity.domain.authorization import Role
+from identity.domain.authorization import (
+    M2M_ALLOWED_CAPABILITIES,
+    CapabilityDescriptor,
+    Role,
+)
 from identity.domain.constants import MembershipScope, MembershipStatus, TenantIsolationMode
 from identity.domain.identity_context import PLATFORM_TENANT_ID
 from identity.domain.user import User
 from identity.ports.outbound.api_token_repository_port import ApiTokenRepositoryPort
+from identity.ports.outbound.capability_repository_port import CapabilityRepositoryPort
 from identity.ports.outbound.role_repository_port import RoleRepositoryPort
+from identity.ports.outbound.tenant_entitlement_port import TenantEntitlementPort
 from identity.ports.outbound.user_repository_port import UserRepositoryPort
 from seedwork.domain.types import JsonDict
 
@@ -247,6 +253,103 @@ class DummyApiTokenRepository(ApiTokenRepositoryPort):
             None,
         )
 
+    async def record_last_used(
+        self,
+        token_id: str,
+        *,
+        used_at: datetime,
+        min_interval: timedelta = timedelta(minutes=5),
+    ) -> bool:
+        token = next((t for t in self.tokens if t.id == token_id), None)
+        if token is None:
+            return False
+        effective_used_at = (
+            used_at.replace(tzinfo=UTC) if used_at.tzinfo is None else used_at.astimezone(UTC)
+        )
+        if token.last_used_at is not None:
+            last_used = (
+                token.last_used_at.replace(tzinfo=UTC)
+                if token.last_used_at.tzinfo is None
+                else token.last_used_at.astimezone(UTC)
+            )
+            if (effective_used_at - last_used) < min_interval:
+                return False
+        token.last_used_at = effective_used_at
+        return True
+
+
+def _build_default_test_capabilities() -> list[CapabilityDescriptor]:
+    descriptors: list[CapabilityDescriptor] = []
+    for code in sorted(M2M_ALLOWED_CAPABILITIES):
+        parts = code.split(":")
+        if parts[0] in ("edi", "ip"):
+            domain = parts[0]
+            resource = ":".join(parts[1:-1]) or parts[0]
+            action = parts[-1]
+        elif parts[0] == "webhooks":
+            domain = "integration"
+            resource = "webhooks"
+            action = parts[-1]
+        else:
+            domain = "billing"
+            resource = parts[0]
+            action = parts[-1]
+        descriptors.append(
+            CapabilityDescriptor(
+                code=code,
+                domain=domain,
+                resource=resource,
+                action=action,
+                display_name=code.replace(":", " ").title(),
+                description=f"Test capability {code}",
+                machine_allowed=True,
+            )
+        )
+    descriptors.append(
+        CapabilityDescriptor(
+            code="users:write",
+            domain="identity",
+            resource="users",
+            action="write",
+            display_name="Manage Users",
+            description="Manage tenant users.",
+            is_sensitive=True,
+            machine_allowed=False,
+        )
+    )
+    return descriptors
+
+
+class FakeCapabilityRepository(CapabilityRepositoryPort):
+    def __init__(self, capabilities: list[CapabilityDescriptor] | None = None) -> None:
+        self.capabilities: list[CapabilityDescriptor] = (
+            list(capabilities) if capabilities is not None else _build_default_test_capabilities()
+        )
+
+    async def list_all(self) -> list[CapabilityDescriptor]:
+        return sorted(self.capabilities, key=lambda c: (c.domain, c.resource, c.action))
+
+    async def list_by_domain(self, domain: str) -> list[CapabilityDescriptor]:
+        return sorted(
+            [c for c in self.capabilities if c.domain == domain],
+            key=lambda c: (c.domain, c.resource, c.action),
+        )
+
+    async def get_by_code(self, code: str) -> CapabilityDescriptor | None:
+        return next((c for c in self.capabilities if c.code == code), None)
+
+
+class FakeTenantEntitlementRepository(TenantEntitlementPort):
+    def __init__(self, default_enabled_apps: frozenset[str] = frozenset({"edi", "ip"})) -> None:
+        self.default_enabled_apps = default_enabled_apps
+        self.enabled_apps_by_tenant: dict[str, frozenset[str]] = {}
+
+    async def get_enabled_app_slugs(self, *, tenant_id: str) -> frozenset[str]:
+        return self.enabled_apps_by_tenant.get(tenant_id, self.default_enabled_apps)
+
+    async def is_app_enabled(self, *, tenant_id: str, app_slug: str) -> bool:
+        return app_slug.strip().lower() in await self.get_enabled_app_slugs(tenant_id=tenant_id)
+
 
 class DummyAppRepository(AppRepositoryPort):
     def __init__(self) -> None:
@@ -295,10 +398,14 @@ class DummyIdempotencyRepository(IdempotencyRepositoryPort):
 
 
 class FakeUcpUnitOfWork(UcpUnitOfWorkPort):
+    tenant_entitlement_repo: FakeTenantEntitlementRepository
+
     def __init__(self) -> None:
         self.tenant_repo = FakeTenantRepository()
         self.user_repo = FakeUserRepository()
         self.role_repo = FakeRoleRepository()
+        self.capability_repo = FakeCapabilityRepository()
+        self.tenant_entitlement_repo = FakeTenantEntitlementRepository()
         self.api_token_repo = DummyApiTokenRepository()
         self.app_repo = DummyAppRepository()
         self.webhook_repo = DummyWebhookRepository()

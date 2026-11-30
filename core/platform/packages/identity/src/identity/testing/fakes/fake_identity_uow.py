@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Self
 
@@ -157,6 +157,30 @@ class FakeApiTokenRepository(ApiTokenRepositoryPort):
             ),
             None,
         )
+
+    async def record_last_used(
+        self,
+        token_id: str,
+        *,
+        used_at: datetime,
+        min_interval: timedelta = timedelta(minutes=5),
+    ) -> bool:
+        token = next((t for t in self.tokens if t.id == token_id), None)
+        if token is None:
+            return False
+        effective_used_at = (
+            used_at.replace(tzinfo=UTC) if used_at.tzinfo is None else used_at.astimezone(UTC)
+        )
+        if token.last_used_at is not None:
+            last_used = (
+                token.last_used_at.replace(tzinfo=UTC)
+                if token.last_used_at.tzinfo is None
+                else token.last_used_at.astimezone(UTC)
+            )
+            if (effective_used_at - last_used) < min_interval:
+                return False
+        token.last_used_at = effective_used_at
+        return True
 
 
 class FakeCapabilityRepository(CapabilityRepositoryPort):

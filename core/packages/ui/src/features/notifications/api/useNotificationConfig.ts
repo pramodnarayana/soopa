@@ -5,12 +5,15 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import {
+  type ApiProblem,
   FetchHttpClientAdapter,
   type HttpClientPort,
+  ok,
   type PlatformResultQueryView,
   projectPlatformResultQuery,
+  type Result,
   recordPlatformMutationOutcome,
 } from '../../../network';
 import { type FrontendLoggerPort, StructuredJsonLoggerAdapter } from '../../../observability';
@@ -45,7 +48,46 @@ export interface NotificationConfigContext {
 export const notificationConfigKeys = {
   preferences: (tenantId: string) => ['notification-preferences', tenantId] as const,
   templates: (tenantId: string) => ['notification-templates', tenantId] as const,
+  upsertTemplateMutation: (tenantId: string) =>
+    ['notification-templates', tenantId, 'upsert'] as const,
 };
+
+export function toUpsertTemplateInput(
+  template: NotificationTemplate,
+  overrides?: Partial<UpsertNotificationTemplateInput>,
+): UpsertNotificationTemplateInput {
+  return {
+    name: overrides?.name ?? template.name,
+    event_type: overrides?.event_type ?? template.event_type,
+    channel: overrides?.channel ?? template.channel,
+    subject_template:
+      overrides?.subject_template !== undefined
+        ? overrides.subject_template
+        : template.subject_template,
+    body_template: overrides?.body_template ?? template.body_template,
+    is_active: overrides?.is_active ?? template.is_active,
+  };
+}
+
+export function upsertTemplateInCache(
+  current: Result<NotificationTemplate[], ApiProblem> | undefined,
+  payload: UpsertNotificationTemplateInput,
+): Result<NotificationTemplate[], ApiProblem> | undefined {
+  if (!current?.ok) return current;
+  return ok(
+    current.value.map((tmpl) =>
+      tmpl.event_type === payload.event_type && tmpl.channel === payload.channel
+        ? {
+            ...tmpl,
+            name: payload.name,
+            subject_template: payload.subject_template,
+            body_template: payload.body_template,
+            is_active: payload.is_active,
+          }
+        : tmpl,
+    ),
+  );
+}
 
 function useNotificationConfigWiring({
   tenantId,
@@ -58,7 +100,9 @@ function useNotificationConfigWiring({
   readonly logger: FrontendLoggerPort;
 } {
   const tokenRef = useRef(accessToken);
-  tokenRef.current = accessToken;
+  useLayoutEffect(() => {
+    tokenRef.current = accessToken;
+  }, [accessToken]);
 
   return useMemo(() => {
     const resolvedLogger = (logger ?? new StructuredJsonLoggerAdapter()).bind({
@@ -150,18 +194,50 @@ export function useTemplates(
 export function useUpsertTemplate(ctx: NotificationConfigContext) {
   const { repo, logger } = useNotificationConfigWiring(ctx);
   const qc = useQueryClient();
+  const queryKey = notificationConfigKeys.templates(ctx.tenantId);
+  const mutationKey = notificationConfigKeys.upsertTemplateMutation(ctx.tenantId);
+
   return useMutation({
+    mutationKey,
     mutationFn: (payload: UpsertNotificationTemplateInput) => repo.upsertTemplate(payload),
-    onSuccess: (result, payload) => {
-      if (
-        recordPlatformMutationOutcome(logger, 'notification_template.upsert', result, {
-          event_type: payload.event_type,
-          channel: payload.channel,
-        })
-      ) {
-        void qc.invalidateQueries({
-          queryKey: notificationConfigKeys.templates(ctx.tenantId),
-        });
+    onMutate: async (payload) => {
+      await qc.cancelQueries({ queryKey });
+      const cached = qc.getQueryData<Result<NotificationTemplate[], ApiProblem>>(queryKey);
+      const previous = cached?.ok
+        ? cached.value.find(
+            (t) => t.event_type === payload.event_type && t.channel === payload.channel,
+          )
+        : undefined;
+      if (previous) {
+        qc.setQueryData<Result<NotificationTemplate[], ApiProblem>>(queryKey, (current) =>
+          upsertTemplateInCache(current, payload),
+        );
+      }
+      return { previous };
+    },
+    onSuccess: (result, payload, context) => {
+      recordPlatformMutationOutcome(logger, 'notification_template.upsert', result, {
+        event_type: payload.event_type,
+        channel: payload.channel,
+      });
+      const previous = context?.previous;
+      if (!result.ok && previous) {
+        qc.setQueryData<Result<NotificationTemplate[], ApiProblem>>(queryKey, (current) =>
+          upsertTemplateInCache(current, toUpsertTemplateInput(previous)),
+        );
+      }
+    },
+    onError: (_err, _payload, context) => {
+      const previous = context?.previous;
+      if (previous) {
+        qc.setQueryData<Result<NotificationTemplate[], ApiProblem>>(queryKey, (current) =>
+          upsertTemplateInCache(current, toUpsertTemplateInput(previous)),
+        );
+      }
+    },
+    onSettled: () => {
+      if (qc.isMutating({ mutationKey }) <= 1) {
+        void qc.invalidateQueries({ queryKey });
       }
     },
   });

@@ -1,5 +1,9 @@
+import contextlib
+from collections.abc import Callable
+
 import structlog
 from secret_store.ports.secret_store_port import SecretStorePort
+from seedwork.domain.exceptions import TerminalDomainError, TransientDomainError
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_deterministic_id
 
@@ -8,12 +12,6 @@ from edi.domain.transaction.enums import PipelineEventType
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
-
-
-import contextlib
-from collections.abc import Callable
-
-from seedwork.domain.exceptions import TerminalDomainError, TransientDomainError
 
 
 class TerminalDeliveryError(TerminalDomainError):

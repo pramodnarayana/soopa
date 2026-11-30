@@ -1,290 +1,228 @@
-"""Unit tests for EDI Partner & Partnership Behavioral Aggregates under Red-Green-Refactor.
-
-Verifies:
-- AS2Partner: create, update (with no-op guard), rotate_certificate, activate, deactivate, mark_deleted
-- AS2Partnership: create, update (reflection-free with no-op guard), activate, deactivate, mark_deleted
-- SFTPPartner: create (XOR credential exclusivity), update (XOR credential exclusivity + no-op guard), activate, deactivate, mark_deleted
-- Timezone-aware UTC timestamps and AggregateRoot identity-based equality across all partner aggregates
-- All methods return Result[Self, EdiPartnerError] and record ProvisioningEvent internally
-"""
+"""Pure Domain Unit Tests for V1 Self-Service EDI & AS2 Aggregates."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
-from seedwork.id_registry import SystemIdPrefix
-from seedwork.utils import generate_id
+import pytest
 
-from edi.domain.constants import EdiIdPrefix
-from edi.domain.enums import EdiEventType
-from edi.domain.events import ProvisioningEvent
-from edi.domain.exceptions import EdiErrorCode, EdiPartnerError
-from edi.domain.partner.as2.enums import EncryptionAlgorithm, MDNType, SignatureAlgorithm
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
-from edi.domain.partner.sftp.partner import SFTPPartner
+from edi.domain.exceptions import EdiErrorCode
+from edi.domain.partner.as2.connection import As2Connection, validate_as2_remote_url
+from edi.domain.partner.as2.local_profile import (
+    LocalAs2Profile,
+    build_local_as2_endpoint_urls,
+    derive_default_as2_id,
+    get_local_as2_capabilities,
+    parse_as2_host,
+    validate_as2_id,
+)
+from edi.domain.partner.enums import PartnerEnvironment, TradingPartnerStatus
+from edi.domain.partner.sftp.connection import SftpConnection
+from edi.domain.partner.trading_partner import TradingPartner
+from edi.domain.security.certificate import X509CertificateMetadata
 
 
-def test_as2_partner_create_update_activate_rotate_and_delete() -> None:
-    tenant_id = generate_id(EdiIdPrefix.TENANT)
-    create_idem = generate_id(SystemIdPrefix.IDEMPOTENCY)
-    rotate_idem = generate_id(SystemIdPrefix.IDEMPOTENCY)
-    delete_idem = generate_id(SystemIdPrefix.IDEMPOTENCY)
-
-    bad = AS2Partner.create(tenant_id=tenant_id, name="  ", as2_id="ACME")
-    assert bad.is_err
-    assert isinstance(bad.unwrap_err(), EdiPartnerError)
-    assert bad.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
-
-    res = AS2Partner.create(
-        tenant_id=tenant_id,
-        name="Acme Corp",
-        as2_id="ACME_AS2",
-        is_local=True,
-        public_cert_pem="-----BEGIN CERTIFICATE-----\nOLD\n-----END CERTIFICATE-----",
-        private_key_vault_ref="vault://keys/old",
-        idempotency_key=create_idem,
+def _sample_cert_meta(days: int = 365) -> X509CertificateMetadata:
+    now = datetime.now(UTC)
+    return X509CertificateMetadata(
+        sha256_fingerprint="AA:BB:CC",
+        serial_number="123456",
+        subject_cn="TEST_AS2",
+        issuer_cn="TEST_AS2",
+        not_before=now - timedelta(days=1),
+        not_after=now + timedelta(days=days),
     )
+
+
+def test_derive_default_as2_id_prod() -> None:
+    assert derive_default_as2_id("great-lakes", PartnerEnvironment.PROD) == "GREATLAKES_AS2"
+
+
+def test_derive_default_as2_id_test() -> None:
+    assert derive_default_as2_id("great-lakes", PartnerEnvironment.TEST) == "GREATLAKES_AS2_TEST"
+
+
+def test_build_local_as2_endpoint_urls_prod_environment() -> None:
+    urls = build_local_as2_endpoint_urls("greatlakes", "as2.flowwolf.io")
+    assert urls.https_url == "https://greatlakes.as2.flowwolf.io/inbox"
+    assert urls.http_url == "http://greatlakes.as2.flowwolf.io/inbox"
+
+
+def test_build_local_as2_endpoint_urls_test_environment() -> None:
+    urls = build_local_as2_endpoint_urls(
+        "greatlakes", "as2.flowwolf.io", environment=PartnerEnvironment.TEST
+    )
+    assert urls.https_url == "https://greatlakes.test.as2.flowwolf.io/inbox"
+    assert urls.http_url == "http://greatlakes.test.as2.flowwolf.io/inbox"
+
+
+def test_get_local_as2_capabilities_exposes_recommended_crypto_suite() -> None:
+    caps = get_local_as2_capabilities()
+    assert caps.protocol_version == "AS2 1.2 (RFC 4130)"
+    assert any(a.code == "AES256" and a.recommended for a in caps.encryption_algorithms)
+    assert any(a.code == "SHA256" and a.recommended for a in caps.signature_algorithms)
+    assert any(m.code == "SYNC" and m.recommended for m in caps.mdn_modes)
+
+
+def test_parse_as2_host_resolves_production_host() -> None:
+    res = parse_as2_host("great-lakes.as2.flowwolf.io:443", "as2.flowwolf.io")
+    assert res.is_ok
+    parsed = res.unwrap()
+    assert parsed.tenant_slug == "great-lakes"
+    assert parsed.environment == PartnerEnvironment.PROD
+
+
+def test_parse_as2_host_resolves_test_host() -> None:
+    res = parse_as2_host("great-lakes.test.as2.flowwolf.io:443", "as2.flowwolf.io")
+    assert res.is_ok
+    parsed = res.unwrap()
+    assert parsed.tenant_slug == "great-lakes"
+    assert parsed.environment == PartnerEnvironment.TEST
+
+
+def test_parse_as2_host_rejects_bare_test_host_without_tenant_slug() -> None:
+    res = parse_as2_host("test.as2.flowwolf.io", "as2.flowwolf.io")
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_INVALID_HOST_HEADER
+
+
+def test_parse_as2_host_rejects_multi_level_subdomain() -> None:
+    res = parse_as2_host("a.b.as2.flowwolf.io", "as2.flowwolf.io")
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_INVALID_HOST_HEADER
+
+
+def test_parse_as2_host_rejects_multi_level_test_subdomain() -> None:
+    res = parse_as2_host("a.b.test.as2.flowwolf.io", "as2.flowwolf.io")
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_INVALID_HOST_HEADER
+
+
+def test_parse_as2_host_rejects_unmatched_domain() -> None:
+    res = parse_as2_host("evil.example.com", "as2.flowwolf.io")
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.AS2_INVALID_HOST_HEADER
+
+
+def test_validate_as2_id_rejects_whitespace() -> None:
+    res = validate_as2_id("BAD AS2 ID")
+    assert res.is_err
+
+
+def test_validate_as2_remote_url_accepts_https() -> None:
+    res = validate_as2_remote_url("https://as2.walmart.com/inbox")
+    assert res.is_ok
+    assert res.unwrap() == "https://as2.walmart.com/inbox"
+
+
+def test_validate_as2_remote_url_accepts_plain_http() -> None:
+    res = validate_as2_remote_url("http://as2.legacy-partner.com:8080/as2")
+    assert res.is_ok
+    assert res.unwrap() == "http://as2.legacy-partner.com:8080/as2"
+
+
+def test_validate_as2_remote_url_rejects_ftp_scheme() -> None:
+    res = validate_as2_remote_url("ftp://partner.example.com/inbox")
+    assert res.is_err
+
+
+def test_local_as2_profile_creation_emits_event() -> None:
+    res = LocalAs2Profile.create(
+        tenant_id="ten_1",
+        name="Prod Station",
+        as2_id="GREATLAKES_AS2",
+        public_cert_pem="-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----",
+        private_key_vault_ref="vault://as2/key1",
+        cert_metadata=_sample_cert_meta(),
+        is_default=True,
+    )
+    assert res.is_ok
+    profile = res.unwrap()
+    assert profile.id.startswith("lap_")
+    assert profile.cert_fingerprint_sha256 == "AA:BB:CC"
+    assert len(profile.domain_events) == 1
+
+
+def test_local_as2_profile_rotate_preserves_rollover_key() -> None:
+    profile = LocalAs2Profile.create(
+        tenant_id="ten_1",
+        name="Prod Station",
+        as2_id="GREATLAKES_AS2",
+        public_cert_pem="CERT_V1",
+        private_key_vault_ref="vault://as2/v1",
+        cert_metadata=_sample_cert_meta(30),
+    ).unwrap()
+    profile.clear_domain_events()
+
+    rot = profile.rotate_certificate(
+        public_cert_pem="CERT_V2",
+        private_key_vault_ref="vault://as2/v2",
+        cert_metadata=_sample_cert_meta(730),
+    )
+    assert rot.is_ok
+    assert profile.public_cert_pem == "CERT_V2"
+    assert profile.private_key_vault_ref == "vault://as2/v2"
+    assert profile.prev_public_cert_pem == "CERT_V1"
+    assert profile.prev_private_key_vault_ref == "vault://as2/v1"
+
+    retired = profile.clear_rollover_certificate()
+    assert retired == "vault://as2/v1"
+    assert profile.prev_private_key_vault_ref is None
+    assert profile.prev_public_cert_pem is None
+
+
+def test_trading_partner_creates_cleanly() -> None:
+    res = TradingPartner.create(tenant_id="ten_1", name="  Walmart Supply Chain  ")
     assert res.is_ok
     partner = res.unwrap()
-    assert partner.id.startswith("edi_as2_tp_")
-    assert partner.active is False
-    assert partner.created_at.tzinfo is not None
-    assert partner.updated_at.tzinfo is not None
-
-    # Reference identity (eq=False disables Value-Object attribute equality and preserves hashability)
-    cloned_partner = replace(partner)
-    assert partner != cloned_partner
-    assert isinstance(hash(partner), int)
-
-    events = partner.pull_domain_events()
-    assert len(events) == 1
-    assert isinstance(events[0], ProvisioningEvent)
-    assert events[0].event_type == EdiEventType.edi_as2_partner_created
-    assert events[0].idempotency_key == create_idem
-
-    # No-op update emits zero events
-    noop_upd = partner.update(name="Acme Corp")
-    assert noop_upd.is_ok
-    assert len(partner.pull_domain_events()) == 0
-
-    # Activate / Deactivate
-    assert partner.activate().is_ok
-    assert partner.active is True
-    assert partner.activate().unwrap_err().code == EdiErrorCode.PARTNER_ALREADY_ACTIVE
-    assert partner.deactivate().is_ok
-    assert partner.active is False
-    assert partner.deactivate().unwrap_err().code == EdiErrorCode.PARTNER_ALREADY_INACTIVE
-    _ = partner.pull_domain_events()
-
-    # Rotate certificate: local partner requires private_key_vault_ref
-    bad_rot = partner.rotate_certificate(
-        public_cert_pem="-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----",
-        private_key_vault_ref=None,
-    )
-    assert bad_rot.is_err
-    assert bad_rot.unwrap_err().code == EdiErrorCode.MISSING_CERTIFICATE
-
-    rot_ok = partner.rotate_certificate(
-        public_cert_pem="-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----",
-        private_key_vault_ref="vault://keys/new",
-        idempotency_key=rotate_idem,
-    )
-    assert rot_ok.is_ok
-    assert (
-        partner.prev_public_cert_pem
-        == "-----BEGIN CERTIFICATE-----\nOLD\n-----END CERTIFICATE-----"
-    )
-    assert partner.prev_private_key_vault_ref == "vault://keys/old"
-    assert partner.public_cert_pem == "-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----"
-    assert partner.private_key_vault_ref == "vault://keys/new"
-    rot_events = partner.pull_domain_events()
-    assert len(rot_events) == 1
-    assert isinstance(rot_events[0], ProvisioningEvent)
-    assert rot_events[0].event_type == EdiEventType.edi_as2_partner_updated
-    assert rot_events[0].idempotency_key == rotate_idem
-
-    # Update & Delete
-    upd_ok = partner.update(name="Acme International", url="https://as2.acme.com", active=True)
-    assert upd_ok.is_ok
-    assert partner.name == "Acme International"
-    assert partner.url == "https://as2.acme.com"
-    assert partner.active is True
-    _ = partner.pull_domain_events()
-
-    del_ok = partner.mark_deleted(idempotency_key=delete_idem)
-    assert del_ok.is_ok
-    assert partner.active is False
-    del_events = partner.pull_domain_events()
-    assert len(del_events) == 1
-    assert isinstance(del_events[0], ProvisioningEvent)
-    assert del_events[0].event_type == EdiEventType.edi_as2_partner_deleted
+    assert partner.id.startswith("tp_")
+    assert partner.name == "Walmart Supply Chain"
+    assert partner.status == TradingPartnerStatus.ACTIVE
 
 
-def test_as2_partnership_lifecycle_without_reflection() -> None:
-    tenant_id = generate_id(EdiIdPrefix.TENANT)
-    same_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
-    local_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
-    remote_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
-
-    same_partner = AS2Partnership.create(
-        tenant_id=tenant_id,
-        name="Self Link",
-        local_partner_id=same_id,
-        remote_partner_id=same_id,
-    )
-    assert same_partner.is_err
-    assert same_partner.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
-
-    res = AS2Partnership.create(
-        tenant_id=tenant_id,
-        name="Tenant <-> Walmart",
-        local_partner_id=local_id,
-        remote_partner_id=remote_id,
-        mdn_type=MDNType.SYNC,
-        encryption_algorithm=EncryptionAlgorithm.AES256,
-        signature_algorithm=SignatureAlgorithm.SHA256,
-    )
-    assert res.is_ok
-    ps = res.unwrap()
-    assert ps.active is True
-    assert ps.created_at.tzinfo is not None
-    assert ps.updated_at.tzinfo is not None
-    assert ps != replace(ps)
-    assert isinstance(hash(ps), int)
-    events = ps.pull_domain_events()
-    assert len(events) == 1
-    assert isinstance(events[0], ProvisioningEvent)
-    assert events[0].event_type == EdiEventType.edi_as2_partnership_created
-
-    # No-op update emits zero events
-    noop_upd = ps.update(name="Tenant <-> Walmart")
-    assert noop_upd.is_ok
-    assert len(ps.pull_domain_events()) == 0
-
-    upd_bad = ps.update(name="   ")
-    assert upd_bad.is_err
-
-    upd_ok = ps.update(
-        name="Updated Partnership",
-        mdn_url="https://mdn.example.com",
-        active=False,
-    )
-    assert upd_ok.is_ok
-    assert ps.name == "Updated Partnership"
-    assert ps.mdn_url == "https://mdn.example.com"
-    assert ps.active is False
-    upd_events = ps.pull_domain_events()
-    assert len(upd_events) == 1
-    assert isinstance(upd_events[0], ProvisioningEvent)
-    assert upd_events[0].event_type == EdiEventType.edi_as2_partnership_updated
-
-    assert ps.activate().is_ok
-    assert ps.deactivate().is_ok
-    _ = ps.pull_domain_events()
-
-    del_ok = ps.mark_deleted()
-    assert del_ok.is_ok
-    del_events = ps.pull_domain_events()
-    assert len(del_events) == 1
-    assert isinstance(del_events[0], ProvisioningEvent)
-    assert del_events[0].event_type == EdiEventType.edi_as2_partnership_deleted
+def test_trading_partner_status_only_allows_active_or_inactive() -> None:
+    assert {status.value for status in TradingPartnerStatus} == {"ACTIVE", "INACTIVE"}
+    with pytest.raises(ValueError, match="TESTING"):
+        TradingPartnerStatus("TESTING")
 
 
-def test_sftp_partner_lifecycle_and_credential_exclusivity() -> None:
-    tenant_id = generate_id(EdiIdPrefix.TENANT)
-    fixture_cipher = "fixture_ciphertext_v1"
+def test_as2_connection_effective_encryption_cert_fallback() -> None:
+    conn = As2Connection.create(
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        local_profile_id="lap_1",
+        name="Walmart Prod",
+        remote_as2_id="WALMART_AS2",
+        remote_url="http://as2.walmart.com/inbox",
+        remote_signing_cert_pem="SIGN_CERT",
+    ).unwrap()
+    assert conn.id.startswith("as2c_")
+    assert conn.effective_encryption_cert_pem == "SIGN_CERT"
 
-    bad_port = SFTPPartner.create(
-        tenant_id=tenant_id,
-        name="SFTP 1",
+    conn.rotate_remote_encryption_cert(cert_pem="ENC_CERT")
+    assert conn.effective_encryption_cert_pem == "ENC_CERT"
+
+
+def test_sftp_connection_enforces_credential_xor() -> None:
+    ciphertext = "enc_blob"
+    both_err = SftpConnection.create(
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        name="SFTP Prod",
         host="sftp.example.com",
-        port=70000,
-        username="edi_user",
-        credentials_vault_ref="vault://sftp/1",
+        username="edi",
+        password_encrypted=ciphertext,
+        credentials_vault_ref="vault://ssh/key",
     )
-    assert bad_port.is_err
-    assert bad_port.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
+    assert both_err.is_err
 
-    # Create fails when NEITHER credential source is provided
-    create_neither = SFTPPartner.create(
-        tenant_id=tenant_id,
-        name="SFTP Neither",
+    ok = SftpConnection.create(
+        tenant_id="ten_1",
+        trading_partner_id="tp_1",
+        name="SFTP Prod",
         host="sftp.example.com",
-        port=22,
-        username="edi_user",
+        username="edi",
+        password_encrypted=ciphertext,
     )
-    assert create_neither.is_err
-    assert create_neither.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
-
-    # Create fails when BOTH credential sources are provided
-    create_both = SFTPPartner.create(
-        tenant_id=tenant_id,
-        name="SFTP Both",
-        host="sftp.example.com",
-        port=22,
-        username="edi_user",
-        password_encrypted=fixture_cipher,
-        credentials_vault_ref="vault://sftp/1",
-    )
-    assert create_both.is_err
-    assert create_both.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
-
-    res = SFTPPartner.create(
-        tenant_id=tenant_id,
-        name="SFTP Target",
-        host="sftp.example.com",
-        port=22,
-        username="edi_user",
-        credentials_vault_ref="vault://sftp/1",
-    )
-    assert res.is_ok
-    sftp = res.unwrap()
-    assert sftp.active is False
-    assert sftp.created_at.tzinfo is not None
-    assert sftp.updated_at.tzinfo is not None
-    assert sftp != replace(sftp)
-    assert isinstance(hash(sftp), int)
-    events = sftp.pull_domain_events()
-    assert len(events) == 1
-    assert isinstance(events[0], ProvisioningEvent)
-    assert events[0].event_type == EdiEventType.edi_sftp_partner_created
-
-    # No-op update emits zero events
-    noop_upd = sftp.update(host="sftp.example.com")
-    assert noop_upd.is_ok
-    assert len(sftp.pull_domain_events()) == 0
-
-    # Cannot have BOTH password_encrypted and credentials_vault_ref
-    both_creds = sftp.update(password_encrypted=fixture_cipher)
-    assert both_creds.is_err
-    assert both_creds.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
-
-    # Cannot have NEITHER password_encrypted nor credentials_vault_ref
-    neither_creds = sftp.update(credentials_vault_ref="")
-    assert neither_creds.is_err
-    assert neither_creds.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
-
-    # Switching cleanly from vault ref to encrypted password works
-    upd_ok = sftp.update(
-        host="sftp2.example.com",
-        credentials_vault_ref=None,
-        password_encrypted=fixture_cipher,
-        active=True,
-    )
-    assert upd_ok.is_ok
-    assert sftp.host == "sftp2.example.com"
-    assert sftp.credentials_vault_ref is None
-    assert sftp.password_encrypted == fixture_cipher
-    assert sftp.active is True
-    upd_events = sftp.pull_domain_events()
-    assert len(upd_events) == 1
-    assert isinstance(upd_events[0], ProvisioningEvent)
-    assert upd_events[0].event_type == EdiEventType.edi_sftp_partner_updated
-
-    del_ok = sftp.mark_deleted()
-    assert del_ok.is_ok
-    del_events = sftp.pull_domain_events()
-    assert len(del_events) == 1
-    assert isinstance(del_events[0], ProvisioningEvent)
-    assert del_events[0].event_type == EdiEventType.edi_sftp_partner_deleted
+    assert ok.is_ok
+    assert ok.unwrap().id.startswith("sftpc_")

@@ -2,20 +2,23 @@
 
 from edi.domain.routing.constants import WILDCARD_TRANSACTION_TYPE
 from edi.domain.routing.destination import RouteDestination
+from edi.domain.routing.edi_envelope import EdiEnvelope, EdiEnvelopeHeaders
 from edi.domain.routing.enums import (
     ConnectionType,
     EdiConnectionType,
     EdiDirection,
+    EdiEnvelopeStandard,
+    EdiUsageIndicator,
     OutboundRouteType,
     ProcessingMode,
     RouteStatus,
     WebhookEventType,
 )
 from edi.domain.routing.events import (
-    EdiHeaderCreatedEvent,
-    EdiHeaderDeletedEvent,
-    EdiHeaderUpdatedEvent,
-    HeaderEventType,
+    EdiEnvelopeCreatedEvent,
+    EdiEnvelopeDeletedEvent,
+    EdiEnvelopeUpdatedEvent,
+    EnvelopeEventType,
     InboundRouteCreatedEvent,
     InboundRouteDeletedEvent,
     InboundRouteEventType,
@@ -25,8 +28,13 @@ from edi.domain.routing.events import (
     OutboundRouteEventType,
     OutboundRouteUpdatedEvent,
 )
+from edi.domain.routing.inbound_resolution import (
+    InboundRouteCandidate,
+    InboundRouteResolution,
+    InboundRouteResolutionStatus,
+    resolve_inbound_route_candidates,
+)
 from edi.domain.routing.inbound_route import InboundRoute
-from edi.domain.routing.outbound_header import EdiEnvelopeHeaders, OutboundEdiHeader
 from edi.domain.routing.outbound_route import OutboundRoute
 from edi.domain.routing.webhook import Webhook
 
@@ -35,17 +43,22 @@ __all__ = [
     "ConnectionType",
     "EdiConnectionType",
     "EdiDirection",
+    "EdiEnvelope",
+    "EdiEnvelopeCreatedEvent",
+    "EdiEnvelopeDeletedEvent",
     "EdiEnvelopeHeaders",
-    "EdiHeaderCreatedEvent",
-    "EdiHeaderDeletedEvent",
-    "EdiHeaderUpdatedEvent",
-    "HeaderEventType",
+    "EdiEnvelopeStandard",
+    "EdiEnvelopeUpdatedEvent",
+    "EdiUsageIndicator",
+    "EnvelopeEventType",
     "InboundRoute",
+    "InboundRouteCandidate",
     "InboundRouteCreatedEvent",
     "InboundRouteDeletedEvent",
     "InboundRouteEventType",
+    "InboundRouteResolution",
+    "InboundRouteResolutionStatus",
     "InboundRouteUpdatedEvent",
-    "OutboundEdiHeader",
     "OutboundRoute",
     "OutboundRouteCreatedEvent",
     "OutboundRouteDeletedEvent",
@@ -57,4 +70,5 @@ __all__ = [
     "RouteStatus",
     "Webhook",
     "WebhookEventType",
+    "resolve_inbound_route_candidates",
 ]

@@ -17,10 +17,9 @@ from edi.adapters.outbound.database.models.data_plane import EdiJson as OrmEdiJs
 from edi.adapters.outbound.database.payload_hydration import hydrate_json_payload
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.exceptions import IdempotencyConflictError
-from edi.domain.routing.enums import Direction
+from edi.domain.routing.enums import Direction, EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.enums import MessageStatus
-from edi.domain.transaction.stage_filter import StageFilterCriterion
 from edi.ports.outbound.edi_json_repository import EdiJsonRepositoryPort
 
 
@@ -40,6 +39,9 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
             error_code=record.error_code,
             error_details=record.error_details,
             trading_partner_id=record.trading_partner_id,
+            partner_account_id=record.partner_account_id,
+            account_id=record.account_id,
+            account_name=record.account_name,
             transaction_type=record.transaction_type,
             standard=record.standard,
             business_metadata=record.business_metadata,
@@ -64,6 +66,9 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
             error_code=aggregate.error_code,
             error_details=aggregate.error_details,
             trading_partner_id=aggregate.trading_partner_id,
+            partner_account_id=aggregate.partner_account_id,
+            account_id=aggregate.account_id,
+            account_name=aggregate.account_name,
             transaction_type=aggregate.transaction_type,
             standard=aggregate.standard,
             business_metadata=aggregate.business_metadata,
@@ -85,6 +90,9 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
         record.error_code = aggregate.error_code
         record.error_details = aggregate.error_details
         record.trading_partner_id = aggregate.trading_partner_id
+        record.partner_account_id = aggregate.partner_account_id
+        record.account_id = aggregate.account_id
+        record.account_name = aggregate.account_name
         record.transaction_type = aggregate.transaction_type
         record.standard = aggregate.standard
         record.business_metadata = aggregate.business_metadata
@@ -99,14 +107,32 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
         trace_id: str,
         *,
         trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        account_id: str | None = None,
+        account_name: str | None = None,
         standard: str | None = None,
+        record_id: str | None = None,
     ) -> None:
-        if trading_partner_id is None and standard is None:
+        if (
+            trading_partner_id is None
+            and partner_account_id is None
+            and account_id is None
+            and account_name is None
+            and standard is None
+        ):
             return
 
         stmt = update(OrmEdiJson).where(OrmEdiJson.trace_id == str(trace_id))
+        if record_id is not None:
+            stmt = stmt.where(OrmEdiJson.id == str(record_id))
         if trading_partner_id is not None:
             stmt = stmt.values(trading_partner_id=trading_partner_id)
+        if partner_account_id is not None:
+            stmt = stmt.values(partner_account_id=partner_account_id)
+        if account_id is not None:
+            stmt = stmt.values(account_id=account_id)
+        if account_name is not None:
+            stmt = stmt.values(account_name=account_name)
         if standard is not None:
             stmt = stmt.values(standard=standard)
 
@@ -217,52 +243,26 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
         payload = await hydrate_json_payload(self.storage, record.storage_uri, record.payload)
         return self._to_domain_model(record, payload)
 
-    async def list_edi_json(self, tenant_id: str, key: str, value: str) -> Sequence[EdiJson]:
-        tid_str = tenant_id if tenant_id is not None else None
-        json_stmt = (
-            select(OrmEdiJson)
-            .where(
-                OrmEdiJson.tenant_id == tid_str,
-                OrmEdiJson.business_metadata.contains({key: value}),
-            )
-            .order_by(OrmEdiJson.created_at.asc())
-        )
-        result = await self.session.execute(json_stmt)
-        records = result.scalars().all()
-        if not records:
-            return []
-
-        hydrated_payloads = await asyncio.gather(
-            *(hydrate_json_payload(self.storage, r.storage_uri, r.payload) for r in records)
-        )
-        return [
-            self._to_domain_model(record, payload)
-            for record, payload in zip(records, hydrated_payloads, strict=True)
-        ]
-
-    async def explorer_list_edi_json(
+    async def list_by_original_trace_id(
         self,
         tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
+        original_trace_id: str,
+        direction: EdiDirection,
         limit: int = 50,
-        offset: int = 0,
     ) -> Sequence[EdiJson]:
-        tid_str = tenant_id if tenant_id is not None else None
-        base_stmt = select(OrmEdiJson).where(OrmEdiJson.tenant_id == tid_str)
-        stmt = self._apply_dynamic_filters(base_stmt, OrmEdiJson, filters)
-        stmt = stmt.order_by(OrmEdiJson.created_at.desc()).limit(limit).offset(offset)
+        stmt = (
+            select(OrmEdiJson)
+            .where(
+                OrmEdiJson.tenant_id == tenant_id,
+                OrmEdiJson.original_trace_id == original_trace_id,
+                OrmEdiJson.direction == direction.value,
+            )
+            .order_by(OrmEdiJson.created_at.asc())
+            .limit(min(max(1, limit), 200))
+        )
         result = await self.session.execute(stmt)
         records = result.scalars().all()
-        if not records:
-            return []
-
-        hydrated_payloads = await asyncio.gather(
-            *(hydrate_json_payload(self.storage, j.storage_uri, j.payload) for j in records)
-        )
-        return [
-            self._to_domain_model(record, payload)
-            for record, payload in zip(records, hydrated_payloads, strict=True)
-        ]
+        return [self._to_domain_model(record) for record in records]
 
     async def increment_replay_count(self, tenant_id: str, trace_ids: Sequence[str]) -> None:
         if not trace_ids:

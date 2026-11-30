@@ -1,6 +1,9 @@
 from database.provider import DatabaseProvider
 from dependency_injector import containers, providers
 from identity.adapters.outbound.database.api_token_repository import SqlAlchemyApiTokenRepository
+from identity.adapters.outbound.database.capability_repository import (
+    SqlAlchemyCapabilityRepository,
+)
 from identity.adapters.outbound.database.role_repository import SqlAlchemyRoleRepository
 from identity.adapters.outbound.database.user_repository import SqlAlchemyUserRepository
 from outbox.adapters.outbound.sqlalchemy_global_outbox_repository import (
@@ -11,6 +14,9 @@ from ucp_models.events import UcpOutbox
 
 from ucp.adapters.outbound.database.app_repository import SqlAlchemyAppRepository
 from ucp.adapters.outbound.database.idempotency_repository import SqlAlchemyIdempotencyRepository
+from ucp.adapters.outbound.database.tenant_entitlement_repository import (
+    SqlAlchemyTenantEntitlementRepository,
+)
 from ucp.adapters.outbound.database.tenant_query_service import SqlAlchemyTenantQueryService
 from ucp.adapters.outbound.database.tenant_repository import SqlAlchemyTenantRepository
 from ucp.adapters.outbound.database.uow import SqlAlchemyUcpUnitOfWork
@@ -19,6 +25,7 @@ from ucp.application.use_cases.api_tokens import (
     CreateApiTokenUseCase,
     DeleteApiTokenUseCase,
     ListApiTokensUseCase,
+    ListGrantableTokenScopesUseCase,
     UpdateApiTokenUseCase,
 )
 from ucp.application.use_cases.create_user_use_case import CreateUserUseCase
@@ -49,6 +56,8 @@ def create_ucp_uow(session: AsyncSession) -> SqlAlchemyUcpUnitOfWork:
         api_token_repo=SqlAlchemyApiTokenRepository(session=session),
         app_repo=SqlAlchemyAppRepository(session=session),
         role_repo=SqlAlchemyRoleRepository(session=session),
+        capability_repo=SqlAlchemyCapabilityRepository(session=session),
+        tenant_entitlement_repo=SqlAlchemyTenantEntitlementRepository(session=session),
         webhook_repo=SqlAlchemyWebhookRepository(session=session),
         idempotency_repo=SqlAlchemyIdempotencyRepository(session=session),
     )
@@ -107,6 +116,11 @@ class Container(containers.DeclarativeContainer):
 
     list_api_tokens_use_case = providers.Factory(
         ListApiTokensUseCase,
+        uow=uow,
+    )
+
+    list_grantable_token_scopes_use_case = providers.Factory(
+        ListGrantableTokenScopesUseCase,
         uow=uow,
     )
 

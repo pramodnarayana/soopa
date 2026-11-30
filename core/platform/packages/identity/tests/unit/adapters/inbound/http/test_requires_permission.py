@@ -1,8 +1,8 @@
 import pytest
 
 from identity.adapters.inbound.http.requires_permission import requires_permission
+from identity.domain.exceptions import AuthorizationError
 from identity.domain.identity_context import IdentityContext
-from identity.domain.permissions import AuthorizationError
 
 
 def test_requires_permission_decorator_success() -> None:

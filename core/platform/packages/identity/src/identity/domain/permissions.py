@@ -1,8 +1,5 @@
+from identity.domain.exceptions import AuthorizationError
 from identity.domain.identity_context import IdentityContext
-
-
-class AuthorizationError(Exception):
-    pass
 
 
 def has_permission(identity: IdentityContext, permission: str) -> bool:

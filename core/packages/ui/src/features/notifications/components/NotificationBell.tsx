@@ -1,73 +1,121 @@
-import { formatDistanceToNow } from 'date-fns';
-import { Bell, Check, Clock } from 'lucide-react';
-import React from 'react';
+import { ArrowRight, Bell, Check, CheckCheck, RefreshCw } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { Button } from '../../../components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../../../components/ui/popover';
+import { Skeleton } from '../../../components/ui/skeleton';
 import {
   type InAppNotification,
   type NotificationContext,
+  useMarkAllNotificationsAsRead,
   useMarkNotificationAsRead,
   useNotifications,
 } from '../api/useNotifications';
+import {
+  formatRelativeNotificationTime,
+  formatUnreadBadgeCount,
+  formatUtcNotificationTimestamp,
+  getNotificationSeverityMeta,
+} from '../notificationConstants';
 
-function formatRelativeDate(dateString: string): string {
-  return formatDistanceToNow(new Date(dateString), { addSuffix: true });
+export interface NotificationBellProps extends NotificationContext {
+  readonly onViewAll?: () => void;
 }
+
+const BELL_PREVIEW_LIMIT = 12;
 
 function NotificationBellItem({
   notification,
   onMarkAsRead,
+  disabled,
 }: {
   readonly notification: InAppNotification;
   readonly onMarkAsRead: (id: string) => void;
+  readonly disabled: boolean;
 }) {
+  const severityMeta = getNotificationSeverityMeta(notification.severity);
+
   return (
     <li
-      className={`p-4 transition-colors hover:bg-slate-50 ${
-        !notification.is_read ? 'bg-blue-50/50' : ''
+      className={`px-4 py-3 transition-colors hover:bg-muted/50 ${
+        !notification.is_read ? 'bg-accent/40' : ''
       }`}
     >
-      <div className="flex items-start gap-3">
-        <div className="flex-1">
+      <div className="flex items-start gap-2.5">
+        <span
+          className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+            notification.is_read ? 'bg-transparent' : severityMeta.dotClassName
+          }`}
+          aria-hidden="true"
+        />
+        <div className="min-w-0 flex-1">
           <p
-            className={`text-sm ${
-              !notification.is_read ? 'font-semibold text-slate-900' : 'text-slate-700'
+            className={`truncate text-sm leading-snug ${
+              notification.is_read
+                ? 'font-normal text-muted-foreground'
+                : 'font-semibold text-foreground'
             }`}
           >
             {notification.title}
           </p>
-          <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-500">
+          <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
             {notification.body}
           </p>
-          <div className="mt-2 flex items-center gap-1 text-xs font-medium text-slate-400">
-            <Clock className="h-3 w-3" />
-            {formatRelativeDate(notification.created_at)}
-          </div>
+          <p
+            className="mt-1.5 font-mono text-[11px] text-muted-foreground/80 tabular-nums"
+            title={formatUtcNotificationTimestamp(notification.created_at)}
+          >
+            {formatRelativeNotificationTime(notification.created_at)}
+          </p>
         </div>
-        {!notification.is_read && (
+
+        {!notification.is_read ? (
           <Button
             type="button"
             variant="ghost"
             size="icon"
+            disabled={disabled}
             onClick={() => onMarkAsRead(notification.id)}
-            className="h-7 w-7 text-blue-600 hover:bg-blue-100 hover:text-blue-800"
+            className="h-7 w-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground"
             title="Mark as read"
-            aria-label="Mark as read"
+            aria-label={`Mark "${notification.title}" as read`}
           >
-            <Check className="h-4 w-4" />
+            <Check aria-hidden="true" className="h-3.5 w-3.5" />
           </Button>
-        )}
+        ) : null}
       </div>
     </li>
   );
 }
 
-export const NotificationBell: React.FC<NotificationContext> = (props) => {
-  const { data: notifications = [], isLoading, isError } = useNotifications(props);
-  const markAsRead = useMarkNotificationAsRead(props);
+export function NotificationBell({
+  tenantId,
+  userId,
+  accessToken,
+  apiUrl,
+  httpClient,
+  logger,
+  onViewAll,
+}: NotificationBellProps) {
+  const [open, setOpen] = useState(false);
 
-  const unreadCount = notifications.filter((n) => !n.is_read).length;
+  const ctx = useMemo<NotificationContext>(
+    () => ({ tenantId, userId, accessToken, apiUrl, httpClient, logger }),
+    [accessToken, apiUrl, httpClient, logger, tenantId, userId],
+  );
+  const { data: rawNotifications, isLoading, isError, refetch } = useNotifications(ctx);
+  const notifications = useMemo(() => rawNotifications ?? [], [rawNotifications]);
+
+  const markAsRead = useMarkNotificationAsRead(ctx);
+  const markAllAsRead = useMarkAllNotificationsAsRead(ctx);
+
+  const unreadIds = useMemo(
+    () => notifications.filter((n) => !n.is_read).map((n) => n.id),
+    [notifications],
+  );
+  const unreadCount = unreadIds.length;
+  const badgeText = formatUnreadBadgeCount(unreadCount);
+  const visibleItems = useMemo(() => notifications.slice(0, BELL_PREVIEW_LIMIT), [notifications]);
 
   const handleMarkAsRead = (id: string): void => {
     markAsRead.mutate(id, {
@@ -76,64 +124,142 @@ export const NotificationBell: React.FC<NotificationContext> = (props) => {
           toast.error(result.error.message || 'Failed to mark notification as read');
         }
       },
+      onError: () => {
+        toast.error('Failed to mark notification as read');
+      },
     });
   };
 
+  const handleMarkAllAsRead = (): void => {
+    if (unreadIds.length === 0) return;
+    markAllAsRead.mutate(unreadIds, {
+      onSuccess: (outcome) => {
+        if (outcome.failedIds.length > 0) {
+          toast.error(`Failed to mark ${outcome.failedIds.length} notification(s) as read`);
+        }
+      },
+      onError: () => {
+        toast.error('Failed to mark notifications as read');
+      },
+    });
+  };
+
+  const handleViewAll = (): void => {
+    setOpen(false);
+    onViewAll?.();
+  };
+
   return (
-    <Popover>
+    <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
           type="button"
           variant="ghost"
           size="icon"
-          className="relative rounded-full hover:bg-slate-100"
-          aria-label="Notifications"
+          className="relative h-8 w-8 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+          aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'}
         >
-          <Bell className="h-5 w-5 text-slate-600" />
-          {unreadCount > 0 && (
-            <span className="animate-in fade-in zoom-in absolute top-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-red-500 text-xs font-bold text-white duration-300">
-              {unreadCount}
+          <Bell aria-hidden="true" className="h-4 w-4" />
+          {unreadCount > 0 ? (
+            <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 font-mono text-[10px] font-semibold text-destructive-foreground tabular-nums">
+              {badgeText}
             </span>
-          )}
+          ) : null}
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-80 overflow-hidden border-slate-200 p-0 shadow-lg">
-        <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-3">
-          <h3 className="text-sm font-semibold text-slate-800">Notifications</h3>
-          {unreadCount > 0 && (
-            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-500">
-              {unreadCount} New
-            </span>
-          )}
+
+      <PopoverContent
+        align="end"
+        className="w-96 overflow-hidden border-border bg-popover p-0 text-popover-foreground shadow-lg"
+      >
+        <div className="flex items-center justify-between border-b border-border bg-muted/40 px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <h3 className="text-xs font-semibold tracking-tight text-foreground">Notifications</h3>
+            {unreadCount > 0 ? (
+              <span className="rounded-full bg-destructive/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-destructive tabular-nums">
+                {unreadCount} unread
+              </span>
+            ) : null}
+          </div>
+
+          {unreadCount > 0 ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+              disabled={markAllAsRead.isPending}
+              onClick={handleMarkAllAsRead}
+            >
+              <CheckCheck aria-hidden="true" className="h-3 w-3" />
+              Mark all read
+            </Button>
+          ) : null}
         </div>
-        <div className="max-h-72 overflow-y-auto">
+
+        <div className="max-h-80 overflow-y-auto">
           {isLoading ? (
-            <div className="flex items-center justify-center py-8">
-              <div className="h-6 w-6 animate-spin rounded-full border-b-2 border-indigo-600" />
+            <div className="space-y-3 p-4">
+              {Array.from({ length: 3 }, (_, idx) => (
+                <div key={idx} className="space-y-1.5">
+                  <Skeleton className="h-3.5 w-3/4" />
+                  <Skeleton className="h-3 w-full" />
+                  <Skeleton className="h-2.5 w-20" />
+                </div>
+              ))}
             </div>
           ) : isError ? (
-            <div className="flex flex-col items-center justify-center py-10 text-red-500">
-              <Bell className="mb-2 h-10 w-10 opacity-20" />
-              <p className="text-sm">Failed to load notifications</p>
+            <div className="flex flex-col items-center justify-center gap-2 px-4 py-8 text-center">
+              <Bell aria-hidden="true" className="h-7 w-7 text-destructive/60" />
+              <p className="text-xs font-medium text-foreground">Failed to load notifications</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 text-xs"
+                onClick={() => void refetch()}
+              >
+                <RefreshCw aria-hidden="true" className="h-3 w-3" />
+                Retry
+              </Button>
             </div>
-          ) : notifications.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-10 text-slate-500">
-              <Bell className="mb-2 h-10 w-10 opacity-20" />
-              <p className="text-sm">No new notifications</p>
+          ) : visibleItems.length === 0 ? (
+            <div className="flex flex-col items-center justify-center px-4 py-10 text-center">
+              <Bell aria-hidden="true" className="mb-2 h-7 w-7 text-muted-foreground/40" />
+              <p className="text-xs font-medium text-foreground">You&apos;re all caught up</p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                New system and EDI alerts will appear here.
+              </p>
             </div>
           ) : (
-            <ul className="divide-y divide-slate-100">
-              {notifications.map((notification) => (
+            <ul className="divide-y divide-border/60">
+              {visibleItems.map((notification) => (
                 <NotificationBellItem
                   key={notification.id}
                   notification={notification}
                   onMarkAsRead={handleMarkAsRead}
+                  disabled={markAsRead.isPending && markAsRead.variables === notification.id}
                 />
               ))}
             </ul>
           )}
         </div>
+
+        {onViewAll ? (
+          <div className="border-t border-border bg-muted/20 p-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 w-full justify-between text-xs text-muted-foreground hover:text-foreground"
+              onClick={handleViewAll}
+            >
+              <span>View all notifications</span>
+              <ArrowRight aria-hidden="true" className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        ) : null}
       </PopoverContent>
     </Popover>
   );
-};
+}

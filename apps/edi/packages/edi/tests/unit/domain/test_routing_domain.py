@@ -1,7 +1,7 @@
 """Unit tests for EDI Routing Behavioral Aggregates and Read-Only Webhook Value Object.
 
 Verifies:
-- InboundRoute, OutboundRoute, OutboundEdiHeader aggregates, and read-only Webhook Value Object
+- InboundRoute, OutboundRoute, EdiEnvelope (X12 & EDIFACT) aggregates, and Webhook Value Object
 - Destination mutual exclusivity enforcement (bind_destination & atomic update)
 - Timezone-aware UTC timestamps, identity equality, and no-op update guards
 - Invariant validation returning Result[T, EdiRoutingError] without exceptions
@@ -23,19 +23,27 @@ from edi.domain.enums import EdiEventType
 from edi.domain.events import ProvisioningEvent
 from edi.domain.exceptions import EdiErrorCode, EdiRoutingError
 from edi.domain.routing.destination import RouteDestination
-from edi.domain.routing.enums import EdiConnectionType, EdiDirection, ProcessingMode
+from edi.domain.routing.edi_envelope import EdiEnvelope, EdiEnvelopeHeaders
+from edi.domain.routing.enums import (
+    EdiConnectionType,
+    EdiDirection,
+    EdiEnvelopeStandard,
+    EdiUsageIndicator,
+    ProcessingMode,
+)
 from edi.domain.routing.inbound_route import InboundRoute
-from edi.domain.routing.outbound_header import EdiEnvelopeHeaders, OutboundEdiHeader
 from edi.domain.routing.outbound_route import OutboundRoute
 from edi.domain.routing.webhook import Webhook
 
 
 def test_inbound_route_creation_success_with_single_destination() -> None:
     tenant_id = generate_id(EdiIdPrefix.TENANT)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
     webhook_id = generate_id(EdiIdPrefix.EDI_WEBHOOK)
 
     result = InboundRoute.create(
         tenant_id=tenant_id,
+        trading_partner_id=trading_partner_id,
         isa_sender_id="SENDER1",
         isa_receiver_id="RECEIVER1",
         transaction_type="850",
@@ -52,8 +60,8 @@ def test_inbound_route_creation_success_with_single_destination() -> None:
     assert route.isa_receiver_id == "RECEIVER1"
     assert route.transaction_type == "850"
     assert route.webhook_id == webhook_id
-    assert route.as2_partner_id is None
-    assert route.sftp_partner_id is None
+    assert route.as2_connection_id is None
+    assert route.sftp_connection_id is None
     assert route.connection_type == EdiConnectionType.WEBHOOK
     assert route.direction == EdiDirection.INBOUND
     assert route.active is False
@@ -73,15 +81,17 @@ def test_inbound_route_creation_success_with_single_destination() -> None:
 
 def test_inbound_route_creation_fails_when_multiple_destinations_specified() -> None:
     tenant_id = generate_id(EdiIdPrefix.TENANT)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
     webhook_id = generate_id(EdiIdPrefix.EDI_WEBHOOK)
-    as2_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+    as2_connection_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION)
 
     result = InboundRoute.create(
         tenant_id=tenant_id,
+        trading_partner_id=trading_partner_id,
         isa_sender_id="SENDER1",
         isa_receiver_id="RECEIVER1",
         webhook_id=webhook_id,
-        as2_partner_id=as2_partner_id,
+        as2_connection_id=as2_connection_id,
     )
 
     assert result.is_err
@@ -90,9 +100,22 @@ def test_inbound_route_creation_fails_when_multiple_destinations_specified() -> 
     assert error.code == EdiErrorCode.INVALID_DESTINATION_MUTUAL_EXCLUSIVITY
 
 
+def test_inbound_route_creation_fails_when_trading_partner_id_is_blank() -> None:
+    result = InboundRoute.create(
+        tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id="   ",
+        isa_sender_id="SENDER1",
+        isa_receiver_id="RECEIVER1",
+        webhook_id=generate_id(EdiIdPrefix.EDI_WEBHOOK),
+    )
+    assert result.is_err
+    assert result.unwrap_err().code == EdiErrorCode.INVALID_MATCHING_CRITERIA
+
+
 def test_inbound_route_creation_fails_when_sender_or_receiver_is_blank() -> None:
     result = InboundRoute.create(
         tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
         isa_sender_id="",
         isa_receiver_id="RECEIVER1",
         webhook_id=generate_id(EdiIdPrefix.EDI_WEBHOOK),
@@ -101,10 +124,11 @@ def test_inbound_route_creation_fails_when_sender_or_receiver_is_blank() -> None
     assert result.unwrap_err().code == EdiErrorCode.INVALID_MATCHING_CRITERIA
 
 
-def test_inbound_route_bind_destination_switches_target_and_emits_event() -> None:
-    as2_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+def test_inbound_route_bind_destination_switches_target() -> None:
+    as2_connection_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION)
     route = InboundRoute.create(
         tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
         isa_sender_id="SENDER1",
         isa_receiver_id="RECEIVER1",
         webhook_id=generate_id(EdiIdPrefix.EDI_WEBHOOK),
@@ -112,13 +136,13 @@ def test_inbound_route_bind_destination_switches_target_and_emits_event() -> Non
     _ = route.pull_domain_events()
 
     bind_res = route.bind_destination(
-        as2_partner_id=as2_partner_id,
+        as2_connection_id=as2_connection_id,
         destination_name="Acme AS2 Target",
     )
     assert bind_res.is_ok
     assert route.webhook_id is None
-    assert route.as2_partner_id == as2_partner_id
-    assert route.sftp_partner_id is None
+    assert route.as2_connection_id == as2_connection_id
+    assert route.sftp_connection_id is None
     assert route.connection_type == EdiConnectionType.AS2
     assert route.destination_name == "Acme AS2 Target"
 
@@ -132,6 +156,7 @@ def test_inbound_route_bind_destination_switches_target_and_emits_event() -> Non
 def test_inbound_route_bind_destination_fails_on_multiple_targets() -> None:
     route = InboundRoute.create(
         tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
         isa_sender_id="SENDER1",
         isa_receiver_id="RECEIVER1",
         webhook_id=generate_id(EdiIdPrefix.EDI_WEBHOOK),
@@ -140,17 +165,18 @@ def test_inbound_route_bind_destination_fails_on_multiple_targets() -> None:
 
     bind_res = route.bind_destination(
         webhook_id=generate_id(EdiIdPrefix.EDI_WEBHOOK),
-        sftp_partner_id=generate_id(EdiIdPrefix.EDI_SFTP_PARTNER),
+        sftp_connection_id=generate_id(EdiIdPrefix.EDI_SFTP_CONNECTION),
     )
     assert bind_res.is_err
     assert bind_res.unwrap_err().code == EdiErrorCode.INVALID_DESTINATION_MUTUAL_EXCLUSIVITY
     assert len(route.pull_domain_events()) == 0
 
 
-def test_inbound_route_activation_deactivation_and_deletion_lifecycle() -> None:
+def test_inbound_route_lifecycle_transitions() -> None:
     del_idem = generate_id(SystemIdPrefix.IDEMPOTENCY)
     route = InboundRoute.create(
         tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
         isa_sender_id="SENDER1",
         isa_receiver_id="RECEIVER1",
         webhook_id=generate_id(EdiIdPrefix.EDI_WEBHOOK),
@@ -189,14 +215,15 @@ def test_inbound_route_activation_deactivation_and_deletion_lifecycle() -> None:
     assert del_events[0].idempotency_key == del_idem
 
 
-def test_inbound_route_update_matching_criteria_and_atomic_update() -> None:
+def test_inbound_route_atomic_update_emits_single_event() -> None:
     webhook_id = generate_id(EdiIdPrefix.EDI_WEBHOOK)
-    as2_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
-    trading_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+    as2_connection_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
     upd_idem = generate_id(SystemIdPrefix.IDEMPOTENCY)
 
     route = InboundRoute.create(
         tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
         isa_sender_id="OLD_SND",
         isa_receiver_id="OLD_RCV",
         webhook_id=webhook_id,
@@ -218,7 +245,7 @@ def test_inbound_route_update_matching_criteria_and_atomic_update() -> None:
         name="Updated PO Ack",
         trading_partner_id=trading_partner_id,
         webhook_id=None,
-        as2_partner_id=as2_partner_id,
+        as2_connection_id=as2_connection_id,
         active=True,
         idempotency_key=upd_idem,
     )
@@ -231,7 +258,7 @@ def test_inbound_route_update_matching_criteria_and_atomic_update() -> None:
     assert route.processing_mode == ProcessingMode.PASSTHROUGH
     assert route.name == "Updated PO Ack"
     assert route.trading_partner_id == trading_partner_id
-    assert route.as2_partner_id == as2_partner_id
+    assert route.as2_connection_id == as2_connection_id
     assert route.webhook_id is None
     assert route.active is True
 
@@ -242,9 +269,10 @@ def test_inbound_route_update_matching_criteria_and_atomic_update() -> None:
     assert events[0].event_type == EdiEventType.edi_inbound_route_updated
     assert events[0].idempotency_key == upd_idem
 
-    # Atomic failure leaves state untouched
+    # Atomic failure leaves state untouched (clearing both trading_partner_id and ISA fails)
     bad_upd = route.update(
         name="Should Not Apply",
+        trading_partner_id=None,
         isa_sender_id="   ",
         webhook_id=UNSET,
     )
@@ -253,22 +281,25 @@ def test_inbound_route_update_matching_criteria_and_atomic_update() -> None:
     assert len(route.pull_domain_events()) == 0
 
 
-def test_outbound_route_creation_and_destination_exclusivity() -> None:
+def test_outbound_route_creation_enforces_destination_exclusivity() -> None:
     tenant_id = generate_id(EdiIdPrefix.TENANT)
-    as2_target_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+    as2_target_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION)
 
     result = OutboundRoute.create(
         tenant_id=tenant_id,
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
         name="Outbound Invoices",
-        as2_partner_id=as2_target_id,
+        as2_connection_id=as2_target_id,
     )
     assert result.is_ok
     route = result.unwrap()
     assert route.id.startswith("edi_outb_rt_")
-    assert route.as2_partner_id == as2_target_id
+    assert route.as2_connection_id == as2_target_id
     assert route.connection_type == EdiConnectionType.AS2
     assert route.direction == EdiDirection.OUTBOUND
-    assert route.active is False
+    assert route.transaction_type == "*"
+    assert route.edi_envelope_id is None
+    assert route.active is True
     assert route.created_at.tzinfo is not None
     assert route.updated_at.tzinfo is not None
     assert route != replace(route)
@@ -282,24 +313,26 @@ def test_outbound_route_creation_and_destination_exclusivity() -> None:
     # Multiple targets fail
     bad_res = OutboundRoute.create(
         tenant_id=tenant_id,
-        as2_partner_id=generate_id(EdiIdPrefix.EDI_AS2_PARTNER),
-        sftp_partner_id=generate_id(EdiIdPrefix.EDI_SFTP_PARTNER),
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
+        as2_connection_id=generate_id(EdiIdPrefix.EDI_AS2_CONNECTION),
+        sftp_connection_id=generate_id(EdiIdPrefix.EDI_SFTP_CONNECTION),
     )
     assert bad_res.is_err
     assert bad_res.unwrap_err().code == EdiErrorCode.INVALID_DESTINATION_MUTUAL_EXCLUSIVITY
 
 
-def test_outbound_route_atomic_update_activation_and_deletion() -> None:
-    as2_target_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
-    sftp_partner_id = generate_id(EdiIdPrefix.EDI_SFTP_PARTNER)
-    trading_partner_id = generate_id(EdiIdPrefix.EDI_SFTP_PARTNER)
+def test_outbound_route_atomic_update_lifecycle() -> None:
+    as2_target_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION)
+    sftp_connection_id = generate_id(EdiIdPrefix.EDI_SFTP_CONNECTION)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
     upd_idem = generate_id(SystemIdPrefix.IDEMPOTENCY)
     del_idem = generate_id(SystemIdPrefix.IDEMPOTENCY)
 
     route = OutboundRoute.create(
         tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=trading_partner_id,
         name="Initial Outbound",
-        as2_partner_id=as2_target_id,
+        as2_connection_id=as2_target_id,
     ).unwrap()
     _ = route.pull_domain_events()
 
@@ -312,16 +345,16 @@ def test_outbound_route_atomic_update_activation_and_deletion() -> None:
     upd = route.update(
         name="SFTP Invoices",
         trading_partner_id=trading_partner_id,
-        as2_partner_id=None,
-        sftp_partner_id=sftp_partner_id,
+        as2_connection_id=None,
+        sftp_connection_id=sftp_connection_id,
         active=True,
         idempotency_key=upd_idem,
     )
     assert upd.is_ok
     assert route.name == "SFTP Invoices"
     assert route.trading_partner_id == trading_partner_id
-    assert route.as2_partner_id is None
-    assert route.sftp_partner_id == sftp_partner_id
+    assert route.as2_connection_id is None
+    assert route.sftp_connection_id == sftp_connection_id
     assert route.connection_type == EdiConnectionType.SFTP
     assert route.active is True
 
@@ -344,10 +377,27 @@ def test_outbound_route_atomic_update_activation_and_deletion() -> None:
     assert del_events[0].event_type == EdiEventType.edi_outbound_route_deleted
 
 
+def test_outbound_route_update_rejects_null_trading_partner_id() -> None:
+    partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
+    route = OutboundRoute.create(
+        tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=partner_id,
+        name="Outbound Route",
+        as2_connection_id=generate_id(EdiIdPrefix.EDI_AS2_CONNECTION),
+    ).unwrap()
+    _ = route.pull_domain_events()
+
+    bad_res = route.update(trading_partner_id=None)
+    assert bad_res.is_err
+    assert bad_res.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
+    assert route.trading_partner_id == partner_id
+    assert len(route.pull_domain_events()) == 0
+
+
 def test_route_destination_value_object_mutual_exclusivity() -> None:
     wh_id = generate_id(EdiIdPrefix.EDI_WEBHOOK)
-    as2_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
-    sftp_id = generate_id(EdiIdPrefix.EDI_SFTP_PARTNER)
+    as2_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION)
+    sftp_id = generate_id(EdiIdPrefix.EDI_SFTP_CONNECTION)
 
     wh_dest = RouteDestination.for_webhook(wh_id, "Webhook Target")
     assert wh_dest.target_id == wh_id
@@ -362,17 +412,18 @@ def test_route_destination_value_object_mutual_exclusivity() -> None:
     assert sftp_dest.target_id == sftp_id
     assert sftp_dest.connection_type == EdiConnectionType.SFTP
 
-    bad_res = RouteDestination.from_targets(webhook_id=wh_id, as2_partner_id=as2_id)
+    bad_res = RouteDestination.from_targets(webhook_id=wh_id, as2_connection_id=as2_id)
     assert bad_res.is_err
     assert bad_res.unwrap_err().code == EdiErrorCode.INVALID_DESTINATION_MUTUAL_EXCLUSIVITY
 
 
 def test_route_binding_using_value_object() -> None:
     wh_init_id = generate_id(EdiIdPrefix.EDI_WEBHOOK)
-    as2_dest_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+    as2_dest_id = generate_id(EdiIdPrefix.EDI_AS2_CONNECTION)
 
     route = InboundRoute.create(
         tenant_id=generate_id(EdiIdPrefix.TENANT),
+        trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
         isa_sender_id="SENDER1",
         isa_receiver_id="RECEIVER1",
         destination=RouteDestination.for_webhook(wh_init_id),
@@ -385,74 +436,201 @@ def test_route_binding_using_value_object() -> None:
     rebind = route.bind_destination(new_dest)
     assert rebind.is_ok
     assert route.webhook_id is None
-    assert route.as2_partner_id == as2_dest_id
+    assert route.as2_connection_id == as2_dest_id
     assert route.destination_name == "Partner 88"
     assert route.connection_type == EdiConnectionType.AS2
 
 
-def test_outbound_edi_header_lifecycle() -> None:
+def test_edi_envelope_x12_lifecycle() -> None:
     tenant_id = generate_id(EdiIdPrefix.TENANT)
-    trading_partner_id = generate_id(EdiIdPrefix.EDI_AS2_PARTNER)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
 
-    bad_res = OutboundEdiHeader.create(
+    # Rejects blank trading_partner_id
+    bad_res = EdiEnvelope.create(
         tenant_id=tenant_id,
         trading_partner_id="",
-        isa_sender_id="SND",
-        isa_receiver_id="RCV",
+        name="Walmart X12",
+        standard="X12",
+        interchange_sender_id="SND",
+        interchange_receiver_id="RCV",
+        gs_sender_id="SND",
+        gs_receiver_id="RCV",
     )
     assert bad_res.is_err
     assert bad_res.unwrap_err().code == EdiErrorCode.INVALID_MATCHING_CRITERIA
 
-    res = OutboundEdiHeader.create(
+    # Rejects X12 with syntax_identifier
+    bad_syntax = EdiEnvelope.create(
         tenant_id=tenant_id,
         trading_partner_id=trading_partner_id,
-        isa_sender_id="SND01",
-        isa_receiver_id="RCV01",
-        transaction_type="810",
-        default_standard="X12",
-        default_version="004010",
+        name="Walmart X12",
+        standard="X12",
+        interchange_sender_id="SND",
+        interchange_receiver_id="RCV",
+        gs_sender_id="SND",
+        gs_receiver_id="RCV",
+        syntax_identifier="UNOA:3",
+    )
+    assert bad_syntax.is_err
+
+    res = EdiEnvelope.create(
+        tenant_id=tenant_id,
+        trading_partner_id=trading_partner_id,
+        name="Walmart Prod X12",
+        standard="X12",
+        version="005010",
+        usage_indicator="P",
+        interchange_sender_qualifier="ZZ",
+        interchange_sender_id="SND01",
+        interchange_receiver_qualifier="08",
+        interchange_receiver_id="RCV01",
+        gs_sender_id="GS_SND01",
+        gs_receiver_id="GS_RCV01",
     )
     assert res.is_ok
-    header = res.unwrap()
-    assert header.id.startswith("edi_outb_hdr_")
-    assert header.created_at.tzinfo is not None
-    assert header.updated_at.tzinfo is not None
-    assert header != replace(header)
-    assert isinstance(hash(header), int)
-    events = header.pull_domain_events()
+    envelope = res.unwrap()
+    assert envelope.id.startswith("edi_env_")
+    assert envelope.standard == EdiEnvelopeStandard.X12
+    assert envelope.usage_indicator == EdiUsageIndicator.PRODUCTION
+    assert envelope.syntax_identifier is None
+    assert envelope.created_at.tzinfo is not None
+    assert envelope.updated_at.tzinfo is not None
+    assert envelope != replace(envelope)
+    assert isinstance(hash(envelope), int)
+    events = envelope.pull_domain_events()
     assert len(events) == 1
     assert isinstance(events[0], ProvisioningEvent)
-    assert events[0].event_type == EdiEventType.edi_header_created
+    assert events[0].event_type == EdiEventType.edi_envelope_created
 
     # No-op update emits zero events
-    noop_upd = header.update(isa_sender_id="SND01")
+    noop_upd = envelope.update(interchange_sender_id="SND01")
     assert noop_upd.is_ok
-    assert len(header.pull_domain_events()) == 0
+    assert len(envelope.pull_domain_events()) == 0
 
-    upd_bad = header.update(isa_sender_id="  ")
+    upd_bad = envelope.update(interchange_sender_id="  ")
     assert upd_bad.is_err
-    assert header.isa_sender_id == "SND01"
+    assert envelope.interchange_sender_id == "SND01"
 
-    upd_ok = header.update(name="Acme 810 Header", gs_sender_id="GS01")
+    upd_ok = envelope.update(name="Acme 810 Envelope", gs_sender_id="GS01", usage_indicator="T")
     assert upd_ok.is_ok
-    assert header.name == "Acme 810 Header"
-    assert header.gs_sender_id == "GS01"
-    upd_events = header.pull_domain_events()
+    assert envelope.name == "Acme 810 Envelope"
+    assert envelope.gs_sender_id == "GS01"
+    assert envelope.usage_indicator == EdiUsageIndicator.TEST
+    upd_events = envelope.pull_domain_events()
     assert len(upd_events) == 1
     assert isinstance(upd_events[0], ProvisioningEvent)
-    assert upd_events[0].event_type == EdiEventType.edi_header_updated
+    assert upd_events[0].event_type == EdiEventType.edi_envelope_updated
 
-    envelope = header.to_envelope_headers(fallback_transaction_type="850")
-    assert isinstance(envelope, EdiEnvelopeHeaders)
-    assert envelope.isa_sender_id == "SND01"
-    assert envelope.transaction_type == "810"
+    headers = envelope.to_envelope_headers(transaction_type="810")
+    assert isinstance(headers, EdiEnvelopeHeaders)
+    assert headers.standard == "X12"
+    assert headers.interchange_sender_id == "SND01"
+    assert headers.gs_sender_id == "GS01"
+    assert headers.usage_indicator == "T"
+    assert headers.transaction_type == "810"
 
-    del_res = header.mark_deleted()
+    del_res = envelope.mark_deleted()
     assert del_res.is_ok
-    del_events = header.pull_domain_events()
+    del_events = envelope.pull_domain_events()
     assert len(del_events) == 1
     assert isinstance(del_events[0], ProvisioningEvent)
-    assert del_events[0].event_type == EdiEventType.edi_header_deleted
+    assert del_events[0].event_type == EdiEventType.edi_envelope_deleted
+
+
+def test_edi_envelope_edifact_invariants() -> None:
+    tenant_id = generate_id(EdiIdPrefix.TENANT)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
+
+    # Rejects EDIFACT with GS IDs
+    bad_gs = EdiEnvelope.create(
+        tenant_id=tenant_id,
+        trading_partner_id=trading_partner_id,
+        name="EU EDIFACT",
+        standard="EDIFACT",
+        interchange_sender_id="5012345678900",
+        interchange_receiver_id="5098765432100",
+        gs_sender_id="ILLEGAL_GS",
+        syntax_identifier="UNOC:3",
+    )
+    assert bad_gs.is_err
+
+    # Valid EDIFACT with 3-char qualifier 'ZZZ' and no GS IDs
+    ok_res = EdiEnvelope.create(
+        tenant_id=tenant_id,
+        trading_partner_id=trading_partner_id,
+        name="EU Prod EDIFACT",
+        standard="EDIFACT",
+        version="D96A",
+        usage_indicator="P",
+        interchange_sender_qualifier="14",
+        interchange_sender_id="5012345678900",
+        interchange_receiver_qualifier="ZZZ",
+        interchange_receiver_id="PARTNER_EU",
+        syntax_identifier="UNOC:3",
+    )
+    assert ok_res.is_ok
+    env = ok_res.unwrap()
+    assert env.standard == EdiEnvelopeStandard.EDIFACT
+    assert env.syntax_identifier == "UNOC:3"
+    assert env.gs_sender_id is None
+    assert env.gs_receiver_id is None
+    assert env.interchange_receiver_qualifier == "ZZZ"
+
+    headers = env.to_envelope_headers(transaction_type="ORDERS")
+    assert headers.standard == "EDIFACT"
+    assert headers.syntax_identifier == "UNOC:3"
+    assert headers.gs_sender_id is None
+    assert headers.transaction_type == "ORDERS"
+
+
+def test_edi_envelope_update_enforces_symmetric_standard_invariants() -> None:
+    tenant_id = generate_id(EdiIdPrefix.TENANT)
+    trading_partner_id = generate_id(EdiIdPrefix.EDI_TRADING_PARTNER)
+
+    env = EdiEnvelope.create(
+        tenant_id=tenant_id,
+        trading_partner_id=trading_partner_id,
+        name="X12 Env",
+        standard="X12",
+        interchange_sender_id="SND",
+        interchange_receiver_id="RCV",
+        gs_sender_id="SND",
+        gs_receiver_id="RCV",
+    ).unwrap()
+
+    # Explicitly setting syntax_identifier on an X12 envelope fails validation
+    bad_x12 = env.update(syntax_identifier="UNOA:3")
+    assert bad_x12.is_err
+    assert env.syntax_identifier is None
+
+    # Switching X12 -> EDIFACT auto-clears stale GS IDs when caller leaves them UNSET
+    switch_to_edifact = env.update(
+        standard="EDIFACT",
+        version="D96A",
+        syntax_identifier="UNOC:3",
+    )
+    assert switch_to_edifact.is_ok
+    assert env.standard == EdiEnvelopeStandard.EDIFACT
+    assert env.gs_sender_id is None
+    assert env.gs_receiver_id is None
+    assert env.syntax_identifier == "UNOC:3"
+
+    # Explicitly passing gs_sender_id on an EDIFACT envelope fails validation
+    bad_edifact = env.update(gs_sender_id="ILLEGAL_GS")
+    assert bad_edifact.is_err
+    assert env.gs_sender_id is None
+
+    # Switching EDIFACT -> X12 auto-clears stale syntax_identifier when caller leaves it UNSET
+    switch_to_x12 = env.update(
+        standard="X12",
+        version="005010",
+        gs_sender_id="SND",
+        gs_receiver_id="RCV",
+    )
+    assert switch_to_x12.is_ok
+    assert env.standard == EdiEnvelopeStandard.X12
+    assert env.syntax_identifier is None
+    assert env.gs_sender_id == "SND"
 
 
 def test_webhook_readonly_value_object() -> None:

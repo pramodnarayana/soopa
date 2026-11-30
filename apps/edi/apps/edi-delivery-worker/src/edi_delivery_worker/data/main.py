@@ -102,10 +102,10 @@ def _build_delivery_route_registry(
     def use_case_factory(uow_fact: UowFactory) -> ExecuteDeliveryUseCase:
         strategies = {
             "webhook_id": WebhookDeliveryStrategy(uow_fact, http_delivery, vault),
-            "sftp_partner_id": SftpDeliveryStrategy(
+            "sftp_connection_id": SftpDeliveryStrategy(
                 uow_fact, sftp_delivery, vault, field_encryption
             ),
-            "as2_partner_id": As2DeliveryStrategy(
+            "as2_connection_id": As2DeliveryStrategy(
                 uow_fact, as2_delivery, vault, crypto_service=resolved_crypto
             ),
         }
@@ -259,35 +259,32 @@ class _BaseEdiDeliveryWorkerModule(LaunchableWorker):
     async def stop(self) -> None:
         logger.info("data_edi_delivery_worker.shutting_down_gracefully")
         if self.deliver_manager:
-            results = await asyncio.gather(
-                self.deliver_manager.stop(),
-                return_exceptions=True,
-            )
-            for res in results:
-                if isinstance(res, Exception):
-                    logger.error("manager_stop_failed", exc_info=res)
+            try:
+                await self.deliver_manager.stop()
+            except Exception:
+                logger.exception("manager_stop_failed")
 
         if self.http_delivery:
             try:
                 await self.http_delivery.close()
-            except Exception as exc:
-                logger.error("http_delivery_stop_failed", exc_info=exc)
+            except Exception:
+                logger.exception("http_delivery_stop_failed")
             finally:
                 self.http_delivery = None
 
         if self.as2_delivery:
             try:
                 await self.as2_delivery.close()
-            except Exception as exc:
-                logger.error("as2_delivery_stop_failed", exc_info=exc)
+            except Exception:
+                logger.exception("as2_delivery_stop_failed")
             finally:
                 self.as2_delivery = None
 
         if self.db_router:
             try:
                 await self.db_router.close_all()
-            except Exception as exc:
-                logger.error("db_router_stop_failed", exc_info=exc)
+            except Exception:
+                logger.exception("db_router_stop_failed")
             finally:
                 self.db_router = None
 
@@ -319,7 +316,7 @@ class EdiDeliveryWorkerModule(_BaseEdiDeliveryWorkerModule):
         )
 
         self.http_delivery = HttpxDeliveryClient(validator=validate_target_url)
-        sftp_delivery = ParamikoSftpClient()
+        sftp_delivery = ParamikoSftpClient(allow_local=settings.allow_private_ips)
         self.as2_delivery = HttpxAS2DeliveryClient(
             validator=partial(validate_target_url, allow_private_ips=settings.allow_private_ips),
             allow_private_ips=settings.allow_private_ips,

@@ -1,69 +1,44 @@
-from collections.abc import Sequence
+"""In-memory Control Plane test fakes matching the V1 Self-Service EDI & AS2 Ports."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
-from typing import TypeVar
 
 from database.exceptions import DuplicateEntityError
 from database.outbox_serializer import serialize_domain_event
 from identity.domain.identity_context import PLATFORM_TENANT_ID
 from seedwork.domain.aggregate import AggregateRoot
-from seedwork.domain.types import UNSET
+from seedwork.domain.types import JsonValue
 from seedwork.events import EventEnvelope
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
 
-from edi.application.use_cases.as2_partners.create_as2_partner_use_case import (
-    CreateAS2TradingPartnerCmd,
-)
-from edi.application.use_cases.as2_partners.update_as2_partner_use_case import (
-    UpdateAS2TradingPartnerCmd,
-)
-from edi.application.use_cases.as2_partnerships.create_as2_partnership_use_case import (
-    CreateAS2PartnershipCmd,
-)
-from edi.application.use_cases.as2_partnerships.update_as2_partnership_use_case import (
-    UpdateAS2PartnershipCmd,
-)
-from edi.application.use_cases.inbound_routes.create_inbound_route_use_case import (
-    CreateInboundRouteCmd,
-)
-from edi.application.use_cases.inbound_routes.update_inbound_route_use_case import (
-    UpdateInboundRouteCmd,
-)
-from edi.application.use_cases.outbound_routes.create_outbound_route_use_case import (
-    CreateOutboundRouteCmd,
-)
-from edi.application.use_cases.outbound_routes.update_outbound_route_use_case import (
-    UpdateOutboundRouteCmd,
-)
-from edi.application.use_cases.sftp_partners.create_sftp_partner_use_case import (
-    CreateSFTPPartnerCmd,
-)
-from edi.application.use_cases.sftp_partners.update_sftp_partner_use_case import (
-    UpdateSFTPPartnerCmd,
-)
 from edi.domain.authorization.tenant import TenantFeatureFlags, TenantSummary
 from edi.domain.events import OutboxEvent
-from edi.domain.exceptions import IdempotencyConflictError, PartnerAlreadyExistsError
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
-from edi.domain.partner.sftp.partner import SFTPPartner
-from edi.domain.routing.enums import ProcessingMode
-from edi.domain.routing.inbound_route import InboundRoute
-from edi.domain.routing.isa_resolution import (
-    IsaRouteCandidate,
-    IsaTenantResolution,
-    resolve_isa_candidates,
+from edi.domain.exceptions import IdempotencyConflictError
+from edi.domain.partner.as2.connection import As2Connection
+from edi.domain.partner.as2.local_profile import LocalAs2Profile
+from edi.domain.partner.enums import PartnerEnvironment, TradingPartnerStatus
+from edi.domain.partner.partner_account import PartnerAccount
+from edi.domain.partner.sftp.connection import SftpConnection
+from edi.domain.partner.trading_partner import TradingPartner
+from edi.domain.routing.edi_envelope import EdiEnvelope
+from edi.domain.routing.inbound_resolution import (
+    InboundRouteCandidate,
+    InboundRouteResolution,
+    InboundRouteResolutionStatus,
+    resolve_inbound_route_candidates,
 )
-from edi.domain.routing.outbound_header import OutboundEdiHeader
-from edi.domain.routing.outbound_route import OutboundRoute
+from edi.domain.routing.inbound_route import InboundRoute
+from edi.domain.routing.outbound_route import OutboundRoute, select_outbound_route
 from edi.domain.routing.webhook import Webhook
 from edi.ports.outbound.tenant_repository import TenantRepositoryPort
-
-T = TypeVar("T")
+from edi.ports.outbound.tenant_slug_resolver_port import TenantRoutingInfo
 
 
 class FakeOutboxBase:
-    """Shared outbox store across repositories within a UOW to accumulate events."""
+    """Shared outbox store across repositories within a UoW to accumulate events."""
 
     def __init__(self) -> None:
         self.outbox_events: list[OutboxEvent] = []
@@ -84,127 +59,479 @@ class FakeOutboxBase:
         self.outbox_events.append(event)
 
 
+def _flush_aggregate_events(
+    outbox: FakeOutboxBase, aggregate: AggregateRoot
+) -> list[EventEnvelope]:
+    for event in aggregate.domain_events:
+        outbox.append(
+            OutboxEvent(
+                id=generate_id(SystemIdPrefix.GENERIC),
+                tenant_id=str(event.get_routing_tenant_id() or PLATFORM_TENANT_ID),
+                event_type=str(event.event_name),
+                payload=serialize_domain_event(event),
+                idempotency_key=event.idempotency_key,
+            )
+        )
+    aggregate.clear_domain_events()
+    return []
+
+
+class FakeLocalAs2ProfileRepository:
+    def __init__(self, outbox: FakeOutboxBase) -> None:
+        self.profiles: dict[str, LocalAs2Profile] = {}
+        self.outbox = outbox
+        self._connections_repo: FakeAs2ConnectionRepository | None = None
+
+    async def save(self, profile: LocalAs2Profile) -> None:
+        for existing in self.profiles.values():
+            if existing.id == profile.id:
+                continue
+            if existing.tenant_id == profile.tenant_id and existing.as2_id == profile.as2_id:
+                raise DuplicateEntityError(f"Duplicate as2_id {profile.as2_id}")
+            if (
+                profile.is_default
+                and existing.is_default
+                and existing.tenant_id == profile.tenant_id
+                and existing.environment == profile.environment
+            ):
+                raise DuplicateEntityError("Duplicate default profile for environment")
+        self.profiles[profile.id] = profile
+        _flush_aggregate_events(self.outbox, profile)
+
+    async def get_by_id(self, tenant_id: str, profile_id: str) -> LocalAs2Profile | None:
+        p = self.profiles.get(profile_id)
+        return p if p and p.tenant_id == tenant_id else None
+
+    async def get_by_as2_id(self, tenant_id: str, as2_id: str) -> LocalAs2Profile | None:
+        return next(
+            (p for p in self.profiles.values() if p.tenant_id == tenant_id and p.as2_id == as2_id),
+            None,
+        )
+
+    async def get_default(
+        self,
+        tenant_id: str,
+        environment: PartnerEnvironment = PartnerEnvironment.PROD,
+    ) -> LocalAs2Profile | None:
+        return next(
+            (
+                p
+                for p in self.profiles.values()
+                if p.tenant_id == tenant_id and p.environment == environment and p.is_default
+            ),
+            None,
+        )
+
+    async def list_profiles(self, tenant_id: str) -> Sequence[LocalAs2Profile]:
+        return [p for p in self.profiles.values() if p.tenant_id == tenant_id]
+
+    async def delete(self, profile: LocalAs2Profile) -> None:
+        self.profiles.pop(profile.id, None)
+        _flush_aggregate_events(self.outbox, profile)
+
+    async def is_referenced_by_connections(self, tenant_id: str, profile_id: str) -> bool:
+        if self._connections_repo is None:
+            return False
+        return any(
+            c.tenant_id == tenant_id and c.local_profile_id == profile_id
+            for c in self._connections_repo.connections.values()
+        )
+
+
+class FakeTradingPartnerRepository:
+    def __init__(self, outbox: FakeOutboxBase) -> None:
+        self.partners: dict[str, TradingPartner] = {}
+        self.outbox = outbox
+        self._as2_repo: FakeAs2ConnectionRepository | None = None
+        self._sftp_repo: FakeSftpConnectionRepository | None = None
+        self._inbound_repo: FakeInboundRouteRepository | None = None
+        self._outbound_repo: FakeOutboundRouteRepository | None = None
+        self._edi_envelopes_repo: FakeEdiEnvelopeRepository | None = None
+        self._partner_accounts_repo: FakePartnerAccountRepository | None = None
+
+    async def save(self, partner: TradingPartner) -> None:
+        for existing in self.partners.values():
+            if (
+                existing.id != partner.id
+                and existing.deleted_at is None
+                and existing.tenant_id == partner.tenant_id
+                and existing.name.strip().lower() == partner.name.strip().lower()
+            ):
+                raise DuplicateEntityError(f"Duplicate trading partner name {partner.name}")
+        self.partners[partner.id] = partner
+        _flush_aggregate_events(self.outbox, partner)
+
+    async def get_by_id(self, tenant_id: str, partner_id: str) -> TradingPartner | None:
+        p = self.partners.get(partner_id)
+        return p if p and p.tenant_id == tenant_id and p.deleted_at is None else None
+
+    async def get_by_name(self, tenant_id: str, name: str) -> TradingPartner | None:
+        norm = name.strip().lower()
+        return next(
+            (
+                p
+                for p in self.partners.values()
+                if p.tenant_id == tenant_id
+                and p.name.strip().lower() == norm
+                and p.deleted_at is None
+            ),
+            None,
+        )
+
+    async def list_partners(
+        self, tenant_id: str, limit: int = 100, offset: int = 0
+    ) -> Sequence[TradingPartner]:
+        items = [
+            p for p in self.partners.values() if p.tenant_id == tenant_id and p.deleted_at is None
+        ]
+        return items[offset : offset + limit]
+
+    async def delete(self, partner: TradingPartner) -> None:
+        if partner.id in self.partners:
+            self.partners[partner.id].deleted_at = datetime.now(UTC)
+        _flush_aggregate_events(self.outbox, partner)
+
+    async def has_active_dependencies(self, tenant_id: str, partner_id: str) -> bool:
+        if self._as2_repo and any(
+            c.tenant_id == tenant_id and c.trading_partner_id == partner_id
+            for c in self._as2_repo.connections.values()
+        ):
+            return True
+        if self._sftp_repo and any(
+            c.tenant_id == tenant_id and c.trading_partner_id == partner_id and c.deleted_at is None
+            for c in self._sftp_repo.connections.values()
+        ):
+            return True
+        if self._inbound_repo and any(
+            r.tenant_id == tenant_id and r.trading_partner_id == partner_id
+            for r in self._inbound_repo.inbound_routes.values()
+        ):
+            return True
+        if self._edi_envelopes_repo and any(
+            e.tenant_id == tenant_id and e.trading_partner_id == partner_id
+            for e in self._edi_envelopes_repo._envelopes.values()
+        ):
+            return True
+        if self._partner_accounts_repo and any(
+            a.tenant_id == tenant_id and a.trading_partner_id == partner_id and a.deleted_at is None
+            for a in self._partner_accounts_repo.accounts.values()
+        ):
+            return True
+        return bool(
+            self._outbound_repo
+            and any(
+                r.tenant_id == tenant_id and r.trading_partner_id == partner_id
+                for r in self._outbound_repo.outbound_routes.values()
+            )
+        )
+
+
+class FakePartnerAccountRepository:
+    def __init__(self, outbox: FakeOutboxBase) -> None:
+        self.accounts: dict[str, PartnerAccount] = {}
+        self.outbox = outbox
+        self._inbound_repo: FakeInboundRouteRepository | None = None
+        self._outbound_repo: FakeOutboundRouteRepository | None = None
+
+    async def save(self, account: PartnerAccount) -> None:
+        norm_account_id = account.account_id.strip().lower()
+        for existing in self.accounts.values():
+            if existing.id == account.id or existing.deleted_at is not None:
+                continue
+            if (
+                existing.tenant_id == account.tenant_id
+                and existing.account_id.strip().lower() == norm_account_id
+            ):
+                raise DuplicateEntityError(
+                    f"Active partner account with account_id '{account.account_id}' already exists"
+                )
+        self.accounts[account.id] = account
+        _flush_aggregate_events(self.outbox, account)
+
+    async def delete(self, account: PartnerAccount) -> None:
+        if account.id in self.accounts:
+            self.accounts[account.id].deleted_at = datetime.now(UTC)
+        _flush_aggregate_events(self.outbox, account)
+
+    async def get_by_id(self, tenant_id: str, partner_account_id: str) -> PartnerAccount | None:
+        acct = self.accounts.get(partner_account_id)
+        return acct if acct and acct.tenant_id == tenant_id and acct.deleted_at is None else None
+
+    async def get_by_account_id(self, tenant_id: str, account_id: str) -> PartnerAccount | None:
+        norm = account_id.strip().lower()
+        return next(
+            (
+                a
+                for a in self.accounts.values()
+                if a.tenant_id == tenant_id
+                and a.deleted_at is None
+                and a.account_id.strip().lower() == norm
+            ),
+            None,
+        )
+
+    async def list_accounts(
+        self, tenant_id: str, *, trading_partner_id: str | None = None
+    ) -> Sequence[PartnerAccount]:
+        return [
+            a
+            for a in self.accounts.values()
+            if a.tenant_id == tenant_id
+            and a.deleted_at is None
+            and (trading_partner_id is None or a.trading_partner_id == trading_partner_id)
+        ]
+
+    async def is_in_use(self, tenant_id: str, partner_account_id: str) -> bool:
+        if self._inbound_repo and any(
+            r.tenant_id == tenant_id and r.partner_account_id == partner_account_id
+            for r in self._inbound_repo.inbound_routes.values()
+        ):
+            return True
+        return bool(
+            self._outbound_repo
+            and any(
+                r.tenant_id == tenant_id and r.partner_account_id == partner_account_id
+                for r in self._outbound_repo.outbound_routes.values()
+            )
+        )
+
+
+class FakeAs2ConnectionRepository:
+    def __init__(
+        self,
+        outbox: FakeOutboxBase,
+        local_profiles: FakeLocalAs2ProfileRepository,
+        trading_partners: FakeTradingPartnerRepository | None = None,
+    ) -> None:
+        self.connections: dict[str, As2Connection] = {}
+        self.outbox = outbox
+        self._local_profiles = local_profiles
+        self._trading_partners = trading_partners
+        self._inbound_repo: FakeInboundRouteRepository | None = None
+        self._outbound_repo: FakeOutboundRouteRepository | None = None
+
+    async def save(self, connection: As2Connection) -> None:
+        for existing in self.connections.values():
+            if (
+                existing.id != connection.id
+                and existing.tenant_id == connection.tenant_id
+                and existing.local_profile_id == connection.local_profile_id
+                and existing.remote_as2_id == connection.remote_as2_id
+            ):
+                raise DuplicateEntityError("Duplicate AS2 connection pair")
+        self.connections[connection.id] = connection
+        _flush_aggregate_events(self.outbox, connection)
+
+    async def get_by_id(self, tenant_id: str, connection_id: str) -> As2Connection | None:
+        c = self.connections.get(connection_id)
+        return c if c and c.tenant_id == tenant_id else None
+
+    async def get_by_as2_headers(
+        self,
+        *,
+        tenant_id: str,
+        local_as2_id: str,
+        remote_as2_id: str,
+    ) -> tuple[As2Connection, LocalAs2Profile] | None:
+        for conn in self.connections.values():
+            if conn.tenant_id != tenant_id or not conn.active:
+                continue
+            if conn.remote_as2_id != remote_as2_id:
+                continue
+            if self._trading_partners is not None:
+                partner = self._trading_partners.partners.get(conn.trading_partner_id)
+                if (
+                    partner is None
+                    or partner.tenant_id != tenant_id
+                    or partner.deleted_at is not None
+                    or partner.status != TradingPartnerStatus.ACTIVE
+                ):
+                    continue
+            profile = self._local_profiles.profiles.get(conn.local_profile_id)
+            if (
+                profile is not None
+                and profile.tenant_id == tenant_id
+                and profile.active
+                and profile.as2_id == local_as2_id
+            ):
+                return (conn, profile)
+        return None
+
+    async def get_with_local_profile(
+        self, tenant_id: str, connection_id: str
+    ) -> tuple[As2Connection, LocalAs2Profile] | None:
+        conn = await self.get_by_id(tenant_id, connection_id)
+        if conn is None:
+            return None
+        profile = self._local_profiles.profiles.get(conn.local_profile_id)
+        if profile is None or profile.tenant_id != tenant_id:
+            return None
+        return (conn, profile)
+
+    async def list_connections(
+        self, tenant_id: str, *, trading_partner_id: str | None = None
+    ) -> Sequence[As2Connection]:
+        return [
+            c
+            for c in self.connections.values()
+            if c.tenant_id == tenant_id
+            and (trading_partner_id is None or c.trading_partner_id == trading_partner_id)
+        ]
+
+    async def delete(self, connection: As2Connection) -> None:
+        self.connections.pop(connection.id, None)
+        _flush_aggregate_events(self.outbox, connection)
+
+    async def is_referenced_by_routes(self, tenant_id: str, connection_id: str) -> bool:
+        if self._inbound_repo and any(
+            r.tenant_id == tenant_id and r.as2_connection_id == connection_id
+            for r in self._inbound_repo.inbound_routes.values()
+        ):
+            return True
+        return bool(
+            self._outbound_repo
+            and any(
+                r.tenant_id == tenant_id and r.as2_connection_id == connection_id
+                for r in self._outbound_repo.outbound_routes.values()
+            )
+        )
+
+
+class FakeSftpConnectionRepository:
+    def __init__(self, outbox: FakeOutboxBase) -> None:
+        self.connections: dict[str, SftpConnection] = {}
+        self.outbox = outbox
+        self._inbound_repo: FakeInboundRouteRepository | None = None
+        self._outbound_repo: FakeOutboundRouteRepository | None = None
+
+    async def save(self, connection: SftpConnection) -> None:
+        self.connections[connection.id] = connection
+        _flush_aggregate_events(self.outbox, connection)
+
+    async def get_by_id(self, tenant_id: str, connection_id: str) -> SftpConnection | None:
+        c = self.connections.get(connection_id)
+        return c if c and c.tenant_id == tenant_id and c.deleted_at is None else None
+
+    async def list_connections(
+        self, tenant_id: str, *, trading_partner_id: str | None = None
+    ) -> Sequence[SftpConnection]:
+        return [
+            c
+            for c in self.connections.values()
+            if c.tenant_id == tenant_id
+            and c.deleted_at is None
+            and (trading_partner_id is None or c.trading_partner_id == trading_partner_id)
+        ]
+
+    async def delete(self, connection: SftpConnection) -> None:
+        if connection.id in self.connections:
+            self.connections[connection.id].deleted_at = datetime.now(UTC)
+        _flush_aggregate_events(self.outbox, connection)
+
+    async def is_referenced_by_routes(self, tenant_id: str, connection_id: str) -> bool:
+        if self._inbound_repo and any(
+            r.tenant_id == tenant_id and r.sftp_connection_id == connection_id
+            for r in self._inbound_repo.inbound_routes.values()
+        ):
+            return True
+        return bool(
+            self._outbound_repo
+            and any(
+                r.tenant_id == tenant_id and r.sftp_connection_id == connection_id
+                for r in self._outbound_repo.outbound_routes.values()
+            )
+        )
+
+
 class FakeInboundRouteRepository:
     def __init__(self, outbox: FakeOutboxBase) -> None:
         self.inbound_routes: dict[str, InboundRoute] = {}
         self.outbox = outbox
 
-    async def get_inbound_routes(self, tenant_id: str) -> list[object]:
-        return [r for r in self.inbound_routes.values() if r.tenant_id == tenant_id]
-
     async def get_inbound_route(
         self,
-        isa_sender_id: str,
-        isa_receiver_id: str,
+        isa_sender_id: str | None,
+        isa_receiver_id: str | None,
         tenant_id: str,
         transaction_type: str | None = None,
+        trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        gs_sender_id: str | None = None,
+        gs_receiver_id: str | None = None,
+        payload: JsonValue = None,
     ) -> InboundRoute | None:
-        candidates = [
-            r
-            for r in self.inbound_routes.values()
-            if r.tenant_id == tenant_id
-            and r.isa_sender_id == isa_sender_id
-            and r.isa_receiver_id == isa_receiver_id
-            and r.active
-        ]
-        if transaction_type:
-            exact = next((r for r in candidates if r.transaction_type == transaction_type), None)
-            if exact is not None:
-                return exact
-            return next((r for r in candidates if r.transaction_type == "*"), None)
-        return next((r for r in candidates if r.transaction_type is None), None)
+        resolution = await self.resolve_for_inbound(
+            tenant_id,
+            trading_partner_id=trading_partner_id,
+            partner_account_id=partner_account_id,
+            isa_sender_id=isa_sender_id,
+            isa_receiver_id=isa_receiver_id,
+            gs_sender_id=gs_sender_id,
+            gs_receiver_id=gs_receiver_id,
+            transaction_type=transaction_type,
+            payload=payload,
+        )
+        if resolution.status != InboundRouteResolutionStatus.ACTIVE or not resolution.route_id:
+            return None
+        return await self.get_inbound_route_by_id(tenant_id, resolution.route_id)
 
     async def get_inbound_route_by_id(self, tenant_id: str, route_id: str) -> InboundRoute | None:
         route = self.inbound_routes.get(route_id)
         return route if route and route.tenant_id == tenant_id else None
 
-    async def create_inbound_route(self, tenant_id: str, cmd: CreateInboundRouteCmd) -> str:
-        r_id = generate_id(SystemIdPrefix.GENERIC)
-        now = datetime.now(UTC).replace(tzinfo=None)
-        pm = (
-            ProcessingMode(cmd.processing_mode) if cmd.processing_mode else ProcessingMode.TRANSFORM
-        )
-        self.inbound_routes[r_id] = InboundRoute(
-            id=r_id,
-            tenant_id=tenant_id,
-            name=cmd.name,
-            active=True,
-            isa_sender_id=cmd.isa_sender_id,
-            isa_receiver_id=cmd.isa_receiver_id,
-            gs_sender_id=cmd.gs_sender_id,
-            gs_receiver_id=cmd.gs_receiver_id,
-            transaction_type=cmd.transaction_type,
-            trading_partner_id=cmd.trading_partner_id,
-            processing_mode=pm,
-            created_at=now,
-            updated_at=now,
-        )
-        return r_id
-
-    async def update_inbound_route(
-        self, tenant_id: str, route_id: str, cmd: UpdateInboundRouteCmd
-    ) -> bool:
-        route = self.inbound_routes.get(route_id)
-        return bool(route and route.tenant_id == tenant_id)
-
-    async def delete_inbound_route(self, tenant_id: str, route_id: str) -> bool:
-        route = self.inbound_routes.get(route_id)
-        if route and route.tenant_id == tenant_id:
-            del self.inbound_routes[route_id]
-            return True
-        return False
-
     async def list_inbound_routes(self, tenant_id: str) -> list[InboundRoute]:
         return [r for r in self.inbound_routes.values() if r.tenant_id == tenant_id]
 
-    async def resolve_tenant_by_isa(
+    async def resolve_for_inbound(
         self,
-        isa_sender_id: str,
-        isa_receiver_id: str,
+        tenant_id: str,
         *,
+        trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        isa_sender_id: str | None = None,
+        isa_receiver_id: str | None = None,
+        gs_sender_id: str | None = None,
+        gs_receiver_id: str | None = None,
         transaction_type: str | None = None,
-    ) -> IsaTenantResolution:
+        payload: JsonValue = None,
+    ) -> InboundRouteResolution:
         candidates = [
-            IsaRouteCandidate(
+            InboundRouteCandidate(
                 route_id=r.id,
                 tenant_id=r.tenant_id,
                 name=r.name,
                 active=r.active,
+                trading_partner_id=r.trading_partner_id,
+                partner_account_id=r.partner_account_id,
+                isa_sender_id=r.isa_sender_id,
+                isa_receiver_id=r.isa_receiver_id,
+                gs_sender_id=r.gs_sender_id,
+                gs_receiver_id=r.gs_receiver_id,
                 transaction_type=r.transaction_type,
+                content_match_rule=r.content_match_rule,
             )
             for r in self.inbound_routes.values()
-            if r.isa_sender_id == isa_sender_id and r.isa_receiver_id == isa_receiver_id
+            if r.tenant_id == tenant_id
         ]
-        return resolve_isa_candidates(
+        return resolve_inbound_route_candidates(
             candidates,
-            platform_tenant_id=PLATFORM_TENANT_ID,
+            trading_partner_id=trading_partner_id,
+            partner_account_id=partner_account_id,
+            isa_sender=isa_sender_id,
+            isa_receiver=isa_receiver_id,
+            gs_sender=gs_sender_id,
+            gs_receiver=gs_receiver_id,
             transaction_type=transaction_type,
+            payload=payload,
         )
 
-    async def save(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        if isinstance(aggregate, InboundRoute):
-            self.inbound_routes[aggregate.id] = aggregate
-        self._flush_events(aggregate)
-        return []
+    async def save(self, aggregate: InboundRoute) -> None:
+        self.inbound_routes[aggregate.id] = aggregate
+        _flush_aggregate_events(self.outbox, aggregate)
 
-    async def delete(self, aggregate: AggregateRoot) -> None:
-        if isinstance(aggregate, InboundRoute):
-            self.inbound_routes.pop(aggregate.id, None)
-        self._flush_events(aggregate)
-
-    def _flush_events(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        for event in aggregate.domain_events:
-            self.outbox.append(
-                OutboxEvent(
-                    id=generate_id(SystemIdPrefix.GENERIC),
-                    tenant_id=str(event.get_routing_tenant_id() or PLATFORM_TENANT_ID),
-                    event_type=str(event.event_name),
-                    payload=serialize_domain_event(event),
-                    idempotency_key=event.idempotency_key,
-                )
-            )
-        aggregate.clear_domain_events()
-        return []
+    async def delete(self, aggregate: InboundRoute) -> None:
+        self.inbound_routes.pop(aggregate.id, None)
+        _flush_aggregate_events(self.outbox, aggregate)
 
 
 class FakeOutboundRouteRepository:
@@ -212,53 +539,28 @@ class FakeOutboundRouteRepository:
         self.outbound_routes: dict[str, OutboundRoute] = {}
         self.outbox = outbox
 
-    async def get_outbound_routes(self, tenant_id: str) -> list[object]:
-        return [r for r in self.outbound_routes.values() if r.tenant_id == tenant_id]
-
     async def get_outbound_route(self, tenant_id: str, route_id: str) -> OutboundRoute | None:
         route = self.outbound_routes.get(route_id)
         return route if route and route.tenant_id == tenant_id else None
 
     async def get_outbound_route_by_trading_partner_id(
-        self, tenant_id: str, trading_partner_id: str
+        self,
+        tenant_id: str,
+        trading_partner_id: str,
+        *,
+        transaction_type: str | None = None,
+        partner_account_id: str | None = None,
     ) -> OutboundRoute | None:
-        return next(
-            (
-                r
-                for r in self.outbound_routes.values()
-                if r.tenant_id == tenant_id and r.trading_partner_id == trading_partner_id
-            ),
-            None,
+        active_routes = [
+            r
+            for r in self.outbound_routes.values()
+            if r.tenant_id == tenant_id and r.trading_partner_id == trading_partner_id and r.active
+        ]
+        return select_outbound_route(
+            active_routes,
+            transaction_type=transaction_type,
+            partner_account_id=partner_account_id,
         )
-
-    async def create_outbound_route(self, tenant_id: str, cmd: CreateOutboundRouteCmd) -> str:
-        r_id = generate_id(SystemIdPrefix.GENERIC)
-        now = datetime.now(UTC).replace(tzinfo=None)
-        self.outbound_routes[r_id] = OutboundRoute(
-            id=r_id,
-            tenant_id=tenant_id,
-            name=cmd.name,
-            active=True,
-            trading_partner_id=cmd.trading_partner_id,
-            as2_partner_id=cmd.as2_partner_id,
-            sftp_partner_id=cmd.sftp_partner_id,
-            created_at=now,
-            updated_at=now,
-        )
-        return r_id
-
-    async def update_outbound_route(
-        self, tenant_id: str, route_id: str, cmd: UpdateOutboundRouteCmd
-    ) -> bool:
-        route = self.outbound_routes.get(route_id)
-        return bool(route and route.tenant_id == tenant_id)
-
-    async def delete_outbound_route(self, tenant_id: str, route_id: str) -> bool:
-        route = self.outbound_routes.get(route_id)
-        if route and route.tenant_id == tenant_id:
-            del self.outbound_routes[route_id]
-            return True
-        return False
 
     async def list_outbound_routes(
         self, tenant_id: str, limit: int = 100, offset: int = 0
@@ -266,342 +568,26 @@ class FakeOutboundRouteRepository:
         results = [r for r in self.outbound_routes.values() if r.tenant_id == tenant_id]
         return results[offset : offset + limit]
 
-    async def save(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        if isinstance(aggregate, OutboundRoute):
-            self.outbound_routes[aggregate.id] = aggregate
-        self._flush_events(aggregate)
-        return []
-
-    async def delete(self, aggregate: AggregateRoot) -> None:
-        if isinstance(aggregate, OutboundRoute):
-            self.outbound_routes.pop(aggregate.id, None)
-        self._flush_events(aggregate)
-
-    def _flush_events(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        for event in aggregate.domain_events:
-            self.outbox.append(
-                OutboxEvent(
-                    id=generate_id(SystemIdPrefix.GENERIC),
-                    tenant_id=str(event.get_routing_tenant_id() or PLATFORM_TENANT_ID),
-                    event_type=str(event.event_name),
-                    payload=serialize_domain_event(event),
-                    idempotency_key=event.idempotency_key,
-                )
-            )
-        aggregate.clear_domain_events()
-        return []
-
-
-class FakeAS2PartnerRepository:
-    def __init__(self, outbox: FakeOutboxBase) -> None:
-        self.partners: dict[str, AS2Partner] = {}
-        self.outbox = outbox
-
-    async def create_as2_identity(self, tenant_id: str, cmd: CreateAS2TradingPartnerCmd) -> str:
-        for p in self.partners.values():
-            if (
-                isinstance(p, AS2Partner)
-                and p.tenant_id == str(tenant_id)
-                and p.as2_id == cmd.as2_id
-            ):
-                raise PartnerAlreadyExistsError(as2_id=cmd.as2_id, tenant_id=str(tenant_id))
-        partner_id = generate_id(SystemIdPrefix.GENERIC)
-        now = datetime.now(UTC).replace(tzinfo=None)
-        aggregate = AS2Partner(
-            id=partner_id,
-            tenant_id=str(tenant_id),
-            as2_id=cmd.as2_id,
-            name=cmd.name,
-            is_local=cmd.is_local,
-            url=cmd.url,
-            public_cert_pem=cmd.public_cert_pem,
-            public_cert_vault_ref=cmd.public_cert_vault_ref,
-            active=False,
-            created_at=now,
-            updated_at=now,
-        )
-        self.partners[partner_id] = aggregate
-        return partner_id
-
-    async def update_as2_identity(
-        self, tenant_id: str, partner_id: str, cmd: UpdateAS2TradingPartnerCmd
-    ) -> None:
-        if partner_id in self.partners and self.partners[partner_id].tenant_id == tenant_id:
-            p = self.partners[partner_id]
-            if isinstance(cmd.name, str):
-                p.name = cmd.name
-
-    async def delete_as2_identity(self, tenant_id: str, partner_id: str) -> None:
-        if partner_id in self.partners and self.partners[partner_id].tenant_id == tenant_id:
-            del self.partners[partner_id]
-
-    async def get_as2_partner(self, tenant_id: str, partner_id: str) -> AS2Partner | None:
-        p = self.partners.get(partner_id)
-        return p if p and p.tenant_id in (PLATFORM_TENANT_ID, str(tenant_id)) else None
-
-    async def get_as2_partner_by_as2_id(self, tenant_id: str, as2_id: str) -> AS2Partner | None:
-        return next(
-            (
-                p
-                for p in self.partners.values()
-                if p.tenant_id in (PLATFORM_TENANT_ID, str(tenant_id)) and p.as2_id == as2_id
-            ),
-            None,
-        )
-
-    async def update_partner_status(self, tenant_id: str, partner_id: str, status: str) -> None:
-        if partner_id in self.partners and self.partners[partner_id].tenant_id == tenant_id:
-            self.partners[partner_id].active = status == "ACTIVE"
-
-    async def list_trading_partners(self) -> list[object]:
-        return list(self.partners.values())
-
-    async def list_as2_partners(self, tenant_id: str) -> Sequence[AS2Partner]:
-        return [
-            p for p in self.partners.values() if p.tenant_id in (PLATFORM_TENANT_ID, str(tenant_id))
-        ]
-
-    async def get_as2_partners_by_ids(self, tenant_id: str, ids: list[str]) -> list[AS2Partner]:
-        return [
-            self.partners[id]
-            for id in ids
-            if id in self.partners
-            and self.partners[id].tenant_id in (PLATFORM_TENANT_ID, str(tenant_id))
-        ]
-
-    async def is_vault_ref_in_use(self, vault_ref: str) -> bool:
-        normalized_ref = vault_ref.removeprefix("vault://").strip("/")
-        candidate_refs = {normalized_ref, f"vault://{normalized_ref}"}
-        for p in self.partners.values():
-            if isinstance(p, AS2Partner) and (
-                p.private_key_vault_ref in candidate_refs
-                or p.prev_private_key_vault_ref in candidate_refs
-            ):
-                return True
-        return False
-
-    async def save(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        if isinstance(aggregate, AS2Partner):
-            for existing in self.partners.values():
+    async def save(self, aggregate: OutboundRoute) -> None:
+        if aggregate.active:
+            for existing in self.outbound_routes.values():
                 if (
-                    isinstance(existing, AS2Partner)
-                    and existing.id != aggregate.id
+                    existing.id != aggregate.id
                     and existing.tenant_id == aggregate.tenant_id
-                    and existing.as2_id == aggregate.as2_id
+                    and existing.trading_partner_id == aggregate.trading_partner_id
+                    and (existing.partner_account_id or "") == (aggregate.partner_account_id or "")
+                    and existing.transaction_type == aggregate.transaction_type
+                    and existing.active
                 ):
-                    raise PartnerAlreadyExistsError(
-                        as2_id=aggregate.as2_id, tenant_id=aggregate.tenant_id or PLATFORM_TENANT_ID
+                    raise DuplicateEntityError(
+                        f"Active outbound route already exists for ({aggregate.trading_partner_id}, {aggregate.partner_account_id or 'shared'}, {aggregate.transaction_type})"
                     )
-            self.partners[aggregate.id] = aggregate
-        self._flush_events(aggregate)
-        return []
+        self.outbound_routes[aggregate.id] = aggregate
+        _flush_aggregate_events(self.outbox, aggregate)
 
-    async def delete(self, aggregate: AggregateRoot) -> None:
-        if isinstance(aggregate, AS2Partner):
-            self.partners.pop(aggregate.id, None)
-        self._flush_events(aggregate)
-
-    def _flush_events(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        for event in aggregate.domain_events:
-            self.outbox.append(
-                OutboxEvent(
-                    id=generate_id(SystemIdPrefix.GENERIC),
-                    tenant_id=str(event.get_routing_tenant_id() or PLATFORM_TENANT_ID),
-                    event_type=str(event.event_name),
-                    payload=serialize_domain_event(event),
-                    idempotency_key=event.idempotency_key,
-                )
-            )
-        aggregate.clear_domain_events()
-        return []
-
-
-class FakeSFTPPartnerRepository:
-    def __init__(self, outbox: FakeOutboxBase) -> None:
-        self.sftp_partners: dict[str, SFTPPartner] = {}
-        self.outbox = outbox
-
-    async def create_sftp_partner(self, tenant_id: str, cmd: CreateSFTPPartnerCmd) -> str:
-        partner_id = generate_id(SystemIdPrefix.GENERIC)
-        now = datetime.now(UTC).replace(tzinfo=None)
-        aggregate = SFTPPartner(
-            id=partner_id,
-            tenant_id=str(tenant_id),
-            name=cmd.name,
-            host=cmd.host,
-            port=cmd.port,
-            username=cmd.username,
-            inbound_remote_path=cmd.inbound_remote_path,
-            outbound_remote_path=cmd.outbound_remote_path,
-            credentials_vault_ref=cmd.credentials_vault_ref,
-            active=False,
-            created_at=now,
-            updated_at=now,
-        )
-        self.sftp_partners[partner_id] = aggregate
-        return partner_id
-
-    async def update_sftp_partner(
-        self, tenant_id: str, partner_id: str, cmd: UpdateSFTPPartnerCmd
-    ) -> bool:
-        if (
-            partner_id in self.sftp_partners
-            and self.sftp_partners[partner_id].tenant_id == tenant_id
-        ):
-            p = self.sftp_partners[partner_id]
-            if not isinstance(cmd.active, type(UNSET)):
-                p.active = bool(cmd.active)
-            return True
-        return False
-
-    async def delete_sftp_partner(self, tenant_id: str, partner_id: str) -> None:
-        if (
-            partner_id in self.sftp_partners
-            and self.sftp_partners[partner_id].tenant_id == tenant_id
-        ):
-            del self.sftp_partners[partner_id]
-
-    async def get_sftp_partner(self, tenant_id: str, partner_id: str) -> SFTPPartner | None:
-        p = self.sftp_partners.get(partner_id)
-        return p if p and p.tenant_id == tenant_id else None
-
-    async def list_sftp_partners(self, tenant_id: str) -> Sequence[SFTPPartner]:
-        return [p for p in self.sftp_partners.values() if p.tenant_id == tenant_id]
-
-    async def get_sftp_partners_by_ids(self, tenant_id: str, ids: list[str]) -> list[SFTPPartner]:
-        return [
-            self.sftp_partners[id]
-            for id in ids
-            if id in self.sftp_partners and self.sftp_partners[id].tenant_id == str(tenant_id)
-        ]
-
-    async def save(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        if isinstance(aggregate, SFTPPartner):
-            self.sftp_partners[aggregate.id] = aggregate
-        self._flush_events(aggregate)
-        return []
-
-    async def delete(self, aggregate: AggregateRoot) -> None:
-        if isinstance(aggregate, SFTPPartner):
-            self.sftp_partners.pop(aggregate.id, None)
-        self._flush_events(aggregate)
-
-    def _flush_events(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        for event in aggregate.domain_events:
-            self.outbox.append(
-                OutboxEvent(
-                    id=generate_id(SystemIdPrefix.GENERIC),
-                    tenant_id=str(event.get_routing_tenant_id() or PLATFORM_TENANT_ID),
-                    event_type=str(event.event_name),
-                    payload=serialize_domain_event(event),
-                    idempotency_key=event.idempotency_key,
-                )
-            )
-        aggregate.clear_domain_events()
-        return []
-
-
-class FakeAS2PartnershipRepository:
-    def __init__(self, outbox: FakeOutboxBase, partners_repo: FakeAS2PartnerRepository) -> None:
-        self.partnerships: dict[str, AS2Partnership] = {}
-        self.outbox = outbox
-        self.partners_repo = partners_repo
-
-    async def create_as2_partnership(self, tenant_id: str, cmd: CreateAS2PartnershipCmd) -> str:
-        p_id = generate_id(SystemIdPrefix.GENERIC)
-        now = datetime.now(UTC).replace(tzinfo=None)
-        self.partnerships[p_id] = AS2Partnership(
-            id=p_id,
-            tenant_id=tenant_id,
-            name=cmd.name,
-            local_partner_id=cmd.local_partner_id,
-            remote_partner_id=cmd.remote_partner_id,
-            mdn_type=cmd.mdn_type,
-            mdn_url=cmd.mdn_url,
-            encryption_algorithm=cmd.encryption_algorithm,
-            signature_algorithm=cmd.signature_algorithm,
-            active=True,
-            created_at=now,
-            updated_at=now,
-        )
-        return p_id
-
-    async def update_as2_partnership(
-        self, tenant_id: str, partnership_id: str, cmd: UpdateAS2PartnershipCmd
-    ) -> bool:
-        if (
-            partnership_id in self.partnerships
-            and self.partnerships[partnership_id].tenant_id == tenant_id
-        ):
-            p = self.partnerships[partnership_id]
-            if not isinstance(cmd.active, type(UNSET)):
-                p.active = bool(cmd.active)
-            return True
-        return False
-
-    async def delete_as2_partnership(self, tenant_id: str, partnership_id: str) -> None:
-        if (
-            partnership_id in self.partnerships
-            and self.partnerships[partnership_id].tenant_id == tenant_id
-        ):
-            del self.partnerships[partnership_id]
-
-    async def get_as2_partnership(self, tenant_id: str, partnership_id: str) -> object | None:
-        p = self.partnerships.get(partnership_id)
-        return p if p and p.tenant_id == tenant_id else None
-
-    async def list_as2_partnerships(self, tenant_id: str) -> list[object]:
-        return [p for p in self.partnerships.values() if p.tenant_id == tenant_id]
-
-    async def list_partnerships(self) -> list[object]:
-        return list(self.partnerships.values())
-
-    async def get_partnership_by_as2_ids(
-        self, as2_from: str, as2_to: str
-    ) -> tuple[AS2Partnership, AS2Partner, AS2Partner] | None:
-        matches: list[tuple[AS2Partnership, AS2Partner, AS2Partner]] = []
-        for partnership in self.partnerships.values():
-            local_partner = self.partners_repo.partners.get(partnership.local_partner_id)
-            remote_partner = self.partners_repo.partners.get(partnership.remote_partner_id)
-            if (
-                isinstance(local_partner, AS2Partner)
-                and isinstance(remote_partner, AS2Partner)
-                and partnership.active
-                and local_partner.active
-                and remote_partner.active
-                and local_partner.as2_id.lower() == as2_to.lower()
-                and remote_partner.as2_id.lower() == as2_from.lower()
-                and partnership.tenant_id == local_partner.tenant_id == remote_partner.tenant_id
-            ):
-                matches.append((partnership, local_partner, remote_partner))
-        if len(matches) != 1:
-            return None
-        return matches[0]
-
-    async def save(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        if isinstance(aggregate, AS2Partnership):
-            self.partnerships[aggregate.id] = aggregate
-        self._flush_events(aggregate)
-        return []
-
-    async def delete(self, aggregate: AggregateRoot) -> None:
-        if isinstance(aggregate, AS2Partnership):
-            self.partnerships.pop(aggregate.id, None)
-        self._flush_events(aggregate)
-
-    def _flush_events(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        for event in aggregate.domain_events:
-            self.outbox.append(
-                OutboxEvent(
-                    id=generate_id(SystemIdPrefix.GENERIC),
-                    tenant_id=str(event.get_routing_tenant_id() or PLATFORM_TENANT_ID),
-                    event_type=str(event.event_name),
-                    payload=serialize_domain_event(event),
-                    idempotency_key=event.idempotency_key,
-                )
-            )
-        aggregate.clear_domain_events()
-        return []
+    async def delete(self, aggregate: OutboundRoute) -> None:
+        self.outbound_routes.pop(aggregate.id, None)
+        _flush_aggregate_events(self.outbox, aggregate)
 
 
 class FakeWebhookRepository:
@@ -618,9 +604,9 @@ class FakeWebhookRepository:
 
     async def get_webhooks_by_ids(self, tenant_id: str, ids: list[str]) -> dict[str, str]:
         return {
-            id: self.webhooks[id].name
-            for id in ids
-            if id in self.webhooks and self.webhooks[id].tenant_id == str(tenant_id)
+            wid: self.webhooks[wid].name
+            for wid in ids
+            if wid in self.webhooks and self.webhooks[wid].tenant_id == str(tenant_id)
         }
 
 
@@ -653,50 +639,56 @@ class FakeControlPlaneOutboxRepository:
         )
 
 
-class FakeOutboundEdiHeaderRepository:
+class FakeEdiEnvelopeRepository:
     def __init__(self, outbox: FakeOutboxBase) -> None:
-        self._edi_headers: dict[str, OutboundEdiHeader] = {}
+        self._envelopes: dict[str, EdiEnvelope] = {}
         self.outbox = outbox
+        self._outbound_routes_repo: FakeOutboundRouteRepository | None = None
+        self._partner_accounts_repo: FakePartnerAccountRepository | None = None
 
-    async def get_outbound_edi_headers(self, tenant_id: str) -> Sequence[object]:
-        return [h for h in self._edi_headers.values() if h.tenant_id == tenant_id]
+    async def get_by_id(self, tenant_id: str, envelope_id: str) -> EdiEnvelope | None:
+        env = self._envelopes.get(envelope_id)
+        return env if env and env.tenant_id == tenant_id else None
 
-    async def get_outbound_edi_header(self, tenant_id: str, header_id: str) -> object | None:
-        h = self._edi_headers.get(header_id)
-        return h if h and h.tenant_id == tenant_id else None
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[EdiEnvelope]:
+        return [e for e in self._envelopes.values() if e.tenant_id == tenant_id]
 
-    async def get_outbound_edi_header_by_trading_partner_id(
+    async def list_by_partner(
         self, tenant_id: str, trading_partner_id: str
-    ) -> object | None:
-        for h in self._edi_headers.values():
-            if h.tenant_id == tenant_id and h.trading_partner_id == trading_partner_id:
-                return h
-        return None
+    ) -> Sequence[EdiEnvelope]:
+        return [
+            e
+            for e in self._envelopes.values()
+            if e.tenant_id == tenant_id and e.trading_partner_id == trading_partner_id
+        ]
 
-    async def save(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        if isinstance(aggregate, OutboundEdiHeader):
-            self._edi_headers[aggregate.id] = aggregate
-        self._flush_events(aggregate)
-        return []
-
-    async def delete(self, aggregate: AggregateRoot) -> None:
-        if isinstance(aggregate, OutboundEdiHeader):
-            self._edi_headers.pop(aggregate.id, None)
-        self._flush_events(aggregate)
-
-    def _flush_events(self, aggregate: AggregateRoot) -> list[EventEnvelope]:
-        for event in aggregate.domain_events:
-            self.outbox.append(
-                OutboxEvent(
-                    id=generate_id(SystemIdPrefix.GENERIC),
-                    tenant_id=str(event.get_routing_tenant_id() or PLATFORM_TENANT_ID),
-                    event_type=str(event.event_name),
-                    payload=serialize_domain_event(event),
-                    idempotency_key=event.idempotency_key,
-                )
+    async def is_in_use(self, tenant_id: str, envelope_id: str) -> bool:
+        return bool(
+            self._outbound_routes_repo is not None
+            and any(
+                r.tenant_id == tenant_id and r.edi_envelope_id == envelope_id
+                for r in self._outbound_routes_repo.outbound_routes.values()
             )
-        aggregate.clear_domain_events()
-        return []
+        )
+
+    async def save(self, aggregate: EdiEnvelope) -> None:
+        norm_name = aggregate.name.strip().lower()
+        for existing in self._envelopes.values():
+            if (
+                existing.id != aggregate.id
+                and existing.tenant_id == aggregate.tenant_id
+                and existing.trading_partner_id == aggregate.trading_partner_id
+                and existing.name.strip().lower() == norm_name
+            ):
+                raise DuplicateEntityError(
+                    f"Active EDI envelope '{aggregate.name}' already exists for partner '{aggregate.trading_partner_id}'"
+                )
+        self._envelopes[aggregate.id] = aggregate
+        _flush_aggregate_events(self.outbox, aggregate)
+
+    async def delete(self, aggregate: EdiEnvelope) -> None:
+        self._envelopes.pop(aggregate.id, None)
+        _flush_aggregate_events(self.outbox, aggregate)
 
 
 class FakeTenantRepository(TenantRepositoryPort):
@@ -711,43 +703,67 @@ class FakeTenantRepository(TenantRepositoryPort):
         return self.tenants.get(tenant_id)
 
 
-class FakeResult:
-    def __init__(self, items: list[object]) -> None:
-        self.items = items
+class FakeTenantSlugResolver:
+    def __init__(self, tenants: dict[str, TenantRoutingInfo] | None = None) -> None:
+        self.by_slug: dict[str, TenantRoutingInfo] = dict(tenants or {})
 
-    def scalars(self) -> "FakeResult":
-        return self
+    def register(self, tenant_id: str, slug: str, status: str = "active") -> None:
+        self.by_slug[slug.strip().lower()] = TenantRoutingInfo(
+            tenant_id=tenant_id, slug=slug.strip().lower(), status=status
+        )
 
-    def all(self) -> list[object]:
-        return self.items
+    async def resolve_by_slug(self, slug: str) -> TenantRoutingInfo | None:
+        return self.by_slug.get(slug.strip().lower())
 
-
-class FakeSession:
-    def __init__(self) -> None:
-        pass
-
-    async def execute(
-        self, _statement: object, params: dict[str, object] | None = None
-    ) -> FakeResult:
-        return FakeResult([])
+    async def get_slug_by_tenant_id(self, tenant_id: str) -> str | None:
+        for info in self.by_slug.values():
+            if info.tenant_id == tenant_id:
+                return info.slug
+        return None
 
 
 class FakeControlPlaneUnitOfWork:
     def __init__(self) -> None:
         outbox = FakeOutboxBase()
-        self.api_tokens = FakeTenantRepository()
-        self.as2_partners = FakeAS2PartnerRepository(outbox)
-        self.as2_partnerships = FakeAS2PartnershipRepository(outbox, self.as2_partners)
+        self.local_as2_profiles = FakeLocalAs2ProfileRepository(outbox)
+        self.trading_partners = FakeTradingPartnerRepository(outbox)
+        self.partner_accounts = FakePartnerAccountRepository(outbox)
+        self.as2_connections = FakeAs2ConnectionRepository(
+            outbox, self.local_as2_profiles, self.trading_partners
+        )
+        self.sftp_connections = FakeSftpConnectionRepository(outbox)
         self.inbound_routes = FakeInboundRouteRepository(outbox)
         self.outbound_routes = FakeOutboundRouteRepository(outbox)
         self.control_plane_outbox = FakeControlPlaneOutboxRepository(outbox)
-        self.sftp_partners = FakeSFTPPartnerRepository(outbox)
         self.tenants = FakeTenantRepository()
         self.webhooks = FakeWebhookRepository(outbox)
-        self.edi_headers = FakeOutboundEdiHeaderRepository(outbox)
-        self.global_session = FakeSession()
+        self.edi_envelopes = FakeEdiEnvelopeRepository(outbox)
+        self.outbox = outbox
 
-    async def __aenter__(self) -> "FakeControlPlaneUnitOfWork":
+        # Wire cross-repo dependency checks
+        self.edi_envelopes._outbound_routes_repo = self.outbound_routes
+        self.edi_envelopes._partner_accounts_repo = self.partner_accounts
+        self.partner_accounts._inbound_repo = self.inbound_routes
+        self.partner_accounts._outbound_repo = self.outbound_routes
+        self.local_as2_profiles._connections_repo = self.as2_connections
+        self.trading_partners._as2_repo = self.as2_connections
+        self.trading_partners._sftp_repo = self.sftp_connections
+        self.trading_partners._inbound_repo = self.inbound_routes
+        self.trading_partners._outbound_repo = self.outbound_routes
+        self.trading_partners._edi_envelopes_repo = self.edi_envelopes
+        self.trading_partners._partner_accounts_repo = self.partner_accounts
+        self.as2_connections._inbound_repo = self.inbound_routes
+        self.as2_connections._outbound_repo = self.outbound_routes
+        self.sftp_connections._inbound_repo = self.inbound_routes
+        self.sftp_connections._outbound_repo = self.outbound_routes
+        self._post_commit_hooks: list[Callable[[], Awaitable[None]]] = []
+        self.committed: bool = False
+        self.rolled_back: bool = False
+
+    def add_post_commit_hook(self, hook: Callable[[], Awaitable[None]]) -> None:
+        self._post_commit_hooks.append(hook)
+
+    async def __aenter__(self) -> FakeControlPlaneUnitOfWork:
         return self
 
     async def __aexit__(
@@ -759,7 +775,12 @@ class FakeControlPlaneUnitOfWork:
         pass
 
     async def commit(self) -> None:
-        pass
+        self.committed = True
+        hooks = self._post_commit_hooks
+        self._post_commit_hooks = []
+        for hook in hooks:
+            await hook()
 
     async def rollback(self) -> None:
-        pass
+        self.rolled_back = True
+        self._post_commit_hooks.clear()

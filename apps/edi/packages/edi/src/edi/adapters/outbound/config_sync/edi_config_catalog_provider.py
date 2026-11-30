@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import ClassVar, Protocol, cast
@@ -26,19 +26,20 @@ from config_sync.domain.dtos import (
 )
 from config_sync.ports.config_catalog_provider_port import ConfigCatalogProviderPort
 from config_sync.ports.config_changelog_port import ConfigChangelogRepositoryPort
-from edi.adapters.outbound.database.replication_registry import REPLICATION_GRAPH
 from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.replication.graph import EntitySpecProtocol, topological_layers
 
 SessionScopeFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
-
-_TOPOLOGICAL_LAYERS: list[list[str]] = topological_layers(REPLICATION_GRAPH)
 
 
 class _GlobalConfigModel(Protocol):
     __tablename__: ClassVar[str]
     id: Mapped[str]
     tenant_id: Mapped[str | None]
+
+
+class _SoftDeletableGlobalConfigModel(_GlobalConfigModel, Protocol):
+    deleted_at: Mapped[datetime | None]
 
 
 def _normalize_json_value(value: object) -> JsonValue:
@@ -61,10 +62,13 @@ def _build_snapshot_select(spec: EntitySpecProtocol, tenant_id: str) -> Select[t
     model = cast(type[_GlobalConfigModel], spec.control_plane_model)
     stmt: Select[tuple[object]] = select(model)
     if spec.include_shared:
-        return stmt.where(
-            (model.tenant_id == tenant_id) | (model.tenant_id == PLATFORM_TENANT_ID)
-        ).order_by(model.id.asc())
-    return stmt.where(model.tenant_id == tenant_id).order_by(model.id.asc())
+        stmt = stmt.where((model.tenant_id == tenant_id) | (model.tenant_id == PLATFORM_TENANT_ID))
+    else:
+        stmt = stmt.where(model.tenant_id == tenant_id)
+    if spec.soft_deletable:
+        soft_model = cast(type[_SoftDeletableGlobalConfigModel], spec.control_plane_model)
+        stmt = stmt.where(soft_model.deleted_at.is_(None))
+    return stmt.order_by(model.id.asc())
 
 
 class EdiConfigCatalogProvider(ConfigCatalogProviderPort):
@@ -75,9 +79,12 @@ class EdiConfigCatalogProvider(ConfigCatalogProviderPort):
         *,
         session_factory: SessionScopeFactory,
         changelog_repo: ConfigChangelogRepositoryPort,
+        replication_graph: Mapping[str, EntitySpecProtocol],
     ) -> None:
         self._session_scope = session_factory
         self._changelog_repo = changelog_repo
+        self._replication_graph = replication_graph
+        self._topological_layers: list[list[str]] = topological_layers(replication_graph)
 
     @property
     def app_id(self) -> str:
@@ -94,9 +101,9 @@ class EdiConfigCatalogProvider(ConfigCatalogProviderPort):
                 tenant_id=tenant_id,
                 shared_tenant_ids=(PLATFORM_TENANT_ID,),
             )
-            for layer in _TOPOLOGICAL_LAYERS:
+            for layer in self._topological_layers:
                 for entity_key in layer:
-                    spec = REPLICATION_GRAPH[entity_key]
+                    spec = self._replication_graph[entity_key]
                     stmt = _build_snapshot_select(spec, tenant_id)
                     rows = (await session.execute(stmt)).scalars().all()
                     for row in rows:

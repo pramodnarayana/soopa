@@ -11,7 +11,6 @@ from strace.domain import (
 )
 
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.transaction.stage_filter import FilterOperator, StageFilterCriterion
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -64,23 +63,11 @@ class GetEdiTraceLineageUseCase:
             )
         )
 
-        filters: tuple[StageFilterCriterion, ...] = (
-            StageFilterCriterion(
-                field="original_trace_id",
-                operator=FilterOperator.EQ,
-                value=orig_trace_id,
-            ),
-            StageFilterCriterion(
-                field="direction",
-                operator=FilterOperator.EQ,
-                value=direction.value,
-            ),
+        lineage_msgs = await self._uow.edi_messages.list_by_original_trace_id(
+            query.tenant_id, orig_trace_id, direction, limit=50
         )
-        lineage_msgs = await self._uow.edi_messages.explorer_list_edi_messages(
-            query.tenant_id, filters, limit=50
-        )
-        lineage_jsons = await self._uow.edi_jsons.explorer_list_edi_json(
-            query.tenant_id, filters, limit=50
+        lineage_jsons = await self._uow.edi_jsons.list_by_original_trace_id(
+            query.tenant_id, orig_trace_id, direction, limit=50
         )
 
         root_msg = await self._uow.edi_messages.get_edi_message(

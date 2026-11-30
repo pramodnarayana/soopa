@@ -8,20 +8,25 @@ EDI_CONFIG_APP_ID = "edi"
 class EdiEventType(StrEnum):
     """Event types for EDI provisioning and lifecycle events across all subdomains."""
 
-    # AS2 Trading Partner
-    edi_as2_partner_created = "edi.as2_partner.created"
-    edi_as2_partner_updated = "edi.as2_partner.updated"
-    edi_as2_partner_deleted = "edi.as2_partner.deleted"
+    # Local AS2 Profile (Tenant Hosted Station)
+    edi_local_as2_profile_created = "edi.local_as2_profile.created"
+    edi_local_as2_profile_updated = "edi.local_as2_profile.updated"
+    edi_local_as2_profile_deleted = "edi.local_as2_profile.deleted"
 
-    # AS2 Partnership
-    edi_as2_partnership_created = "edi.as2_partnership.created"
-    edi_as2_partnership_updated = "edi.as2_partnership.updated"
-    edi_as2_partnership_deleted = "edi.as2_partnership.deleted"
+    # Generic Protocol-Agnostic Trading Partner
+    edi_trading_partner_created = "edi.trading_partner.created"
+    edi_trading_partner_updated = "edi.trading_partner.updated"
+    edi_trading_partner_deleted = "edi.trading_partner.deleted"
 
-    # SFTP Partner
-    edi_sftp_partner_created = "edi.sftp_partner.created"
-    edi_sftp_partner_updated = "edi.sftp_partner.updated"
-    edi_sftp_partner_deleted = "edi.sftp_partner.deleted"
+    # AS2 Connection (Bilateral AS2 Channel)
+    edi_as2_connection_created = "edi.as2_connection.created"
+    edi_as2_connection_updated = "edi.as2_connection.updated"
+    edi_as2_connection_deleted = "edi.as2_connection.deleted"
+
+    # SFTP Connection (SFTP Transport Channel)
+    edi_sftp_connection_created = "edi.sftp_connection.created"
+    edi_sftp_connection_updated = "edi.sftp_connection.updated"
+    edi_sftp_connection_deleted = "edi.sftp_connection.deleted"
 
     # Inbound Route
     edi_inbound_route_created = "edi.inbound_route.created"
@@ -33,10 +38,15 @@ class EdiEventType(StrEnum):
     edi_outbound_route_updated = "edi.outbound_route.updated"
     edi_outbound_route_deleted = "edi.outbound_route.deleted"
 
-    # Outbound EDI Header
-    edi_header_created = "edi.header.created"
-    edi_header_updated = "edi.header.updated"
-    edi_header_deleted = "edi.header.deleted"
+    # EDI Envelope (X12 / EDIFACT)
+    edi_envelope_created = "edi.envelope.created"
+    edi_envelope_updated = "edi.envelope.updated"
+    edi_envelope_deleted = "edi.envelope.deleted"
+
+    # Partner Account (Business Account under a Trading Partner)
+    edi_partner_account_created = "edi.partner_account.created"
+    edi_partner_account_updated = "edi.partner_account.updated"
+    edi_partner_account_deleted = "edi.partner_account.deleted"
 
 
 class EdiJobName(StrEnum):

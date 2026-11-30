@@ -1,84 +1,70 @@
+"""Use Case for listing tenant-scoped Inbound Routes with resolved destination display metadata."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
 import structlog
 
-from edi.domain.routing.enums import ConnectionType, EdiDirection
+from edi.domain.routing.enums import EdiConnectionType
 from edi.domain.routing.inbound_route import InboundRoute
-from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort as ControlPlaneUnitOfWork
+from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
 
+__all__ = ["InboundRouteReadModel", "ListInboundRoutesUseCase"]
+
+
+@dataclass(frozen=True)
+class InboundRouteReadModel:
+    """Co-located CQRS Read Model wrapping the hydrated InboundRoute with destination display info."""
+
+    route: InboundRoute
+    connection_type: EdiConnectionType | None
+    destination_name: str
+
 
 class ListInboundRoutesUseCase:
-    def __init__(self, uow: ControlPlaneUnitOfWork) -> None:
+    def __init__(self, uow: ControlPlaneUnitOfWorkPort) -> None:
         self.uow = uow
 
-    async def list_inbound_routes(self, tenant_id: str) -> list[InboundRoute]:
+    async def list_inbound_routes(self, tenant_id: str) -> list[InboundRouteReadModel]:
         inbound = await self.uow.inbound_routes.list_inbound_routes(tenant_id)
+        as2_conns = await self.uow.as2_connections.list_connections(tenant_id)
+        sftp_conns = await self.uow.sftp_connections.list_connections(tenant_id)
+        webhooks = await self.uow.webhooks.list_webhooks(tenant_id)
 
-        as2_ids: set[str] = set()
-        sftp_ids: set[str] = set()
-        webhook_ids: set[str] = set()
+        as2_names = {c.id: c.name for c in as2_conns}
+        sftp_names = {c.id: c.name for c in sftp_conns}
+        webhook_names = {w.id: w.name for w in webhooks}
 
-        for r in inbound:
-            if r.as2_partner_id:
-                as2_ids.add(r.as2_partner_id)
-            if r.sftp_partner_id:
-                sftp_ids.add(r.sftp_partner_id)
-            if r.webhook_id:
-                webhook_ids.add(r.webhook_id)
-
-        as2_partners = (
-            await self.uow.as2_partners.get_as2_partners_by_ids(tenant_id, list(as2_ids))
-            if as2_ids
-            else []
-        )
-        as2_names = {p.id: p.name for p in as2_partners}
-
-        sftp_partners = (
-            await self.uow.sftp_partners.get_sftp_partners_by_ids(tenant_id, list(sftp_ids))
-            if sftp_ids
-            else []
-        )
-        sftp_names = {p.id: p.name for p in sftp_partners}
-        webhook_names: dict[str, str] = {}
-
-        results: list[InboundRoute] = []
-
-        def _resolve_destination(r: InboundRoute) -> tuple[ConnectionType | str, str]:
-            if r.as2_partner_id:
-                return ConnectionType.AS2, as2_names.get(r.as2_partner_id, str(r.as2_partner_id))
-            if r.sftp_partner_id:
-                return ConnectionType.SFTP, sftp_names.get(
-                    r.sftp_partner_id, str(r.sftp_partner_id)
+        def _resolve_destination(r: InboundRoute) -> tuple[EdiConnectionType | None, str]:
+            if r.as2_connection_id:
+                return EdiConnectionType.AS2, as2_names.get(
+                    r.as2_connection_id, r.as2_connection_id
+                )
+            if r.sftp_connection_id:
+                return EdiConnectionType.SFTP, sftp_names.get(
+                    r.sftp_connection_id, r.sftp_connection_id
                 )
             if r.webhook_id:
-                # Use a persisted route display name (r.name) as fallback, then ID
-                display_name = webhook_names.get(r.webhook_id) or r.name or str(r.webhook_id)
-                return ConnectionType.WEBHOOK, display_name
-            raise ValueError(f"Unresolvable connection type for route {r.id}")
+                display_name = webhook_names.get(r.webhook_id) or r.name or r.webhook_id
+                return EdiConnectionType.WEBHOOK, display_name
+            logger.error(
+                "inbound_route_destination_unresolvable",
+                route_id=r.id,
+                tenant_id=tenant_id,
+            )
+            return None, "Unknown"
 
-        for r in inbound:
-            _dest_type, _dest_name = _resolve_destination(r)
-
+        results: list[InboundRouteReadModel] = []
+        for route in inbound:
+            dest_type, dest_name = _resolve_destination(route)
             results.append(
-                InboundRoute(
-                    id=r.id,
-                    tenant_id=tenant_id,
-                    name=r.name,
-                    isa_sender_id=r.isa_sender_id,
-                    isa_receiver_id=r.isa_receiver_id,
-                    active=r.active,
-                    created_at=r.created_at,
-                    updated_at=r.updated_at,
-                    trading_partner_id=r.trading_partner_id,
-                    gs_sender_id=r.gs_sender_id,
-                    gs_receiver_id=r.gs_receiver_id,
-                    transaction_type=r.transaction_type,
-                    webhook_id=str(r.webhook_id) if r.webhook_id else None,
-                    as2_partner_id=str(r.as2_partner_id) if r.as2_partner_id else None,
-                    sftp_partner_id=str(r.sftp_partner_id) if r.sftp_partner_id else None,
-                    direction=EdiDirection.INBOUND,
-                    destination_name=_dest_name,
+                InboundRouteReadModel(
+                    route=route,
+                    connection_type=dest_type,
+                    destination_name=dest_name,
                 )
             )
-
         return results

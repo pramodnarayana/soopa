@@ -31,9 +31,18 @@ _CONFLICT_CODES: frozenset[UcpErrorCode] = frozenset(
 )
 
 
+_FORBIDDEN_CODES: frozenset[UcpErrorCode] = frozenset(
+    {
+        UcpErrorCode.TOKEN_SCOPE_FORBIDDEN,
+    }
+)
+
+
 def raise_http_for_ucp_error(error: UcpError, *, not_found_status: int | None = None) -> NoReturn:
     """Translates a typed `UcpError` value object into a FastAPI `HTTPException`."""
-    if error.code in _NOT_FOUND_CODES:
+    if error.code in _FORBIDDEN_CODES:
+        status_code = status.HTTP_403_FORBIDDEN
+    elif error.code in _NOT_FOUND_CODES:
         status_code = (
             not_found_status if not_found_status is not None else status.HTTP_404_NOT_FOUND
         )

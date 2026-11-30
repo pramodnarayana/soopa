@@ -157,7 +157,7 @@ async def test_live_casdoor_oidc_discovery_jwks_minimal_jwt_and_admin_crud() -> 
                 allow_private_ips=True,
             )
         )
-        verified = await verifier.verify_result(access_token)
+        verified = await verifier.verify(access_token)
         assert verified.is_ok, f"OIDC JWKS verification failed: {verified.unwrap_err()}"
         claims = verified.unwrap()
         assert claims.sub == ext_ref.idp_subject

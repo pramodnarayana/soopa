@@ -16,13 +16,10 @@ from datetime import UTC, datetime
 import structlog
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
-from identity.application.authenticate_use_case import (
-    AuthenticationError,
-    TenantNotProvisionedError,
-)
 from identity.domain.authentication_strategy import AuthenticationStrategyPort
 from identity.domain.constants import MFA_AMR_VALUES, ActorType
 from identity.domain.dtos import PrincipalContext
+from identity.domain.exceptions import IdentityError, IdentityErrorCode
 from identity.domain.identity_context import IdentityContext
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.types import ASGIApp
@@ -135,15 +132,80 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         return response
 
     @staticmethod
-    def _set_request_identity(request: Request, identity: IdentityContext | None) -> None:
+    def _set_request_identity(
+        request: Request,
+        identity: IdentityContext | None,
+        auth_error: IdentityError | None = None,
+    ) -> None:
         principal = _to_principal_context(identity) if identity is not None else None
         request.state.identity = identity
         request.state.principal = principal
+        request.state.auth_error = auth_error
         request.scope["identity"] = identity
         request.scope["principal"] = principal
+        request.scope["auth_error"] = auth_error
+
+    @staticmethod
+    def _extract_bearer_token(request: Request) -> str:
+        authorization = request.headers.get("Authorization")
+        if not authorization:
+            return ""
+        token = authorization.strip()
+        while token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        return token
+
+    async def _authenticate_token(self, request: Request, token: str) -> Response | None:
+        for strategy in self.strategies:
+            if not strategy.can_handle(token):
+                continue
+
+            auth_res = await strategy.authenticate(token)
+            if auth_res.is_ok:
+                identity = auth_res.unwrap()
+                config_error = identity.diagnose_account_configuration(identity.tenant_id)
+                if config_error is not None:
+                    logger.error(
+                        "auth_middleware_account_configuration_error",
+                        path=request.url.path,
+                        error_code=config_error.code.value,
+                        subject=identity.subject,
+                        error=config_error.message,
+                        details=config_error.details,
+                    )
+                self._set_request_identity(request, identity, config_error)
+                return None
+
+            err = auth_res.unwrap_err()
+            logger.error(
+                "auth_middleware_authentication_failed",
+                path=request.url.path,
+                error_code=err.code.value,
+                error=err.message,
+                details=err.details,
+            )
+            self._set_request_identity(request, None, err)
+            if err.code == IdentityErrorCode.TENANT_NOT_PROVISIONED:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": err.message, "error_code": err.code.value},
+                )
+            return None
+
+        no_strategy_err = IdentityError(
+            code=IdentityErrorCode.INVALID_TOKEN,
+            message="No authentication strategy matched the supplied token.",
+        )
+        logger.error(
+            "auth_middleware_no_strategy_found",
+            path=request.url.path,
+            error_code=no_strategy_err.code.value,
+        )
+        self._set_request_identity(request, None, no_strategy_err)
+        return None
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        self._set_request_identity(request, None)
+        self._set_request_identity(request, None, None)
 
         logger.debug(
             "auth_middleware_intercepted_request",
@@ -155,42 +217,17 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        authorization = request.headers.get("Authorization")
-        token = ""
-
-        if authorization:
-            token = authorization.strip()
-            while token.lower().startswith("bearer "):
-                token = token[7:].strip()
-
+        token = self._extract_bearer_token(request)
         if token:
-            logger.debug("auth_middleware_token_found", token_prefix=token[:15])
-            strategy_found = False
-            for strategy in self.strategies:
-                if strategy.can_handle(token):
-                    strategy_found = True
-                    try:
-                        identity = await strategy.authenticate(token)
-                        self._set_request_identity(request, identity)
-                        break
-                    except AuthenticationError:
-                        logger.debug(
-                            "auth_middleware_authentication_failed",
-                            path=request.url.path,
-                        )
-                        self._set_request_identity(request, None)
-                        break
-                    except TenantNotProvisionedError as e:
-                        logger.error(
-                            "auth_middleware_tenant_not_provisioned",
-                            tenant_id=e.tenant_id,
-                        )
-                        return JSONResponse(status_code=403, content={"detail": str(e)})
-
-            if not strategy_found:
-                logger.error("auth_middleware_no_strategy_found", path=request.url.path)
+            short_circuit = await self._authenticate_token(request, token)
+            if short_circuit is not None:
+                return short_circuit
         else:
-            logger.debug("auth_middleware_no_authorization_header", path=request.url.path)
+            missing_err = IdentityError(
+                code=IdentityErrorCode.MISSING_TOKEN,
+                message="Missing bearer token.",
+            )
+            self._set_request_identity(request, None, missing_err)
 
         response = await call_next(request)
         return self._preserve_bearer_challenge(response, request.state.identity)

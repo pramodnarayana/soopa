@@ -32,6 +32,7 @@ class UcpErrorCode(StrEnum):
     WEBHOOK_ALREADY_DELETED = "WEBHOOK_ALREADY_DELETED"
     TOKEN_NOT_FOUND = "TOKEN_NOT_FOUND"  # noqa: S105 - Domain error code enum constant, not a secret credential
     TOKEN_STATE_CONFLICT = "TOKEN_STATE_CONFLICT"  # noqa: S105 - Domain error code enum constant, not a secret credential
+    TOKEN_SCOPE_FORBIDDEN = "TOKEN_SCOPE_FORBIDDEN"  # noqa: S105 - Domain error code enum constant, not a secret credential
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -70,6 +71,13 @@ class InvalidTenantSlugError(UcpError):
                 "Please use at least one alphanumeric character."
             ),
             details={"name": name},
+        )
+
+    @classmethod
+    def reserved_slug(cls, slug: str) -> InvalidTenantSlugError:
+        return cls(
+            message=f"Tenant slug {slug!r} is reserved for platform routing and cannot be used.",
+            details={"slug": slug, "reason": "reserved_slug"},
         )
 
 
@@ -293,6 +301,11 @@ class TokenStateConflictError(UcpError):
     code: UcpErrorCode = UcpErrorCode.TOKEN_STATE_CONFLICT
 
 
+@dataclass(frozen=True, kw_only=True)
+class TokenScopeForbiddenError(UcpError):
+    code: UcpErrorCode = UcpErrorCode.TOKEN_SCOPE_FORBIDDEN
+
+
 # ---------------------------------------------------------------------------
 # Infrastructure / Persistence Boundary Exceptions
 # ---------------------------------------------------------------------------
@@ -355,6 +368,7 @@ __all__ = [
     "TenantInactiveForSubscriptionError",
     "TenantNotFoundError",
     "TokenNotFoundUcpError",
+    "TokenScopeForbiddenError",
     "TokenStateConflictError",
     "UcpError",
     "UcpErrorCode",

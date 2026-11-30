@@ -1,16 +1,6 @@
-"""
-AS2 Message Orchestrator.
+"""AS2 Message Orchestrator for outbound RFC 4130 message preparation."""
 
-Handles the *preparation* of an outbound AS2 message:
-  - resolving cryptographic material from Vault
-  - building sign/encrypt callables via functools.partial
-  - constructing the RFC 4130 HTTP body and headers
-
-Deliberately separated from DeliveryService so that each class has a
-single reason to change (SRP):
-  - DeliveryService changes when delivery routing rules change.
-  - AS2MessageOrchestrator changes when AS2 crypto/protocol rules change.
-"""
+from __future__ import annotations
 
 import functools
 
@@ -18,9 +8,9 @@ import structlog
 from secret_store.ports.secret_store_port import SecretStorePort
 
 from edi.domain.partner.as2.builder import build_outbound_message
+from edi.domain.partner.as2.connection import As2Connection
+from edi.domain.partner.as2.local_profile import LocalAs2Profile
 from edi.domain.partner.as2.messages import OutboundAS2Message
-from edi.domain.partner.as2.partner import AS2Partner
-from edi.domain.partner.as2.partnership import AS2Partnership
 from edi.ports.outbound.crypto_service_port import CryptoServicePort
 
 logger = structlog.get_logger(__name__)
@@ -31,13 +21,9 @@ async def _resolve_pem(
     inline_pem: str | None,
     vault: SecretStorePort | None,
 ) -> bytes | None:
-    """
-    Resolves a PEM value from the Vault (preferred) or from a stored inline string.
-    Returns None if neither source is available.
-    """
     if vault_ref:
         if not vault:
-            raise RuntimeError("Vault reference configured but no VaultAdapter provided.")
+            raise RuntimeError("Vault reference configured but no SecretStorePort provided.")
         raw = await vault.get_secret(vault_ref)
         return raw.encode() if isinstance(raw, str) else raw
     if inline_pem:
@@ -46,13 +32,7 @@ async def _resolve_pem(
 
 
 class AS2MessageOrchestrator:
-    """
-    Responsible for one thing: given partner config and raw EDI bytes,
-    produce a ready-to-transmit OutboundAS2Message.
-
-    All crypto is delegated to the `security` library via functools.partial,
-    keeping this class free of direct cryptographic logic.
-    """
+    """Prepares a signed & encrypted OutboundAS2Message from a LocalAs2Profile + As2Connection."""
 
     def __init__(
         self,
@@ -64,61 +44,36 @@ class AS2MessageOrchestrator:
 
     async def build(
         self,
+        *,
         raw_payload: bytes,
-        local_partner: AS2Partner | None,
-        remote_partner: AS2Partner,
-        partnership: AS2Partnership,
+        local_profile: LocalAs2Profile,
+        as2_connection: As2Connection,
         idempotency_key: str | None = None,
     ) -> OutboundAS2Message:
-        """
-        Builds the fully-wrapped AS2 HTTP message for transmission.
+        if not local_profile.as2_id:
+            raise ValueError("Missing 'as2_id' in Local AS2 Profile configuration.")
+        if not as2_connection.remote_as2_id:
+            raise ValueError("Missing 'remote_as2_id' in AS2 Connection configuration.")
 
-        Args:
-            raw_payload:    Raw EDI bytes from S3.
-            local_partner:  Local AS2 partner aggregate (for signing key/cert).
-            remote_partner: Remote AS2 partner aggregate.
-            partnership:    AS2 Partnership aggregate containing negotiated settings.
-
-        Returns:
-            OutboundAS2Message with `.body`, `.headers`, and `.mic`.
-
-        Raises:
-            ValueError: If the local AS2 identity cannot be resolved.
-        """
-        if not local_partner:
-            raise ValueError(
-                "Local AS2 partner config is missing. "
-                "The AS2Partnership must have a valid local_partner_id."
-            )
-
-        if not local_partner.as2_id:
-            raise ValueError("Missing 'as2_id' in local AS2 partner configuration.")
-        if not remote_partner.as2_id:
-            raise ValueError("Missing 'as2_id' in remote AS2 partner configuration.")
-
-        local_as2_id: str = local_partner.as2_id
-        remote_as2_id: str = remote_partner.as2_id
-
-        # ── Resolve cryptographic material from Vault ─────────────────────────
         local_private_key_pem = await _resolve_pem(
-            local_partner.private_key_vault_ref,
-            None,  # private keys must come from Vault, never stored inline
+            local_profile.private_key_vault_ref,
+            None,
             self.secret_store,
         )
         local_cert_pem = await _resolve_pem(
-            local_partner.public_cert_vault_ref,
-            local_partner.public_cert_pem,
+            None,
+            local_profile.public_cert_pem,
             self.secret_store,
         )
-        remote_cert_pem = await _resolve_pem(
-            remote_partner.public_cert_vault_ref,
-            remote_partner.public_cert_pem,
+        # Honor separate encryption cert when configured; fall back to primary/signing cert
+        remote_encryption_cert_pem = await _resolve_pem(
+            None,
+            as2_connection.effective_encryption_cert_pem,
             self.secret_store,
         )
 
-        # ── Build sign / encrypt callables via functools.partial ──────────────
         needs_signing = bool(local_private_key_pem and local_cert_pem)
-        needs_encryption = bool(remote_cert_pem)
+        needs_encryption = bool(remote_encryption_cert_pem)
         if (needs_signing or needs_encryption) and self.crypto_service is None:
             raise ValueError(
                 "CryptoServicePort is required when AS2 signing or encryption is configured."
@@ -129,6 +84,7 @@ class AS2MessageOrchestrator:
                 self.crypto_service.sign,
                 private_key_pem=local_private_key_pem,
                 public_cert_pem=local_cert_pem,
+                algorithm=as2_connection.signature_algorithm.lower() or "sha256",
             )
             if (
                 needs_signing
@@ -139,25 +95,25 @@ class AS2MessageOrchestrator:
             else None
         )
 
-        encryption_alg: str = partnership.encryption_algorithm or "AES256"
+        encryption_alg: str = as2_connection.encryption_algorithm or "AES256"
         encrypt_fn = (
             functools.partial(
                 self.crypto_service.encrypt,
-                public_cert_pem=remote_cert_pem,
+                public_cert_pem=remote_encryption_cert_pem,
                 algorithm=encryption_alg,
             )
-            if (needs_encryption and self.crypto_service is not None and remote_cert_pem)
+            if (needs_encryption and self.crypto_service is not None and remote_encryption_cert_pem)
             else None
         )
 
-        # ── Determine MDN mode ────────────────────────────────────────────────
-        mdn_type: str = partnership.mdn_type or "SYNC"
-        mdn_url: str | None = partnership.mdn_url if mdn_type == "ASYNC" else None
+        mdn_url: str | None = (
+            as2_connection.async_mdn_url if as2_connection.mdn_mode == "ASYNC" else None
+        )
 
         return build_outbound_message(
             payload=raw_payload,
-            as2_from=local_as2_id,
-            as2_to=remote_as2_id,
+            as2_from=local_profile.as2_id,
+            as2_to=as2_connection.remote_as2_id,
             sign_fn=sign_fn,
             encrypt_fn=encrypt_fn,
             mdn_url=mdn_url,

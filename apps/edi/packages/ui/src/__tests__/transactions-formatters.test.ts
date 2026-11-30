@@ -1,0 +1,230 @@
+import { describe, expect, it } from 'vitest';
+import type { TransactionDetailResponse } from '../features/transactions/types';
+import {
+  computeTimeRangeAfter,
+  deriveDetailPipelineStages,
+  extractBusinessReferenceFromMetadata,
+  extractPublicBusinessMetadata,
+  formatByteSize,
+  formatRelativeTime,
+  getDetailFailureInfo,
+  getDetailHeaderTitle,
+  getDetailOverallStatus,
+  getEditableArtifact,
+} from '../features/transactions/utils/transactionFormatters';
+
+const BASE_TS = '2026-11-30T05:00:00.000Z';
+
+function makeInboundDeliveredDetail(): TransactionDetailResponse {
+  return {
+    trading_partner_id: 'tp_1',
+    trading_partner_name: 'Acme Logistics',
+    edi_message: {
+      id: 'msg_1',
+      trace_id: 'trc_1',
+      direction: 'INBOUND',
+      connection_type: 'AS2',
+      sender_id: 'ACME_ISA',
+      receiver_id: 'SOOPA_ISA',
+      gs_sender_id: 'ACME_GS',
+      gs_receiver_id: 'SOOPA_GS',
+      status: 'TRANSFORMED',
+      edi_data: 'ISA*00*...~',
+      interchange_control_no: '000000101',
+      format_standard: 'x12',
+      created_at: BASE_TS,
+      updated_at: BASE_TS,
+      replay_count: 0,
+      parent_trace_id: null,
+      original_trace_id: 'trc_1',
+    },
+    edi_json: [
+      {
+        id: 'json_1',
+        trace_id: 'trc_1',
+        direction: 'INBOUND',
+        status: 'DELIVERED',
+        transaction_type: '204',
+        account_id: 'acme-west',
+        account_name: 'Acme West',
+        business_metadata: {
+          _routing: { trading_partner_id: 'tp_1' },
+          shipment_id: 'LOAD-88412',
+          po_number: 'PO-1042',
+        },
+        payload: { ST: { ST01: '204' } },
+        created_at: BASE_TS,
+        updated_at: BASE_TS,
+        replay_count: 0,
+        parent_trace_id: null,
+        original_trace_id: 'trc_1',
+      },
+    ],
+    api_gateway: [
+      {
+        id: 'gw_1',
+        trace_id: 'trc_1',
+        status: 'SUCCESS',
+        webhook_url: 'https://erp.example.com/edi',
+        http_status_code: 200,
+        payload: { ok: true },
+        response: '{"received":true}',
+        created_at: BASE_TS,
+        updated_at: BASE_TS,
+        replay_count: 0,
+        parent_trace_id: null,
+        original_trace_id: 'trc_1',
+      },
+    ],
+    trace_events: [],
+  };
+}
+
+describe('extractBusinessReferenceFromMetadata', () => {
+  it('prefers priority business keys over generic metadata', () => {
+    expect(
+      extractBusinessReferenceFromMetadata({
+        _routing: { trading_partner_id: 'tp_1' },
+        invoice_number: 'INV-22',
+        load_number: 'LOAD-88412',
+      }),
+    ).toBe('LOAD-88412');
+  });
+
+  it('returns null when only internal metadata is present', () => {
+    expect(extractBusinessReferenceFromMetadata({ _routing: { a: 1 } })).toBeNull();
+  });
+});
+
+describe('extractPublicBusinessMetadata', () => {
+  it('formats non-internal metadata fields into readable labels', () => {
+    const entries = extractPublicBusinessMetadata({
+      _idempotency_key: 'secret',
+      shipment_id: 'LOAD-1',
+      stops: ['DAL', 'LAX'],
+    });
+    expect(entries).toEqual([
+      { key: 'shipment_id', label: 'Shipment Id', value: 'LOAD-1' },
+      { key: 'stops', label: 'Stops', value: 'DAL, LAX' },
+    ]);
+  });
+});
+
+describe('deriveDetailPipelineStages', () => {
+  it('marks all 4 stages completed for a delivered inbound transaction', () => {
+    const detail = makeInboundDeliveredDetail();
+    const stages = deriveDetailPipelineStages(detail);
+    expect(stages.map((s) => s.state)).toEqual([
+      'COMPLETED',
+      'COMPLETED',
+      'COMPLETED',
+      'COMPLETED',
+    ]);
+    expect(getDetailOverallStatus(detail)).toBe('DELIVERED');
+    expect(getDetailFailureInfo(detail)).toBeNull();
+    expect(getDetailHeaderTitle(detail, 'trc_1')).toBe('204 · LOAD-88412');
+  });
+
+  it('uses latest webhook receipt status when an earlier delivery attempt failed', () => {
+    const base = makeInboundDeliveredDetail();
+    const detail: TransactionDetailResponse = {
+      ...base,
+      api_gateway: [
+        {
+          ...base.api_gateway[0],
+          id: 'gw_failed_1',
+          status: 'FAILED',
+          http_status_code: 503,
+        },
+        {
+          ...base.api_gateway[0],
+          id: 'gw_ok_2',
+          status: 'SUCCESS',
+          http_status_code: 200,
+        },
+      ],
+    };
+
+    expect(getDetailOverallStatus(detail)).toBe('DELIVERED');
+    expect(getDetailFailureInfo(detail)).toBeNull();
+  });
+
+  it('recommends TRANSFORM replay for outbound transformation failures', () => {
+    const detail: TransactionDetailResponse = {
+      trading_partner_id: 'tp_2',
+      trading_partner_name: 'Beta Corp',
+      edi_message: null,
+      edi_json: [
+        {
+          id: 'json_out_1',
+          trace_id: 'trc_out_1',
+          direction: 'OUTBOUND',
+          status: 'FAILED',
+          error_code: 'ENVELOPE_MISSING',
+          status_message: 'No active EDI envelope configured for partner.',
+          transaction_type: '850',
+          business_metadata: { po_number: 'PO-999' },
+          payload: { BEG: { BEG03: 'PO-999' } },
+          created_at: BASE_TS,
+          updated_at: BASE_TS,
+          replay_count: 0,
+          parent_trace_id: null,
+          original_trace_id: 'trc_out_1',
+        },
+      ],
+      api_gateway: [],
+      trace_events: [],
+    };
+
+    const stages = deriveDetailPipelineStages(detail);
+    expect(stages.map((s) => s.state)).toEqual(['COMPLETED', 'FAILED', 'SKIPPED', 'SKIPPED']);
+    expect(getDetailOverallStatus(detail)).toBe('FAILED');
+    expect(getDetailFailureInfo(detail)).toEqual({
+      stageLabel: 'Transformed',
+      errorCode: 'ENVELOPE_MISSING',
+      message: 'No active EDI envelope configured for partner.',
+      recommendedCheckpoint: 'TRANSFORM',
+    });
+    expect(getEditableArtifact(detail)?.language).toBe('json');
+  });
+
+  it('recommends DELIVERY replay for inbound webhook failures', () => {
+    const base = makeInboundDeliveredDetail();
+    const detail: TransactionDetailResponse = {
+      ...base,
+      edi_json: [{ ...base.edi_json[0], status: 'FAILED', error_code: 'WEBHOOK_502' }],
+      api_gateway: [
+        {
+          ...base.api_gateway[0],
+          status: 'FAILED',
+          http_status_code: 502,
+          error_code: 'WEBHOOK_502',
+        },
+      ],
+    };
+
+    expect(getDetailOverallStatus(detail)).toBe('FAILED');
+    expect(getDetailFailureInfo(detail)?.recommendedCheckpoint).toBe('DELIVERY');
+    expect(getEditableArtifact(detail)?.language).toBe('edi');
+  });
+});
+
+describe('time formatting helpers', () => {
+  it('computes expected ISO cutoff timestamps for range presets', () => {
+    const now = new Date('2026-11-30T12:00:00.000Z');
+    expect(computeTimeRangeAfter('24h', now)).toBe('2026-11-29T12:00:00.000Z');
+    expect(computeTimeRangeAfter('7d', now)).toBe('2026-11-23T12:00:00.000Z');
+    expect(computeTimeRangeAfter('all', now)).toBeUndefined();
+  });
+
+  it('formats relative timestamps from an anchor clock', () => {
+    const nowMs = Date.parse('2026-11-30T12:05:00.000Z');
+    expect(formatRelativeTime('2026-11-30T12:04:40.000Z', nowMs)).toBe('just now');
+    expect(formatRelativeTime('2026-11-30T12:00:00.000Z', nowMs)).toBe('5m ago');
+  });
+
+  it('formats byte sizes into human-readable units', () => {
+    expect(formatByteSize(512)).toBe('512 B');
+    expect(formatByteSize(2048)).toBe('2.0 KB');
+  });
+});

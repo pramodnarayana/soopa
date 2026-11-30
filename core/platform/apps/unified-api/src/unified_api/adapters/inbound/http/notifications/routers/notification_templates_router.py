@@ -7,6 +7,7 @@ import jinja2
 import structlog
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from identity.domain.authorization import Capability
 from notification.bootstrap.container import Container
 from notification.config import NotificationEngineSettings
 from notification.domain.enums import Channel
@@ -21,10 +22,14 @@ from seedwork.domain.types import JsonDict
 from unified_api.adapters.inbound.http.guards.notification_auth_guard import (
     assert_tenant_authorized,
 )
+from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/notifications", tags=["notification-templates"])
 _RENDER_SEMAPHORE = asyncio.Semaphore(10)
+
+_REQUIRE_SETTINGS_READ = Depends(RequireCapability(Capability.TENANT_SETTINGS_READ))
+_REQUIRE_SETTINGS_WRITE = Depends(RequireCapability(Capability.TENANT_SETTINGS_WRITE))
 
 
 class TemplateResponse(BaseModel):
@@ -113,6 +118,7 @@ def _to_template_response(template: Template) -> TemplateResponse:
     response_model=list[TemplateResponse],
     status_code=status.HTTP_200_OK,
     summary="List all notification templates for a tenant",
+    dependencies=[_REQUIRE_SETTINGS_READ],
 )
 @inject
 async def list_templates(
@@ -130,6 +136,7 @@ async def list_templates(
     response_model=TemplateResponse,
     status_code=status.HTTP_200_OK,
     summary="Upsert a notification template for a (event_type, channel) pair",
+    dependencies=[_REQUIRE_SETTINGS_WRITE],
 )
 @inject
 async def upsert_template(
@@ -155,6 +162,7 @@ async def upsert_template(
     "/{tenant_id}/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete a notification template",
+    dependencies=[_REQUIRE_SETTINGS_WRITE],
 )
 @inject
 async def delete_template(
@@ -177,6 +185,7 @@ async def delete_template(
     response_model=PreviewTemplateResponse,
     status_code=status.HTTP_200_OK,
     summary="Render a draft Jinja2 template against a fake payload (live preview)",
+    dependencies=[_REQUIRE_SETTINGS_READ],
 )
 @inject
 async def preview_template(

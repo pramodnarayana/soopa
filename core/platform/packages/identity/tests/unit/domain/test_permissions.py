@@ -1,7 +1,8 @@
 import pytest
 
+from identity.domain.exceptions import AuthorizationError
 from identity.domain.identity_context import IdentityContext
-from identity.domain.permissions import AuthorizationError, has_permission, require_permission
+from identity.domain.permissions import has_permission, require_permission
 
 
 def test_checks_granted_permissions_without_adapters() -> None:

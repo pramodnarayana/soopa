@@ -15,6 +15,7 @@ from ucp.domain.events import (
     WebhookUpdatedEvent,
 )
 from ucp.domain.exceptions import UcpErrorCode
+from ucp.domain.services.slug_service import generate_unique_slug
 from ucp.domain.tenant import Tenant
 from ucp.domain.webhook import Webhook
 
@@ -39,11 +40,29 @@ def test_tenant_create_validates_name_and_slug() -> None:
     assert empty_slug.unwrap_err().code == UcpErrorCode.INVALID_TENANT_NAME
 
 
+def test_tenant_create_rejects_reserved_dns_slugs() -> None:
+    for reserved in ("test", "API", "dashboard", "as2"):
+        res = Tenant.create(
+            id=generate_id(DomainIdPrefix.TENANT),
+            name="Reserved Org",
+            slug=reserved,
+            idp_realm_name=None,
+        )
+        assert res.is_err
+        assert res.unwrap_err().code == UcpErrorCode.INVALID_TENANT_NAME
+        assert res.unwrap_err().details.get("reason") == "reserved_slug"
+
+
+def test_generate_unique_slug_avoids_reserved_dns_labels() -> None:
+    assert generate_unique_slug("Test", set()) == "test-2"
+    assert generate_unique_slug("API", {"api-2"}) == "api-3"
+
+
 def test_tenant_mark_deleted_success() -> None:
     tenant = Tenant.create(
         id=generate_id(DomainIdPrefix.TENANT),
-        name="Test",
-        slug="test",
+        name="Acme Logistics",
+        slug="acme-logistics",
         idp_realm_name="soopa-global",
         isolation_mode=TenantIsolationMode.POOLED_REALM,
     ).unwrap()
@@ -100,8 +119,8 @@ def test_dedicated_tenant_lifecycle_events_include_canonical_tenant_id_and_dedic
 def test_tenant_mark_deleted_already_deleted() -> None:
     tenant = Tenant.create(
         id=generate_id(DomainIdPrefix.TENANT),
-        name="Test",
-        slug="test",
+        name="Acme Logistics",
+        slug="acme-logistics",
         idp_realm_name="org_123",
     ).unwrap()
     assert tenant.mark_deleted().is_ok

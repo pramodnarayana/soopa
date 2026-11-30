@@ -7,6 +7,7 @@ Microsoft Entra ID, and Zitadel using strictly standard OIDC / RFC 7519 claims.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -22,7 +23,7 @@ from identity.domain.dtos import TrustedIssuerDTO
 from identity.domain.exceptions import IdentityError, IdentityErrorCode
 from identity.domain.identity_context import TokenClaims
 from identity.ports.outbound.tenant_hierarchy_port import GlobalAuthzCatalogPort
-from identity.ports.outbound.token_verifier_port import TokenValidationError, TokenVerifierPort
+from identity.ports.outbound.token_verifier_port import TokenVerifierPort
 
 logger = structlog.get_logger(__name__)
 
@@ -39,10 +40,18 @@ class OidcTokenVerifierOptions:
     default_jwks_host_header: str | None = None
     allow_private_ips: bool = False
     jwks_timeout_seconds: float = 5.0
+    jwks_cache_ttl_seconds: float = 300.0
+    jwks_refresh_cooldown_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
+class _CachedJwksEntry:
+    keys: dict[str, PyJWK]
+    fetched_at: float
 
 
 class OidcJwksTokenVerifierAdapter(TokenVerifierPort):
-    """Verifies JWTs from any registered OIDC issuer via cached JWKS with singleflight refresh."""
+    """Verifies JWTs from any registered OIDC issuer via TTL-bounded JWKS with singleflight refresh."""
 
     def __init__(
         self,
@@ -57,12 +66,12 @@ class OidcJwksTokenVerifierAdapter(TokenVerifierPort):
             create_http_client(timeout=httpx.Timeout(options.jwks_timeout_seconds, connect=3.0)),
             allow_private_ips=options.allow_private_ips,
         )
-        # Cached JWKS keyed by normalized issuer URL -> {kid: PyJWK}
-        self._keys_by_issuer: dict[str, dict[str, PyJWK]] = {}
+        # Cached JWKS keyed by normalized issuer URL -> _CachedJwksEntry(keys, fetched_at)
+        self._keys_by_issuer: dict[str, _CachedJwksEntry] = {}
         # Singleflight locks per issuer to prevent JWKS thundering herds on key rotation
         self._refresh_locks: dict[str, asyncio.Lock] = {}
 
-    async def verify_result(self, token: str) -> Result[TokenClaims, IdentityError]:
+    async def verify(self, token: str) -> Result[TokenClaims, IdentityError]:
         """First-class Result-returning verification for standard OIDC bearer JWTs."""
         try:
             header = jwt.get_unverified_header(token)
@@ -111,39 +120,22 @@ class OidcJwksTokenVerifierAdapter(TokenVerifierPort):
         key_res = await self._resolve_signing_key(issuer_cfg, kid_str)
         if key_res.is_err:
             return Result.fail(key_res.unwrap_err())
-        signing_key = key_res.unwrap()
+        signing_key, from_cache = key_res.unwrap()
 
         allowed_auds = {a for a in issuer_cfg.allowed_audiences if a}
 
-        try:
-            raw_claims: JsonDict = jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=list(_SUPPORTED_SIGNING_ALGS),
-                issuer=raw_iss,
-                options={"verify_aud": False},
-            )
-        except jwt.ExpiredSignatureError as exc:
-            logger.error("oidc_jwt_expired", issuer=normalized_iss, error=str(exc))
-            return Result.fail(
-                IdentityError(
-                    code=IdentityErrorCode.TOKEN_EXPIRED,
-                    message="Token has expired.",
-                )
-            )
-        except jwt.PyJWTError as exc:
-            logger.error(
-                "oidc_jwt_verification_failed",
-                issuer=normalized_iss,
-                kid=kid_str,
-                error=str(exc),
-            )
-            return Result.fail(
-                IdentityError(
-                    code=IdentityErrorCode.INVALID_TOKEN,
-                    message=f"Token verification failed: {exc}",
-                )
-            )
+        decode_res = await self._decode_with_rotation_retry(
+            token=token,
+            raw_iss=raw_iss,
+            normalized_iss=normalized_iss,
+            issuer_cfg=issuer_cfg,
+            kid_str=kid_str,
+            signing_key=signing_key,
+            from_cache=from_cache,
+        )
+        if decode_res.is_err:
+            return Result.fail(decode_res.unwrap_err())
+        raw_claims = decode_res.unwrap()
 
         if allowed_auds and not self._matches_allowed_audience(raw_claims, allowed_auds):
             logger.error(
@@ -160,13 +152,6 @@ class OidcJwksTokenVerifierAdapter(TokenVerifierPort):
             )
 
         return self._build_standard_claims(raw_claims)
-
-    async def verify(self, token: str) -> TokenClaims:
-        """Legacy TokenVerifierPort method delegating to `verify_result`."""
-        res = await self.verify_result(token)
-        if res.is_err:
-            raise TokenValidationError(res.unwrap_err().message)
-        return res.unwrap()
 
     def _resolve_trusted_issuer(self, normalized_iss: str) -> TrustedIssuerDTO | None:
         if self._catalog is not None:
@@ -186,30 +171,121 @@ class OidcJwksTokenVerifierAdapter(TokenVerifierPort):
             )
         return None
 
+    async def _decode_with_rotation_retry(
+        self,
+        *,
+        token: str,
+        raw_iss: str,
+        normalized_iss: str,
+        issuer_cfg: TrustedIssuerDTO,
+        kid_str: str | None,
+        signing_key: PyJWK,
+        from_cache: bool,
+    ) -> Result[JsonDict, IdentityError]:
+        try:
+            return Result.ok(self._decode_jwt(token, signing_key, raw_iss))
+        except jwt.ExpiredSignatureError as exc:
+            logger.error("oidc_jwt_expired", issuer=normalized_iss, error=str(exc))
+            return Result.fail(
+                IdentityError(
+                    code=IdentityErrorCode.TOKEN_EXPIRED,
+                    message="Token has expired.",
+                )
+            )
+        except jwt.InvalidSignatureError as sig_exc:
+            last_error: jwt.PyJWTError = sig_exc
+            if from_cache:
+                refreshed_key = await self._force_refresh_signing_key(issuer_cfg, kid_str)
+                if refreshed_key is not None:
+                    try:
+                        recovered = self._decode_jwt(token, refreshed_key, raw_iss)
+                        logger.info(
+                            "oidc_jwks_in_place_key_rotation_recovered",
+                            issuer=normalized_iss,
+                            kid=kid_str,
+                        )
+                        return Result.ok(recovered)
+                    except jwt.ExpiredSignatureError as exp_exc:
+                        logger.error("oidc_jwt_expired", issuer=normalized_iss, error=str(exp_exc))
+                        return Result.fail(
+                            IdentityError(
+                                code=IdentityErrorCode.TOKEN_EXPIRED,
+                                message="Token has expired.",
+                            )
+                        )
+                    except jwt.PyJWTError as retry_exc:
+                        last_error = retry_exc
+            logger.error(
+                "oidc_jwt_verification_failed",
+                issuer=normalized_iss,
+                kid=kid_str,
+                error=str(last_error),
+            )
+            return Result.fail(
+                IdentityError(
+                    code=IdentityErrorCode.INVALID_TOKEN,
+                    message=f"Token verification failed: {last_error}",
+                )
+            )
+        except jwt.PyJWTError as exc:
+            logger.error(
+                "oidc_jwt_verification_failed",
+                issuer=normalized_iss,
+                kid=kid_str,
+                error=str(exc),
+            )
+            return Result.fail(
+                IdentityError(
+                    code=IdentityErrorCode.INVALID_TOKEN,
+                    message=f"Token verification failed: {exc}",
+                )
+            )
+
+    @staticmethod
+    def _decode_jwt(token: str, signing_key: PyJWK, raw_iss: str) -> JsonDict:
+        decoded: JsonDict = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=list(_SUPPORTED_SIGNING_ALGS),
+            issuer=raw_iss,
+            options={"verify_aud": False},
+        )
+        return decoded
+
+    def _get_fresh_cached_key(self, issuer_key: str, kid: str | None) -> PyJWK | None:
+        entry = self._keys_by_issuer.get(issuer_key)
+        if entry is None:
+            return None
+        ttl = self._options.jwks_cache_ttl_seconds
+        if ttl > 0 and (time.monotonic() - entry.fetched_at) >= ttl:
+            return None
+        return self._pick_key(entry.keys, kid)
+
     async def _resolve_signing_key(
         self,
         issuer_cfg: TrustedIssuerDTO,
         kid: str | None,
-    ) -> Result[PyJWK, IdentityError]:
+    ) -> Result[tuple[PyJWK, bool], IdentityError]:
         issuer_key = issuer_cfg.issuer.rstrip("/")
-        cached = self._keys_by_issuer.get(issuer_key, {})
-        found = self._pick_key(cached, kid)
+        found = self._get_fresh_cached_key(issuer_key, kid)
         if found is not None:
-            return Result.ok(found)
+            return Result.ok((found, True))
 
         lock = self._refresh_locks.setdefault(issuer_key, asyncio.Lock())
         async with lock:
             # Double-check after acquiring singleflight lock
-            cached = self._keys_by_issuer.get(issuer_key, {})
-            found = self._pick_key(cached, kid)
+            found = self._get_fresh_cached_key(issuer_key, kid)
             if found is not None:
-                return Result.ok(found)
+                return Result.ok((found, True))
 
             fetched_res = await self._fetch_jwks(issuer_cfg)
             if fetched_res.is_err:
                 return Result.fail(fetched_res.unwrap_err())
             key_map = fetched_res.unwrap()
-            self._keys_by_issuer[issuer_key] = key_map
+            self._keys_by_issuer[issuer_key] = _CachedJwksEntry(
+                keys=key_map,
+                fetched_at=time.monotonic(),
+            )
 
             found = self._pick_key(key_map, kid)
             if found is None:
@@ -225,7 +301,44 @@ class OidcJwksTokenVerifierAdapter(TokenVerifierPort):
                         message=f"Signing key '{kid}' not found in JWKS for issuer '{issuer_key}'.",
                     )
                 )
-            return Result.ok(found)
+            return Result.ok((found, False))
+
+    async def _force_refresh_signing_key(
+        self,
+        issuer_cfg: TrustedIssuerDTO,
+        kid: str | None,
+    ) -> PyJWK | None:
+        """Cooldown-protected singleflight JWKS refresh for in-place key rotation under the same kid."""
+        issuer_key = issuer_cfg.issuer.rstrip("/")
+        cooldown = self._options.jwks_refresh_cooldown_seconds
+        existing = self._keys_by_issuer.get(issuer_key)
+        if (
+            existing is not None
+            and cooldown > 0
+            and (time.monotonic() - existing.fetched_at) < cooldown
+        ):
+            return None
+
+        lock = self._refresh_locks.setdefault(issuer_key, asyncio.Lock())
+        async with lock:
+            existing = self._keys_by_issuer.get(issuer_key)
+            if (
+                existing is not None
+                and cooldown > 0
+                and (time.monotonic() - existing.fetched_at) < cooldown
+            ):
+                # Another concurrent request already refreshed within the cooldown window — retry with its key.
+                return self._pick_key(existing.keys, kid)
+
+            fetched_res = await self._fetch_jwks(issuer_cfg)
+            if fetched_res.is_err:
+                return None
+            key_map = fetched_res.unwrap()
+            self._keys_by_issuer[issuer_key] = _CachedJwksEntry(
+                keys=key_map,
+                fetched_at=time.monotonic(),
+            )
+            return self._pick_key(key_map, kid)
 
     @staticmethod
     def _pick_key(key_map: Mapping[str, PyJWK], kid: str | None) -> PyJWK | None:

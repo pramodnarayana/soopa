@@ -18,8 +18,8 @@ class ConnectionTypeResolver:
 
     # O(1) strategy mapping for dynamic fields on the OutboundRoute model
     _FIELD_TO_CONNECTION_TYPE = {
-        "as2_partner_id": EdiConnectionType.AS2,
-        "sftp_partner_id": EdiConnectionType.SFTP,
+        "as2_connection_id": EdiConnectionType.AS2,
+        "sftp_connection_id": EdiConnectionType.SFTP,
     }
 
     @classmethod

@@ -2,9 +2,11 @@
 Unit Tests for Platform Migrator CLI (Pure DI, Zero Monkeypatching)
 """
 
+from pathlib import Path
+
 import pytest
 from platform_migrator.cli import handle_migrate, handle_seed, main
-from platform_migrator.runners.seed_runner import run_domain_seeds
+from platform_migrator.runners.seed_runner import run_domain_seeds, sync_seed_environment
 
 
 def test_handle_migrate_platform() -> None:
@@ -93,3 +95,33 @@ def test_main_seed_ip_domain_and_isolated_seed_runner() -> None:
         "apps/edi/scripts/seed_jobs.py",
         "apps/edi/apps/edi-as2-server/scripts/seed.py",
     ]
+
+
+def test_sync_seed_environment_overwrites_stale_local_env_from_dotenv(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "IDENTITY_PLATFORM_ADMIN_ID=fresh-casdoor-uuid\n",
+        encoding="utf-8",
+    )
+    target_env: dict[str, str] = {"IDENTITY_PLATFORM_ADMIN_ID": "stale-shell-uuid"}
+
+    sync_seed_environment(repo_root=tmp_path, target_environ=target_env)
+
+    assert target_env["IDENTITY_PLATFORM_ADMIN_ID"] == "fresh-casdoor-uuid"
+
+
+def test_sync_seed_environment_preserves_overrides_in_hermetic_test_env(tmp_path: Path) -> None:
+    env_example = tmp_path / ".env.example"
+    env_example.write_text(
+        "DATABASE_URL=postgresql://u:p@localhost:5432/global_db\n"
+        "IDENTITY_PLATFORM_ADMIN_ID=example-uuid\n",
+        encoding="utf-8",
+    )
+    target_env: dict[str, str] = {
+        "SOOPA_ENV_FILE": str(env_example),
+        "DATABASE_URL": "postgresql://u:p@localhost:5432/global_db_test",
+    }
+
+    sync_seed_environment(repo_root=tmp_path, target_environ=target_env)
+
+    assert target_env["DATABASE_URL"] == "postgresql://u:p@localhost:5432/global_db_test"
+    assert target_env["IDENTITY_PLATFORM_ADMIN_ID"] == "example-uuid"

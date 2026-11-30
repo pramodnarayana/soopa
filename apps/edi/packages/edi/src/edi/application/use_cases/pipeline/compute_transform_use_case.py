@@ -180,26 +180,12 @@ class ComputeTransformUseCase:
         gs_sender_global = None
         gs_receiver_global = None
 
-        transaction_type_global = (
-            transformed_txns[0].transaction_type if transformed_txns else edi_msg.transaction_type
-        )
-        route = (
-            await uow.inbound_routes.get_inbound_route(
-                str(edi_msg.sender_id),
-                str(edi_msg.receiver_id),
-                str(edi_msg.tenant_id),
-                str(transaction_type_global) if transaction_type_global else "",
-            )
-            if edi_msg.sender_id and edi_msg.receiver_id
-            else None
-        )
-        partnership_id_str = route.trading_partner_id if route else None
-        logger.info(
-            "compute_transform.route_resolved",
-            trace_id=trace_id,
-            partner_id=partnership_id_str,
-            has_route=route is not None,
-        )
+        if transformed_txns:
+            first_txn = transformed_txns[0]
+            if first_txn.envelope_version:
+                edi_msg.envelope_version = first_txn.envelope_version
+            if first_txn.usage_indicator:
+                edi_msg.usage_indicator = first_txn.usage_indicator
 
         for txn in transformed_txns:
             txn_type = txn.transaction_type
@@ -223,7 +209,7 @@ class ComputeTransformUseCase:
                     trace_id=trace_id,
                     tenant_id=edi_msg.tenant_id,
                     direction=EdiDirection.INBOUND,
-                    trading_partner_id=partnership_id_str,
+                    trading_partner_id=edi_msg.trading_partner_id,
                     transaction_type=txn_type,
                     standard=standard,
                     business_metadata=business_metadata,

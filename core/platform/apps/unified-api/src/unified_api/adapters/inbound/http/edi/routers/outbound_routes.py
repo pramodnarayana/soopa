@@ -1,66 +1,78 @@
+"""Tenant-scoped HTTP router for EDI Outbound Routes."""
+
+from __future__ import annotations
+
 from edi.application.use_cases.outbound_routes import (
     CreateOutboundRouteCmd,
     CreateOutboundRouteUseCase,
     DeleteOutboundRouteUseCase,
     ListOutboundRoutesUseCase,
+    OutboundRouteReadModel,
     UpdateOutboundRouteCmd,
     UpdateOutboundRouteUseCase,
 )
-from edi.domain.routing.constants import WILDCARD_TRANSACTION_TYPE
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.routing.outbound_route import OutboundRoute
 from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
+from identity.domain.authorization import Capability
 from seedwork.domain.types import UNSET
 
 from unified_api.adapters.inbound.http.dependencies.edi.auth import get_current_tenant_id
 from unified_api.adapters.inbound.http.dependencies.edi.database import get_control_plane_uow
 from unified_api.adapters.inbound.http.dependencies.edi.headers import get_idempotency_key
-from unified_api.adapters.inbound.http.edi.dtos.dtos import (
+from unified_api.adapters.inbound.http.edi.dtos.common import (
+    RouteResponse,
+    RouteUpdateStatusResponse,
+)
+from unified_api.adapters.inbound.http.edi.dtos.outbound_routes import (
     CreateOutboundRouteRequest,
     OutboundRouteItem,
-    RouteResponse,
-    UpdateRouteRequest,
+    UpdateOutboundRouteRequest,
 )
 from unified_api.adapters.inbound.http.edi.error_mapper import raise_http_for_edi_error
+from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 
 router = APIRouter(
     prefix="/api/v1/tenants/{tenant_id}/edi/outbound-routes",
     tags=["Outbound Routes"],
 )
 
-_PROTOCOL_DESTINATION_MAP = {
-    "Webhook": "Webhook",
-    "OpenAS2": "OpenAS2",
-    "AS2": "OpenAS2",
-    "SFTP": "SFTP",
-    "API": "API",
-}
+_REQUIRE_ROUTES_READ = Depends(
+    RequireCapability(Capability.EDI_ROUTES_READ, app_slug=EDI_CONFIG_APP_ID)
+)
+_REQUIRE_ROUTES_WRITE = Depends(
+    RequireCapability(Capability.EDI_ROUTES_WRITE, app_slug=EDI_CONFIG_APP_ID)
+)
 
 
-def _to_item(domain: OutboundRoute) -> OutboundRouteItem:
-    dest_type = "Unknown"
-    if domain.connection_type:
-        dest_type = _PROTOCOL_DESTINATION_MAP.get(
-            domain.connection_type.value, domain.connection_type.value
-        )
-
+def _to_item(view: OutboundRouteReadModel) -> OutboundRouteItem:
+    domain = view.route
+    dest_type = view.connection_type.value if view.connection_type else "Unknown"
     return OutboundRouteItem(
         route_id=domain.id,
         name=domain.name or "",
         destination_type=dest_type,
-        destination_name="",
+        destination_name=view.destination_name,
         trading_partner_id=domain.trading_partner_id,
-        as2_partner_id=domain.as2_partner_id,
-        sftp_partner_id=domain.sftp_partner_id,
+        partner_account_id=domain.partner_account_id,
+        transaction_type=domain.transaction_type,
+        edi_envelope_id=domain.edi_envelope_id,
+        as2_connection_id=domain.as2_connection_id,
+        sftp_connection_id=domain.sftp_connection_id,
         active=domain.active,
     )
 
 
-@router.get("", response_model=list[OutboundRouteItem], status_code=status.HTTP_200_OK)
+@router.get(
+    "",
+    response_model=list[OutboundRouteItem],
+    status_code=status.HTTP_200_OK,
+    dependencies=[_REQUIRE_ROUTES_READ],
+)
 async def list_outbound_routes(
-    limit: int = 100,
-    offset: int = 0,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     tenant_id: str = Depends(get_current_tenant_id),
     uow: ControlPlaneUnitOfWorkPort = Depends(get_control_plane_uow),
 ) -> list[OutboundRouteItem]:
@@ -71,7 +83,12 @@ async def list_outbound_routes(
         return [_to_item(r) for r in routes]
 
 
-@router.post("", response_model=RouteResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=RouteResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[_REQUIRE_ROUTES_WRITE],
+)
 async def create_outbound_route(
     request: CreateOutboundRouteRequest,
     tenant_id: str = Depends(get_current_tenant_id),
@@ -81,17 +98,15 @@ async def create_outbound_route(
     """Creates a new Outbound Route for the current Tenant."""
     async with uow:
         use_case = CreateOutboundRouteUseCase(uow=uow)
-
         cmd = CreateOutboundRouteCmd(
-            isa_sender_id="",
-            isa_receiver_id="",
-            transaction_type=WILDCARD_TRANSACTION_TYPE,
             name=request.name,
             trading_partner_id=request.trading_partner_id,
-            as2_partner_id=request.as2_partner_id if request.as2_partner_id else None,
-            sftp_partner_id=request.sftp_partner_id if request.sftp_partner_id else None,
+            partner_account_id=request.partner_account_id,
+            transaction_type=request.transaction_type,
+            edi_envelope_id=request.edi_envelope_id,
+            as2_connection_id=request.as2_connection_id,
+            sftp_connection_id=request.sftp_connection_id,
         )
-
         create_res = await use_case.execute(tenant_id, cmd, idempotency_key=idempotency_key)
         if create_res.is_err:
             raise_http_for_edi_error(create_res.unwrap_err())
@@ -105,35 +120,43 @@ async def create_outbound_route(
         )
 
 
-@router.patch("/{route_id}", status_code=status.HTTP_200_OK)
+@router.patch(
+    "/{route_id}",
+    response_model=RouteUpdateStatusResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[_REQUIRE_ROUTES_WRITE],
+)
 async def update_outbound_route(
     route_id: str,
-    request: UpdateRouteRequest,
+    request: UpdateOutboundRouteRequest,
     tenant_id: str = Depends(get_current_tenant_id),
     idempotency_key: str | None = Depends(get_idempotency_key),
     uow: ControlPlaneUnitOfWorkPort = Depends(get_control_plane_uow),
-) -> dict[str, str]:
+) -> RouteUpdateStatusResponse:
     """Updates an Outbound Route for the current Tenant."""
     async with uow:
         use_case = UpdateOutboundRouteUseCase(uow=uow)
-
         dump = request.model_dump(exclude_unset=True)
         cmd = UpdateOutboundRouteCmd(
             trading_partner_id=dump.get("trading_partner_id", UNSET),
+            partner_account_id=dump.get("partner_account_id", UNSET),
             name=dump.get("name", UNSET),
-            as2_partner_id=dump.get("as2_partner_id", UNSET),
-            sftp_partner_id=dump.get("sftp_partner_id", UNSET),
+            transaction_type=dump.get("transaction_type", UNSET),
+            edi_envelope_id=dump.get("edi_envelope_id", UNSET),
+            as2_connection_id=dump.get("as2_connection_id", UNSET),
+            sftp_connection_id=dump.get("sftp_connection_id", UNSET),
             active=dump.get("active", UNSET),
         )
-
         upd_res = await use_case.execute(tenant_id, route_id, cmd, idempotency_key=idempotency_key)
         if upd_res.is_err:
             raise_http_for_edi_error(upd_res.unwrap_err())
         await uow.commit()
-    return {"status": "ok"}
+    return RouteUpdateStatusResponse()
 
 
-@router.delete("/{route_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{route_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[_REQUIRE_ROUTES_WRITE]
+)
 async def delete_outbound_route(
     route_id: str,
     tenant_id: str = Depends(get_current_tenant_id),

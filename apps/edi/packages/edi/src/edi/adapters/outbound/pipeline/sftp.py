@@ -33,7 +33,7 @@ def get_ssh_client(
     client_key_string: str | None = None,
     host_key_string: str | None = None,
     timeout: int = 10,
-    allow_local: bool = True,
+    allow_local: bool = False,
 ) -> paramiko.SSHClient:
     """Creates a configured paramiko SSHClient delegating to centralized sftp package."""
     config = SftpConnectionConfig(
@@ -51,6 +51,9 @@ def get_ssh_client(
 
 class ParamikoSftpClient(SftpDeliveryPort):
     """Concrete implementation of SftpDeliveryPort delegating to centralized platform sftp."""
+
+    def __init__(self, *, allow_local: bool = False) -> None:
+        self._allow_local = allow_local
 
     async def deliver(
         self,
@@ -99,7 +102,7 @@ class ParamikoSftpClient(SftpDeliveryPort):
             password=password or None,
             private_key=client_key or None,
             host_key=host_key,
-            allow_local=True,
+            allow_local=self._allow_local,
             timeout_seconds=15.0,
         )
 

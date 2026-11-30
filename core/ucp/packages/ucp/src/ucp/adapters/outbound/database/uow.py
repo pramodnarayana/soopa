@@ -1,6 +1,8 @@
 from database.uow import BaseSqlAlchemyUnitOfWork
 from identity.ports.outbound.api_token_repository_port import ApiTokenRepositoryPort
+from identity.ports.outbound.capability_repository_port import CapabilityRepositoryPort
 from identity.ports.outbound.role_repository_port import RoleRepositoryPort
+from identity.ports.outbound.tenant_entitlement_port import TenantEntitlementPort
 from identity.ports.outbound.user_repository_port import UserRepositoryPort
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +23,8 @@ class SqlAlchemyUcpUnitOfWork(BaseSqlAlchemyUnitOfWork, UcpUnitOfWorkPort):
         api_token_repo: ApiTokenRepositoryPort,
         app_repo: AppRepositoryPort,
         role_repo: RoleRepositoryPort,
+        capability_repo: CapabilityRepositoryPort,
+        tenant_entitlement_repo: TenantEntitlementPort,
         webhook_repo: WebhookRepositoryPort,
         idempotency_repo: IdempotencyRepositoryPort,
     ) -> None:
@@ -30,5 +34,7 @@ class SqlAlchemyUcpUnitOfWork(BaseSqlAlchemyUnitOfWork, UcpUnitOfWorkPort):
         self.api_token_repo = api_token_repo
         self.app_repo = app_repo
         self.role_repo = role_repo
+        self.capability_repo = capability_repo
+        self.tenant_entitlement_repo = tenant_entitlement_repo
         self.webhook_repo = webhook_repo
         self.idempotency_repo = idempotency_repo

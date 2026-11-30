@@ -2,6 +2,19 @@
 
 from enum import StrEnum
 
+__all__ = [
+    "As2EncryptionAlgorithm",
+    "As2SignatureAlgorithm",
+    "CertificateRotationAction",
+    "Disposition",
+    "EncryptionAlgorithm",
+    "MDNType",
+    "MdnMode",
+    "MdnSigningAlgorithm",
+    "RemoteCertSlot",
+    "SignatureAlgorithm",
+]
+
 
 class Disposition(StrEnum):
     """AS2 MDN disposition strings as defined in RFC 4130."""
@@ -50,15 +63,34 @@ class SignatureAlgorithm(StrEnum):
     MD5 = "MD5"
 
 
-class MDNType(StrEnum):
+class MdnMode(StrEnum):
     """AS2 MDN (Message Disposition Notification) delivery mode."""
 
     SYNC = "SYNC"
     ASYNC = "ASYNC"
+    NONE = "NONE"
+
+
+MDNType = MdnMode
+
+
+class MdnSigningAlgorithm(StrEnum):
+    """MDN signing algorithm policy."""
+
+    SHA256 = "SHA256"
+    SHA1 = "SHA1"
+    NONE = "NONE"
 
 
 class CertificateRotationAction(StrEnum):
-    """Supported certificate rotation modes for AS2 Trading Partners."""
+    """Supported certificate rotation modes for Local AS2 Profiles."""
 
     GENERATE = "generate"
     UPLOAD = "upload"
+
+
+class RemoteCertSlot(StrEnum):
+    """Which remote partner certificate slot to rotate on an As2Connection."""
+
+    SIGNING = "signing"
+    ENCRYPTION = "encryption"

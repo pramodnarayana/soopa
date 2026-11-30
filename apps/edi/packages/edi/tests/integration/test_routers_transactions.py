@@ -49,7 +49,7 @@ async def test_list_transactions(
     tenant_db_session.add(db_msg)
     await tenant_db_session.flush()
 
-    response = await client.get("/api/v1/tenants/1/edi/transactions/messages")
+    response = await client.get("/api/v1/tenants/1/edi/transactions")
     assert response.status_code == 200
     data = response.json()
     assert len(data["items"]) >= 1
@@ -109,9 +109,7 @@ async def test_list_transaction_json(client: AsyncClient, tenant_db_session: Asy
     tenant_db_session.add(db_json)
     await tenant_db_session.flush()
 
-    response = await client.get(
-        "/api/v1/tenants/1/edi/transactions/json?key=invoice_id&value=INV-123"
-    )
+    response = await client.get("/api/v1/tenants/1/edi/transactions?search=INV-123")
     assert response.status_code == 200
     data = response.json()
     assert len(data["items"]) >= 1
@@ -140,7 +138,7 @@ async def test_replay_transaction(client: AsyncClient, tenant_db_session: AsyncS
 
     response = await client.post(
         f"/api/v1/tenants/1/edi/transactions/{trace_id}/replay",
-        json={"tier": "raw", "checkpoint": ReplayCheckpoint.TRANSFORM.value},
+        json={"checkpoint": ReplayCheckpoint.TRANSFORM.value},
     )
     assert response.status_code == 202
     assert response.json()["status"] == "accepted"
@@ -184,7 +182,6 @@ async def test_bulk_replay_transactions(
         "/api/v1/tenants/1/edi/transactions/bulk-replay",
         json={
             "trace_ids": [trace_id_1, trace_id_2],
-            "tier": "raw",
             "checkpoint": ReplayCheckpoint.TRANSFORM.value,
         },
     )

@@ -6,7 +6,7 @@ import structlog
 from database.router import DatabaseRouterPort
 from dependency_injector import providers
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.requests import Request
 from fastapi.responses import JSONResponse
@@ -14,28 +14,20 @@ from identity import PlatformIdentitySettings
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings
 from secret_store import PlatformSecretStoreSettings
-from seedwork.domain.types import JsonValue
 from seedwork.infra.config import load_settings_safely
 from seedwork.infra.config_models import PlatformDatabaseSettings
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
 from storage import PlatformStorageSettings
-from unified_api.adapters.inbound.http.dependencies.edi.auth import (
-    get_current_tenant_id,
-    get_current_user_profile,
-    require_platform_admin,
-)
-from unified_api.adapters.inbound.http.dependencies.edi.database import get_tenant_session
 from unified_api.adapters.inbound.http.edi.routers import (
-    as2_partners,
-    as2_partnerships,
+    as2_connections,
     as2_settings,
-    edi_headers,
+    edi_envelopes,
     edi_json,
     edi_tools,
-    explorer,
     inbound_routes,
+    local_as2_profiles,
     outbound_routes,
+    partner_accounts,
+    sftp_connections,
     trading_partners,
     transactions,
 )
@@ -77,7 +69,7 @@ def _register_edi_domain_exception_handlers(app: FastAPI) -> None:
         )
         return JSONResponse(
             status_code=500,
-            content={"detail": str(exc)},
+            content={"detail": "Internal server error."},
         )
 
     @app.exception_handler(VaultError)
@@ -89,7 +81,7 @@ def _register_edi_domain_exception_handlers(app: FastAPI) -> None:
         )
         return JSONResponse(
             status_code=500,
-            content={"detail": str(exc)},
+            content={"detail": "Internal server error."},
         )
 
 
@@ -172,51 +164,20 @@ def create_edi_app(settings: EdiHostSettingsProtocol | None = None) -> EdiFastAP
 
     _setup_edi_exception_handlers(app)
 
+    # Self-Service Multi-Tenant EDI & AS2 Routers
+    app.include_router(local_as2_profiles.router)
     app.include_router(trading_partners.router)
-    app.include_router(
-        as2_partners.router,
-        prefix="/api/v1",
-        dependencies=[fastapi.Depends(require_platform_admin)],
-    )
-    app.include_router(
-        as2_partnerships.router,
-        prefix="/api/v1",
-        dependencies=[fastapi.Depends(require_platform_admin)],
-    )
-    app.include_router(
-        as2_settings.router,
-        prefix="/api/v1",
-        dependencies=[fastapi.Depends(require_platform_admin)],
-    )
+    app.include_router(partner_accounts.router)
+    app.include_router(as2_connections.router)
+    app.include_router(sftp_connections.router)
+    app.include_router(as2_settings.router, prefix="/api/v1")
     app.include_router(inbound_routes.router)
     app.include_router(outbound_routes.router)
-    app.include_router(edi_headers.router)
+    app.include_router(edi_envelopes.router)
     app.include_router(edi_tools.router, prefix="/api/v1")
     app.include_router(edi_json.router)
     app.include_router(transactions.router)
-    app.include_router(explorer.router)
     app.include_router(dashboard.router)
-
-    @app.get("/api/me", tags=["Identity"])
-    async def get_me(
-        tenant_id: str = fastapi.Depends(get_current_tenant_id),
-        session: AsyncSession = fastapi.Depends(get_tenant_session),
-        profile: dict[str, JsonValue] = fastapi.Depends(get_current_user_profile),
-    ) -> dict[str, JsonValue]:
-        """
-        Returns the current user's resolved tenant_id, role, feature flags, and verifies database access.
-        """
-        rls_result = await session.execute(
-            text("SELECT current_setting('platform.current_tenant_id')")
-        )
-        current_rls_tenant = rls_result.scalar()
-
-        if str(current_rls_tenant) != tenant_id:
-            raise HTTPException(
-                status_code=403, detail="RLS context mismatch. Unauthorized access."
-            )
-
-        return profile
 
     container = Container()
     container.config.from_pydantic(settings)
@@ -250,6 +211,7 @@ def create_edi_app(settings: EdiHostSettingsProtocol | None = None) -> EdiFastAP
     app.state.db_router = None
     app.state.owns_db_router = False
     app.state.tenant_resolver = None
+    app.state.tenant_slug_resolver = None
     app.state.edi_container = container
 
     return app

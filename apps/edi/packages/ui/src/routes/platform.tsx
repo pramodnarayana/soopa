@@ -1,6 +1,7 @@
 import { Button } from '@soopa/ui/components/ui/button';
-import { createRoute, Link, Outlet, useLocation } from '@tanstack/react-router';
-import { ChevronRight, Clock, LayoutDashboard, LogOut, Network, Server, Users } from 'lucide-react';
+import { createRoute, Link, Navigate, Outlet, useLocation } from '@tanstack/react-router';
+import { ChevronRight, Clock, LayoutDashboard, LogOut, Network, Users } from 'lucide-react';
+import type React from 'react';
 import { useEffect, useRef } from 'react';
 import { useAuth } from 'react-oidc-context';
 import { useDashboardData } from '../features/dashboard/api/useDashboardData';
@@ -16,14 +17,44 @@ export function AppWrapper() {
   return <AppLayout />;
 }
 
+function PlatformNavItem({
+  icon: Icon,
+  label,
+  to,
+}: {
+  readonly icon: React.ComponentType<{ className?: string }>;
+  readonly label: string;
+  readonly to: string;
+}) {
+  const location = useLocation();
+  const active = location.pathname === to || location.pathname.startsWith(`${to}/`);
+  return (
+    <Link
+      to={to}
+      className={`flex items-center gap-3 rounded-xl px-4 py-3 transition-all duration-200 group ${
+        active
+          ? 'bg-primary/10 font-semibold text-primary shadow-sm'
+          : 'font-medium text-muted-foreground hover:bg-muted hover:text-foreground'
+      }`}
+    >
+      <Icon
+        className={`h-5 w-5 ${
+          active
+            ? 'text-primary'
+            : 'text-muted-foreground transition-colors group-hover:text-foreground'
+        }`}
+      />
+      <span>{label}</span>
+      {active ? <ChevronRight className="ml-auto h-4 w-4 text-primary/70" /> : null}
+    </Link>
+  );
+}
+
 export function AppLayout() {
   const auth = useAuth();
   const redirectTriggered = useRef(false);
-  const location = useLocation();
-  // 1. Fetch user data (role, features)
   const { data: userProfile, isLoading: isProfileLoading } = useDashboardData();
 
-  // 2. Strict Authentication Guard
   useEffect(() => {
     if (!auth.isAuthenticated && !auth.isLoading && !redirectTriggered.current) {
       redirectTriggered.current = true;
@@ -37,10 +68,10 @@ export function AppLayout() {
 
   if (auth.isLoading || isProfileLoading) {
     return (
-      <div className="flex h-screen items-center justify-center bg-white">
+      <div className="flex h-screen items-center justify-center bg-background">
         <div className="flex flex-col items-center gap-6">
-          <div className="w-12 h-12 rounded-full border-4 border-indigo-100 border-t-indigo-600 animate-spin" />
-          <p className="text-slate-500 font-medium animate-pulse tracking-wide">
+          <div className="h-12 w-12 animate-spin rounded-full border-4 border-muted border-t-primary" />
+          <p className="animate-pulse font-medium tracking-wide text-muted-foreground">
             Authenticating Securely...
           </p>
         </div>
@@ -48,43 +79,24 @@ export function AppLayout() {
     );
   }
 
-  // 3. Strict RBAC Guard (If Standard Tenant, redirect to tenant)
   if (userProfile && !userProfile.is_platform_admin) {
-    // Basic redirect for prototype
-    window.location.href = '/tenant/dashboard';
-    return null;
+    return <Navigate to="/tenant/dashboard" replace />;
   }
 
-  const NavItem = ({ icon: Icon, label, to }: { icon: any; label: string; to: string }) => {
-    const active = location.pathname === to || location.pathname.startsWith(`${to}/`);
-    return (
-      <Link
-        to={to}
-        className={`flex items-center gap-3 px-4 py-3 rounded-xl transition-all duration-200 group ${active ? 'bg-indigo-50 text-indigo-700 font-semibold shadow-sm' : 'text-slate-500 font-medium hover:bg-slate-50 hover:text-slate-900'}`}
-      >
-        <Icon
-          className={`w-5 h-5 ${active ? 'text-indigo-600' : 'text-slate-400 group-hover:text-slate-600 transition-colors'}`}
-        />
-        <span>{label}</span>
-        {active && <ChevronRight className="w-4 h-4 ml-auto text-indigo-400" />}
-      </Link>
-    );
-  };
-
   return (
-    <div className="min-h-screen flex bg-slate-50/50 text-slate-900 font-sans selection:bg-indigo-100 selection:text-indigo-900">
-      {/* Sidebar - Clean White */}
-      <aside className="w-72 border-r border-slate-200/60 bg-white flex flex-col fixed inset-y-0 z-50">
-        <div className="h-20 flex items-center px-8 border-b border-slate-100/50">
+    <div className="flex min-h-screen bg-muted/30 font-sans text-foreground">
+      <aside className="fixed inset-y-0 z-50 flex w-72 flex-col border-r border-border bg-card">
+        <div className="flex h-20 items-center border-b border-border px-8">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-600 flex items-center justify-center shadow-md shadow-indigo-500/20">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
               <svg
+                aria-hidden="true"
                 xmlns="http://www.w3.org/2000/svg"
                 width="20"
                 height="20"
                 viewBox="0 0 24 24"
                 fill="none"
-                stroke="white"
+                stroke="currentColor"
                 strokeWidth="2.5"
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -92,56 +104,53 @@ export function AppLayout() {
                 <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
               </svg>
             </div>
-            <h1 className="text-xl font-bold tracking-tight text-slate-900">
-              Soopa <span className="font-medium text-slate-400">Platform</span>
+            <h1 className="text-xl font-bold tracking-tight text-foreground">
+              Soopa <span className="font-medium text-muted-foreground">Platform</span>
             </h1>
           </div>
         </div>
 
-        <nav className="flex-1 px-4 py-8 flex flex-col gap-1.5 overflow-y-auto">
-          <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2 px-4 mt-2">
+        <nav className="flex flex-1 flex-col gap-1.5 overflow-y-auto px-4 py-8">
+          <div className="mb-2 mt-2 px-4 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             Platform Control
           </div>
-          <NavItem icon={LayoutDashboard} label="Overview" to="/platform/dashboard" />
+          <PlatformNavItem icon={LayoutDashboard} label="Overview" to="/platform/dashboard" />
 
-          <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2 px-4 mt-8">
-            Configuration
-          </div>
-          <NavItem icon={Server} label="Trading Partners" to="/platform/partners" />
-          <NavItem icon={Network} label="AS2 Partnerships" to="/platform/as2-partnerships" />
-
-          <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2 px-4 mt-8">
+          <div className="mb-2 mt-8 px-4 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             System Admin
           </div>
-          <NavItem icon={Network} label="Tenants" to="/platform/tenants" />
-          <NavItem icon={Users} label="Platform Users" to="/platform/users" />
-          <NavItem icon={Clock} label="Scheduler" to="/platform/scheduler" />
+          <PlatformNavItem icon={Network} label="Tenants" to="/platform/tenants" />
+          <PlatformNavItem icon={Users} label="Platform Users" to="/platform/users" />
+          <PlatformNavItem icon={Clock} label="Scheduler" to="/platform/scheduler" />
         </nav>
 
-        <div className="p-4 border-t border-slate-800">
-          <div className="flex items-center gap-3 p-3 rounded-xl bg-slate-900 border border-slate-800 transition-all hover:border-slate-700 shadow-sm">
-            <div className="w-10 h-10 rounded-full bg-indigo-500/10 text-indigo-400 flex items-center justify-center font-bold border border-indigo-500/20">
+        <div className="border-t border-border p-4">
+          <div className="flex items-center gap-3 rounded-xl border border-border bg-muted/40 p-3 shadow-sm">
+            <div className="flex h-10 w-10 items-center justify-center rounded-full border border-primary/20 bg-primary/10 font-bold text-primary">
               {auth.user?.profile.email?.charAt(0).toUpperCase() || 'P'}
             </div>
             <div className="flex-1 overflow-hidden">
-              <p className="text-sm font-medium text-white truncate">{auth.user?.profile.email}</p>
-              <p className="text-xs text-slate-400 truncate">Platform Admin</p>
+              <p className="truncate text-sm font-medium text-foreground">
+                {auth.user?.profile.email}
+              </p>
+              <p className="truncate text-xs text-muted-foreground">Platform Admin</p>
             </div>
             <Button
+              type="button"
               variant="ghost"
               size="icon"
+              aria-label="Sign out"
               onClick={() => void auth.signoutRedirect()}
-              className="text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg"
+              className="rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
             >
-              <LogOut className="w-4 h-4" />
+              <LogOut className="h-4 w-4" />
             </Button>
           </div>
         </div>
       </aside>
 
-      {/* Main Content Area */}
-      <main className="flex-1 ml-72 bg-slate-50">
-        <div className="max-w-[1400px] mx-auto p-8 lg:p-12">
+      <main className="ml-72 flex-1 bg-background">
+        <div className="mx-auto max-w-[1400px] p-8 lg:p-12">
           <Outlet />
         </div>
       </main>

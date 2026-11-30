@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from edi.domain.routing.outbound_header import EdiEnvelopeHeaders
+from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders
 from edi.domain.types import AstNode
 
 
@@ -16,6 +16,8 @@ class ParsedEdiMessage:
     gs_sender_id: str | None = None
     gs_receiver_id: str | None = None
     control_number: str | None = None
+    envelope_version: str | None = None
+    usage_indicator: str | None = None
 
 
 class TransformerPort(Protocol):

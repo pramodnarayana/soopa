@@ -1,3 +1,5 @@
+"""Use Case resolving human-readable Trading Partner name and connection type for a trace."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -9,22 +11,24 @@ import structlog
 from edi.application.responses import EdiJsonDTO, EdiMessageDTO
 from edi.domain.routing.enums import ConnectionType, EdiDirection
 from edi.domain.routing.inbound_route import InboundRoute
-from edi.ports.outbound.as2_partner_repository import AS2TradingPartnerRepositoryPort
+from edi.ports.outbound.as2_connection_repository import As2ConnectionRepositoryPort
 from edi.ports.outbound.inbound_route_repository import InboundRouteRepositoryPort
 from edi.ports.outbound.outbound_route_repository import OutboundRouteRepositoryPort
-from edi.ports.outbound.sftp_repository import SFTPPartnerRepositoryPort
+from edi.ports.outbound.sftp_connection_repository import SftpConnectionRepositoryPort
+from edi.ports.outbound.trading_partner_repository import TradingPartnerRepositoryPort
 from edi.ports.outbound.webhook_repository import WebhookRepositoryPort
 
 logger = structlog.get_logger(__name__)
 
 
 class RoutingResolutionUnitOfWorkPort(Protocol):
-    """Structural Unit of Work slice exposing strictly 1-Aggregate-per-Repository ports."""
+    """Structural Unit of Work slice exposing single-aggregate repositories."""
 
+    trading_partners: TradingPartnerRepositoryPort
+    as2_connections: As2ConnectionRepositoryPort
+    sftp_connections: SftpConnectionRepositoryPort
     inbound_routes: InboundRouteRepositoryPort
     outbound_routes: OutboundRouteRepositoryPort
-    as2_partners: AS2TradingPartnerRepositoryPort
-    sftp_partners: SFTPPartnerRepositoryPort
     webhooks: WebhookRepositoryPort
 
 
@@ -37,11 +41,11 @@ class ResolveRoutingContextQuery:
 
 @dataclass(frozen=True, kw_only=True)
 class ResolvedRoutingContextDTO:
+    trading_partner_id: str | None = None
     trading_partner_name: str | None = None
     connection_type: str | None = None
 
     def enrich_message(self, edi_message: EdiMessageDTO | None) -> EdiMessageDTO | None:
-        """Return a copy of edi_message with connection_type populated if previously absent/UNKNOWN."""
         if (
             edi_message is not None
             and self.connection_type
@@ -67,10 +71,7 @@ def _routing_partner_ids(edi_jsons: Sequence[EdiJsonDTO]) -> list[str]:
 
 
 class RoutingResolutionUseCase:
-    """
-    Resolves the human-readable trading partner name and connection type for a trace
-    exclusively through single-aggregate repositories on the Unit of Work.
-    """
+    """Resolves human-readable trading partner name and connection type for a trace."""
 
     def __init__(self, uow: RoutingResolutionUnitOfWorkPort) -> None:
         self._uow = uow
@@ -78,19 +79,9 @@ class RoutingResolutionUseCase:
     async def execute(self, query: ResolveRoutingContextQuery) -> ResolvedRoutingContextDTO:
         msg = query.edi_message
         edi_jsons = query.edi_jsons
-        trace_id = msg.trace_id if msg else None
-        direction_source = "edi_message" if msg else "edi_json[0]"
 
         if msg is None:
             direction = edi_jsons[0].direction if edi_jsons else None
-            logger.info(
-                "routing_resolution.msg_absent",
-                tenant_id=query.tenant_id,
-                trace_id=trace_id,
-                inferred_direction=direction,
-                direction_source=direction_source,
-                edi_json_count=len(edi_jsons),
-            )
             if direction == EdiDirection.OUTBOUND:
                 return await self._resolve_outbound_routing(query.tenant_id, msg, edi_jsons)
             return await self._resolve_inbound_routing(query.tenant_id, msg, edi_jsons)
@@ -99,53 +90,40 @@ class RoutingResolutionUseCase:
             return await self._resolve_outbound_routing(query.tenant_id, msg, edi_jsons)
         return await self._resolve_inbound_routing(query.tenant_id, msg, edi_jsons)
 
+    async def _resolve_partner_name(self, tenant_id: str, trading_partner_id: str) -> str | None:
+        partner = await self._uow.trading_partners.get_by_id(tenant_id, trading_partner_id)
+        return partner.name if partner is not None else None
+
     async def _resolve_outbound_partner(
         self, tenant_id: str, trading_partner_id: str
     ) -> ResolvedRoutingContextDTO | None:
+        partner_name = await self._resolve_partner_name(tenant_id, trading_partner_id)
         route = await self._uow.outbound_routes.get_outbound_route_by_trading_partner_id(
             tenant_id, trading_partner_id
         )
         if route is None or not route.active:
-            return None
-
-        if route.as2_partner_id:
-            as2_partner = await self._uow.as2_partners.get_as2_partner(
-                tenant_id, route.as2_partner_id
-            )
-            if as2_partner is not None:
-                return ResolvedRoutingContextDTO(
-                    trading_partner_name=as2_partner.name,
-                    connection_type=ConnectionType.AS2.value,
+            return (
+                ResolvedRoutingContextDTO(
+                    trading_partner_id=trading_partner_id,
+                    trading_partner_name=partner_name,
+                    connection_type=None,
                 )
-
-        if route.sftp_partner_id:
-            sftp_partner = await self._uow.sftp_partners.get_sftp_partner(
-                tenant_id, route.sftp_partner_id
+                if partner_name
+                else None
             )
-            if sftp_partner is not None:
-                return ResolvedRoutingContextDTO(
-                    trading_partner_name=sftp_partner.name,
-                    connection_type=ConnectionType.SFTP.value,
-                )
 
-        return None
-
-    async def _resolve_business_metadata_partner_name(
-        self, tenant_id: str, partner_ids: list[str]
-    ) -> str | None:
-        if not partner_ids:
-            return None
-
-        as2_partners = await self._uow.as2_partners.get_as2_partners_by_ids(tenant_id, partner_ids)
-        if as2_partners:
-            return as2_partners[0].name
-
-        sftp_partners = await self._uow.sftp_partners.get_sftp_partners_by_ids(
-            tenant_id, partner_ids
-        )
-        if sftp_partners:
-            return sftp_partners[0].name
-
+        if route.as2_connection_id:
+            return ResolvedRoutingContextDTO(
+                trading_partner_id=trading_partner_id,
+                trading_partner_name=partner_name,
+                connection_type=ConnectionType.AS2.value,
+            )
+        if route.sftp_connection_id:
+            return ResolvedRoutingContextDTO(
+                trading_partner_id=trading_partner_id,
+                trading_partner_name=partner_name,
+                connection_type=ConnectionType.SFTP.value,
+            )
         return None
 
     async def _resolve_outbound_routing(
@@ -154,34 +132,12 @@ class RoutingResolutionUseCase:
         msg: EdiMessageDTO | None,
         edi_jsons: Sequence[EdiJsonDTO],
     ) -> ResolvedRoutingContextDTO:
-        trace_id = msg.trace_id if msg else None
-        trading_partner_id = msg.trading_partner_id if msg else None
         metadata_partner_ids = _routing_partner_ids(edi_jsons)
-
-        logger.debug(
-            "routing_resolution.outbound.started",
-            tenant_id=tenant_id,
-            trace_id=trace_id,
-            trading_partner_id=trading_partner_id,
-            metadata_partner_ids=metadata_partner_ids,
-        )
 
         if msg and msg.trading_partner_id:
             resolved = await self._resolve_outbound_partner(tenant_id, msg.trading_partner_id)
             if resolved is not None:
-                logger.debug(
-                    "routing_resolution.outbound.resolved_via_trading_partner",
-                    tenant_id=tenant_id,
-                    trace_id=trace_id,
-                    trading_partner_id=msg.trading_partner_id,
-                )
                 return resolved
-            logger.info(
-                "routing_resolution.outbound.trading_partner_not_found",
-                tenant_id=tenant_id,
-                trace_id=trace_id,
-                trading_partner_id=msg.trading_partner_id,
-            )
             return ResolvedRoutingContextDTO(
                 trading_partner_name=None,
                 connection_type=msg.connection_type,
@@ -190,36 +146,8 @@ class RoutingResolutionUseCase:
         for tp_id in metadata_partner_ids:
             resolved = await self._resolve_outbound_partner(tenant_id, tp_id)
             if resolved is not None:
-                logger.debug(
-                    "routing_resolution.outbound.resolved_via_metadata",
-                    tenant_id=tenant_id,
-                    trace_id=trace_id,
-                    metadata_trading_partner_id=tp_id,
-                )
                 return resolved
 
-        if metadata_partner_ids:
-            partner_name = await self._resolve_business_metadata_partner_name(
-                tenant_id, metadata_partner_ids
-            )
-            if partner_name:
-                logger.debug(
-                    "routing_resolution.outbound.resolved_via_business_metadata",
-                    tenant_id=tenant_id,
-                    trace_id=trace_id,
-                )
-                return ResolvedRoutingContextDTO(
-                    trading_partner_name=partner_name,
-                    connection_type=msg.connection_type if msg else None,
-                )
-
-        logger.info(
-            "routing_resolution.outbound.unresolved",
-            tenant_id=tenant_id,
-            trace_id=trace_id,
-            trading_partner_id=trading_partner_id,
-            metadata_partner_ids=metadata_partner_ids,
-        )
         return ResolvedRoutingContextDTO(
             trading_partner_name=None,
             connection_type=msg.connection_type if msg else None,
@@ -230,31 +158,37 @@ class RoutingResolutionUseCase:
         tenant_id: str,
         inbound_route: InboundRoute,
     ) -> ResolvedRoutingContextDTO | None:
-        if inbound_route.as2_partner_id:
-            as2_partner = await self._uow.as2_partners.get_as2_partner(
-                tenant_id, inbound_route.as2_partner_id
+        partner_name: str | None = None
+        if inbound_route.trading_partner_id:
+            partner_name = await self._resolve_partner_name(
+                tenant_id, inbound_route.trading_partner_id
             )
-            if as2_partner is not None:
-                return ResolvedRoutingContextDTO(
-                    trading_partner_name=as2_partner.name,
-                    connection_type=ConnectionType.AS2.value,
-                )
-        if inbound_route.sftp_partner_id:
-            sftp_partner = await self._uow.sftp_partners.get_sftp_partner(
-                tenant_id, inbound_route.sftp_partner_id
+
+        if inbound_route.as2_connection_id:
+            conn = await self._uow.as2_connections.get_by_id(
+                tenant_id, inbound_route.as2_connection_id
             )
-            if sftp_partner is not None:
-                return ResolvedRoutingContextDTO(
-                    trading_partner_name=sftp_partner.name,
-                    connection_type=ConnectionType.SFTP.value,
-                )
+            return ResolvedRoutingContextDTO(
+                trading_partner_id=inbound_route.trading_partner_id,
+                trading_partner_name=partner_name or (conn.name if conn else None),
+                connection_type=ConnectionType.AS2.value,
+            )
+        if inbound_route.sftp_connection_id:
+            sftp_conn = await self._uow.sftp_connections.get_by_id(
+                tenant_id, inbound_route.sftp_connection_id
+            )
+            return ResolvedRoutingContextDTO(
+                trading_partner_id=inbound_route.trading_partner_id,
+                trading_partner_name=partner_name or (sftp_conn.name if sftp_conn else None),
+                connection_type=ConnectionType.SFTP.value,
+            )
         if inbound_route.webhook_id:
             webhook = await self._uow.webhooks.get_webhook(tenant_id, inbound_route.webhook_id)
-            if webhook is not None:
-                return ResolvedRoutingContextDTO(
-                    trading_partner_name=webhook.url,
-                    connection_type=ConnectionType.WEBHOOK.value,
-                )
+            return ResolvedRoutingContextDTO(
+                trading_partner_id=inbound_route.trading_partner_id,
+                trading_partner_name=partner_name or (webhook.url if webhook else None),
+                connection_type=ConnectionType.WEBHOOK.value,
+            )
         return None
 
     async def _resolve_inbound_routing(
@@ -263,58 +197,29 @@ class RoutingResolutionUseCase:
         msg: EdiMessageDTO | None,
         edi_jsons: Sequence[EdiJsonDTO],
     ) -> ResolvedRoutingContextDTO:
-        trace_id = msg.trace_id if msg else None
-
-        logger.debug(
-            "routing_resolution.inbound.started",
-            tenant_id=tenant_id,
-            trace_id=trace_id,
-            has_msg=msg is not None,
-        )
-
         if msg is not None:
-            as2_from = msg.as2_sender_id
-            if as2_from and msg.connection_type == ConnectionType.AS2:
-                as2_partner = await self._uow.as2_partners.get_as2_partner_by_as2_id(
-                    tenant_id, as2_from
-                )
-                if as2_partner is not None:
-                    logger.debug(
-                        "routing_resolution.inbound.resolved_via_as2",
-                        tenant_id=tenant_id,
-                        trace_id=trace_id,
-                        as2_sender_id=as2_from,
-                    )
+            if msg.trading_partner_id:
+                partner_name = await self._resolve_partner_name(tenant_id, msg.trading_partner_id)
+                if partner_name:
                     return ResolvedRoutingContextDTO(
-                        trading_partner_name=as2_partner.name,
-                        connection_type=ConnectionType.AS2.value,
+                        trading_partner_id=msg.trading_partner_id,
+                        trading_partner_name=partner_name,
+                        connection_type=msg.connection_type,
                     )
 
             t_type = (edi_jsons[0].transaction_type if edi_jsons else None) or msg.transaction_type
             inbound_route = await self._uow.inbound_routes.get_inbound_route(
-                msg.sender_id or "",
-                msg.receiver_id or "",
+                msg.sender_id,
+                msg.receiver_id,
                 tenant_id,
                 t_type,
+                trading_partner_id=msg.trading_partner_id,
             )
             if inbound_route is not None and inbound_route.active:
                 resolved = await self._resolve_inbound_route_destination(tenant_id, inbound_route)
                 if resolved is not None:
-                    logger.debug(
-                        "routing_resolution.inbound.resolved_via_route",
-                        tenant_id=tenant_id,
-                        trace_id=trace_id,
-                        sender_id=msg.sender_id,
-                        receiver_id=msg.receiver_id,
-                    )
                     return resolved
 
-        logger.info(
-            "routing_resolution.inbound.unresolved",
-            tenant_id=tenant_id,
-            trace_id=trace_id,
-            has_msg=msg is not None,
-        )
         return ResolvedRoutingContextDTO(
             trading_partner_name=None,
             connection_type=msg.connection_type if msg else None,

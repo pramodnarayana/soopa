@@ -19,9 +19,14 @@ _prefix = f"{_env}-api-"
 _TAGS = {"ManagedBy": "pulumi", "Component": "api", "Environment": _env}
 
 config = pulumi.Config()
-edi_environment = config.get("edi_environment") or "T"
-enabled_apps = config.get("enabled_apps") or "edi"
-platform_admin_domains = (config.get("platform_admin_domains") or "").strip()
+_raw_edi_env = config.get("edi_environment")
+edi_environment = _raw_edi_env if _raw_edi_env is not None else "T"
+_raw_enabled_apps = config.get("enabled_apps")
+enabled_apps = _raw_enabled_apps if _raw_enabled_apps is not None else "edi"
+_raw_admin_domains = config.get("platform_admin_domains")
+platform_admin_domains = _raw_admin_domains.strip() if _raw_admin_domains is not None else None
+_aws_region_name = aws.get_region().name
+_aws_account_id = aws.get_caller_identity().account_id
 foundation_stack_ref = config.get("foundation_stack") or f"organization/foundation/{_env}"
 platform_stack_ref = config.get("platform_stack") or f"organization/platform/{_env}"
 data_stack_ref = config.get("data_stack") or f"organization/data/{_env}"
@@ -49,6 +54,7 @@ ecs_cluster_arn = platform.require_output("ecs_cluster_arn")
 ecr_repository_url = platform.require_output("ecr_repository_url")
 main_alb_listener_arn = platform.require_output("main_alb_listener_arn")
 staging_domain = platform.require_output("staging_domain")
+as2_base_domain = platform.require_output("as2_base_domain")
 namespace_name = platform.require_output("cloud_map_namespace_name")
 app_defaults_secret_arn = platform.require_output("app_defaults_secret_arn")
 db_encryption_key_secret_arn = platform.require_output("db_encryption_key_secret_arn")
@@ -191,6 +197,7 @@ api_service = provision_fargate_service(
         global_db=global_db_endpoint,
         edi_db=edi_shard_db_endpoint,
         domain=staging_domain,
+        as2_base_domain=as2_base_domain,
         plat_realm=identity_platform_realm,
         glob_realm=identity_global_realm,
         s3_bucket=as2_payloads_bucket_name,
@@ -211,7 +218,7 @@ api_service = provision_fargate_service(
                 "value": args["edi_db"][0] if isinstance(args["edi_db"], tuple) else args["edi_db"],
             },
             {"name": "PUBLIC_BASE_URL", "value": f"https://api.{args['domain']}"},
-            {"name": "AS2_RECEIVE_URL", "value": f"https://edi.{args['domain']}/as2/inbox"},
+            {"name": "AS2_BASE_DOMAIN", "value": args["as2_base_domain"]},
             {"name": "IDENTITY_PROVIDER", "value": "casdoor"},
             {"name": "IDENTITY_ISSUER", "value": f"https://identity.{args['domain']}"},
             {"name": "IDENTITY_API_URL", "value": f"https://identity.{args['domain']}"},
@@ -224,7 +231,9 @@ api_service = provision_fargate_service(
             {"name": "IDENTITY_PLATFORM_ORG_ID", "value": args["plat_realm"]},
             {
                 "name": "IDENTITY_PLATFORM_ADMIN_DOMAINS",
-                "value": platform_admin_domains or args["domain"],
+                "value": (
+                    platform_admin_domains if platform_admin_domains is not None else args["domain"]
+                ),
             },
             {"name": "IDENTITY_SHARED_APP_REALM_DELIMITER", "value": "-org-"},
             {"name": "CORS_ALLOWED_ORIGINS", "value": f'["https://dashboard.{args["domain"]}"]'},
@@ -286,13 +295,22 @@ api_service = provision_fargate_service(
                 "secretsmanager:DeleteSecret",
                 "secretsmanager:UpdateSecret",
             ],
-            "Resource": pulumi.Output.concat(
-                "arn:aws:secretsmanager:",
-                aws.get_region().name,
-                ":",
-                aws.get_caller_identity().account_id,
-                ":secret:edi/as2_key/*",
-            ),
+            "Resource": [
+                pulumi.Output.concat(
+                    "arn:aws:secretsmanager:",
+                    _aws_region_name,
+                    ":",
+                    _aws_account_id,
+                    ":secret:edi/as2_key/*",
+                ),
+                pulumi.Output.concat(
+                    "arn:aws:secretsmanager:",
+                    _aws_region_name,
+                    ":",
+                    _aws_account_id,
+                    ":secret:edi/credential/*",
+                ),
+            ],
         },
         {
             "Effect": "Allow",

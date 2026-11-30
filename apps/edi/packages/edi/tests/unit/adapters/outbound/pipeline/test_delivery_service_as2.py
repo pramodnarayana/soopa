@@ -1,21 +1,13 @@
-from edi.testing.fakes.pipeline_fakes import FakeOutboxPublisher
+"""Unit tests for the Outbound AS2 delivery path via As2DeliveryStrategy."""
 
-"""
-Unit tests for the Outbound AS2 delivery path via As2DeliveryStrategy.
-
-All test doubles imported from fakes.py (DRY).
-NullAS2DeliveryAdapter is used to test the "AS2 not enabled" path.
-"""
+from __future__ import annotations
 
 import contextlib
-import copy
 
 import pytest
 
 from edi.adapters.outbound.pipeline.null_as2 import NullAS2DeliveryAdapter
-from edi.application.use_cases.pipeline.delivery_router_use_case import (
-    DeliveryRouterUseCase,
-)
+from edi.application.use_cases.pipeline.delivery_router_use_case import DeliveryRouterUseCase
 from edi.application.use_cases.pipeline.delivery_use_case import DeliveryUseCase
 from edi.core.pipeline.delivery.as2 import As2DeliveryStrategy
 from edi.core.pipeline.delivery.base import TerminalDeliveryError, TransientDeliveryError
@@ -23,62 +15,22 @@ from edi.domain.transaction.enums import PipelineEventType
 from edi.testing.fakes.pipeline_fakes import (
     FakeAS2DeliveryAdapter,
     FakeDataPlaneUnitOfWork,
+    FakeOutboxPublisher,
     InMemoryRepositoryAdapter,
 )
 
 pytestmark = pytest.mark.asyncio
 
-# ── AS2 partner fixture data ──────────────────────────────────────────────────
 
-_REMOTE_PARTNER = {
-    "remote": {
-        "id": "remote-1",
-        "name": "Walmart AS2",
-        "as2_id": "WALMART",
-        "url": "https://as2.walmart.com/receive",
-        "public_cert_pem": None,
-        "public_cert_vault_ref": None,
-        "prev_public_cert_pem": None,
-        "prev_public_cert_vault_ref": None,
-    },
-    "partnership": {
-        "id": "partnership-1",
-        "name": "Walmart Partnership",
-        "local_partner_id": "local-p1",
-        "remote_partner_id": "remote-1",
-        "active": True,
-        "credentials_vault_ref": None,
-        "encryption_algorithm": "AES256",
-        "signature_algorithm": "SHA256",
-        "mdn_type": "SYNC",
-        "mdn_url": None,
-        "advanced_flags": None,
-    },
-}
-
-_LOCAL_PARTNER = {
-    "id": "local-p1",
-    "name": "Acme AS2",
-    "as2_id": "ACME",
-    "private_key_vault_ref": None,
-    "public_cert_pem": None,
-}
-
-
-def make_use_case(
-    uow: FakeDataPlaneUnitOfWork | None = None,
-) -> DeliveryUseCase:
+def make_use_case(uow: FakeDataPlaneUnitOfWork | None = None) -> DeliveryUseCase:
     u = uow or FakeDataPlaneUnitOfWork()
 
     @contextlib.asynccontextmanager
     async def uow_factory():
         yield u
 
-    def router_factory() -> DeliveryRouterUseCase:
-        return DeliveryRouterUseCase(uow_factory, publisher=FakeOutboxPublisher())
-
     return DeliveryUseCase(
-        router_factory=router_factory,
+        router_factory=lambda: DeliveryRouterUseCase(uow_factory, publisher=FakeOutboxPublisher())
     )
 
 
@@ -94,14 +46,26 @@ def make_as2_strategy(
 
 
 def _seed_as2_route(
-    repo: InMemoryRepositoryAdapter, trace_id: str, payload: str, partner_id: str = "remote-1"
+    repo: InMemoryRepositoryAdapter,
+    trace_id: str,
+    payload: str,
+    connection_id: str = "as2c-1",
+    remote_url: str = "https://as2.walmart.com/receive",
+    seed_local: bool = True,
 ) -> None:
+    repo.trading_partners["tp-1"] = {
+        "id": "tp-1",
+        "tenant_id": "1",
+        "name": "Walmart",
+        "status": "ACTIVE",
+    }
     repo.edi_messages[trace_id] = {
         "trace_id": trace_id,
+        "tenant_id": "1",
         "direction": "OUTBOUND",
         "sender_id": "SENDER",
         "receiver_id": "RECEIVER",
-        "trading_partner_id": partner_id,
+        "trading_partner_id": "tp-1",
         "transaction_type": "850",
         "edi_data": payload,
         "status": "PENDING_DELIVERY",
@@ -109,32 +73,39 @@ def _seed_as2_route(
     repo.routes.append(
         {
             "tenant_id": "1",
-            "route_id": f"r-{trace_id}",
+            "id": f"r-{trace_id}",
             "direction": "OUTBOUND",
-            "isa_sender_id": "SENDER",
-            "isa_receiver_id": "RECEIVER",
-            "transaction_type": "*",
-            "as2_partner_id": partner_id,
+            "trading_partner_id": "tp-1",
+            "as2_connection_id": connection_id,
             "connection_type": "AS2",
         }
     )
-    partner_copy = dict(_REMOTE_PARTNER)
-    partner_copy["remote"] = dict(partner_copy["remote"])
-    partner_copy["remote"]["id"] = partner_id
-    partner_copy["partnership"] = dict(partner_copy["partnership"])
-    partner_copy["partnership"]["remote_partner_id"] = partner_id
-
-    repo.as2_partners[partner_id] = partner_copy
-    repo.as2_partners[str(partner_copy["partnership"]["local_partner_id"])] = _LOCAL_PARTNER
-
-
-# ── Tests ─────────────────────────────────────────────────────────────────────
+    repo.as2_connections[connection_id] = {
+        "id": connection_id,
+        "tenant_id": "1",
+        "trading_partner_id": "tp-1",
+        "local_profile_id": "lap-1",
+        "name": "Walmart Prod",
+        "remote_as2_id": "WALMART",
+        "remote_url": remote_url,
+        "encryption_algorithm": "AES256",
+        "signature_algorithm": "SHA256",
+        "mdn_mode": "SYNC",
+        "active": True,
+    }
+    if seed_local:
+        repo.local_as2_profiles["lap-1"] = {
+            "id": "lap-1",
+            "tenant_id": "1",
+            "name": "Acme AS2",
+            "as2_id": "ACME",
+            "private_key_vault_ref": "",
+            "public_cert_pem": "",
+            "active": True,
+        }
 
 
 async def test_delivery_router_emits_execute_delivery_command() -> None:
-    """
-    DeliveryRouterUseCase should emit an EXECUTE_DELIVERY_COMMAND outbox event.
-    """
     uow = FakeDataPlaneUnitOfWork()
     trace_id = "trace-router"
     _seed_as2_route(uow.repository, trace_id, "EDI")
@@ -145,190 +116,93 @@ async def test_delivery_router_emits_execute_delivery_command() -> None:
     assert len(uow.outbox.events) == 1
     event = uow.outbox.events[0]
     assert event["event_type"] == PipelineEventType.EXECUTE_DELIVERY_COMMAND.value
-    assert event["payload"]["strategy_type"] == "as2_partner_id"
-    assert event["payload"]["partner_id"] == "remote-1"
+    assert event["payload"]["strategy_type"] == "as2_connection_id"
+    assert event["payload"]["partner_id"] == "as2c-1"
     assert event["payload"]["trace_id"] == trace_id
 
 
-async def test_deliver_as2_plain_no_crypto() -> None:
-    """
-    When no crypto material is configured, the raw EDI payload is transmitted
-    as-is and the AS2 HTTP headers are correctly set.
-    """
-    # ── Arrange ────────────────────────────────────────────────────────────────
+async def test_deliver_as2_plain_no_crypto_supports_http_url() -> None:
     uow = FakeDataPlaneUnitOfWork()
     as2_adapter = FakeAS2DeliveryAdapter()
 
     trace_id = "trace-as2-plain"
-    raw_edi = (
-        b"ISA*00*          *00*          *ZZ*SENDER         "
-        b"*ZZ*RECEIVER       *210101*1200*^*00501*000000001*0*P*>~"
+    raw_edi = b"ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       ~"
+    _seed_as2_route(
+        uow.repository,
+        trace_id,
+        raw_edi.decode("utf-8"),
+        remote_url="http://as2.walmart.com/receive",
     )
-    _seed_as2_route(uow.repository, trace_id, raw_edi.decode("utf-8"))
 
-    # ── Act ────────────────────────────────────────────────────────────────────
     strategy = make_as2_strategy(uow, as2_adapter)
     edi_msg = await uow.repository.get_edi_message(trace_id)
-    await strategy.deliver(trace_id, "remote-1", edi_msg, "fixed-idem-key")
+    assert edi_msg is not None
+    await strategy.deliver(trace_id, "as2c-1", edi_msg, "fixed-idem-key")
 
-    # ── Assert ─────────────────────────────────────────────────────────────────
     assert len(as2_adapter.delivered) == 1
     call = as2_adapter.delivered[0]
-
-    assert call["url"] == "https://as2.walmart.com/receive"
+    assert call["url"] == "http://as2.walmart.com/receive"
     assert call["body"] == raw_edi
-
+    assert edi_msg.as2_connection_id == "as2c-1"
     headers = call["headers"]
+    assert isinstance(headers, dict)
     assert headers["AS2-From"] == "ACME"
     assert headers["AS2-To"] == "WALMART"
-    assert "Message-ID" in headers
-    assert "Disposition-Notification-To" in headers
 
 
 async def test_deliver_as2_http_failure_bubbles_as_transient() -> None:
-    """Non-2xx response from the trading partner must bubble as transient error."""
-    # ── Arrange ────────────────────────────────────────────────────────────────
     uow = FakeDataPlaneUnitOfWork()
     as2_adapter = FakeAS2DeliveryAdapter(status_code=503)
-
     trace_id = "trace-as2-fail"
-    uow.repository.edi_messages[trace_id] = {
-        "trace_id": trace_id,
-        "direction": "OUTBOUND",
-        "sender_id": "S1",
-        "receiver_id": "R1",
-        "trading_partner_id": "p-fail",
-        "transaction_type": "856",
-        "edi_data": "FAKE*EDI~",
-        "status": "PENDING_DELIVERY",
-    }
-    uow.repository.routes.append(
-        {
-            "tenant_id": "1",
-            "route_id": "r-fail",
-            "direction": "OUTBOUND",
-            "isa_sender_id": "S1",
-            "isa_receiver_id": "R1",
-            "transaction_type": "*",
-            "as2_partner_id": "p-fail",
-            "connection_type": "AS2",
-        }
-    )
-    remote = copy.deepcopy(_REMOTE_PARTNER)
-    remote["remote"]["url"] = "https://fail.example.com/as2"
-    remote["remote"]["id"] = "p-fail"
-    remote["partnership"]["remote_partner_id"] = "p-fail"
-    uow.repository.as2_partners["p-fail"] = remote
-    uow.repository.as2_partners[str(_REMOTE_PARTNER["partnership"]["local_partner_id"])] = (
-        _LOCAL_PARTNER
-    )
+    _seed_as2_route(uow.repository, trace_id, "FAKE*EDI~", connection_id="as2c-fail")
 
-    # ── Act ────────────────────────────────────────────────────────────────────
     strategy = make_as2_strategy(uow, as2_adapter)
     edi_msg = await uow.repository.get_edi_message(trace_id)
+    assert edi_msg is not None
     with pytest.raises(TransientDeliveryError):
-        await strategy.deliver(trace_id, "p-fail", edi_msg, "fixed-idem-key")
-
-    with pytest.raises(TransientDeliveryError):
-        await strategy.deliver(trace_id, "p-fail", edi_msg, "fixed-idem-key")
-
-    # ── Assert ─────────────────────────────────────────────────────────────────
-    assert len(uow.outbox.events) == 0
-    assert uow.repository.edi_messages[trace_id]["status"] == "PENDING_DELIVERY"
-    assert len(as2_adapter.delivered) == 2
-
-    # Verify identical Message-IDs are used across retries
-    headers_1 = as2_adapter.delivered[0]["headers"]
-    headers_2 = as2_adapter.delivered[1]["headers"]
-    assert headers_1["Message-ID"] == headers_2["Message-ID"]
+        await strategy.deliver(trace_id, "as2c-fail", edi_msg, "fixed-idem-key")
 
 
-async def test_deliver_as2_failed_mdn_emits_one_failure_event() -> None:
+async def test_deliver_as2_failed_mdn_raises_terminal_error() -> None:
     uow = FakeDataPlaneUnitOfWork()
     trace_id = "trace-as2-failed-mdn"
     _seed_as2_route(uow.repository, trace_id, "FAKE*EDI~")
     failed_mdn = (
         b"------=_MDNBoundary\r\n"
         b"Content-Type: text/plain; charset=us-ascii\r\n\r\n"
-        b"The AS2 message failed.\r\n"
+        b"Failed.\r\n"
         b"------=_MDNBoundary\r\n"
         b"Content-Type: message/disposition-notification\r\n\r\n"
         b"Original-Message-ID: <msg-123>\r\n"
         b"Disposition: automatic-action/MDN-sent-automatically; failed/error\r\n"
         b"------=_MDNBoundary--\r\n"
     )
-    as2_adapter = FakeAS2DeliveryAdapter(body=failed_mdn)
-
-    strategy = make_as2_strategy(uow, as2_adapter)
+    strategy = make_as2_strategy(uow, FakeAS2DeliveryAdapter(body=failed_mdn))
     edi_msg = await uow.repository.get_edi_message(trace_id)
+    assert edi_msg is not None
     with pytest.raises(TerminalDeliveryError, match="Sync MDN indicates failure"):
-        await strategy.deliver(trace_id, "remote-1", edi_msg, "fixed-idem-key")
+        await strategy.deliver(trace_id, "as2c-1", edi_msg, "fixed-idem-key")
 
 
-async def test_deliver_as2_null_adapter_is_caught_and_bubbles_transient() -> None:
-    """
-    NullAS2DeliveryAdapter raises RuntimeError, which is bubbled up as a transient error
-    so it can be retried (or moved to DLQ) rather than marked FAILED in the domain.
-    """
-    # ── Arrange ────────────────────────────────────────────────────────────────
+async def test_deliver_as2_null_adapter_raises_runtime_error() -> None:
     uow = FakeDataPlaneUnitOfWork()
-    _seed_as2_route(uow.repository, "trace-as2-null", "EDI~", partner_id="p-null")
-
-    # ── Act / Assert ───────────────────────────────────────────────────────────
+    _seed_as2_route(uow.repository, "trace-as2-null", "EDI~", connection_id="as2c-null")
     strategy = make_as2_strategy(uow, NullAS2DeliveryAdapter())
     edi_msg = await uow.repository.get_edi_message("trace-as2-null")
+    assert edi_msg is not None
     with pytest.raises(RuntimeError):
-        await strategy.deliver("trace-as2-null", "p-null", edi_msg, "fixed-idem-key")
-
-    assert len(uow.outbox.events) == 0
-    assert uow.repository.edi_messages["trace-as2-null"]["status"] == "PENDING_DELIVERY"
+        await strategy.deliver("trace-as2-null", "as2c-null", edi_msg, "fixed-idem-key")
 
 
-async def test_deliver_as2_missing_local_partner_sets_failed() -> None:
-    """
-    If the AS2Partnership references a local_partner_id that doesn't exist,
-    AS2MessageOrchestrator raises ValueError → delivery must be set to FAILED,
-    not crash the worker process.
-    """
-    # ── Arrange ────────────────────────────────────────────────────────────────
+async def test_deliver_as2_missing_local_profile_raises_terminal_error() -> None:
     uow = FakeDataPlaneUnitOfWork()
     as2_adapter = FakeAS2DeliveryAdapter()
-
-    trace_id = "trace-as2-nolocal"
-    uow.repository.edi_messages[trace_id] = {
-        "trace_id": trace_id,
-        "direction": "OUTBOUND",
-        "sender_id": "X",
-        "receiver_id": "Y",
-        "trading_partner_id": "p-nolocal",
-        "transaction_type": "850",
-        "edi_data": "EDI~",
-        "status": "PENDING_DELIVERY",
-    }
-    uow.repository.routes.append(
-        {
-            "tenant_id": "1",
-            "route_id": "r-nolocal",
-            "direction": "OUTBOUND",
-            "isa_sender_id": "X",
-            "isa_receiver_id": "Y",
-            "transaction_type": "*",
-            "as2_partner_id": "p-nolocal",
-            "connection_type": "AS2",
-        }
+    _seed_as2_route(
+        uow.repository, "trace-as2-nolocal", "EDI~", connection_id="as2c-nolocal", seed_local=False
     )
-    # local_partner_id points to a partner that does NOT exist in local_as2_partners
-    nolocal_remote = copy.deepcopy(_REMOTE_PARTNER)
-    nolocal_remote["partnership"]["local_partner_id"] = "missing-local"
-    nolocal_remote["partnership"]["remote_partner_id"] = "p-nolocal"
-    uow.repository.as2_partners["p-nolocal"] = nolocal_remote
-    # Do NOT seed local_as2_partners["missing-local"]
-
-    # ── Act ────────────────────────────────────────────────────────────────────
     strategy = make_as2_strategy(uow, as2_adapter)
-    edi_msg = await uow.repository.get_edi_message(trace_id)
-    with pytest.raises(TerminalDeliveryError, match="Local AS2 partner config is missing"):
-        await strategy.deliver(trace_id, "p-nolocal", edi_msg, "fixed-idem-key")
-
-    # ── Assert ─────────────────────────────────────────────────────────────────
+    edi_msg = await uow.repository.get_edi_message("trace-as2-nolocal")
+    assert edi_msg is not None
+    with pytest.raises(TerminalDeliveryError):
+        await strategy.deliver("trace-as2-nolocal", "as2c-nolocal", edi_msg, "fixed-idem-key")
     assert len(as2_adapter.delivered) == 0

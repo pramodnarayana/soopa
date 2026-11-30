@@ -94,6 +94,7 @@ export interface CreateScopedUcpApiClientOptions {
   readonly getToken?: () => string | null | undefined;
   readonly baseUrl?: string;
   readonly fetchImpl?: typeof fetch;
+  readonly onUnauthorized?: () => void;
 }
 
 export function createScopedUcpApiClient(
@@ -144,18 +145,22 @@ export function createScopedUcpApiClient(
     });
 
     if (!response.ok) {
+      if (response.status === 401) {
+        options.onUnauthorized?.();
+      }
       const rawText = await response.text();
       let errorMessage = rawText || `HTTP ${response.status} ${response.statusText}`;
       if (rawText) {
         try {
-          const parsed = JSON.parse(rawText) as Record<string, unknown>;
-          if (parsed && typeof parsed === 'object') {
-            if (typeof parsed.detail === 'string' && parsed.detail) {
-              errorMessage = parsed.detail;
-            } else if (typeof parsed.message === 'string' && parsed.message) {
-              errorMessage = parsed.message;
-            } else if (Array.isArray(parsed.detail)) {
-              const messages = parsed.detail
+          const parsed: unknown = JSON.parse(rawText);
+          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+            const record = parsed as Record<string, unknown>;
+            if (typeof record.detail === 'string' && record.detail) {
+              errorMessage = record.detail;
+            } else if (typeof record.message === 'string' && record.message) {
+              errorMessage = record.message;
+            } else if (Array.isArray(record.detail)) {
+              const messages = record.detail
                 .map((item) =>
                   item && typeof item === 'object' && 'msg' in item && typeof item.msg === 'string'
                     ? item.msg

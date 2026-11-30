@@ -131,13 +131,17 @@ async def test_dispatcher_process_outbound_message_success() -> None:
             "trace_id": "trace-123",
             "tenant_id": "tenant-1",
             "direction": "OUTBOUND",
+            "standard": "X12",
+            "version": "005010",
             "transaction_type": "850",
-            "isa_sender_id": "SENDER123",
-            "isa_receiver_id": "RECEIVER456",
+            "interchange_sender_qualifier": "ZZ",
+            "interchange_sender_id": "SENDER123",
+            "interchange_receiver_qualifier": "08",
+            "interchange_receiver_id": "RECEIVER456",
             "gs_sender_id": "GS_SENDER",
             "gs_receiver_id": "GS_RECEIVER",
-            "isa_usage_indicator": "T",
-            "route_config": {"as2_partner_id": "p-1", "connection_type": "AS2"},
+            "usage_indicator": "T",
+            "route_config": {"as2_connection_id": "as2c_1", "connection_type": "AS2"},
         },
     }
 
@@ -146,10 +150,53 @@ async def test_dispatcher_process_outbound_message_success() -> None:
     assert fake_outbound_use_case.called_command is not None
     assert fake_outbound_use_case.called_command.trace_id == "trace-123"
     assert fake_outbound_use_case.called_command.tenant_id == "tenant-1"
+    assert fake_outbound_use_case.called_command.edi_headers.interchange_sender_id == "SENDER123"
+    assert fake_outbound_use_case.called_command.edi_headers.usage_indicator == "T"
     # Critical: verify the idempotency_key is correctly propagated from body into the command.
     assert (
         fake_outbound_use_case.called_command.idempotency_key == "sys_idemp_test-outbound-success"
     )
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_process_edifact_outbound_message_success() -> None:
+    """Dispatcher accepts EDIFACT outbound payloads with syntax_identifier and zero GS fields."""
+    fake_outbound_use_case = FakeComputeOutboundTransformUseCase()
+
+    async def fake_factory(tenant_id: str) -> FakeComputeTransformUseCase:
+        raise AssertionError("inbound factory must not be called for an OUTBOUND message")
+
+    async def fake_outbound_factory(tenant_id: str) -> FakeComputeOutboundTransformUseCase:
+        return fake_outbound_use_case
+
+    dispatcher = EdiComputeDispatcher(
+        use_case_factory=fake_factory, outbound_use_case_factory=fake_outbound_factory
+    )
+
+    message_body = {
+        "idempotency_key": "sys_idemp_test-edifact-outbound-success",
+        "payload": {
+            "trace_id": "trace-eu-1",
+            "tenant_id": "tenant-1",
+            "direction": "OUTBOUND",
+            "standard": "EDIFACT",
+            "version": "D96A",
+            "transaction_type": "ORDERS",
+            "interchange_sender_qualifier": "14",
+            "interchange_sender_id": "5012345678900",
+            "interchange_receiver_qualifier": "ZZZ",
+            "interchange_receiver_id": "PARTNER_EU",
+            "syntax_identifier": "UNOC:3",
+            "usage_indicator": "P",
+        },
+    }
+
+    await dispatcher.dispatch_raw(message_body)
+
+    assert fake_outbound_use_case.called_command is not None
+    assert fake_outbound_use_case.called_command.edi_headers.standard == "EDIFACT"
+    assert fake_outbound_use_case.called_command.edi_headers.syntax_identifier == "UNOC:3"
+    assert fake_outbound_use_case.called_command.edi_headers.gs_sender_id is None
 
 
 @pytest.mark.asyncio

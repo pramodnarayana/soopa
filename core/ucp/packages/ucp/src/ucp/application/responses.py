@@ -13,6 +13,7 @@ class ApiTokenCreatedResponse:
     id: str
     name: str
     client_id: str
+    scopes: tuple[str, ...]
     active: bool
     last_used_at: datetime | None
     expires_at: datetime | None

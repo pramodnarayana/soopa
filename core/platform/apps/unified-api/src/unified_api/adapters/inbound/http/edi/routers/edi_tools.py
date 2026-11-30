@@ -4,18 +4,25 @@ from enum import StrEnum
 from typing import cast
 
 import structlog
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.exceptions import EdiTransformationError, OrchestrationError
 from edi.domain.transaction.enums import EdiStandard
 from edi.ports.outbound.edi_ast_codec_port import EdiAstCodecPort
 from fastapi import APIRouter, Depends, HTTPException
+from identity.domain.authorization import Capability
 from pydantic import BaseModel, Field
 from seedwork.domain.types import JsonDict
 
 from unified_api.adapters.inbound.http.dependencies.edi.services import get_edi_ast_codec
+from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/edi-tools", tags=["EDI Tools"])
+
+_REQUIRE_TRANSACTIONS_READ = Depends(
+    RequireCapability(Capability.EDI_TRANSACTIONS_READ, app_slug=EDI_CONFIG_APP_ID)
+)
 
 
 class TransformAction(StrEnum):
@@ -93,7 +100,11 @@ async def _handle_json_to_edi(
     return TransformResponse(result=edi_str, valid=True)
 
 
-@router.post("/transform", response_model=TransformResponse)
+@router.post(
+    "/transform",
+    response_model=TransformResponse,
+    dependencies=[_REQUIRE_TRANSACTIONS_READ],
+)
 async def transform_payload(
     request: TransformRequest,
     codec: EdiAstCodecPort = Depends(get_edi_ast_codec),

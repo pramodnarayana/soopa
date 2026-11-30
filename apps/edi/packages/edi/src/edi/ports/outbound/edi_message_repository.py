@@ -5,9 +5,9 @@ from typing import Protocol
 
 from seedwork.events import EventEnvelope
 
+from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import MessageStatus
-from edi.domain.transaction.stage_filter import StageFilterCriterion
 
 
 class EdiMessageRepositoryPort(Protocol):
@@ -21,22 +21,12 @@ class EdiMessageRepositoryPort(Protocol):
         self, tenant_id: str, trace_ids: Sequence[str]
     ) -> Sequence[EdiMessage]: ...
 
-    async def list_edi_messages(
+    async def list_by_original_trace_id(
         self,
         tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
         limit: int = 50,
-        offset: int = 0,
-        partner_id: str | None = None,
-        transaction_type: str | None = None,
-        direction: str | None = None,
-    ) -> Sequence[EdiMessage]: ...
-
-    async def explorer_list_edi_messages(
-        self,
-        tenant_id: str,
-        filters: Sequence[StageFilterCriterion],
-        limit: int = 50,
-        offset: int = 0,
     ) -> Sequence[EdiMessage]: ...
 
     async def save(self, aggregate: EdiMessage) -> Sequence[EventEnvelope]: ...

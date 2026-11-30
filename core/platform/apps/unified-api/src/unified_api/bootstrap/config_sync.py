@@ -20,6 +20,9 @@ from config_sync.provider import ConfigSyncProvider
 from database.config_changelog import CONTROL_PLANE_OLTP_SERVER_SETTINGS
 from database.provider import DatabaseProvider
 from edi.adapters.outbound.config_sync.edi_config_catalog_provider import EdiConfigCatalogProvider
+from edi.adapters.outbound.database.replication_registry import (
+    REPLICATION_GRAPH as EDI_REPLICATION_GRAPH,
+)
 from fastapi import FastAPI
 from identity.adapters.outbound.config_sync.identity_config_catalog_provider import (
     IdentityConfigCatalogProvider,
@@ -118,6 +121,7 @@ def build_config_catalog_providers(
             EdiConfigCatalogProvider(
                 session_factory=session_factory,
                 changelog_repo=changelog_repo,
+                replication_graph=EDI_REPLICATION_GRAPH,
             )
         )
     if "ip" in enabled:

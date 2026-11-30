@@ -12,7 +12,7 @@ from .domain.types import (
 from .events import DomainEvent, EventEnvelope
 from .id_registry import SystemIdPrefix
 from .uow import UnitOfWorkPort
-from .utils import generate_id, generate_random_hex
+from .utils import generate_id, generate_random_hex, trim
 
 __all__ = [
     "UNSET",
@@ -31,4 +31,5 @@ __all__ = [
     "generate_random_hex",
     "resolve_defined",
     "resolve_unset",
+    "trim",
 ]

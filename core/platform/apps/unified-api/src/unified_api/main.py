@@ -94,7 +94,7 @@ def create_app(enabled_apps: str | None = None) -> FastAPI:
     async def api_token_repo_factory() -> collections.abc.AsyncIterator[
         SqlAlchemyApiTokenRepository
     ]:
-        async with shell.state.db_provider.session() as session:
+        async with shell.state.db_provider.session() as session, session.begin():
             yield SqlAlchemyApiTokenRepository(session)
 
     @contextlib.asynccontextmanager

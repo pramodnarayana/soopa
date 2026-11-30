@@ -13,7 +13,6 @@ from .core import (
 )
 from .idempotency import IdempotencyResult
 from .identity import (
-    ApiKey,
     ApiToken,
     Capability,
     EmailDomainRoute,
@@ -37,7 +36,6 @@ from .subscriptions import App, AppSubscription
 from .webhooks import Webhook
 
 __all__ = [
-    "ApiKey",
     "ApiToken",
     "App",
     "AppSubscription",

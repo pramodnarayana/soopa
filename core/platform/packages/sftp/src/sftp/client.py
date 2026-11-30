@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ipaddress
+import socket
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -68,12 +70,33 @@ def _configure_host_key_policy(
         )
 
 
+def _open_pinned_socket(
+    validated_ips: Sequence[str],
+    port: int,
+    timeout: float,
+) -> socket.socket:
+    """Opens a TCP socket directly to a pre-validated IP to prevent DNS rebinding (TOCTOU)."""
+    last_error: OSError | None = None
+    for ip_str in validated_ips:
+        parsed_ip = ipaddress.ip_address(ip_str)
+        family = socket.AF_INET6 if isinstance(parsed_ip, ipaddress.IPv6Address) else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect((ip_str, port))
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_error = exc
+    raise last_error if last_error is not None else OSError("No validated IP addresses available")
+
+
 def create_ssh_client(
     config: SftpConnectionConfig,
     host_key_policy: paramiko.MissingHostKeyPolicy | None = None,
 ) -> paramiko.SSHClient:
     """Creates, configures, and connects an enterprise-grade paramiko.SSHClient."""
-    resolve_and_validate_host(
+    validated_ips = resolve_and_validate_host(
         host=config.host,
         port=config.port,
         allow_local=config.allow_local,
@@ -94,7 +117,13 @@ def create_ssh_client(
     if config.host_key and "ssh-rsa" in config.host_key:
         apply_legacy_algorithm_support()
 
+    sock: socket.socket | None = None
     try:
+        sock = _open_pinned_socket(
+            validated_ips=validated_ips,
+            port=config.port,
+            timeout=config.timeout_seconds,
+        )
         client.connect(
             hostname=config.host,
             port=config.port,
@@ -104,14 +133,19 @@ def create_ssh_client(
             look_for_keys=False,
             allow_agent=False,
             timeout=config.timeout_seconds,
+            sock=sock,
         )
         return client
     except paramiko.AuthenticationException as exc:
         client.close()
+        if sock is not None:
+            sock.close()
         logger.error("sftp_auth_failed", host=config.host, error=str(exc))
         raise SftpAuthenticationError(f"SFTP authentication failed: {exc}") from exc
     except (paramiko.SSHException, OSError) as exc:
         client.close()
+        if sock is not None:
+            sock.close()
         logger.error("sftp_connection_failed", host=config.host, error=str(exc))
         raise SftpConnectionError(
             f"SFTP connection failed for {config.host}:{config.port}: {exc}"

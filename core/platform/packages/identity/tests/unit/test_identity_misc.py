@@ -1,11 +1,12 @@
 import datetime
 
 import pytest
+from seedwork.domain.exceptions import Result
 
 from identity.domain.api_token import ApiToken
 from identity.domain.authentication_strategy import AuthenticationStrategyPort
-from identity.domain.identity_context import IdentityContext
-from identity.ports.outbound.token_verifier_port import TokenValidationError
+from identity.domain.exceptions import IdentityError, IdentityErrorCode
+from identity.domain.identity_context import IdentityContext, TokenClaims
 from identity.testing.fakes.fake_identity_uow import FakeIdentityUnitOfWork
 from identity.testing.fakes.fake_token_verifier import FakeTokenVerifier
 
@@ -15,8 +16,8 @@ def test_authentication_strategy_port():
         def can_handle(self, token: str) -> bool:
             return token == "test"
 
-        async def authenticate(self, token: str) -> IdentityContext:
-            return IdentityContext(is_authenticated=True)
+        async def authenticate(self, token: str) -> Result[IdentityContext, IdentityError]:
+            return Result.ok(IdentityContext(subject="usr_test", claims={}))
 
     strategy = DummyAuthStrategy()
     assert strategy.can_handle("test")
@@ -81,12 +82,14 @@ async def test_fake_api_token_repo():
 
 @pytest.mark.asyncio
 async def test_fake_token_verifier():
-
     verifier = FakeTokenVerifier()
+    claims = TokenClaims(sub="123", iss="https://idp.example", aud="app", exp=9999999999)
 
-    verifier.given_valid_token("test", {"sub": "123"})
+    verifier.given_valid_token("test", claims)
     result = await verifier.verify("test")
-    assert result == {"sub": "123"}
+    assert result.is_ok
+    assert result.unwrap() == claims
 
-    with pytest.raises(TokenValidationError):
-        await verifier.verify("invalid")
+    invalid_res = await verifier.verify("invalid")
+    assert invalid_res.is_err
+    assert invalid_res.unwrap_err().code == IdentityErrorCode.INVALID_TOKEN

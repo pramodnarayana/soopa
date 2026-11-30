@@ -2,14 +2,16 @@
 Layer 2 — Application Use Case Tests: ProcessApiEdiJsonUseCase.
 
 This is the Outbound API ingestion use case. It:
-1. Resolves transaction_type from payload if not supplied in the command
-2. Extracts business_metadata using MetadataExtractorService
-3. Persists EdiJson via UoW.edi_jsons.save
-4. Publishes a TRANSFORMATION_REQUESTED outbox event
+1. Resolves active PartnerAccount and owning TradingPartner by agreed external `account_id`
+2. Resolves transaction_type from payload if not supplied in the command
+3. Extracts business_metadata using MetadataExtractorService
+4. Persists EdiJson via UoW.edi_jsons.save
+5. Publishes a TRANSFORMATION_REQUESTED outbox event
 
 We inject a port-conforming in-memory UoW — no DB, no HTTP, no patches.
 """
 
+from datetime import UTC, datetime
 from typing import cast
 
 import pytest
@@ -20,6 +22,10 @@ from edi.application.use_cases.process_api_edi_json_use_case import (
     ProcessApiEdiJsonCommand,
     ProcessApiEdiJsonUseCase,
 )
+from edi.domain.exceptions import EdiErrorCode
+from edi.domain.partner.enums import PartnerAccountStatus, TradingPartnerStatus
+from edi.domain.partner.partner_account import PartnerAccount
+from edi.domain.partner.trading_partner import TradingPartner
 from edi.domain.routing.enums import Direction
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.enums import RecordStatus
@@ -28,13 +34,87 @@ from edi.testing.fakes.pipeline_fakes import FakeOutboxPublisher
 
 TP_001 = generate_id("tp")
 TP_007 = generate_id("tp")
-TP_META = generate_id("tp")
-TP_X = generate_id("tp")
+TP_INACTIVE = generate_id("tp")
 
 
-# ---------------------------------------------------------------------------
-# Fake port implementations
-# ---------------------------------------------------------------------------
+class FakeTradingPartnerRepo:
+    """Minimal TradingPartnerRepositoryPort fake for unit testing ProcessApiEdiJsonUseCase."""
+
+    def __init__(self) -> None:
+        now = datetime.now(UTC)
+        self._by_id: dict[str, TradingPartner] = {
+            TP_001: TradingPartner(
+                id=TP_001,
+                tenant_id="ten_001",
+                name="Saia Partner",
+                status=TradingPartnerStatus.ACTIVE,
+                created_at=now,
+                updated_at=now,
+            ),
+            TP_007: TradingPartner(
+                id=TP_007,
+                tenant_id="ten_001",
+                name="Blue Buffalo Partner",
+                status=TradingPartnerStatus.ACTIVE,
+                created_at=now,
+                updated_at=now,
+            ),
+            TP_INACTIVE: TradingPartner(
+                id=TP_INACTIVE,
+                tenant_id="ten_001",
+                name="Inactive Partner",
+                status=TradingPartnerStatus.INACTIVE,
+                created_at=now,
+                updated_at=now,
+            ),
+        }
+
+    async def get_by_id(self, tenant_id: str, partner_id: str) -> TradingPartner | None:
+        partner = self._by_id.get(partner_id)
+        return partner if partner and partner.tenant_id == tenant_id else None
+
+
+class FakePartnerAccountRepo:
+    """Minimal PartnerAccountRepositoryPort fake for unit testing ProcessApiEdiJsonUseCase."""
+
+    def __init__(self) -> None:
+        now = datetime.now(UTC)
+        self._by_account_id: dict[str, PartnerAccount] = {
+            "saia": PartnerAccount(
+                id="edi_acct_saia",
+                tenant_id="ten_001",
+                trading_partner_id=TP_001,
+                account_id="saia",
+                name="Saia",
+                status=PartnerAccountStatus.ACTIVE,
+                created_at=now,
+                updated_at=now,
+            ),
+            "bluebuffalo": PartnerAccount(
+                id="edi_acct_bb",
+                tenant_id="ten_001",
+                trading_partner_id=TP_007,
+                account_id="bluebuffalo",
+                name="Blue Buffalo",
+                status=PartnerAccountStatus.ACTIVE,
+                created_at=now,
+                updated_at=now,
+            ),
+            "paused_partner_acct": PartnerAccount(
+                id="edi_acct_paused_tp",
+                tenant_id="ten_001",
+                trading_partner_id=TP_INACTIVE,
+                account_id="paused_partner_acct",
+                name="Paused Partner Account",
+                status=PartnerAccountStatus.ACTIVE,
+                created_at=now,
+                updated_at=now,
+            ),
+        }
+
+    async def get_by_account_id(self, tenant_id: str, account_id: str) -> PartnerAccount | None:
+        acct = self._by_account_id.get(account_id.strip().lower())
+        return acct if acct and acct.tenant_id == tenant_id else None
 
 
 class FakeEdiJsonRepository:
@@ -53,6 +133,10 @@ class FakeEdiJsonRepository:
                     "direction": aggregate.direction.value
                     if aggregate.direction is not None
                     else None,
+                    "trading_partner_id": aggregate.trading_partner_id,
+                    "partner_account_id": aggregate.partner_account_id,
+                    "account_id": aggregate.account_id,
+                    "account_name": aggregate.account_name,
                     "transaction_type": aggregate.transaction_type,
                     "business_metadata": aggregate.business_metadata,
                     "payload": aggregate.payload,
@@ -95,6 +179,8 @@ class FakeOutboxRepo:
 class FakeDataPlaneUnitOfWork:
     def __init__(self, repo: FakeEdiJsonRepository) -> None:
         self.edi_jsons = repo
+        self.partner_accounts = FakePartnerAccountRepo()
+        self.trading_partners = FakeTradingPartnerRepo()
         self.traces = FakeTraceRepository()
         self.outbox = FakeOutboxRepo()
         self.committed = False
@@ -112,11 +198,6 @@ class FakeDataPlaneUnitOfWork:
         pass
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
 class TestProcessApiEdiJsonUseCaseHappyPath:
     def setup_method(self) -> None:
         self.repo = FakeEdiJsonRepository()
@@ -130,11 +211,11 @@ class TestProcessApiEdiJsonUseCaseHappyPath:
     async def test_returns_a_trace_id_string(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"transaction_type": "850", "heading": {}},
             transaction_type="850",
         )
-        trace_id = await self.use_case.process_api_edi_json(cmd)
+        trace_id = (await self.use_case.process_api_edi_json(cmd)).unwrap()
         assert isinstance(trace_id, str)
         assert len(trace_id) > 0
 
@@ -142,7 +223,7 @@ class TestProcessApiEdiJsonUseCaseHappyPath:
     async def test_creates_edi_json_record(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"transaction_type": "850"},
             transaction_type="850",
         )
@@ -155,7 +236,7 @@ class TestProcessApiEdiJsonUseCaseHappyPath:
     async def test_saves_edi_json_with_received_status(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"transaction_type": "850"},
             transaction_type="850",
         )
@@ -167,7 +248,7 @@ class TestProcessApiEdiJsonUseCaseHappyPath:
     async def test_saves_edi_json_with_outbound_direction(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"transaction_type": "850"},
             transaction_type="850",
         )
@@ -176,22 +257,25 @@ class TestProcessApiEdiJsonUseCaseHappyPath:
         assert payload["direction"] == "OUTBOUND"
 
     @pytest.mark.asyncio
-    async def test_routing_metadata_is_injected(self):
+    async def test_routing_metadata_is_injected_from_account_id(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_007,
+            account_id="bluebuffalo",
             payload={"transaction_type": "850"},
             transaction_type="850",
         )
         await self.use_case.process_api_edi_json(cmd)
-        bm = self.repo.created_edi_jsons[0]["payload"]["business_metadata"]
+        payload = self.repo.created_edi_jsons[0]["payload"]
+        bm = payload["business_metadata"]
         assert bm["_routing"]["trading_partner_id"] == TP_007
+        assert payload["account_id"] == "bluebuffalo"
+        assert payload["account_name"] == "Blue Buffalo"
 
     @pytest.mark.asyncio
     async def test_publishes_transform_event_to_outbox(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"transaction_type": "850"},
             transaction_type="850",
         )
@@ -202,7 +286,6 @@ class TestProcessApiEdiJsonUseCaseHappyPath:
 
     @pytest.mark.asyncio
     async def test_fake_preserves_event_idempotency_key(self):
-
         aggregate = EdiJson(
             id="json-1",
             tenant_id="ten_001",
@@ -223,12 +306,26 @@ class TestProcessApiEdiJsonUseCaseHappyPath:
     async def test_commits_unit_of_work(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"transaction_type": "850"},
             transaction_type="850",
         )
         await self.use_case.process_api_edi_json(cmd)
         assert self.uow.committed is True
+
+    @pytest.mark.asyncio
+    async def test_rejects_request_when_owning_trading_partner_is_inactive(self):
+        cmd = ProcessApiEdiJsonCommand(
+            tenant_id="ten_001",
+            account_id="paused_partner_acct",
+            payload={"transaction_type": "850"},
+            transaction_type="850",
+        )
+        result = await self.use_case.process_api_edi_json(cmd)
+        assert result.is_err
+        assert result.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
+        assert self.repo.created_edi_jsons == []
+        assert self.uow.committed is False
 
 
 class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
@@ -244,7 +341,7 @@ class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
     async def test_uses_explicit_transaction_type_from_command(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"whatever": "value"},
             transaction_type="810",
         )
@@ -256,7 +353,7 @@ class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
     async def test_resolves_transaction_type_from_payload_transaction_type_key(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"transaction_type": "997"},
             transaction_type=None,
         )
@@ -269,7 +366,7 @@ class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
         """Resolves via heading > transaction_set_header_ST* > transaction_set_identifier_code."""
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={
                 "heading": {"transaction_set_header_ST": {"transaction_set_identifier_code": "204"}}
             },
@@ -284,7 +381,7 @@ class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
         """Resolves via interchange > transaction_sets > heading > transaction_set_header_ST*."""
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={
                 "interchange": {
                     "transaction_sets": [
@@ -309,7 +406,7 @@ class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
         """Resolves via raw ST.ST01 segment when heading approach fails."""
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"ST": {"ST01": "214"}},
             transaction_type=None,
         )
@@ -322,7 +419,7 @@ class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
         """When payload is a list, type is resolved from the first element."""
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload=[
                 {"transaction_type": "850", "heading": {"BEG": {"BEG03": "PO-001"}}},
                 {"transaction_type": "850", "heading": {"BEG": {"BEG03": "PO-002"}}},
@@ -337,7 +434,7 @@ class TestProcessApiEdiJsonUseCaseTransactionTypeResolution:
     async def test_saves_none_transaction_type_when_unresolvable(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload={"no_type_here": True},
             transaction_type=None,
         )
@@ -359,21 +456,21 @@ class TestProcessApiEdiJsonUseCaseListPayload:
     async def test_handles_list_payload_with_multiple_items(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload=[
                 {"transaction_type": "850", "heading": {"BEG": {"BEG03": "PO-A"}}},
                 {"transaction_type": "850", "heading": {"BEG": {"BEG03": "PO-B"}}},
             ],
             transaction_type="850",
         )
-        trace_id = await self.use_case.process_api_edi_json(cmd)
-        assert trace_id  # no crash; returns a valid trace ID
+        trace_id = (await self.use_case.process_api_edi_json(cmd)).unwrap()
+        assert trace_id
 
     @pytest.mark.asyncio
     async def test_business_metadata_deduplicates_values_across_list_items(self):
         cmd = ProcessApiEdiJsonCommand(
             tenant_id="ten_001",
-            trading_partner_id=TP_001,
+            account_id="saia",
             payload=[
                 {"transaction_type": "850", "heading": {"BEG": {"BEG03": "SAME-PO"}}},
                 {"transaction_type": "850", "heading": {"BEG": {"BEG03": "SAME-PO"}}},
@@ -382,5 +479,4 @@ class TestProcessApiEdiJsonUseCaseListPayload:
         )
         await self.use_case.process_api_edi_json(cmd)
         bm = self.repo.created_edi_jsons[0]["payload"]["business_metadata"]
-        # Same PO value from both items → deduped into single scalar
         assert bm.get("po_number") == "SAME-PO"

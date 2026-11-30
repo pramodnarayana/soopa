@@ -5,7 +5,13 @@ from dataclasses import dataclass
 import structlog
 from seedwork.domain.exceptions import Result
 
-from edi.application.responses import ApiGatewayDTO, EdiJsonDTO, EdiMessageDTO, EdiTraceDTO
+from edi.application.responses import (
+    ApiGatewayDTO,
+    EdiJsonDTO,
+    EdiMessageDTO,
+    EdiTraceDTO,
+    TraceEventDTO,
+)
 from edi.domain.exceptions import EdiError, TraceNotFoundEdiError
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
@@ -124,10 +130,13 @@ class GetEdiTraceUseCase:
             )
             return Result.fail(not_found)
 
+        trace_events = await self._uow.traces.list_trace_events(query.tenant_id, query.trace_id)
+
         return Result.ok(
             EdiTraceDTO(
                 edi_message=EdiMessageDTO.from_domain(edi_message) if edi_message else None,
                 edi_jsons=tuple(EdiJsonDTO.from_domain(j) for j in edi_jsons),
                 api_gateways=tuple(ApiGatewayDTO.from_domain(r) for r in api_gateways),
+                trace_events=tuple(TraceEventDTO.from_domain(ev) for ev in trace_events),
             )
         )
