@@ -1166,7 +1166,9 @@ class FakeEdiMessageRepository:
             if (
                 msg is not None
                 and msg.tenant_id == tenant_id
-                and msg.original_trace_id == original_trace_id
+                and (
+                    msg.original_trace_id == original_trace_id or msg.trace_id == original_trace_id
+                )
                 and msg.direction == direction
             ):
                 items.append(msg)
@@ -1242,7 +1244,10 @@ class FakeEdiJsonRepository:
             if (
                 model is not None
                 and model.tenant_id == tenant_id
-                and model.original_trace_id == original_trace_id
+                and (
+                    model.original_trace_id == original_trace_id
+                    or model.trace_id == original_trace_id
+                )
                 and model.direction == direction
             ):
                 results.append(model)
@@ -1720,6 +1725,16 @@ class FakeApiGatewayRepository(ApiGatewayRepositoryPort):
                 response=_opt_str(data.get("response")),
             )
         ]
+
+    async def get_api_gateways_by_trace_ids(
+        self, tenant_id: str, trace_ids: Sequence[str]
+    ) -> dict[str, list[ApiGatewayReceipt]]:
+        grouped: dict[str, list[ApiGatewayReceipt]] = {}
+        for tid in trace_ids:
+            items = await self.get_api_gateways_by_trace_id(tenant_id, tid)
+            if items:
+                grouped[tid] = items
+        return grouped
 
     async def update_api_payload_status(
         self,

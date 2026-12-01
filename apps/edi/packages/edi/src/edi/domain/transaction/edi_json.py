@@ -85,6 +85,7 @@ class EdiJson(EdiRecordBase):
             trace_id=new_trace_id,
             parent_trace_id=self.trace_id,
             original_trace_id=root_trace_id,
+            replay_count=self.replay_count + 1,
             direction=self.direction,
             status=MessageStatus.RECEIVED if is_outbound else MessageStatus.TRANSFORMED,
             trading_partner_id=self.trading_partner_id,

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import structlog
 from seedwork.domain.exceptions import Result
+from strace.domain import TraceReplayResultDTO
 
 from edi.application.use_cases.replay.stage_replay_processor import (
     EdiStageReplayProcessorPort,
@@ -39,7 +40,7 @@ class ReplayStageUseCase:
         self._uow = uow
         self._stage_processors = stage_processors
 
-    async def execute(self, command: ReplayStageCommand) -> Result[str, EdiError]:
+    async def execute(self, command: ReplayStageCommand) -> Result[TraceReplayResultDTO, EdiError]:
         processor = self._stage_processors.get(command.checkpoint)
         if processor is None:
             return Result.fail(
@@ -60,13 +61,14 @@ class ReplayStageUseCase:
         if result.is_err:
             return result
 
-        new_trace_id = result.unwrap()
+        outcome = result.unwrap()
         await self._uow.commit()
         logger.info(
             "replay_stage.completed",
             tenant_id=command.tenant_id,
-            original_trace_id=command.trace_id,
-            replay_trace_id=new_trace_id,
+            original_trace_id=outcome.original_trace_id,
+            parent_trace_id=outcome.parent_trace_id,
+            replay_trace_id=outcome.new_trace_id,
             checkpoint=command.checkpoint.value,
         )
-        return Result.ok(new_trace_id)
+        return Result.ok(outcome)

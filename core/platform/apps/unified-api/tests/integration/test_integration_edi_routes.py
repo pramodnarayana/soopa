@@ -457,8 +457,9 @@ async def test_edi_transaction_replay_endpoints(
     assert replay_ok.status_code == 202
     replay_body = replay_ok.json()
     assert replay_body["status"] == "accepted"
-    assert replay_body["trace_id"] == trace_id
-    assert replay_body["replay_trace_id"] != trace_id
+    assert replay_body["original_trace_id"] == trace_id
+    assert replay_body["new_trace_id"] != trace_id
+    assert replay_body["stage"] == "TRANSFORM"
 
     bulk_replay_transform_missing = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/edi/transactions/bulk-replay",

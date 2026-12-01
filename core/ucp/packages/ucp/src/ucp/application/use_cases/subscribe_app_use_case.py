@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import structlog
 from seedwork.domain.exceptions import Result
 
+from ucp.application.use_cases._security_guards import validate_mutable_tenant
 from ucp.application.use_cases._tenant_helpers import resolve_tenant
 from ucp.domain.exceptions import AppNotFoundError, UcpError
 from ucp.ports.outbound.uow_port import UcpUnitOfWorkPort
@@ -36,6 +37,16 @@ class SubscribeAppUseCase:
                 return Result.fail(tenant_res.unwrap_err())
 
             tenant = tenant_res.unwrap()
+            guard_res = validate_mutable_tenant(tenant.id, action="subscribe applications for")
+            if guard_res.is_err:
+                err = guard_res.unwrap_err()
+                bound_logger.error(
+                    "subscribe_app.protected_tenant",
+                    resolved_tenant_id=tenant.id,
+                    code=err.code.value,
+                )
+                return Result.fail(err)
+
             app = await uow.app_repo.find_by_id(command.app_id)
             if not app:
                 bound_logger.error("subscribe_app.app_not_found")

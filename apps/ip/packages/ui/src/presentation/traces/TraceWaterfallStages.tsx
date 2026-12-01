@@ -9,6 +9,9 @@ import {
   MonacoCodeViewer,
   StatusBadge,
   StatusTone,
+  type StatusToneValue,
+  TraceEventTimeline,
+  type TraceEventTimelineItem,
 } from '@soopa/ui';
 import { CloudDownload, Lock } from 'lucide-react';
 import React from 'react';
@@ -226,6 +229,17 @@ function BusinessRecordsStagePanel({
   );
 }
 
+function mapIpTraceEventTone(eventType: string): StatusToneValue {
+  const upper = eventType.toUpperCase();
+  if (upper.includes('FAIL') || upper.includes('ERROR') || upper.includes('REJECT')) {
+    return StatusTone.CRITICAL;
+  }
+  if (upper.includes('COMPLETE') || upper.includes('DELIVER') || upper.includes('SUCCESS')) {
+    return StatusTone.HEALTHY;
+  }
+  return StatusTone.NEUTRAL;
+}
+
 function StitchEventsStagePanel({
   events,
   onOpenStitches,
@@ -233,6 +247,17 @@ function StitchEventsStagePanel({
   readonly events: readonly TraceEventEntry[];
   readonly onOpenStitches: () => void;
 }) {
+  const timelineItems: readonly TraceEventTimelineItem[] = events.map((evt) => ({
+    id: evt.id,
+    label: '',
+    badgeText: evt.eventType,
+    actor: `Actor: ${evt.actor}`,
+    timestamp: formatRelativeTimestamp(evt.createdAt),
+    timestampTitle: evt.createdAt ?? undefined,
+    tone: mapIpTraceEventTone(evt.eventType),
+    rawMetadataJson: evt.metadata ? stringifyJsonPretty(evt.metadata) : undefined,
+  }));
+
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between">
@@ -247,33 +272,11 @@ function StitchEventsStagePanel({
           Inspect Durable Stitch Runs
         </Button>
       </CardHeader>
-      <CardContent className="space-y-3">
-        {events.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            No orchestration timeline events recorded on this trace yet.
-          </p>
-        ) : (
-          events.map((evt) => (
-            <div key={evt.id} className="rounded-xl border border-border bg-muted/20 p-3.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="rounded-md bg-accent px-2 py-0.5 font-mono font-semibold text-brand-ink">
-                    {evt.eventType}
-                  </span>
-                  <span className="text-muted-foreground">Actor: {evt.actor}</span>
-                </div>
-                <span className="font-mono text-muted-foreground tabular-nums">
-                  {formatRelativeTimestamp(evt.createdAt)}
-                </span>
-              </div>
-              {evt.metadata ? (
-                <pre className="mt-2 overflow-x-auto rounded-lg bg-card p-2.5 font-mono text-xs text-foreground">
-                  {stringifyJsonPretty(evt.metadata)}
-                </pre>
-              ) : null}
-            </div>
-          ))
-        )}
+      <CardContent>
+        <TraceEventTimeline
+          events={timelineItems}
+          emptyMessage="No orchestration timeline events recorded on this trace yet."
+        />
       </CardContent>
     </Card>
   );

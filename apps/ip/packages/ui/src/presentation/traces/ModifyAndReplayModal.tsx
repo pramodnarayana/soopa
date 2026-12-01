@@ -1,19 +1,4 @@
-import {
-  type ApiProblem,
-  Button,
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  Label,
-  MonacoJsonDiffViewer,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@soopa/ui';
+import { type ApiProblem, MonacoJsonDiffViewer, ReplayPayloadDialog } from '@soopa/ui';
 import React, { useEffect, useState } from 'react';
 import { useModifyAndReplayMutation } from '../../application/use-trace-queries';
 import { ReplayStage, type ReplayStageValue } from '../../domain/enums';
@@ -70,66 +55,40 @@ export function ModifyAndReplayModal({
     onReplayCreated(res.value.newTraceId);
   };
 
+  const stageOptions = modifiableStages.map((stage) => ({
+    value: stage,
+    label: formatReplayStageLabel(stage),
+  }));
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-5xl">
-        <DialogHeader>
-          <DialogTitle>Modify & Replay</DialogTitle>
-        </DialogHeader>
-
-        <ApiProblemBanner problem={problem} />
-
-        <div className="space-y-4">
-          <div className="max-w-md space-y-1.5">
-            <Label>Injection Stage</Label>
-            <Select
-              value={selectedStage}
-              onValueChange={(val) => {
-                if (isReplayStageValue(val)) {
-                  setSelectedStage(val);
-                }
-              }}
-            >
-              <SelectTrigger aria-label="Select modify and replay stage">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {modifiableStages.map((stage) => (
-                  <SelectItem key={stage} value={stage}>
-                    {formatReplayStageLabel(stage)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+    <ReplayPayloadDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      stages={stageOptions}
+      selectedStage={selectedStage}
+      onSelectStage={(val) => {
+        if (isReplayStageValue(val)) {
+          setSelectedStage(val);
+        }
+      }}
+      alertBanner={<ApiProblemBanner problem={problem} />}
+      canSubmit={parsedCandidate.ok}
+      isSubmitting={mutation.isPending}
+      onSubmit={() => void handleExecute()}
+      validationError={
+        !parsedCandidate.ok ? (
+          <div className="rounded-lg border border-status-critical-border bg-status-critical-bg px-3 py-2 font-mono text-xs text-status-critical-fg">
+            JSON Error: {parsedCandidate.reason}
           </div>
-
-          <MonacoJsonDiffViewer
-            height={380}
-            originalValue={seedJson}
-            modifiedValue={modifiedText}
-            onModifiedChange={setModifiedText}
-          />
-
-          {!parsedCandidate.ok ? (
-            <div className="rounded-lg border border-status-critical-border bg-status-critical-bg px-3 py-2 font-mono text-xs text-status-critical-fg">
-              JSON Error: {parsedCandidate.reason}
-            </div>
-          ) : null}
-        </div>
-
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            disabled={!parsedCandidate.ok || mutation.isPending}
-            onClick={() => void handleExecute()}
-          >
-            {mutation.isPending ? 'Creating Child Trace...' : 'Commit Patch & Replay'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        ) : null
+      }
+    >
+      <MonacoJsonDiffViewer
+        height={380}
+        originalValue={seedJson}
+        modifiedValue={modifiedText}
+        onModifiedChange={setModifiedText}
+      />
+    </ReplayPayloadDialog>
   );
 }

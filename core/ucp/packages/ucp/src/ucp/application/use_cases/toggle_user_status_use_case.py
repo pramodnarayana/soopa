@@ -7,6 +7,7 @@ from identity.domain.constants import MembershipStatus, UserStatusAction
 from seedwork.domain.exceptions import Result
 
 from ucp.application.use_cases._identity_error_translator import translate_identity_error
+from ucp.application.use_cases._security_guards import validate_not_self_action
 from ucp.domain.exceptions import (
     MissingIdpOrganizationError,
     TenantNotFoundError,
@@ -23,6 +24,7 @@ class ToggleUserStatusCommand:
     tenant_id: str
     user_id: str
     is_active: bool
+    actor_user_id: str | None = None
 
 
 class ToggleUserStatusUseCase:
@@ -55,6 +57,22 @@ class ToggleUserStatusUseCase:
                 return Result.fail(
                     UcpUserNotFoundError.for_tenant_user(command.user_id, command.tenant_id)
                 )
+
+            if not command.is_active:
+                self_guard = validate_not_self_action(
+                    target_user_id=user.id,
+                    target_idp_user_id=user.idp_user_id,
+                    actor_user_id=command.actor_user_id,
+                    action="deactivate",
+                )
+                if self_guard.is_err:
+                    err = self_guard.unwrap_err()
+                    bound_logger.error(
+                        "toggle_user_status.self_deactivation_forbidden",
+                        actor_user_id=command.actor_user_id,
+                        code=err.code.value,
+                    )
+                    return Result.fail(err)
 
             action = UserStatusAction.ACTIVATE if command.is_active else UserStatusAction.DEACTIVATE
             status_res = user.change_status(action=action, tenant_id=command.tenant_id)

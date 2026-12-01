@@ -50,6 +50,19 @@ class SqlAlchemyTraceRepository(
             trace_id=trace_id,
         )
 
+    async def list_trace_events_by_trace_ids(
+        self,
+        tenant_id: str,
+        trace_ids: Sequence[str],
+    ) -> dict[str, list[TraceEvent]]:
+        if self._event_spec is None or not trace_ids:
+            return {}
+        return await self._event_spec.list_by_trace_ids(
+            self._session,
+            tenant_id=tenant_id,
+            trace_ids=trace_ids,
+        )
+
     async def save_trace_event(
         self,
         event: TraceEvent,

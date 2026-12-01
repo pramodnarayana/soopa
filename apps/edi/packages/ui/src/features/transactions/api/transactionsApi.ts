@@ -18,7 +18,10 @@ import {
   type TransactionListResponse,
   TransactionListResponseSchema,
 } from '../types';
-import { getDetailOverallStatus } from '../utils/transactionFormatters';
+import {
+  getDetailOverallStatus,
+  getLineageAttemptOverallStatus,
+} from '../utils/transactionFormatters';
 
 export const transactionsKeys = {
   all: (tenantId: string | undefined) => ['edi-transactions', tenantId] as const,
@@ -101,7 +104,7 @@ export function useTransactionDetailQuery(traceId: string) {
     refetchInterval: (query) => {
       const data = query.state.data;
       if (!data) return false;
-      return getDetailOverallStatus(data) === 'IN_PROGRESS' ? 5_000 : false;
+      return getDetailOverallStatus(data) === 'IN_PROGRESS' ? 2_500 : false;
     },
   });
 }
@@ -116,6 +119,13 @@ export function useTransactionLineageQuery(traceId: string) {
     queryFn: async (): Promise<TraceLineageItem[]> => {
       const response = await api.get(`transactions/${traceId}/lineage`);
       return TraceLineageArraySchema.parse(response.data);
+    },
+    refetchInterval: (query) => {
+      const items = query.state.data;
+      if (!items || items.length === 0) return false;
+      return items.some((item) => getLineageAttemptOverallStatus(item) === 'IN_PROGRESS')
+        ? 2_500
+        : false;
     },
   });
 }
@@ -213,7 +223,7 @@ export function useBulkReplayTransactionsMutation() {
       return BulkReplayResponseSchema.parse(response.data);
     },
     onSuccess: (data) => {
-      const count = data.processed_count;
+      const count = data.replayed_count;
       toast({
         title: 'Bulk replay queued',
         description: `${count} transaction${count === 1 ? '' : 's'} queued for ${
@@ -221,6 +231,7 @@ export function useBulkReplayTransactionsMutation() {
         }.`,
         variant: 'success',
       });
+      void queryClient.invalidateQueries({ queryKey: transactionsKeys.details(tenantId) });
       void queryClient.invalidateQueries({ queryKey: transactionsKeys.lists(tenantId) });
     },
     onError: (error: Error) => {

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import structlog
 from seedwork.domain.exceptions import Result
 
+from ucp.application.use_cases._security_guards import validate_mutable_tenant
 from ucp.application.use_cases._tenant_helpers import resolve_tenant
 from ucp.domain.exceptions import UcpError
 from ucp.ports.outbound.uow_port import UcpUnitOfWorkPort
@@ -39,6 +40,16 @@ class UpdateTenantNameUseCase:
                 return Result.fail(tenant_res.unwrap_err())
 
             tenant = tenant_res.unwrap()
+            guard_res = validate_mutable_tenant(tenant.id, action="rename")
+            if guard_res.is_err:
+                err = guard_res.unwrap_err()
+                logger.error(
+                    "update_tenant_name.protected_tenant",
+                    tenant_id=tenant.id,
+                    code=err.code.value,
+                )
+                return Result.fail(err)
+
             rename_res = tenant.rename(command.name)
             if rename_res.is_err:
                 err = rename_res.unwrap_err()

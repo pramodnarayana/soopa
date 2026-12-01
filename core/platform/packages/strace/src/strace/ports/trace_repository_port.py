@@ -24,6 +24,15 @@ class TraceRepositoryPort(Protocol):
         ...
 
     @abstractmethod
+    async def list_trace_events_by_trace_ids(
+        self,
+        tenant_id: str,
+        trace_ids: Sequence[str],
+    ) -> dict[str, list[TraceEvent]]:
+        """Batch-loads immutable TraceEvent entries grouped by trace_id in chronological order."""
+        ...
+
+    @abstractmethod
     async def save_trace_event(
         self,
         event: TraceEvent,

@@ -235,6 +235,16 @@ class FakeTraceRepository(TraceRepositoryPort):
     async def list_trace_events(self, tenant_id: str, trace_id: str) -> list[TraceEvent]:
         return [e for e in self.events if e.tenant_id == tenant_id and e.trace_id == trace_id]
 
+    async def list_trace_events_by_trace_ids(
+        self, tenant_id: str, trace_ids: Sequence[str]
+    ) -> dict[str, list[TraceEvent]]:
+        target_ids = set(trace_ids)
+        grouped: dict[str, list[TraceEvent]] = {}
+        for event in self.events:
+            if event.tenant_id == tenant_id and event.trace_id in target_ids:
+                grouped.setdefault(event.trace_id, []).append(event)
+        return grouped
+
     async def save_trace_event(self, event: TraceEvent) -> None:
         self.events.append(event)
 
@@ -430,7 +440,7 @@ class FakeDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
     async def resolve_shard_info(
         self, tenant_id: str
     ) -> Result[tuple[str, str], TenantShardNotFoundError]:
-        return Result.ok(("shard_1", "postgresql+asyncpg://dummy"))
+        return Result.ok(("shard_1", "in-memory://shard-1"))
 
     @contextlib.asynccontextmanager
     async def get_data_plane_uow(

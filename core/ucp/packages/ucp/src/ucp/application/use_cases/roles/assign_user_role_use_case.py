@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import structlog
 from seedwork.domain.exceptions import Result
 
+from ucp.application.use_cases._security_guards import validate_role_scope_for_tenant
 from ucp.domain.exceptions import (
     UcpError,
     UcpRoleNotFoundError,
@@ -68,6 +69,16 @@ class AssignUserRoleUseCase:
                         ),
                     )
                 )
+
+            role_scope_res = validate_role_scope_for_tenant(role, tenant_id)
+            if role_scope_res.is_err:
+                scope_err = role_scope_res.unwrap_err()
+                bound_logger.error(
+                    "assign_user_role.role_scope_forbidden",
+                    role_name=role.name,
+                    code=scope_err.code.value,
+                )
+                return Result.fail(scope_err)
 
             user.assign_role(role_id=role.id, role_name=role.name, tenant_id=tenant_id)
 

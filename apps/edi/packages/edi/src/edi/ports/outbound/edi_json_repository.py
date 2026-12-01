@@ -29,7 +29,9 @@ class EdiJsonRepositoryPort(Protocol):
         original_trace_id: str,
         direction: EdiDirection,
         limit: int = 50,
-    ) -> Sequence[EdiJson]: ...
+    ) -> Sequence[EdiJson]:
+        """List metadata-only lineage JSON records (including root trace_id) without S3 hydration."""
+        ...
 
     async def save(self, aggregate: EdiJson) -> Sequence[EventEnvelope]: ...
 

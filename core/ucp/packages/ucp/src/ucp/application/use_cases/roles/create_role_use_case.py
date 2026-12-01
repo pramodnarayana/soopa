@@ -7,6 +7,7 @@ from identity.domain.authorization import Capability, Role
 from seedwork import generate_id
 from seedwork.domain.exceptions import Result
 
+from ucp.application.use_cases._security_guards import validate_role_capabilities_for_tenant
 from ucp.domain.constants import UcpIdPrefix
 from ucp.domain.exceptions import InvalidCapabilityValueError, UcpError, UcpValidationError
 from ucp.ports.outbound.uow_port import UcpUnitOfWorkPort
@@ -50,6 +51,16 @@ class CreateRoleUseCase:
             if cap not in valid_capabilities:
                 bound_logger.error("create_role.invalid_capability", capability=cap)
                 return Result.fail(InvalidCapabilityValueError.for_capability(cap))
+
+        scope_res = validate_role_capabilities_for_tenant(
+            request.capabilities,
+            tenant_id,
+            role_name=request.name.strip(),
+        )
+        if scope_res.is_err:
+            scope_err = scope_res.unwrap_err()
+            bound_logger.error("create_role.role_scope_forbidden", code=scope_err.code.value)
+            return Result.fail(scope_err)
 
         async with self.uow:
             role = Role.create(

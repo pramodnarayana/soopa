@@ -6,6 +6,7 @@ import structlog
 from seedwork.domain.exceptions import Result
 
 from ucp.application.use_cases._identity_error_translator import translate_identity_error
+from ucp.application.use_cases._security_guards import validate_role_scope_for_tenant
 from ucp.domain.exceptions import (
     MissingIdpOrganizationError,
     TenantNotFoundError,
@@ -65,6 +66,17 @@ class UpdateUserUseCase:
                         ),
                     )
                 )
+
+            role_scope_res = validate_role_scope_for_tenant(pbac_role, tenant.id)
+            if role_scope_res.is_err:
+                scope_err = role_scope_res.unwrap_err()
+                bound_logger.error(
+                    "update_user.role_scope_forbidden",
+                    role_id=pbac_role.id,
+                    role_name=pbac_role.name,
+                    code=scope_err.code.value,
+                )
+                return Result.fail(scope_err)
 
             profile_res = user.update_profile(
                 first_name=command.first_name,

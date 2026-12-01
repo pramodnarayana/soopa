@@ -246,17 +246,42 @@ export const TransactionDetailResponseSchema = z.object({
   trace_events: z.array(TraceEventItemSchema).optional().default([]),
   trading_partner_id: z.string().nullable().optional(),
   trading_partner_name: z.string().nullable().optional(),
+  overall_status: TransactionOverallStatusSchema,
+  ingest_status: TransactionStageStateSchema,
+  transform_status: TransactionStageStateSchema,
+  delivery_status: TransactionStageStateSchema,
+  failed_stage: TransactionStageNameSchema.nullable().default(null),
+  error_code: z.string().nullable().default(null),
+  status_message: z.string().nullable().default(null),
 });
 
 export type TransactionDetailResponse = z.infer<typeof TransactionDetailResponseSchema>;
 
+export const ReplayTriggerSchema = z.enum(['ORIGINAL', 'TRANSFORM', 'DELIVERY', 'MODIFIED']);
+export type ReplayTrigger = z.infer<typeof ReplayTriggerSchema>;
+
 export const TraceLineageItemSchema = z.object({
   trace_id: z.string(),
+  correlation_id: z.string().nullable().optional().default(null),
   status: z.string(),
+  primary_layer: z.string().optional().default(''),
   created_at: z.string().nullable().default(null),
+  updated_at: z.string().nullable().optional().default(null),
   replay_count: z.number().int().default(0),
-  parent_trace_id: z.string().nullable().optional(),
-  original_trace_id: z.string().nullable().optional(),
+  parent_trace_id: z.string().nullable().optional().default(null),
+  original_trace_id: z.string().nullable().optional().default(null),
+  overall_status: TransactionOverallStatusSchema.optional(),
+  ingest_status: TransactionStageStateSchema.optional(),
+  transform_status: TransactionStageStateSchema.optional(),
+  delivery_status: TransactionStageStateSchema.optional(),
+  failed_stage: TransactionStageNameSchema.nullable().optional().default(null),
+  error_code: z.string().nullable().optional().default(null),
+  status_message: z.string().nullable().optional().default(null),
+  http_status_code: z.number().int().nullable().optional().default(null),
+  mdn_id: z.string().nullable().optional().default(null),
+  mdn_mode: z.string().nullable().optional().default(null),
+  replay_trigger: ReplayTriggerSchema.optional().default('ORIGINAL'),
+  events: z.array(TraceEventItemSchema).optional().default([]),
 });
 
 export type TraceLineageItem = z.infer<typeof TraceLineageItemSchema>;
@@ -264,23 +289,33 @@ export const TraceLineageArraySchema = z.array(TraceLineageItemSchema);
 
 export const ReplayResponseSchema = z.object({
   status: z.string(),
-  trace_id: z.string(),
-  replay_trace_id: z.string(),
+  original_trace_id: z.string(),
+  parent_trace_id: z.string(),
+  new_trace_id: z.string(),
+  stage: z.string(),
+  replay_count: z.number().int(),
+  correlation_id: z.string().nullable().optional().default(null),
 });
 
 export type ReplayResponse = z.infer<typeof ReplayResponseSchema>;
 
-export const ModifyAndReplayResponseSchema = z.object({
-  status: z.string(),
-  original_trace_id: z.string(),
-  new_trace_id: z.string(),
-});
+export const ModifyAndReplayResponseSchema = ReplayResponseSchema;
 
-export type ModifyAndReplayResponse = z.infer<typeof ModifyAndReplayResponseSchema>;
+export type ModifyAndReplayResponse = ReplayResponse;
+
+export const BulkReplayFailureItemSchema = z.object({
+  trace_id: z.string(),
+  error_code: z.string(),
+  message: z.string(),
+});
 
 export const BulkReplayResponseSchema = z.object({
   status: z.string(),
-  processed_count: z.number().int(),
+  stage: z.string(),
+  replayed_count: z.number().int(),
+  succeeded_trace_ids: z.array(z.string()).default([]),
+  new_trace_ids: z.array(z.string()).default([]),
+  failed_items: z.array(BulkReplayFailureItemSchema).default([]),
 });
 
 export type BulkReplayResponse = z.infer<typeof BulkReplayResponseSchema>;

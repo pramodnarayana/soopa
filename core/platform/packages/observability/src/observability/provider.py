@@ -11,6 +11,7 @@ Everywhere else, call ObservabilityProvider.tracer(), .metrics(), .logger(name).
 import os
 
 from .adapters.outbound.noop import NoOpLogger, NoOpMetrics, NoOpTracer
+from .adapters.outbound.otel_metrics import OtelMetrics
 from .adapters.outbound.otel_tracer import OtelTracer
 from .adapters.outbound.structlog_logger import StructlogLogger
 from .ports.outbound.logger_port import LoggerPort
@@ -81,7 +82,7 @@ class ObservabilityProvider:
 
         cls.configure(
             tracer=OtelTracer(service_name=service_name, otlp_endpoint=otlp_endpoint),
-            metrics=NoOpMetrics(),  # OtelMetrics implementation pending
+            metrics=OtelMetrics(service_name=service_name, otlp_endpoint=otlp_endpoint),
             logger=StructlogLogger(
                 name=service_name,
                 log_level=log_level,

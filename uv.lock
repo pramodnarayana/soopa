@@ -4332,7 +4332,6 @@ version = "0.1.0"
 source = { editable = "core/platform/packages/strace" }
 dependencies = [
     { name = "database" },
-    { name = "observability" },
     { name = "seedwork" },
     { name = "sqlalchemy" },
     { name = "structlog" },
@@ -4341,7 +4340,6 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "database", editable = "core/platform/packages/database" },
-    { name = "observability", editable = "core/platform/packages/observability" },
     { name = "seedwork", editable = "core/platform/packages/seedwork" },
     { name = "sqlalchemy", specifier = ">=2.0.0" },
     { name = "structlog", specifier = ">=24.0.0" },

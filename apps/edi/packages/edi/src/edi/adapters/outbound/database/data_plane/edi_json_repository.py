@@ -7,7 +7,7 @@ from typing import cast
 from seedwork.domain.types import JsonValue
 from seedwork.events import EventEnvelope
 from seedwork.utils import generate_id
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, or_, select, update
 
 from database.exceptions import DuplicateEntityError
 from edi.adapters.outbound.database.data_plane.stage_repository_base import (
@@ -254,7 +254,10 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
             select(OrmEdiJson)
             .where(
                 OrmEdiJson.tenant_id == tenant_id,
-                OrmEdiJson.original_trace_id == original_trace_id,
+                or_(
+                    OrmEdiJson.original_trace_id == original_trace_id,
+                    OrmEdiJson.trace_id == original_trace_id,
+                ),
                 OrmEdiJson.direction == direction.value,
             )
             .order_by(OrmEdiJson.created_at.asc())

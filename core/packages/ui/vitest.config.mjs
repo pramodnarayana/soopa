@@ -15,7 +15,7 @@ export default defineConfig({
         'src/network/**/*.ts',
         'src/observability/**/*.ts',
         'src/contexts/useProductTheme.ts',
-        'src/components/observability/use-clipboard-copy.ts',
+        'src/lib/use-clipboard-copy.ts',
         'src/features/developers/api/apiTokenRepository.ts',
         'src/features/webhooks/api/webhookRepository.ts',
         'src/features/notifications/api/notificationRepository.ts',

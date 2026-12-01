@@ -43,9 +43,7 @@ export function DashboardActivityTable({
   onViewAttentionTransactions,
 }: DashboardActivityTableProps) {
   const feedHeadingId = useId();
-  const [userSelectedTab, setUserSelectedTab] = useState<ActivityFeedTab | null>(null);
-  const activeTab: ActivityFeedTab =
-    userSelectedTab ?? (attentionTransactions.length > 0 ? 'attention' : 'recent');
+  const [activeTab, setActiveTab] = useState<ActivityFeedTab>('recent');
 
   const hasStalled = stalledCount > 0;
   const totalAttentionCount = failedCount + stalledCount;
@@ -53,6 +51,7 @@ export function DashboardActivityTable({
 
   const tabOptions = useMemo<readonly SegmentedControlOption<ActivityFeedTab>[]>(
     () => [
+      { value: 'recent', label: 'Recent Activity' },
       {
         value: 'attention',
         label: hasStalled ? 'Needs Attention' : 'Failed',
@@ -61,15 +60,14 @@ export function DashboardActivityTable({
             <span
               className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
                 failedCount > 0
-                  ? 'bg-destructive/15 text-destructive'
-                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                  ? 'bg-[var(--status-critical-bg)] text-[var(--status-critical-fg)]'
+                  : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
               }`}
             >
               {formatInteger(totalAttentionCount)}
             </span>
           ) : undefined,
       },
-      { value: 'recent', label: 'Recent Activity' },
     ],
     [failedCount, hasStalled, totalAttentionCount],
   );
@@ -176,7 +174,7 @@ export function DashboardActivityTable({
         <div className="flex flex-wrap items-center gap-2">
           <SegmentedControl
             value={activeTab}
-            onChange={setUserSelectedTab}
+            onChange={setActiveTab}
             options={tabOptions}
             ariaLabel="Transaction feed filter"
             role="tablist"
@@ -223,10 +221,7 @@ export function DashboardActivityTable({
         onRowClick={onTraceClick ? (row) => onTraceClick(row.trace_id) : undefined}
         emptyIcon={
           activeTab === 'attention' ? (
-            <CheckCircle2
-              aria-hidden="true"
-              className="h-5 w-5 text-emerald-600 dark:text-emerald-400"
-            />
+            <CheckCircle2 aria-hidden="true" className="h-5 w-5 text-[var(--status-healthy-fg)]" />
           ) : undefined
         }
         emptyTitle={

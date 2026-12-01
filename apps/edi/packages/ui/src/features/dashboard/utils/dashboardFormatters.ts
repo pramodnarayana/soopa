@@ -5,7 +5,6 @@ import {
   formatChartInteger,
   formatGranularityDescriptor,
   getLocalTimeZoneLabel,
-  getTimeWindowDisplayLabel,
   ROLLING_TIME_WINDOW_OPTIONS,
   resolveAxisLabelStep,
 } from '@soopa/ui/lib/time-series';
@@ -21,8 +20,6 @@ export {
 };
 
 export const DASHBOARD_WINDOW_OPTIONS = ROLLING_TIME_WINDOW_OPTIONS;
-
-export const getWindowDisplayLabel = getTimeWindowDisplayLabel;
 
 export const formatInteger = formatChartInteger;
 

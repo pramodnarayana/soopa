@@ -57,6 +57,7 @@ function PlatformLayoutGuard() {
         <div className="flex items-center gap-2.5">
           <div className="flex h-7 w-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
             <svg
+              aria-hidden="true"
               xmlns="http://www.w3.org/2000/svg"
               width="15"
               height="15"
@@ -99,7 +100,7 @@ function PlatformLayoutGuard() {
             aria-label="Sign out"
             className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            <LogOut className="h-4 w-4" />
+            <LogOut aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
       }

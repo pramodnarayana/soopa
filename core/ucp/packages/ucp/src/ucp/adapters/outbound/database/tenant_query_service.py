@@ -4,6 +4,7 @@ from datetime import UTC
 import structlog
 from database.models.identity import Tenant as DbTenant
 from identity.domain.constants import TenantIsolationMode
+from identity.domain.identity_context import PLATFORM_TENANT_ID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from ucp_models.subscriptions import App, AppSubscription
@@ -65,8 +66,11 @@ class SqlAlchemyTenantQueryService(TenantQueryServicePort):
     async def get_all_tenants(self, page: int = 1, limit: int = 50) -> PaginatedTenants:
         offset = (page - 1) * limit
 
-        # Get total count
-        count_stmt = select(func.count(DbTenant.id)).where(DbTenant.deleted_at.is_(None))
+        # Get total count (exclude protected global platform sentinel organization)
+        count_stmt = select(func.count(DbTenant.id)).where(
+            DbTenant.deleted_at.is_(None),
+            DbTenant.id != PLATFORM_TENANT_ID,
+        )
         total = await self.session.scalar(count_stmt) or 0
 
         if total == 0:
@@ -74,7 +78,10 @@ class SqlAlchemyTenantQueryService(TenantQueryServicePort):
 
         stmt = (
             select(DbTenant)
-            .where(DbTenant.deleted_at.is_(None))
+            .where(
+                DbTenant.deleted_at.is_(None),
+                DbTenant.id != PLATFORM_TENANT_ID,
+            )
             .order_by(DbTenant.id)
             .limit(limit)
             .offset(offset)

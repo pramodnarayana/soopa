@@ -142,6 +142,9 @@ async def test_replay_transaction(client: AsyncClient, tenant_db_session: AsyncS
     )
     assert response.status_code == 202
     assert response.json()["status"] == "accepted"
+    assert response.json()["original_trace_id"] == trace_id
+    assert response.json()["stage"] == ReplayCheckpoint.TRANSFORM.value
+    assert response.json()["new_trace_id"] != trace_id
 
 
 @pytest.mark.asyncio
@@ -187,7 +190,8 @@ async def test_bulk_replay_transactions(
     )
     assert response.status_code == 202
     assert response.json()["status"] == "accepted"
-    assert response.json()["processed_count"] == 2
+    assert response.json()["replayed_count"] == 2
+    assert set(response.json()["succeeded_trace_ids"]) == {trace_id_1, trace_id_2}
 
 
 @pytest.mark.asyncio

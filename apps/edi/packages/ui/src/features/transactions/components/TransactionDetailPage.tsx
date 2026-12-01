@@ -1,4 +1,4 @@
-import { useClipboardCopy } from '@soopa/ui';
+import { CopyableIdPill } from '@soopa/ui';
 import { Button } from '@soopa/ui/components/ui/button';
 import {
   DropdownMenu,
@@ -10,11 +10,9 @@ import { PageHeader } from '@soopa/ui/components/ui/page-header';
 import { Skeleton } from '@soopa/ui/components/ui/skeleton';
 import {
   AlertCircle,
-  Check,
   CheckCircle2,
   ChevronDown,
   Clock,
-  Copy,
   FileCode2,
   FileJson,
   FileText,
@@ -26,7 +24,6 @@ import {
 } from 'lucide-react';
 import type React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useToast } from '../../../hooks/use-toast';
 import {
   useModifyAndReplayMutation,
   useReplayTransactionMutation,
@@ -37,6 +34,7 @@ import type { ReplayCheckpoint, TransactionDetailResponse, TransactionStageState
 import {
   type DetailPipelineStage,
   deriveDetailPipelineStages,
+  filterVisibleTimelineEvents,
   formatRelativeTime,
   formatUtcTimestamp,
   getDetailDirection,
@@ -44,6 +42,8 @@ import {
   getDetailHeaderTitle,
   getDetailOverallStatus,
   getEditableArtifact,
+  type LineageSummary,
+  summarizeLineageAttempts,
   type TransactionDetailTab,
 } from '../utils/transactionFormatters';
 import {
@@ -51,9 +51,9 @@ import {
   JsonArtifactTab,
   RawEdiArtifactTab,
   SummaryArtifactTab,
-  TimelineReplaysArtifactTab,
 } from './TransactionDetailArtifacts';
 import { TransactionStatusBadge } from './TransactionStatusPrimitives';
+import { TransactionTimelinePanel } from './TransactionTimelinePanel';
 
 interface UnderlineIndicator {
   readonly left: number;
@@ -68,6 +68,21 @@ export interface TransactionDetailPageProps {
   readonly onSelectPartner?: (partnerId: string) => void;
 }
 
+function StageStateIcon({ state }: { readonly state: TransactionStageState }) {
+  switch (state) {
+    case 'COMPLETED':
+      return (
+        <CheckCircle2 aria-hidden="true" className="h-4 w-4 text-[var(--status-healthy-fg)]" />
+      );
+    case 'FAILED':
+      return <AlertCircle aria-hidden="true" className="h-4 w-4 text-destructive" />;
+    case 'PENDING':
+      return <Clock aria-hidden="true" className="h-4 w-4 text-[var(--status-warning-fg)]" />;
+    case 'SKIPPED':
+      return <Minus aria-hidden="true" className="h-4 w-4 text-muted-foreground/40" />;
+  }
+}
+
 export function TransactionDetailPage({
   traceId,
   onBack,
@@ -76,8 +91,9 @@ export function TransactionDetailPage({
 }: TransactionDetailPageProps) {
   const { data, isLoading, isError, error, refetch } = useTransactionDetailQuery(traceId);
   const { data: lineage = [] } = useTransactionLineageQuery(traceId);
+  const lineageSummary = useMemo(() => summarizeLineageAttempts(lineage), [lineage]);
 
-  if (isLoading) {
+  if (isLoading && !data) {
     return (
       <div className="flex flex-col gap-6 pb-12">
         <PageHeader
@@ -98,7 +114,7 @@ export function TransactionDetailPage({
     );
   }
 
-  if (isError) {
+  if (isError && !data) {
     return (
       <div className="flex flex-col gap-6 pb-12">
         <PageHeader
@@ -157,11 +173,11 @@ export function TransactionDetailPage({
   }
 
   return (
-    <TransactionDetailWorkspaceInner
+    <TransactionDetailContent
       key={traceId}
       traceId={traceId}
       detail={data}
-      lineage={lineage}
+      lineageSummary={lineageSummary}
       onBack={onBack}
       onTraceClick={onTraceClick}
       onSelectPartner={onSelectPartner}
@@ -169,40 +185,21 @@ export function TransactionDetailPage({
   );
 }
 
-function StageStateIcon({ state }: { readonly state: TransactionStageState }) {
-  switch (state) {
-    case 'COMPLETED':
-      return <CheckCircle2 aria-hidden="true" className="h-4 w-4 text-emerald-500" />;
-    case 'FAILED':
-      return <AlertCircle aria-hidden="true" className="h-4 w-4 text-destructive" />;
-    case 'PENDING':
-      return <Clock aria-hidden="true" className="h-4 w-4 text-amber-500" />;
-    case 'SKIPPED':
-      return <Minus aria-hidden="true" className="h-4 w-4 text-muted-foreground/40" />;
-  }
-}
-
-function TransactionDetailWorkspaceInner({
+function TransactionDetailContent({
   traceId,
   detail,
-  lineage,
+  lineageSummary,
   onBack,
   onTraceClick,
   onSelectPartner,
 }: {
   readonly traceId: string;
   readonly detail: TransactionDetailResponse;
-  readonly lineage: readonly {
-    readonly trace_id: string;
-    readonly status: string;
-    readonly created_at: string | null;
-    readonly replay_count: number;
-  }[];
+  readonly lineageSummary: LineageSummary;
   readonly onBack?: () => void;
   readonly onTraceClick?: (traceId: string) => void;
   readonly onSelectPartner?: (partnerId: string) => void;
 }) {
-  const { toast } = useToast();
   const replayMutation = useReplayTransactionMutation();
   const modifyAndReplay = useModifyAndReplayMutation();
 
@@ -212,7 +209,6 @@ function TransactionDetailWorkspaceInner({
   const [selectedDocIndex, setSelectedDocIndex] = useState(0);
   const [isEditingArtifact, setIsEditingArtifact] = useState(false);
   const [editSession, setEditSession] = useState(0);
-  const { copied: copiedTraceId, copyText: copyTraceIdText } = useClipboardCopy(1_800);
 
   const direction = useMemo(() => getDetailDirection(detail), [detail]);
   const overallStatus = useMemo(() => getDetailOverallStatus(detail), [detail]);
@@ -225,7 +221,11 @@ function TransactionDetailWorkspaceInner({
   const primaryJson = detail.edi_json[0] ?? null;
   const latestGw = detail.api_gateway[detail.api_gateway.length - 1] ?? null;
 
-  const replayCount = Math.max(msg?.replay_count ?? 0, primaryJson?.replay_count ?? 0);
+  const replayCount = Math.max(
+    msg?.replay_count ?? 0,
+    primaryJson?.replay_count ?? 0,
+    Math.max(0, lineageSummary.totalCount - 1),
+  );
   const partnerId =
     detail.trading_partner_id ?? msg?.trading_partner_id ?? primaryJson?.trading_partner_id ?? null;
   const partnerName = detail.trading_partner_name ?? null;
@@ -242,26 +242,13 @@ function TransactionDetailWorkspaceInner({
     return 'Pending';
   }, [direction, latestGw, msg]);
 
-  const handleCopyTraceId = async () => {
-    const ok = await copyTraceIdText(traceId);
-    if (!ok) {
-      toast({
-        title: 'Unable to copy Trace ID',
-        description: 'Clipboard permission was denied by the browser.',
-        variant: 'destructive',
-      });
-      return;
-    }
-    toast({ title: 'Trace ID copied', variant: 'success' });
-  };
-
-  const handleReplay = (checkpoint: ReplayCheckpoint) => {
+  const triggerReplay = (checkpoint: ReplayCheckpoint) => {
     replayMutation.mutate(
       { traceId, checkpoint },
       {
         onSuccess: (res) => {
-          if (res.replay_trace_id && onTraceClick) {
-            onTraceClick(res.replay_trace_id);
+          if (res.new_trace_id && onTraceClick) {
+            onTraceClick(res.new_trace_id);
           }
         },
       },
@@ -293,6 +280,17 @@ function TransactionDetailWorkspaceInner({
     );
   };
 
+  const recommendedCheckpoint: ReplayCheckpoint = failureInfo?.recommendedCheckpoint ?? 'DELIVERY';
+  const currentAttempt = lineageSummary.attempts.find((a) => a.item.trace_id === traceId) ?? null;
+  const currentEvents =
+    currentAttempt && currentAttempt.item.events.length > 0
+      ? currentAttempt.item.events
+      : (detail.trace_events ?? []);
+  const visibleTimelineCount =
+    lineageSummary.totalCount > 1
+      ? lineageSummary.totalCount
+      : filterVisibleTimelineEvents(currentEvents, overallStatus).length;
+
   const tabs: readonly {
     readonly id: TransactionDetailTab;
     readonly label: string;
@@ -316,15 +314,14 @@ function TransactionDetailWorkspaceInner({
       },
       {
         id: 'timeline',
-        label: 'Timeline & Replays',
-        count: (detail.trace_events?.length ?? 0) > 0 ? detail.trace_events?.length : undefined,
+        label: 'Timeline',
+        count: visibleTimelineCount > 0 ? visibleTimelineCount : undefined,
         icon: History,
       },
     ],
-    [detail.edi_json.length, detail.api_gateway.length, detail.trace_events?.length],
+    [detail.edi_json.length, detail.api_gateway.length, visibleTimelineCount],
   );
 
-  // Smooth animated underline indicator (identical grammar to PartnerWorkspaceShell)
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabTriggerRefs = useRef<Record<TransactionDetailTab, HTMLButtonElement | null>>({
     summary: null,
@@ -351,12 +348,7 @@ function TransactionDetailWorkspaceInner({
 
   useLayoutEffect(() => {
     measureIndicator();
-  }, [
-    measureIndicator,
-    detail.edi_json.length,
-    detail.api_gateway.length,
-    detail.trace_events?.length,
-  ]);
+  }, [measureIndicator, detail.edi_json.length, detail.api_gateway.length, visibleTimelineCount]);
 
   useEffect(() => {
     const listEl = tabListRef.current;
@@ -403,14 +395,29 @@ function TransactionDetailWorkspaceInner({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={() => handleReplay('TRANSFORM')}>
-                  <RotateCw aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
-                  Replay from Transform
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => handleReplay('DELIVERY')}>
-                  <Send aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
-                  Replay Delivery Only
-                </DropdownMenuItem>
+                {recommendedCheckpoint === 'DELIVERY' ? (
+                  <>
+                    <DropdownMenuItem onSelect={() => triggerReplay('DELIVERY')}>
+                      <Send aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
+                      Replay Delivery Only{failureInfo ? ' (Recommended)' : ''}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => triggerReplay('TRANSFORM')}>
+                      <RotateCw aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
+                      Replay from Transform
+                    </DropdownMenuItem>
+                  </>
+                ) : (
+                  <>
+                    <DropdownMenuItem onSelect={() => triggerReplay('TRANSFORM')}>
+                      <RotateCw aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
+                      Replay from Transform (Recommended)
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => triggerReplay('DELIVERY')}>
+                      <Send aria-hidden="true" className="mr-2 h-3.5 w-3.5" />
+                      Replay Delivery Only
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
 
@@ -458,7 +465,7 @@ function TransactionDetailWorkspaceInner({
               size="sm"
               disabled={replayMutation.isPending}
               className="h-7 border-destructive/30 bg-background px-2.5 text-xs text-foreground hover:bg-muted"
-              onClick={() => handleReplay(failureInfo.recommendedCheckpoint)}
+              onClick={() => triggerReplay(failureInfo.recommendedCheckpoint)}
             >
               <RotateCw aria-hidden="true" className="mr-1.5 h-3 w-3" />
               Replay {failureInfo.recommendedCheckpoint === 'DELIVERY' ? 'Delivery' : 'Transform'}
@@ -559,19 +566,9 @@ function TransactionDetailWorkspaceInner({
 
         <div className="min-w-0">
           <p className="text-[11px] font-medium text-muted-foreground">Trace ID</p>
-          <button
-            type="button"
-            onClick={() => void handleCopyTraceId()}
-            className="mt-0.5 inline-flex max-w-full items-center gap-1 font-mono text-foreground hover:text-muted-foreground"
-            title={`Copy ${traceId}`}
-          >
-            <span className="truncate">{traceId}</span>
-            {copiedTraceId ? (
-              <Check aria-hidden="true" className="h-3 w-3 shrink-0 text-emerald-500" />
-            ) : (
-              <Copy aria-hidden="true" className="h-3 w-3 shrink-0 opacity-60" />
-            )}
-          </button>
+          <div className="mt-0.5 max-w-full">
+            <CopyableIdPill value={traceId} truncateLength={22} />
+          </div>
         </div>
       </div>
 
@@ -709,11 +706,11 @@ function TransactionDetailWorkspaceInner({
         {activeTab === 'delivery' ? <DeliveryReceiptsArtifactTab detail={detail} /> : null}
 
         {activeTab === 'timeline' ? (
-          <TimelineReplaysArtifactTab
-            detail={detail}
+          <TransactionTimelinePanel
             traceId={traceId}
-            lineage={lineage}
-            onTraceClick={onTraceClick}
+            overallStatus={overallStatus}
+            summary={lineageSummary}
+            fallbackEvents={detail.trace_events ?? []}
           />
         ) : null}
       </div>

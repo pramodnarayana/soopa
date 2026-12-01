@@ -2,7 +2,6 @@ import { AlertTriangle, Check, Copy, Loader2, RefreshCw, Trash2 } from 'lucide-r
 import type React from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { useClipboardCopy } from '../../../components/observability/use-clipboard-copy';
 import { Badge } from '../../../components/ui/badge';
 import { Button } from '../../../components/ui/button';
 import { ConfirmActionDialog } from '../../../components/ui/confirm-action-dialog';
@@ -12,6 +11,7 @@ import { Label } from '../../../components/ui/label';
 import { PageHeader } from '../../../components/ui/page-header';
 import { Skeleton } from '../../../components/ui/skeleton';
 import { StatusSwitchCell } from '../../../components/ui/status-switch-cell';
+import { useClipboardCopy } from '../../../lib/use-clipboard-copy';
 import type { ApiTokenHookConfig } from '../api/apiTokenHooks';
 import {
   useApiTokenScopesQuery,

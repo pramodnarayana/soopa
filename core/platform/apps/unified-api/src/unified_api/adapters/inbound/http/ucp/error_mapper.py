@@ -34,6 +34,9 @@ _CONFLICT_CODES: frozenset[UcpErrorCode] = frozenset(
 _FORBIDDEN_CODES: frozenset[UcpErrorCode] = frozenset(
     {
         UcpErrorCode.TOKEN_SCOPE_FORBIDDEN,
+        UcpErrorCode.PROTECTED_TENANT_FORBIDDEN,
+        UcpErrorCode.ROLE_SCOPE_FORBIDDEN,
+        UcpErrorCode.SELF_MODIFICATION_FORBIDDEN,
     }
 )
 

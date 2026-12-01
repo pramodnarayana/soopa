@@ -1,6 +1,6 @@
 import { Check, Copy } from 'lucide-react';
 import { toast } from 'sonner';
-import { useClipboardCopy } from '../observability/use-clipboard-copy';
+import { useClipboardCopy } from '../../lib/use-clipboard-copy';
 import { Button } from './button';
 
 export interface CopyableCodeCellProps {

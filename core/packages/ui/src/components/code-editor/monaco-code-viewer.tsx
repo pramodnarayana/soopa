@@ -1,7 +1,7 @@
 import { Check, Copy } from 'lucide-react';
 import React, { lazy, Suspense } from 'react';
+import { useClipboardCopy } from '../../lib/use-clipboard-copy';
 import { cn } from '../../lib/utils';
-import { useClipboardCopy } from '../observability/use-clipboard-copy';
 import { Button } from '../ui/button';
 import { Skeleton } from '../ui/skeleton';
 import { type MonacoBeforeMount, useEffectiveMonacoTheme } from './monaco-config';

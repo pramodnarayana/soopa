@@ -1,12 +1,6 @@
+import { ReplayBadge, StatusBadge, StatusTone, type StatusToneValue } from '@soopa/ui';
 import { Badge } from '@soopa/ui/components/ui/badge';
-import {
-  AlertCircle,
-  ArrowDownLeft,
-  ArrowUpRight,
-  CheckCircle2,
-  Clock,
-  RotateCw,
-} from 'lucide-react';
+import { AlertCircle, ArrowDownLeft, ArrowUpRight, CheckCircle2, Clock } from 'lucide-react';
 import { OVERALL_STATUS_LABELS } from '../constants';
 import type { TransactionOverallStatus, TransactionStageState, TransactionSummary } from '../types';
 import {
@@ -15,13 +9,62 @@ import {
   getTransactionDocLabel,
 } from '../utils/transactionFormatters';
 
-const STATUS_BADGE_CLASSES: Readonly<Record<TransactionOverallStatus, string>> = {
+export const STATUS_BADGE_CLASSES: Readonly<Record<TransactionOverallStatus, string>> = {
   DELIVERED:
-    'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]',
-  FAILED: 'border-destructive/30 bg-destructive/10 text-destructive',
+    'border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] text-[var(--status-healthy-fg)]',
+  FAILED:
+    'border-[var(--status-critical-border)] bg-[var(--status-critical-bg)] text-[var(--status-critical-fg)]',
   IN_PROGRESS:
     'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]',
 };
+
+export const STATUS_DOT_CLASSES: Readonly<Record<TransactionOverallStatus, string>> = {
+  DELIVERED: 'bg-[var(--status-healthy-fg)]',
+  FAILED: 'bg-[var(--status-critical-fg)]',
+  IN_PROGRESS: 'bg-[var(--status-warning-fg)]',
+};
+
+export const STATUS_ICON_CLASSES: Readonly<Record<TransactionOverallStatus, string>> = {
+  DELIVERED: 'text-[var(--status-healthy-fg)]',
+  FAILED: 'text-[var(--status-critical-fg)]',
+  IN_PROGRESS: 'text-[var(--status-warning-fg)]',
+};
+
+export function OverallStatusIcon({
+  status,
+  className = 'h-4 w-4 shrink-0',
+}: {
+  readonly status: TransactionOverallStatus;
+  readonly className?: string;
+}) {
+  switch (status) {
+    case 'DELIVERED':
+      return (
+        <CheckCircle2
+          aria-hidden="true"
+          className={`${className} ${STATUS_ICON_CLASSES.DELIVERED}`}
+        />
+      );
+    case 'FAILED':
+      return (
+        <AlertCircle aria-hidden="true" className={`${className} ${STATUS_ICON_CLASSES.FAILED}`} />
+      );
+    case 'IN_PROGRESS':
+      return (
+        <Clock
+          aria-hidden="true"
+          className={`animate-pulse ${className} ${STATUS_ICON_CLASSES.IN_PROGRESS}`}
+        />
+      );
+  }
+}
+
+export const TRANSACTION_STATUS_TONES: Readonly<Record<TransactionOverallStatus, StatusToneValue>> =
+  {
+    DELIVERED: StatusTone.HEALTHY,
+    FAILED: StatusTone.CRITICAL,
+    IN_PROGRESS: StatusTone.WARNING,
+  };
 
 export function TransactionStatusBadge({
   status,
@@ -32,26 +75,15 @@ export function TransactionStatusBadge({
   readonly replayCount?: number;
   readonly title?: string;
 }) {
-  const Icon = status === 'DELIVERED' ? CheckCircle2 : status === 'FAILED' ? AlertCircle : Clock;
-
   return (
     <div className="inline-flex items-center gap-1.5" title={title}>
-      <Badge
-        variant="outline"
-        className={`inline-flex items-center gap-1 font-medium ${STATUS_BADGE_CLASSES[status]}`}
-      >
-        <Icon aria-hidden="true" className="h-3 w-3 shrink-0" />
-        <span>{OVERALL_STATUS_LABELS[status]}</span>
-      </Badge>
-      {replayCount > 0 ? (
-        <span
-          className="inline-flex items-center gap-0.5 rounded border border-border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums"
-          title={`Replayed ${replayCount} time${replayCount === 1 ? '' : 's'}`}
-        >
-          <RotateCw aria-hidden="true" className="h-2.5 w-2.5" />
-          <span>×{replayCount}</span>
-        </span>
-      ) : null}
+      <StatusBadge
+        label={OVERALL_STATUS_LABELS[status]}
+        tone={TRANSACTION_STATUS_TONES[status]}
+        icon={<OverallStatusIcon status={status} className="h-3 w-3 shrink-0" />}
+        title={title}
+      />
+      <ReplayBadge count={replayCount} />
     </div>
   );
 }

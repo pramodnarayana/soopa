@@ -23,7 +23,6 @@ import {
   formatFailureStageSummary,
   formatInteger,
   formatSuccessRate,
-  getWindowDisplayLabel,
 } from '../utils/dashboardFormatters';
 import { DashboardActivityTable } from './DashboardActivityTable';
 import { TransactionVolumeChart } from './TransactionVolumeChart';
@@ -91,7 +90,6 @@ export function EdiDashboardPage({
     autoRefresh,
   });
 
-  const windowLabel = getWindowDisplayLabel(timeWindow);
   const kpis = data?.kpis;
   const hasFailures = (kpis?.failed_count ?? 0) > 0;
   const hasStalled = (kpis?.stalled_count ?? 0) > 0;
@@ -120,7 +118,7 @@ export function EdiDashboardPage({
             >
               <span
                 className={`h-2 w-2 rounded-full ${
-                  autoRefresh ? 'bg-emerald-500' : 'bg-muted-foreground/40'
+                  autoRefresh ? 'bg-[var(--status-healthy-fg)]' : 'bg-muted-foreground/40'
                 }`}
               />
               {autoRefresh ? 'Live' : 'Paused'}
@@ -184,39 +182,8 @@ export function EdiDashboardPage({
         <DashboardLoadingSkeleton />
       ) : data && kpis ? (
         <>
-          {hasFailures ? (
-            <Alert variant="destructive" className="border-destructive/30 bg-destructive/5">
-              <AlertCircle aria-hidden="true" className="h-4 w-4" />
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <AlertTitle className="text-sm font-semibold">
-                    {formatInteger(kpis.failed_count)} failed transaction
-                    {kpis.failed_count === 1 ? '' : 's'} in the {windowLabel.toLowerCase()}
-                  </AlertTitle>
-                  <AlertDescription className="mt-0.5 text-xs">
-                    Failure breakdown: {formatFailureStageSummary(kpis.failed_by_stage)}.
-                  </AlertDescription>
-                </div>
-                {onViewTransactions ? (
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    className="h-8 shrink-0 gap-1.5 text-xs"
-                    onClick={() =>
-                      onViewTransactions({ statuses: ['FAILED'], timeRange: timeWindow })
-                    }
-                  >
-                    Inspect Failures
-                    <ArrowRight aria-hidden="true" className="h-3.5 w-3.5" />
-                  </Button>
-                ) : null}
-              </div>
-            </Alert>
-          ) : null}
-
           {hasStalled ? (
-            <Alert className="border-amber-500/35 bg-amber-500/5 text-amber-900 dark:text-amber-200 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400">
+            <Alert className="border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)] [&>svg]:text-[var(--status-warning-fg)]">
               <AlertTriangle aria-hidden="true" className="h-4 w-4" />
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div>
@@ -225,7 +192,7 @@ export function EdiDashboardPage({
                     {kpis.stalled_count === 1 ? '' : 's'} in progress for over{' '}
                     {data.stalled_threshold_minutes} minutes
                   </AlertTitle>
-                  <AlertDescription className="mt-0.5 text-xs text-amber-800/90 dark:text-amber-200/85">
+                  <AlertDescription className="mt-0.5 text-xs text-[var(--status-warning-fg)]/90">
                     A pipeline worker or partner delivery retry may be stuck. Inspect affected
                     interchanges to verify health.
                   </AlertDescription>
@@ -235,7 +202,7 @@ export function EdiDashboardPage({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-8 shrink-0 gap-1.5 border-amber-500/40 text-xs hover:bg-amber-500/10"
+                    className="h-8 shrink-0 gap-1.5 border-[var(--status-warning-border)] text-xs text-[var(--status-warning-fg)] hover:bg-[var(--status-warning-bg)]"
                     onClick={() =>
                       onViewTransactions({ statuses: ['IN_PROGRESS'], timeRange: timeWindow })
                     }
@@ -281,7 +248,7 @@ export function EdiDashboardPage({
                     aria-hidden="true"
                     className={
                       kpis.success_rate_pct !== null && kpis.success_rate_pct >= 99
-                        ? 'text-emerald-600 dark:text-emerald-400'
+                        ? 'text-[var(--status-healthy-fg)]'
                         : undefined
                     }
                   />
@@ -296,7 +263,7 @@ export function EdiDashboardPage({
               <StatCard
                 title="Failed"
                 value={
-                  <span className={hasFailures ? 'text-destructive' : undefined}>
+                  <span className={hasFailures ? 'text-[var(--status-critical-fg)]' : undefined}>
                     {formatInteger(kpis.failed_count)}
                   </span>
                 }
@@ -304,10 +271,10 @@ export function EdiDashboardPage({
                 icon={
                   <AlertCircle
                     aria-hidden="true"
-                    className={hasFailures ? 'text-destructive' : undefined}
+                    className={hasFailures ? 'text-[var(--status-critical-fg)]' : undefined}
                   />
                 }
-                className={hasFailures ? 'border-destructive/30' : undefined}
+                className={hasFailures ? 'border-[var(--status-critical-border)]' : undefined}
                 onClick={
                   onViewTransactions
                     ? () => onViewTransactions({ statuses: ['FAILED'], timeRange: timeWindow })

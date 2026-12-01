@@ -1,4 +1,7 @@
 from observability.adapters.outbound.noop import NoOpLogger, NoOpMetrics, NoOpTracer
+from observability.adapters.outbound.otel_metrics import OtelMetrics
+from observability.adapters.outbound.otel_tracer import OtelTracer
+from observability.adapters.outbound.structlog_logger import StructlogLogger
 from observability.provider import ObservabilityProvider
 
 
@@ -42,3 +45,20 @@ def test_observability_provider_logger_binds_name() -> None:
     result = ObservabilityProvider.logger("my.module")
     # NoOpLogger.bind() returns self — this validates the call doesn't raise
     assert result is not None
+
+
+def test_observability_provider_auto_configure_wires_concrete_otel_adapters() -> None:
+    """auto_configure_from_env must configure concrete OTel tracer/metrics and structlog logger."""
+    old_tracer = ObservabilityProvider._tracer
+    old_metrics = ObservabilityProvider._metrics
+    old_logger = ObservabilityProvider._default_logger
+
+    try:
+        ObservabilityProvider.auto_configure_from_env("test-service")
+        assert isinstance(ObservabilityProvider.tracer(), OtelTracer)
+        assert isinstance(ObservabilityProvider.metrics(), OtelMetrics)
+        assert isinstance(ObservabilityProvider.logger(), StructlogLogger)
+    finally:
+        ObservabilityProvider._tracer = old_tracer
+        ObservabilityProvider._metrics = old_metrics
+        ObservabilityProvider._default_logger = old_logger

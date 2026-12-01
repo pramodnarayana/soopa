@@ -33,7 +33,7 @@ from edi.bootstrap.publisher_factory import (
 from edi.core.pipeline.delivery.as2 import As2DeliveryStrategy
 from edi.core.pipeline.delivery.sftp import SftpDeliveryStrategy
 from edi.core.pipeline.delivery.webhook import WebhookDeliveryStrategy
-from edi.domain.enums import EdiTraceEventType
+from edi.domain.enums import EDI_CONFIG_APP_ID, EdiTraceEventType
 from edi.domain.exceptions import InvalidMessageError
 from edi.domain.transaction.enums import PipelineEventType
 from edi.ports.outbound.as2_delivery_port import AS2DeliveryPort
@@ -303,6 +303,7 @@ class EdiDeliveryWorkerModule(_BaseEdiDeliveryWorkerModule):
         resolver = SqlAlchemyTenantResolver(self.db_router)
         vault = SecretStoreProvider.from_settings(
             settings.secrets,
+            namespace=EDI_CONFIG_APP_ID,
             aws_settings=settings.aws,
         )
         field_encryption = SecurityProvider.get_fernet_cipher()

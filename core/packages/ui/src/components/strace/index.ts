@@ -1,3 +1,8 @@
+export {
+  type AttemptTabItem,
+  AttemptTabStrip,
+  type AttemptTabStripProps,
+} from './attempt-tab-strip';
 export { CopyableIdPill, type CopyableIdPillProps } from './copyable-id-pill';
 export {
   LineageTree,
@@ -5,6 +10,11 @@ export {
   type LineageTreeProps,
 } from './lineage-tree';
 export { ReplayBadge, type ReplayBadgeProps } from './replay-badge';
+export {
+  ReplayPayloadDialog,
+  type ReplayPayloadDialogProps,
+  type ReplayStageOption,
+} from './replay-payload-dialog';
 export {
   SplitInspectorDrawer,
   type SplitInspectorDrawerProps,
@@ -16,7 +26,8 @@ export {
   type StatusToneValue,
 } from './status-badge';
 export {
-  type ClipboardWriterPort,
-  useClipboardCopy,
-  writeTextSafely,
-} from './use-clipboard-copy';
+  type TraceEventMetadataChip,
+  TraceEventTimeline,
+  type TraceEventTimelineItem,
+  type TraceEventTimelineProps,
+} from './trace-event-timeline';

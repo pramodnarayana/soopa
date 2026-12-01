@@ -22,7 +22,7 @@ from secret_store.config import (
 )
 from secret_store.domain.enums import SecretStoreBackend
 from secret_store.ports.secret_path_resolver_port import MountedSecretPathResolverPort
-from secret_store.ports.secret_store_port import SecretStorePort
+from secret_store.ports.secret_store_port import SecretStorePort, compose_secret_prefix
 
 logger = structlog.get_logger(__name__)
 
@@ -56,11 +56,16 @@ class SecretStoreProvider:
         cls,
         settings: PlatformSecretStoreSettings,
         *,
+        namespace: str | None = None,
         aws_settings: PlatformAwsSettings | None = None,
         path_resolver: MountedSecretPathResolverPort | None = None,
         client: SecretsManagerClientProtocol | None = None,
     ) -> SecretStorePort:
-        """Builds a SecretStorePort from validated ``PlatformSecretStoreSettings`` with fail-fast checks."""
+        """Builds a SecretStorePort from validated ``PlatformSecretStoreSettings`` with fail-fast checks.
+
+        ``namespace`` scopes the returned store to a bounded context / application (e.g. ``"billing"``,
+        ``"orders"``) composed beneath any deployment-level ``SECRETS_PREFIX``.
+        """
         resolved_aws = aws_settings
         if settings.backend == SecretStoreBackend.AWS and client is None:
             resolved_aws = aws_settings or PlatformAwsSettings()
@@ -72,6 +77,7 @@ class SecretStoreProvider:
             path_resolver=path_resolver,
             client=client,
             secrets_prefix=settings.prefix,
+            namespace=namespace,
             aws_settings=resolved_aws,
             vault_url=settings.vault_url,
             vault_token=settings.vault_token,
@@ -90,6 +96,7 @@ class SecretStoreProvider:
         aws_access_key_id: str | None = None,
         aws_secret_access_key: str | None = None,
         secrets_prefix: str | None = None,
+        namespace: str | None = None,
         aws_settings: PlatformAwsSettings | None = None,
         vault_url: str | None = None,
         vault_token: str | None = None,
@@ -102,6 +109,10 @@ class SecretStoreProvider:
         mount_path: str = (
             secrets_mount_path or os.getenv("SECRETS_MOUNT_PATH") or DEFAULT_SECRETS_MOUNT_PATH
         )
+        base_prefix = (
+            secrets_prefix if secrets_prefix is not None else os.getenv("SECRETS_PREFIX", "")
+        )
+        effective_prefix = compose_secret_prefix(base_prefix, namespace)
         raw_backend = backend or os.getenv("SECRETS_BACKEND", SecretStoreBackend.AWS)
         try:
             selected_backend = (
@@ -121,6 +132,8 @@ class SecretStoreProvider:
                 "secret_store_initialized",
                 backend=selected_backend.value,
                 mount_path=mount_path,
+                namespace=namespace or "",
+                has_prefix=bool(effective_prefix),
                 registered_override=True,
             )
             return cls._secret_store_registry[selected_backend](
@@ -131,7 +144,7 @@ class SecretStoreProvider:
                 client=client,
                 aws_access_key_id=aws_access_key_id,
                 aws_secret_access_key=aws_secret_access_key,
-                secrets_prefix=secrets_prefix,
+                secrets_prefix=effective_prefix,
                 aws_settings=aws_settings,
                 vault_url=vault_url,
                 vault_token=vault_token,
@@ -144,11 +157,12 @@ class SecretStoreProvider:
                     "secret_store_initialized",
                     backend=selected_backend.value,
                     mount_path=mount_path,
-                    has_prefix=bool(secrets_prefix),
+                    namespace=namespace or "",
+                    has_prefix=bool(effective_prefix),
                 )
                 return FileSystemSecretStoreAdapter(
                     secrets_mount_path=mount_path,
-                    secrets_prefix=secrets_prefix,
+                    secrets_prefix=effective_prefix,
                     path_resolver=resolver,
                 )
             case SecretStoreBackend.VAULT:
@@ -157,14 +171,15 @@ class SecretStoreProvider:
                     backend=selected_backend.value,
                     mount_path=mount_path,
                     vault_url=vault_url or "",
-                    has_prefix=bool(secrets_prefix),
+                    namespace=namespace or "",
+                    has_prefix=bool(effective_prefix),
                 )
                 return VaultSecretStoreAdapter(
                     vault_url=vault_url,
                     vault_token=vault_token,
                     mount_point=vault_mount_point or DEFAULT_VAULT_MOUNT_POINT,
                     secrets_mount_path=mount_path,
-                    secrets_prefix=secrets_prefix,
+                    secrets_prefix=effective_prefix,
                     path_resolver=resolver,
                 )
             case SecretStoreBackend.AWS:
@@ -172,7 +187,8 @@ class SecretStoreProvider:
                     "secret_store_initialized",
                     backend=selected_backend.value,
                     mount_path=mount_path,
-                    has_prefix=bool(secrets_prefix),
+                    namespace=namespace or "",
+                    has_prefix=bool(effective_prefix),
                 )
                 return AwsSecretsManagerAdapter(
                     endpoint_url=endpoint_url,
@@ -181,7 +197,7 @@ class SecretStoreProvider:
                     client=client,
                     aws_access_key_id=aws_access_key_id,
                     aws_secret_access_key=aws_secret_access_key,
-                    secrets_prefix=secrets_prefix,
+                    secrets_prefix=effective_prefix,
                     path_resolver=resolver,
                     aws_settings=aws_settings,
                 )
