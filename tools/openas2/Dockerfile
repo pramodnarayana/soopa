@@ -9,6 +9,7 @@ COPY config/ /opt/openas2/config/
 RUN mkdir -p /opt/openas2/data/outbox/GREATLAKES_AS2 \
     && mkdir -p /opt/openas2/data/outbox/GREATLAKES_AS2_TEST \
     && mkdir -p /opt/openas2/data/outbox/FLOWWOLF_LOCAL_AS2 \
+    && mkdir -p /opt/openas2/data/outbox/FLOWWOLF_STAGING_AS2 \
     && mkdir -p /opt/openas2/data/outbox/FLOWWOLF_AWS_AS2 \
     && mkdir -p /opt/openas2/data/inbox \
     && mkdir -p /opt/openas2/data/resend \

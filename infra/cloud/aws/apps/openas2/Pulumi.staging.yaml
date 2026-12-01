@@ -1,1 +1,3 @@
+config:
+  openas2:test_tenant_slug: greatlakes
 encryptionsalt: v1:mcmsyKyfQOE=:v1:JtljeDGZ6km0xjF6:8Os4y0uGa1tjo3ru05vwa+MeQXm1yA==
