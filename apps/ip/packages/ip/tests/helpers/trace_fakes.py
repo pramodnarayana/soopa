@@ -500,7 +500,7 @@ class InMemoryDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
     ) -> Result[tuple[str, str], TenantShardNotFoundError]:
         if tenant_id in self._missing_tenant_ids:
             return Result.err(TenantShardNotFoundError.for_tenant(tenant_id))
-        return Result.ok(("shard_01", "postgresql+asyncpg://localhost/shard_01"))
+        return Result.ok(("shard_01", "in-memory://shard-01"))
 
     @contextlib.asynccontextmanager
     async def get_data_plane_uow(

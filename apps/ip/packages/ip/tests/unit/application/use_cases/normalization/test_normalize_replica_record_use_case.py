@@ -440,7 +440,7 @@ class FakeDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
     async def resolve_shard_info(
         self, tenant_id: str
     ) -> Result[tuple[str, str], TenantShardNotFoundError]:
-        return Result.ok(("shard_1", "postgresql+asyncpg://dummy"))
+        return Result.ok(("shard_1", "in-memory://shard-1"))
 
     @contextlib.asynccontextmanager
     async def get_data_plane_uow(

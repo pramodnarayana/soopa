@@ -18,6 +18,10 @@ from edi.application.use_cases.routing_resolution_use_case import (
     RoutingResolutionUnitOfWorkPort,
     RoutingResolutionUseCase,
 )
+from edi.application.use_cases.trace._lineage_index import (
+    MAX_LINEAGE_ATTEMPTS,
+    load_edi_lineage_index,
+)
 from edi.domain.exceptions import EdiError, TraceNotFoundEdiError
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
@@ -27,56 +31,11 @@ from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
 
-_ANCESTOR_BATCH_LIMIT = 100
-_MAX_ANCESTOR_HOPS = 10
-
 
 @dataclass(frozen=True, kw_only=True)
 class GetEdiTraceQuery:
     tenant_id: str
     trace_id: str
-
-
-def _walk_in_memory_ancestor_msg(
-    *,
-    start_parent_id: str | None,
-    orig_id: str | None,
-    msg_by_trace: dict[str, EdiMessage],
-    jsons_by_trace: dict[str, list[EdiJson]],
-) -> EdiMessage | None:
-    cursor = start_parent_id
-    visited: set[str] = set()
-    for _ in range(_MAX_ANCESTOR_HOPS):
-        if not cursor or cursor in visited:
-            break
-        visited.add(cursor)
-        parent_msg = msg_by_trace.get(cursor)
-        if parent_msg is not None:
-            return parent_msg
-        parent_jsons = jsons_by_trace.get(cursor, [])
-        cursor = parent_jsons[0].parent_trace_id if parent_jsons else None
-    return msg_by_trace.get(orig_id) if orig_id else None
-
-
-def _walk_in_memory_ancestor_jsons(
-    *,
-    start_parent_id: str | None,
-    orig_id: str | None,
-    msg_by_trace: dict[str, EdiMessage],
-    jsons_by_trace: dict[str, list[EdiJson]],
-) -> list[EdiJson]:
-    cursor = start_parent_id
-    visited: set[str] = set()
-    for _ in range(_MAX_ANCESTOR_HOPS):
-        if not cursor or cursor in visited:
-            break
-        visited.add(cursor)
-        parent_jsons = jsons_by_trace.get(cursor, [])
-        if parent_jsons:
-            return parent_jsons
-        parent_msg = msg_by_trace.get(cursor)
-        cursor = parent_msg.parent_trace_id if parent_msg else None
-    return list(jsons_by_trace.get(orig_id, [])) if orig_id else []
 
 
 class GetEdiTraceUseCase:
@@ -89,43 +48,6 @@ class GetEdiTraceUseCase:
         self._uow = uow
         self._routing_uow = routing_uow
 
-    async def _load_lineage_maps(
-        self,
-        *,
-        tenant_id: str,
-        orig_id: str,
-        direction: EdiDirection,
-    ) -> tuple[dict[str, EdiMessage], dict[str, list[EdiJson]]]:
-        lineage_msgs = await self._uow.edi_messages.list_by_original_trace_id(
-            tenant_id, orig_id, direction, limit=_ANCESTOR_BATCH_LIMIT
-        )
-        lineage_jsons = await self._uow.edi_jsons.list_by_original_trace_id(
-            tenant_id, orig_id, direction, limit=_ANCESTOR_BATCH_LIMIT
-        )
-
-        msg_by_trace: dict[str, EdiMessage] = {m.trace_id: m for m in lineage_msgs}
-        if orig_id not in msg_by_trace:
-            root_msg = await self._uow.edi_messages.get_edi_message(orig_id, tenant_id=tenant_id)
-            if root_msg is not None:
-                msg_by_trace[root_msg.trace_id] = root_msg
-
-        jsons_by_trace: dict[str, list[EdiJson]] = {}
-        seen_json_ids: set[str] = set()
-        for j in lineage_jsons:
-            if j.id not in seen_json_ids:
-                seen_json_ids.add(j.id)
-                jsons_by_trace.setdefault(j.trace_id, []).append(j)
-        if orig_id not in jsons_by_trace:
-            root_jsons = await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
-                orig_id, tenant_id=tenant_id
-            )
-            for j in root_jsons:
-                if j.id not in seen_json_ids:
-                    seen_json_ids.add(j.id)
-                    jsons_by_trace.setdefault(j.trace_id, []).append(j)
-
-        return msg_by_trace, jsons_by_trace
-
     async def _hydrate_edi_message(
         self, tenant_id: str, edi_jsons: Sequence[EdiJson]
     ) -> EdiMessage | None:
@@ -134,16 +56,17 @@ class GetEdiTraceUseCase:
         first_json = edi_jsons[0]
         orig_id = first_json.original_trace_id
         if orig_id:
-            msg_by_trace, jsons_by_trace = await self._load_lineage_maps(
+            loaded = await load_edi_lineage_index(
+                self._uow,
                 tenant_id=tenant_id,
-                orig_id=orig_id,
+                original_trace_id=orig_id,
                 direction=first_json.direction,
+                limit=MAX_LINEAGE_ATTEMPTS,
             )
-            return _walk_in_memory_ancestor_msg(
-                start_parent_id=first_json.parent_trace_id,
-                orig_id=orig_id,
-                msg_by_trace=msg_by_trace,
-                jsons_by_trace=jsons_by_trace,
+            return loaded.index.resolve_upstream_message(
+                own_msg=None,
+                own_jsons=edi_jsons,
+                orig_trace_id=orig_id,
             )
         if first_json.parent_trace_id:
             return await self._uow.edi_messages.get_edi_message(
@@ -158,16 +81,19 @@ class GetEdiTraceUseCase:
             return []
         orig_id = edi_message.original_trace_id
         if orig_id:
-            msg_by_trace, jsons_by_trace = await self._load_lineage_maps(
+            loaded = await load_edi_lineage_index(
+                self._uow,
                 tenant_id=tenant_id,
-                orig_id=orig_id,
+                original_trace_id=orig_id,
                 direction=edi_message.direction,
+                limit=MAX_LINEAGE_ATTEMPTS,
             )
-            return _walk_in_memory_ancestor_jsons(
-                start_parent_id=edi_message.parent_trace_id,
-                orig_id=orig_id,
-                msg_by_trace=msg_by_trace,
-                jsons_by_trace=jsons_by_trace,
+            return list(
+                loaded.index.resolve_upstream_jsons(
+                    own_msg=edi_message,
+                    own_jsons=(),
+                    orig_trace_id=orig_id,
+                )
             )
         if edi_message.parent_trace_id:
             return await self._uow.edi_jsons.get_edi_jsons_by_trace_id(

@@ -14,6 +14,10 @@ from strace.domain import (
 )
 
 from edi.application.responses import TraceEventDTO
+from edi.application.use_cases.trace._lineage_index import (
+    MAX_LINEAGE_ATTEMPTS,
+    load_edi_lineage_index,
+)
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
@@ -27,8 +31,6 @@ from edi.domain.transaction.summary import (
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
-
-MAX_LINEAGE_ATTEMPTS = 100
 
 
 class ReplayTriggerKind(StrEnum):
@@ -78,62 +80,6 @@ class EdiTraceLineageAttemptDTO:
     mdn_mode: str | None = None
     replay_trigger: str = ReplayTriggerKind.ORIGINAL.value
     events: tuple[TraceEventDTO, ...] = ()
-
-
-def _resolve_upstream_msg(
-    *,
-    own_msg: EdiMessage | None,
-    own_jsons: Sequence[EdiJson],
-    msg_by_trace: dict[str, EdiMessage],
-    jsons_by_trace: dict[str, list[EdiJson]],
-    orig_trace_id: str,
-) -> EdiMessage | None:
-    if own_msg is not None:
-        return own_msg
-    if not own_jsons:
-        return None
-
-    cursor = own_jsons[0].parent_trace_id
-    visited: set[str] = set()
-    for _ in range(10):
-        if not cursor or cursor in visited:
-            break
-        visited.add(cursor)
-        parent_msg = msg_by_trace.get(cursor)
-        if parent_msg is not None:
-            return parent_msg
-        parent_jsons = jsons_by_trace.get(cursor, [])
-        cursor = parent_jsons[0].parent_trace_id if parent_jsons else None
-
-    return msg_by_trace.get(orig_trace_id)
-
-
-def _resolve_upstream_jsons(
-    *,
-    own_msg: EdiMessage | None,
-    own_jsons: Sequence[EdiJson],
-    msg_by_trace: dict[str, EdiMessage],
-    jsons_by_trace: dict[str, list[EdiJson]],
-    orig_trace_id: str,
-) -> Sequence[EdiJson]:
-    if own_jsons:
-        return own_jsons
-    if own_msg is None:
-        return ()
-
-    cursor = own_msg.parent_trace_id
-    visited: set[str] = set()
-    for _ in range(10):
-        if not cursor or cursor in visited:
-            break
-        visited.add(cursor)
-        parent_jsons = jsons_by_trace.get(cursor, [])
-        if parent_jsons:
-            return parent_jsons
-        parent_msg = msg_by_trace.get(cursor)
-        cursor = parent_msg.parent_trace_id if parent_msg else None
-
-    return jsons_by_trace.get(orig_trace_id, ())
 
 
 def _detect_replay_trigger(
@@ -218,39 +164,21 @@ class GetEdiTraceLineageUseCase:
             )
         )
 
-        lineage_msgs = await self._uow.edi_messages.list_by_original_trace_id(
-            query.tenant_id, orig_trace_id, direction, limit=MAX_LINEAGE_ATTEMPTS
+        loaded = await load_edi_lineage_index(
+            self._uow,
+            tenant_id=query.tenant_id,
+            original_trace_id=orig_trace_id,
+            direction=direction,
+            limit=MAX_LINEAGE_ATTEMPTS,
         )
-        lineage_jsons = await self._uow.edi_jsons.list_by_original_trace_id(
-            query.tenant_id, orig_trace_id, direction, limit=MAX_LINEAGE_ATTEMPTS
-        )
-        if len(lineage_msgs) >= MAX_LINEAGE_ATTEMPTS or len(lineage_jsons) >= MAX_LINEAGE_ATTEMPTS:
+        if loaded.limit_reached:
             log.warning(
                 "get_edi_trace_lineage.attempt_limit_reached",
                 original_trace_id=orig_trace_id,
                 limit=MAX_LINEAGE_ATTEMPTS,
             )
 
-        root_msg = await self._uow.edi_messages.get_edi_message(
-            orig_trace_id, tenant_id=query.tenant_id
-        )
-        root_jsons = await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
-            orig_trace_id, tenant_id=query.tenant_id
-        )
-
-        msg_by_trace: dict[str, EdiMessage] = {}
-        if root_msg and root_msg.direction == direction:
-            msg_by_trace[root_msg.trace_id] = root_msg
-        for msg in lineage_msgs:
-            msg_by_trace[msg.trace_id] = msg
-
-        jsons_by_trace: dict[str, list[EdiJson]] = {}
-        seen_json_ids: set[str] = set()
-        for j in [*root_jsons, *lineage_jsons]:
-            if j.direction != direction or j.id in seen_json_ids:
-                continue
-            seen_json_ids.add(j.id)
-            jsons_by_trace.setdefault(j.trace_id, []).append(j)
+        lineage_index = loaded.index
 
         msg_rows: list[TraceStageAttemptRow] = [
             TraceStageAttemptRow(
@@ -262,7 +190,7 @@ class GetEdiTraceLineageUseCase:
                 parent_trace_id=m.parent_trace_id,
                 original_trace_id=m.original_trace_id,
             )
-            for m in msg_by_trace.values()
+            for m in lineage_index.messages_by_trace.values()
         ]
         json_rows: list[TraceStageAttemptRow] = [
             TraceStageAttemptRow(
@@ -274,7 +202,7 @@ class GetEdiTraceLineageUseCase:
                 parent_trace_id=j.parent_trace_id,
                 original_trace_id=j.original_trace_id,
             )
-            for j_list in jsons_by_trace.values()
+            for j_list in lineage_index.jsons_by_trace.values()
             for j in j_list
         ]
 
@@ -297,23 +225,19 @@ class GetEdiTraceLineageUseCase:
 
         enriched: list[EdiTraceLineageAttemptDTO] = []
         for item in raw_items:
-            own_msg = msg_by_trace.get(item.trace_id)
-            own_jsons = jsons_by_trace.get(item.trace_id, ())
-            effective_msg = _resolve_upstream_msg(
+            own_msg = lineage_index.message_for(item.trace_id)
+            own_jsons = lineage_index.jsons_for(item.trace_id)
+            effective_msg = lineage_index.resolve_upstream_message(
                 own_msg=own_msg,
                 own_jsons=own_jsons,
-                msg_by_trace=msg_by_trace,
-                jsons_by_trace=jsons_by_trace,
                 orig_trace_id=orig_trace_id,
             )
             effective_jsons = (
                 own_jsons
                 if direction == EdiDirection.INBOUND
-                else _resolve_upstream_jsons(
+                else lineage_index.resolve_upstream_jsons(
                     own_msg=own_msg,
                     own_jsons=own_jsons,
-                    msg_by_trace=msg_by_trace,
-                    jsons_by_trace=jsons_by_trace,
                     orig_trace_id=orig_trace_id,
                 )
             )

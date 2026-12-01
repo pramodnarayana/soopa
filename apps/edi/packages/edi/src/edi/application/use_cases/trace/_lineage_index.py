@@ -1,0 +1,171 @@
+"""Immutable lineage lookup index and batch loader for EDI replay chains."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from edi.domain.routing.enums import EdiDirection
+from edi.domain.transaction.edi_json import EdiJson
+from edi.domain.transaction.edi_message import EdiMessage
+from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
+
+MAX_ANCESTOR_HOPS = 10
+MAX_LINEAGE_ATTEMPTS = 100
+
+
+@dataclass(frozen=True, kw_only=True)
+class EdiLineageIndex:
+    """Truly immutable in-memory index of EDI stage records grouped by trace_id."""
+
+    messages_by_trace: Mapping[str, EdiMessage]
+    jsons_by_trace: Mapping[str, tuple[EdiJson, ...]]
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        messages: Sequence[EdiMessage],
+        jsons: Sequence[EdiJson],
+        direction: EdiDirection | None = None,
+    ) -> EdiLineageIndex:
+        messages_by_trace: dict[str, EdiMessage] = {}
+        for msg in messages:
+            if direction is not None and msg.direction != direction:
+                continue
+            messages_by_trace[msg.trace_id] = msg
+
+        grouped_jsons: dict[str, list[EdiJson]] = {}
+        seen_json_ids: set[str] = set()
+        for record in jsons:
+            if direction is not None and record.direction != direction:
+                continue
+            if record.id in seen_json_ids:
+                continue
+            seen_json_ids.add(record.id)
+            grouped_jsons.setdefault(record.trace_id, []).append(record)
+
+        return cls(
+            messages_by_trace=MappingProxyType(messages_by_trace),
+            jsons_by_trace=MappingProxyType(
+                {tid: tuple(items) for tid, items in grouped_jsons.items()}
+            ),
+        )
+
+    def message_for(self, trace_id: str) -> EdiMessage | None:
+        return self.messages_by_trace.get(trace_id)
+
+    def jsons_for(self, trace_id: str) -> tuple[EdiJson, ...]:
+        return self.jsons_by_trace.get(trace_id, ())
+
+    def resolve_upstream_message(
+        self,
+        *,
+        own_msg: EdiMessage | None,
+        own_jsons: Sequence[EdiJson],
+        orig_trace_id: str | None,
+    ) -> EdiMessage | None:
+        if own_msg is not None:
+            return own_msg
+        if not own_jsons:
+            return None
+
+        cursor = own_jsons[0].parent_trace_id
+        visited: set[str] = set()
+        for _ in range(MAX_ANCESTOR_HOPS):
+            if not cursor or cursor in visited:
+                break
+            visited.add(cursor)
+            parent_msg = self.messages_by_trace.get(cursor)
+            if parent_msg is not None:
+                return parent_msg
+            parent_jsons = self.jsons_by_trace.get(cursor, ())
+            cursor = parent_jsons[0].parent_trace_id if parent_jsons else None
+
+        return self.messages_by_trace.get(orig_trace_id) if orig_trace_id else None
+
+    def resolve_upstream_jsons(
+        self,
+        *,
+        own_msg: EdiMessage | None,
+        own_jsons: Sequence[EdiJson],
+        orig_trace_id: str | None,
+    ) -> tuple[EdiJson, ...]:
+        if own_jsons:
+            return tuple(own_jsons)
+        if own_msg is None:
+            return ()
+
+        cursor = own_msg.parent_trace_id
+        visited: set[str] = set()
+        for _ in range(MAX_ANCESTOR_HOPS):
+            if not cursor or cursor in visited:
+                break
+            visited.add(cursor)
+            parent_jsons = self.jsons_by_trace.get(cursor, ())
+            if parent_jsons:
+                return parent_jsons
+            parent_msg = self.messages_by_trace.get(cursor)
+            cursor = parent_msg.parent_trace_id if parent_msg else None
+
+        return self.jsons_by_trace.get(orig_trace_id, ()) if orig_trace_id else ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class EdiLineageLoadResult:
+    """Batch-loaded lineage index with explicit truncation signal."""
+
+    index: EdiLineageIndex
+    limit_reached: bool
+
+
+async def load_edi_lineage_index(
+    uow: DataPlaneUnitOfWorkPort,
+    *,
+    tenant_id: str,
+    original_trace_id: str,
+    direction: EdiDirection,
+    limit: int = MAX_LINEAGE_ATTEMPTS,
+) -> EdiLineageLoadResult:
+    """Batch-loads all stage records in a lineage chain with root fallback."""
+    lineage_msgs = list(
+        await uow.edi_messages.list_by_original_trace_id(
+            tenant_id, original_trace_id, direction, limit=limit
+        )
+    )
+    lineage_jsons = list(
+        await uow.edi_jsons.list_by_original_trace_id(
+            tenant_id, original_trace_id, direction, limit=limit
+        )
+    )
+    limit_reached = len(lineage_msgs) >= limit or len(lineage_jsons) >= limit
+
+    messages: list[EdiMessage] = []
+    if all(m.trace_id != original_trace_id for m in lineage_msgs):
+        root_msg = await uow.edi_messages.get_edi_message(original_trace_id, tenant_id=tenant_id)
+        if root_msg is not None:
+            messages.append(root_msg)
+    messages.extend(lineage_msgs)
+
+    jsons: list[EdiJson] = []
+    if all(j.trace_id != original_trace_id for j in lineage_jsons):
+        root_jsons = await uow.edi_jsons.get_edi_jsons_by_trace_id(
+            original_trace_id, tenant_id=tenant_id
+        )
+        jsons.extend(root_jsons)
+    jsons.extend(lineage_jsons)
+
+    return EdiLineageLoadResult(
+        index=EdiLineageIndex.build(messages=messages, jsons=jsons, direction=direction),
+        limit_reached=limit_reached,
+    )
+
+
+__all__ = [
+    "MAX_ANCESTOR_HOPS",
+    "MAX_LINEAGE_ATTEMPTS",
+    "EdiLineageIndex",
+    "EdiLineageLoadResult",
+    "load_edi_lineage_index",
+]
