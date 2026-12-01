@@ -23,6 +23,15 @@ if [ -n "$FLOWWOLF_AS2_URL" ]; then
     replace_url_placeholder "__FLOWWOLF_AS2_URL_PLACEHOLDER__" "$FLOWWOLF_AS2_URL"
 fi
 
+# Ensure outbox directories exist even when /opt/openas2/data/outbox is an empty ECS volume
+mkdir -p \
+    /opt/openas2/data/outbox/GREATLAKES_AS2 \
+    /opt/openas2/data/outbox/GREATLAKES_AS2_TEST \
+    /opt/openas2/data/outbox/FLOWWOLF_LOCAL_AS2 \
+    /opt/openas2/data/outbox/FLOWWOLF_STAGING_AS2 \
+    /opt/openas2/data/outbox/FLOWWOLF_AWS_AS2 \
+    /opt/openas2/data/outbox/error
+
 if [ "$#" -gt 0 ]; then
     exec "$@"
 fi

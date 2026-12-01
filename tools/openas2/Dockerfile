@@ -9,10 +9,7 @@ ARG OPENAS2_VERSION
 ARG OPENAS2_SHA256
 WORKDIR /usr/src/openas2
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl tar unzip ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL "https://github.com/OpenAS2/OpenAs2App/archive/refs/tags/v${OPENAS2_VERSION}.tar.gz" \
+RUN curl -fsSL "https://github.com/OpenAS2/OpenAs2App/archive/refs/tags/v${OPENAS2_VERSION}.tar.gz" \
         -o /tmp/openas2.tar.gz \
     && echo "${OPENAS2_SHA256}  /tmp/openas2.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/openas2.tar.gz --strip-components=1 \
@@ -20,7 +17,7 @@ RUN apt-get update \
     && rm -f Server/dist/* Remote/dist/* Bundle/dist/* \
     && ./mvnw -B -DskipTests clean package \
     && mkdir -p ./Runtime \
-    && unzip -q Server/dist/OpenAS2Server-*.zip -d ./Runtime \
+    && (cd ./Runtime && jar xf ../Server/dist/OpenAS2Server-*.zip) \
     && chmod 755 ./Runtime/bin/*.sh \
     && mv ./Runtime/config ./Runtime/config_template
 

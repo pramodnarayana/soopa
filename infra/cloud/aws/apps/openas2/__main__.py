@@ -11,7 +11,7 @@ import pulumi_aws as aws
 from config_validation import derive_default_test_as2_id, validate_as2_id
 from infra_seedwork import ObservabilityDefaults, StackEnvironment
 from infra_seedwork.ecr import attach_ecr_lifecycle_policy
-from infra_seedwork.ecs import provision_fargate_service
+from infra_seedwork.ecs import build_awslogs_log_config, provision_fargate_service
 from infra_seedwork.network import provision_target_group_and_rule, validate_dns_label
 
 _env = pulumi.get_stack()
@@ -150,7 +150,8 @@ outbox_bucket = aws.s3.BucketV2(
     tags=_TAGS,
 )
 
-# Cost optimization: Expire test transit objects after 1 day
+# Cost optimization: Expire test transit objects (>1 byte) after 1 day while keeping
+# 0-byte S3 console folder marker keys (`GREATLAKES_AS2/`, etc.) intact permanently.
 aws.s3.BucketLifecycleConfigurationV2(
     f"{_prefix}openas2-outbox-lifecycle",
     bucket=outbox_bucket.id,
@@ -158,6 +159,9 @@ aws.s3.BucketLifecycleConfigurationV2(
         aws.s3.BucketLifecycleConfigurationV2RuleArgs(
             id="expire-test-payloads",
             status="Enabled",
+            filter=aws.s3.BucketLifecycleConfigurationV2RuleFilterArgs(
+                object_size_greater_than=1,
+            ),
             expiration=aws.s3.BucketLifecycleConfigurationV2RuleExpirationArgs(
                 days=1,
             ),
@@ -179,7 +183,26 @@ test_as2_id = (
     if raw_test_as2_id is None
     else validate_as2_id(raw_test_as2_id, field_name="test_as2_id")
 )
-outbox_container_path = f"/opt/openas2/data/outbox/{test_as2_id}"
+raw_test_as2_test_id = config.get("test_as2_test_id")
+test_as2_test_id = (
+    validate_as2_id(f"{test_as2_id}_TEST", field_name="test_as2_test_id")
+    if raw_test_as2_test_id is None
+    else validate_as2_id(raw_test_as2_test_id, field_name="test_as2_test_id")
+)
+
+outbox_stations = (test_as2_id, test_as2_test_id)
+for station_id in outbox_stations:
+    aws.s3.BucketObjectv2(
+        f"{_prefix}openas2-outbox-folder-{station_id.lower().replace('_', '-')}",
+        bucket=outbox_bucket.id,
+        key=f"{station_id}/",
+        content="",
+        content_type="application/x-directory",
+        tags=_TAGS,
+    )
+
+outbox_root_path = "/opt/openas2/data/outbox"
+stations_arg = " ".join(outbox_stations)
 
 flowwolf_as2_url = pulumi.Output.concat(
     "https://", test_tenant_slug, ".as2.", staging_domain, "/inbox"
@@ -205,12 +228,25 @@ fargate_service = provision_fargate_service(
         {"name": "FLOWWOLF_AS2_URL", "value": flowwolf_as2_url},
         {"name": "FLOWWOLF_TEST_AS2_URL", "value": flowwolf_test_as2_url},
     ],
-    bucket_arns=[outbox_bucket.arn, outbox_bucket.arn.apply(lambda arn: f"{arn}/*")],
+    extra_task_policy_statements=[
+        {
+            "Sid": "OpenAs2OutboxList",
+            "Effect": "Allow",
+            "Action": ["s3:ListBucket"],
+            "Resource": outbox_bucket.arn,
+        },
+        {
+            "Sid": "OpenAs2OutboxObjectMove",
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:DeleteObject"],
+            "Resource": outbox_bucket.arn.apply(lambda arn: f"{arn}/*"),
+        },
+    ],
     volumes=[{"name": "outbox-volume"}],
     app_mount_points=[
         {
             "sourceVolume": "outbox-volume",
-            "containerPath": outbox_container_path,
+            "containerPath": outbox_root_path,
             "readOnly": False,
         }
     ],
@@ -219,19 +255,36 @@ fargate_service = provision_fargate_service(
         "image": "amazon/aws-cli:2.15.11",
         "entryPoint": ["sh", "-c"],
         "command": [
-            f"mkdir -p {outbox_container_path}/.staging && while true; do "
-            f"if aws s3 mv s3://{target_bucket_name} {outbox_container_path}/.staging --recursive; then "
-            f"for f in {outbox_container_path}/.staging/*; do "
-            f'[ -e "$f" ] && (mv "$f" {outbox_container_path}/ || echo "Failed to move $f" >&2); '
-            f"done; "
-            f"fi; "
-            f"sleep 30; done",
+            f'mkdir -p "{outbox_root_path}/.staging" "{outbox_root_path}/error"; '
+            f"for station in {stations_arg}; do "
+            f'mkdir -p "{outbox_root_path}/$station" "{outbox_root_path}/.staging/$station"; '
+            "done; "
+            "while true; do "
+            f"for station in {stations_arg}; do "
+            f'if ! keys=$(aws s3api list-objects-v2 --bucket "{target_bucket_name}" --prefix "$station/" '
+            "--query \"Contents[?Size > \\`0\\` && !ends_with(Key, '/')].Key\" --output text); then "
+            'echo "s3-poller: list-objects-v2 failed for ${station}/" >&2; continue; '
+            "fi; "
+            'printf "%s\\n" "$keys" | tr "\\t" "\\n" | while IFS= read -r key; do '
+            '[ -z "$key" ] || [ "$key" = "None" ] && continue; '
+            'fname=$(basename "$key"); '
+            f'if aws s3 mv "s3://{target_bucket_name}/$key" "{outbox_root_path}/.staging/$station/$fname"; then '
+            f'mv "{outbox_root_path}/.staging/$station/$fname" "{outbox_root_path}/$station/$fname" || echo "s3-poller: failed to move $fname" >&2; '
+            "fi; "
+            "done; "
+            "done; "
+            "sleep 30; done",
         ],
         "essential": False,
+        "logConfiguration": build_awslogs_log_config(
+            group_name=f"/ecs/{_prefix}openas2",
+            region_name=_region.name,
+            stream_prefix="s3-poller",
+        ),
         "mountPoints": [
             {
                 "sourceVolume": "outbox-volume",
-                "containerPath": outbox_container_path,
+                "containerPath": outbox_root_path,
                 "readOnly": False,
             }
         ],
