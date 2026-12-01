@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol
 
 from seedwork.domain.types import JsonDict
@@ -16,6 +17,10 @@ class ApiGatewayRepositoryPort(Protocol):
     async def get_api_gateways_by_trace_id(
         self, tenant_id: str, trace_id: str
     ) -> list[ApiGatewayReceipt]: ...
+
+    async def get_api_gateways_by_trace_ids(
+        self, tenant_id: str, trace_ids: Sequence[str]
+    ) -> dict[str, list[ApiGatewayReceipt]]: ...
 
     async def update_api_payload_status(
         self,

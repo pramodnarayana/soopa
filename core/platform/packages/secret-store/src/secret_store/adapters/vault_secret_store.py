@@ -8,6 +8,7 @@ import json
 import os
 import weakref
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -18,12 +19,14 @@ from secret_store.ports.secret_path_resolver_port import MountedSecretPathResolv
 from secret_store.ports.secret_store_port import (
     Category,
     SecretStorePort,
+    build_prefixed_secret_ref,
+    compose_secret_prefix,
     normalize_prefixed_category_ref,
+    normalize_prefixed_ref,
 )
 
 logger = structlog.get_logger(__name__)
 
-DEFAULT_KEY_CATEGORY = "keys"
 DEFAULT_VAULT_MOUNT_POINT = "secret"
 DEFAULT_VAULT_ADDR = "http://127.0.0.1:8200"
 VAULT_ADDR_ENV = "VAULT_ADDR"
@@ -55,9 +58,9 @@ class VaultSecretStoreAdapter(SecretStorePort):
         self._mount_point = (os.getenv(VAULT_MOUNT_POINT_ENV) or mount_point).strip("/")
         self._secrets_mount_path = Path(secrets_mount_path).resolve()
         self._secrets_mount_path.mkdir(parents=True, exist_ok=True)
-        self._secrets_prefix = (
+        self._secrets_prefix = compose_secret_prefix(
             secrets_prefix if secrets_prefix is not None else os.getenv(SECRETS_PREFIX_ENV, "")
-        ).strip("/")
+        )
         self._path_resolver = path_resolver
         self._http_transport = http_transport
         self._timeout_seconds = timeout_seconds
@@ -105,6 +108,11 @@ class VaultSecretStoreAdapter(SecretStorePort):
         except (ValueError, OSError, RuntimeError):
             return None
 
+    def _build_kv_data_url(self, canonical_ref: str) -> str:
+        encoded_mount = quote(self._mount_point, safe="")
+        encoded_ref = "/".join(quote(segment, safe="") for segment in canonical_ref.split("/"))
+        return f"{self._vault_url}/v1/{encoded_mount}/data/{encoded_ref}"
+
     async def get_secret(self, vault_ref: str) -> str:
         """Fetch a secret string given its reference path."""
         secret_bytes = await self.retrieve_secret(vault_ref)
@@ -114,44 +122,48 @@ class VaultSecretStoreAdapter(SecretStorePort):
         self, private_key_pem: bytes, category: Category | None = None
     ) -> str:
         """Stores a private key in Vault KV v2 and syncs to local mount."""
-        category_name = (category if category else DEFAULT_KEY_CATEGORY).strip("/")
         key_id = generate_id(SystemIdPrefix.GENERIC)
-        relative_path = (
-            f"{self._secrets_prefix}/{category_name}/{key_id}"
-            if self._secrets_prefix
-            else f"{category_name}/{key_id}"
+        relative_path = build_prefixed_secret_ref(
+            category,
+            key_id,
+            secrets_prefix=self._secrets_prefix,
         )
+        return await self._write_vault_secret(relative_path, private_key_pem)
 
-        lock = await self._get_lock(relative_path)
+    async def store_secret_at_ref(self, secret_ref: str, secret_value: bytes) -> str:
+        """Store secret bytes in Vault KV v2 at a validated namespace-scoped reference path."""
+        canonical_ref = normalize_prefixed_ref(secret_ref, secrets_prefix=self._secrets_prefix)
+        return await self._write_vault_secret(canonical_ref, secret_value)
+
+    async def _write_vault_secret(self, canonical_ref: str, secret_value: bytes) -> str:
+        lock = await self._get_lock(canonical_ref)
         async with lock:
             if not self._vault_token:
-                logger.error("vault_secret_store_missing_token", ref=relative_path)
+                logger.error("vault_secret_store_missing_token", ref=canonical_ref)
                 raise ValueError(
                     "VAULT_TOKEN is required to store secrets in HashiCorp Vault / OpenBao."
                 )
-            url = f"{self._vault_url}/v1/{self._mount_point}/data/{relative_path}"
+            url = self._build_kv_data_url(canonical_ref)
             headers = {VAULT_TOKEN_HEADER: self._vault_token}
-            payload: dict[str, dict[str, str]] = {
-                "data": {"value": private_key_pem.decode("utf-8")}
-            }
+            payload: dict[str, dict[str, str]] = {"data": {"value": secret_value.decode("utf-8")}}
             client = self._get_http_client()
             resp = await client.post(url, headers=headers, json=payload)
             if resp.is_error:
                 logger.error(
                     "vault_secret_store_failed",
-                    ref=relative_path,
+                    ref=canonical_ref,
                     status_code=resp.status_code,
                 )
                 raise RuntimeError(
-                    f"Vault store failed for '{relative_path}' with HTTP {resp.status_code}"
+                    f"Vault store failed for '{canonical_ref}' with HTTP {resp.status_code}"
                 )
 
-            target_path = self._resolve_mounted_path(relative_path)
+            target_path = self._resolve_mounted_path(canonical_ref)
             if target_path is not None:
-                await asyncio.to_thread(self._atomic_write_key, target_path, private_key_pem)
+                await asyncio.to_thread(self._atomic_write_key, target_path, secret_value)
 
-        logger.info("secret_stored_in_vault", ref=relative_path)
-        return relative_path
+        logger.info("secret_stored_in_vault", ref=canonical_ref)
+        return canonical_ref
 
     @staticmethod
     def _atomic_write_key(target_path: Path, data: bytes) -> None:
@@ -175,7 +187,7 @@ class VaultSecretStoreAdapter(SecretStorePort):
 
     async def retrieve_secret(self, vault_ref: str) -> bytes:
         """Retrieves a secret from local volume mount or Vault API."""
-        clean_ref = vault_ref.strip().removeprefix("vault://").strip("/")
+        clean_ref = normalize_prefixed_ref(vault_ref, secrets_prefix=self._secrets_prefix)
         local_path = self._resolve_mounted_path(clean_ref)
 
         # 1. Check local mount cache first (e.g. populated by Vault Agent)
@@ -191,7 +203,7 @@ class VaultSecretStoreAdapter(SecretStorePort):
         if not self._vault_token:
             raise ValueError(f"Secret not found: {vault_ref}")
 
-        url = f"{self._vault_url}/v1/{self._mount_point}/data/{clean_ref}"
+        url = self._build_kv_data_url(clean_ref)
         headers = {VAULT_TOKEN_HEADER: self._vault_token}
         client = self._get_http_client()
         resp = await client.get(url, headers=headers)
@@ -223,7 +235,7 @@ class VaultSecretStoreAdapter(SecretStorePort):
         return await self.retrieve_secret(vault_ref)
 
     async def delete_secret(self, vault_ref: str) -> None:
-        clean_ref = vault_ref.strip().removeprefix("vault://").strip("/")
+        clean_ref = normalize_prefixed_ref(vault_ref, secrets_prefix=self._secrets_prefix)
         async with self._locks_lock:
             self._locks.pop(clean_ref, None)
 
@@ -232,7 +244,7 @@ class VaultSecretStoreAdapter(SecretStorePort):
             await asyncio.to_thread(local_path.unlink, missing_ok=True)
 
         if self._vault_token:
-            url = f"{self._vault_url}/v1/{self._mount_point}/data/{clean_ref}"
+            url = self._build_kv_data_url(clean_ref)
             headers = {VAULT_TOKEN_HEADER: self._vault_token}
             client = self._get_http_client()
             resp = await client.delete(url, headers=headers)

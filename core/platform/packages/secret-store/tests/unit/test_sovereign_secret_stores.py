@@ -52,7 +52,7 @@ async def test_file_system_secret_store_security_and_edge_cases(tmp_path: Path) 
     )
 
     # Path traversal blocked
-    with pytest.raises(ValueError, match="Secret not found"):
+    with pytest.raises(ValueError, match="Invalid secret reference"):
         await store.retrieve_secret("../../etc/passwd")
 
     # Empty secret file raises ValueError

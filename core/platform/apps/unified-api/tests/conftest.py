@@ -23,6 +23,7 @@ from database.models.identity import User as UserORM
 from database.models.identity import UserRole as UserRoleORM
 from database.provider import get_async_engine
 from edi.adapters.outbound.database.models.data_plane import TenantBase
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from identity.adapters.outbound.database.user_repository import SqlAlchemyUserRepository
 from identity.domain.authorization import M2M_ALLOWED_CAPABILITIES
 from identity.domain.constants import IdentityIdPrefix, MembershipScope, MembershipStatus
@@ -180,6 +181,7 @@ async def app(db_session_factory):
         secret_store = SecretStoreProvider.get_secret_store(
             secrets_mount_path=temp_secrets_dir,
             backend=SecretStoreBackend.FILE,
+            namespace=EDI_CONFIG_APP_ID,
         )
 
         async def override_get_secret_store() -> SecretStorePort:

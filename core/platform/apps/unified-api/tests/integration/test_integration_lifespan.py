@@ -9,6 +9,7 @@ import pytest
 import structlog.testing
 from database.models.identity import Role as RoleORM
 from database.models.identity import Tenant as TenantORM
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from identity.domain.constants import IdentityIdPrefix
 from identity.domain.identity_context import PLATFORM_TENANT_ID
 from secret_store import SecretStoreBackend, SecretStorePort, SecretStoreProvider
@@ -55,6 +56,7 @@ async def test_shell_lifespan_awaits_identity_drift_guard_on_startup(
         secret_store = SecretStoreProvider.get_secret_store(
             secrets_mount_path=temp_secrets_dir,
             backend=SecretStoreBackend.FILE,
+            namespace=EDI_CONFIG_APP_ID,
         )
 
         async def override_get_secret_store() -> SecretStorePort:

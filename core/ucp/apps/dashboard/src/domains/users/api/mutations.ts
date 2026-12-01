@@ -1,5 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useUcpApiClient } from '@/contexts/UcpApiClientContext';
+import type { Role } from '@/domains/roles/api/queries';
+import type { TenantUser } from './queries';
 
 export const useCreateTenantUser = () => {
   const queryClient = useQueryClient();
@@ -44,6 +46,27 @@ export const useUpdateTenantUser = () => {
       role: string;
     }) => apiClient.patch(`/tenants/${tenantId}/users/${userId}`, { firstName, lastName, role }),
     onSuccess: (_, variables) => {
+      const roles = queryClient.getQueryData<Role[]>(['roles']);
+      const resolvedRoleName =
+        roles?.find((item) => item.id === variables.role)?.name ?? variables.role;
+
+      queryClient.setQueryData<TenantUser[]>(
+        ['tenants', variables.tenantId, 'users'],
+        (oldData) => {
+          if (!oldData) return oldData;
+          return oldData.map((user) => {
+            if (user.id !== variables.userId) return user;
+            const displayName = `${variables.firstName} ${variables.lastName}`.trim();
+            return {
+              ...user,
+              firstName: variables.firstName,
+              lastName: variables.lastName,
+              displayName: displayName || user.displayName,
+              role: resolvedRoleName,
+            };
+          });
+        },
+      );
       void queryClient.invalidateQueries({ queryKey: ['tenants', variables.tenantId, 'users'] });
     },
   });
@@ -64,10 +87,9 @@ export const useToggleTenantUserStatus = () => {
       action: 'activate' | 'deactivate';
     }) => apiClient.patch(`/tenants/${tenantId}/users/${userId}/status`, { action }),
     onSuccess: (_, variables) => {
-      // Optimistically update the cache to bypass Zitadel's eventual consistency delay on read models
-      queryClient.setQueryData(
+      queryClient.setQueryData<TenantUser[]>(
         ['tenants', variables.tenantId, 'users'],
-        (oldData: { id: string; state: string; [key: string]: unknown }[] | undefined) => {
+        (oldData) => {
           if (!oldData) return oldData;
           return oldData.map((user) => {
             if (user.id === variables.userId) {
@@ -94,6 +116,9 @@ export const useDeleteTenantUser = () => {
     mutationFn: ({ tenantId, userId }: { tenantId: string; userId: string }) =>
       apiClient.delete(`/tenants/${tenantId}/users/${userId}`),
     onSuccess: (_, variables) => {
+      queryClient.setQueryData<TenantUser[]>(['tenants', variables.tenantId, 'users'], (oldData) =>
+        oldData?.filter((user) => user.id !== variables.userId),
+      );
       void queryClient.invalidateQueries({ queryKey: ['tenants', variables.tenantId, 'users'] });
     },
   });

@@ -2,7 +2,6 @@ import { Check, Copy, Loader2, Trash2 } from 'lucide-react';
 import type React from 'react';
 import { useState } from 'react';
 import { toast } from 'sonner';
-import { useClipboardCopy } from '../../../components/observability/use-clipboard-copy';
 import { Button } from '../../../components/ui/button';
 import { ConfirmActionDialog } from '../../../components/ui/confirm-action-dialog';
 import { FormSection } from '../../../components/ui/form-section';
@@ -10,6 +9,7 @@ import { Input } from '../../../components/ui/input';
 import { Label } from '../../../components/ui/label';
 import { PageHeader } from '../../../components/ui/page-header';
 import { StatusSwitchCell } from '../../../components/ui/status-switch-cell';
+import { useClipboardCopy } from '../../../lib/use-clipboard-copy';
 import type { WebhookHookConfig } from '../api/webhookHooks';
 import {
   useCreateWebhookMutation,

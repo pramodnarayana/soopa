@@ -2,18 +2,49 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
 
 import structlog
 from strace.domain import (
     TraceLineageItemDTO,
     TraceStageAttemptRow,
+    TraceStatus,
     aggregate_trace_lineage_attempts,
 )
 
+from edi.application.responses import TraceEventDTO
+from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
+from edi.domain.transaction.edi_json import EdiJson
+from edi.domain.transaction.edi_message import EdiMessage
+from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
+from edi.domain.transaction.summary import (
+    TransactionOverallStatus,
+    TransactionStageState,
+    derive_trace_diagnostics,
+)
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
+
+MAX_LINEAGE_ATTEMPTS = 100
+
+
+class ReplayTriggerKind(StrEnum):
+    """Canonical trigger labels describing how an execution attempt originated."""
+
+    ORIGINAL = "ORIGINAL"
+    TRANSFORM = "TRANSFORM"
+    DELIVERY = "DELIVERY"
+    MODIFIED = "MODIFIED"
+
+
+class TraceStageLayer(StrEnum):
+    """Primary persistence layer identifier for merged lineage stage rows."""
+
+    EDI_MESSAGE = "EDI_MESSAGE"
+    EDI_JSON = "EDI_JSON"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -22,16 +53,140 @@ class GetEdiTraceLineageQuery:
     trace_id: str
 
 
+@dataclass(frozen=True, kw_only=True)
+class EdiTraceLineageAttemptDTO:
+    """Single execution attempt in a causal EDI lineage chain with stage diagnostics and events."""
+
+    trace_id: str
+    correlation_id: str | None = None
+    status: str = TraceStatus.UNKNOWN.value
+    primary_layer: str = ""
+    created_at: datetime | str | None = None
+    updated_at: datetime | str | None = None
+    replay_count: int = 0
+    parent_trace_id: str | None = None
+    original_trace_id: str | None = None
+    overall_status: str = TransactionOverallStatus.IN_PROGRESS.value
+    ingest_status: str = TransactionStageState.PENDING.value
+    transform_status: str = TransactionStageState.PENDING.value
+    delivery_status: str = TransactionStageState.PENDING.value
+    failed_stage: str | None = None
+    error_code: str | None = None
+    status_message: str | None = None
+    http_status_code: int | None = None
+    mdn_id: str | None = None
+    mdn_mode: str | None = None
+    replay_trigger: str = ReplayTriggerKind.ORIGINAL.value
+    events: tuple[TraceEventDTO, ...] = ()
+
+
+def _resolve_upstream_msg(
+    *,
+    own_msg: EdiMessage | None,
+    own_jsons: Sequence[EdiJson],
+    msg_by_trace: dict[str, EdiMessage],
+    jsons_by_trace: dict[str, list[EdiJson]],
+    orig_trace_id: str,
+) -> EdiMessage | None:
+    if own_msg is not None:
+        return own_msg
+    if not own_jsons:
+        return None
+
+    cursor = own_jsons[0].parent_trace_id
+    visited: set[str] = set()
+    for _ in range(10):
+        if not cursor or cursor in visited:
+            break
+        visited.add(cursor)
+        parent_msg = msg_by_trace.get(cursor)
+        if parent_msg is not None:
+            return parent_msg
+        parent_jsons = jsons_by_trace.get(cursor, [])
+        cursor = parent_jsons[0].parent_trace_id if parent_jsons else None
+
+    return msg_by_trace.get(orig_trace_id)
+
+
+def _resolve_upstream_jsons(
+    *,
+    own_msg: EdiMessage | None,
+    own_jsons: Sequence[EdiJson],
+    msg_by_trace: dict[str, EdiMessage],
+    jsons_by_trace: dict[str, list[EdiJson]],
+    orig_trace_id: str,
+) -> Sequence[EdiJson]:
+    if own_jsons:
+        return own_jsons
+    if own_msg is None:
+        return ()
+
+    cursor = own_msg.parent_trace_id
+    visited: set[str] = set()
+    for _ in range(10):
+        if not cursor or cursor in visited:
+            break
+        visited.add(cursor)
+        parent_jsons = jsons_by_trace.get(cursor, [])
+        if parent_jsons:
+            return parent_jsons
+        parent_msg = msg_by_trace.get(cursor)
+        cursor = parent_msg.parent_trace_id if parent_msg else None
+
+    return jsons_by_trace.get(orig_trace_id, ())
+
+
+def _detect_replay_trigger(
+    *,
+    replay_count: int,
+    direction: EdiDirection,
+    has_own_msg: bool,
+    has_own_jsons: bool,
+    events: Sequence[TraceEventDTO],
+) -> str:
+    if any(ev.event_type == EdiTraceEventType.CREATED_FROM_MODIFICATION.value for ev in events):
+        return ReplayTriggerKind.MODIFIED.value
+    if replay_count == 0:
+        return ReplayTriggerKind.ORIGINAL.value
+    if direction == EdiDirection.INBOUND:
+        return (
+            ReplayTriggerKind.TRANSFORM.value if has_own_msg else ReplayTriggerKind.DELIVERY.value
+        )
+    return ReplayTriggerKind.TRANSFORM.value if has_own_jsons else ReplayTriggerKind.DELIVERY.value
+
+
+def _resolve_latest_updated_at(
+    *,
+    fallback: datetime | str | None,
+    own_msg: EdiMessage | None,
+    own_jsons: Sequence[EdiJson],
+    gateways: Sequence[ApiGatewayReceipt],
+    events: Sequence[TraceEventDTO],
+) -> datetime | str | None:
+    candidates: list[datetime] = []
+    if own_msg and own_msg.updated_at:
+        candidates.append(own_msg.updated_at)
+    for j in own_jsons:
+        if j.updated_at:
+            candidates.append(j.updated_at)
+    for gw in gateways:
+        if gw.updated_at:
+            candidates.append(gw.updated_at)
+    for ev in events:
+        if ev.created_at:
+            candidates.append(ev.created_at)
+    if candidates:
+        return max(candidates)
+    return fallback
+
+
 class GetEdiTraceLineageUseCase:
-    """
-    Returns the full lineage of replay attempts for a given trace.
-    Finds the root/original trace id and merges stage attempts via the platform trace package.
-    """
+    """Returns enriched replay attempt lineage and per-attempt diagnostics for an EDI trace."""
 
     def __init__(self, uow: DataPlaneUnitOfWorkPort) -> None:
         self._uow = uow
 
-    async def execute(self, query: GetEdiTraceLineageQuery) -> Sequence[TraceLineageItemDTO]:
+    async def execute(self, query: GetEdiTraceLineageQuery) -> Sequence[EdiTraceLineageAttemptDTO]:
         log = logger.bind(tenant_id=query.tenant_id, trace_id=query.trace_id)
 
         msg_trace = await self._uow.edi_messages.get_edi_message(
@@ -64,75 +219,158 @@ class GetEdiTraceLineageUseCase:
         )
 
         lineage_msgs = await self._uow.edi_messages.list_by_original_trace_id(
-            query.tenant_id, orig_trace_id, direction, limit=50
+            query.tenant_id, orig_trace_id, direction, limit=MAX_LINEAGE_ATTEMPTS
         )
         lineage_jsons = await self._uow.edi_jsons.list_by_original_trace_id(
-            query.tenant_id, orig_trace_id, direction, limit=50
+            query.tenant_id, orig_trace_id, direction, limit=MAX_LINEAGE_ATTEMPTS
         )
+        if len(lineage_msgs) >= MAX_LINEAGE_ATTEMPTS or len(lineage_jsons) >= MAX_LINEAGE_ATTEMPTS:
+            log.warning(
+                "get_edi_trace_lineage.attempt_limit_reached",
+                original_trace_id=orig_trace_id,
+                limit=MAX_LINEAGE_ATTEMPTS,
+            )
 
         root_msg = await self._uow.edi_messages.get_edi_message(
             orig_trace_id, tenant_id=query.tenant_id
         )
-        root_json = await self._uow.edi_jsons.get_edi_json(orig_trace_id, tenant_id=query.tenant_id)
+        root_jsons = await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
+            orig_trace_id, tenant_id=query.tenant_id
+        )
 
-        msg_rows: list[TraceStageAttemptRow] = []
+        msg_by_trace: dict[str, EdiMessage] = {}
         if root_msg and root_msg.direction == direction:
-            msg_rows.append(
-                TraceStageAttemptRow(
-                    trace_id=orig_trace_id,
-                    status=root_msg.status.value if root_msg.status else "UNKNOWN",
-                    primary_layer="EDI_MESSAGE",
-                    created_at=root_msg.created_at.isoformat() if root_msg.created_at else None,
-                    replay_count=root_msg.replay_count,
-                    parent_trace_id=root_msg.parent_trace_id,
-                    original_trace_id=root_msg.original_trace_id,
-                )
-            )
-        for m in lineage_msgs:
-            msg_rows.append(
-                TraceStageAttemptRow(
-                    trace_id=m.trace_id,
-                    status=m.status.value if m.status else "UNKNOWN",
-                    primary_layer="EDI_MESSAGE",
-                    created_at=m.created_at.isoformat() if m.created_at else None,
-                    replay_count=m.replay_count,
-                    parent_trace_id=m.parent_trace_id,
-                    original_trace_id=m.original_trace_id,
-                )
-            )
+            msg_by_trace[root_msg.trace_id] = root_msg
+        for msg in lineage_msgs:
+            msg_by_trace[msg.trace_id] = msg
 
-        json_rows: list[TraceStageAttemptRow] = []
-        if root_json and root_json.direction == direction:
-            json_rows.append(
-                TraceStageAttemptRow(
-                    trace_id=orig_trace_id,
-                    status=root_json.status.value if root_json.status else "UNKNOWN",
-                    primary_layer="EDI_JSON",
-                    created_at=root_json.created_at.isoformat() if root_json.created_at else None,
-                    replay_count=root_json.replay_count,
-                    parent_trace_id=root_json.parent_trace_id,
-                    original_trace_id=root_json.original_trace_id,
-                )
+        jsons_by_trace: dict[str, list[EdiJson]] = {}
+        seen_json_ids: set[str] = set()
+        for j in [*root_jsons, *lineage_jsons]:
+            if j.direction != direction or j.id in seen_json_ids:
+                continue
+            seen_json_ids.add(j.id)
+            jsons_by_trace.setdefault(j.trace_id, []).append(j)
+
+        msg_rows: list[TraceStageAttemptRow] = [
+            TraceStageAttemptRow(
+                trace_id=m.trace_id,
+                status=m.status.value if m.status else TraceStatus.UNKNOWN.value,
+                primary_layer=TraceStageLayer.EDI_MESSAGE.value,
+                created_at=m.created_at.isoformat() if m.created_at else None,
+                replay_count=m.replay_count,
+                parent_trace_id=m.parent_trace_id,
+                original_trace_id=m.original_trace_id,
             )
-        for j in lineage_jsons:
-            json_rows.append(
-                TraceStageAttemptRow(
-                    trace_id=j.trace_id,
-                    status=j.status.value if j.status else "UNKNOWN",
-                    primary_layer="EDI_JSON",
-                    created_at=j.created_at.isoformat() if j.created_at else None,
-                    replay_count=j.replay_count,
-                    parent_trace_id=j.parent_trace_id,
-                    original_trace_id=j.original_trace_id,
-                )
+            for m in msg_by_trace.values()
+        ]
+        json_rows: list[TraceStageAttemptRow] = [
+            TraceStageAttemptRow(
+                trace_id=j.trace_id,
+                status=j.status.value if j.status else TraceStatus.UNKNOWN.value,
+                primary_layer=TraceStageLayer.EDI_JSON.value,
+                created_at=j.created_at.isoformat() if j.created_at else None,
+                replay_count=j.replay_count,
+                parent_trace_id=j.parent_trace_id,
+                original_trace_id=j.original_trace_id,
             )
+            for j_list in jsons_by_trace.values()
+            for j in j_list
+        ]
 
         stage_batches = (
             (msg_rows, json_rows) if direction == EdiDirection.INBOUND else (json_rows, msg_rows)
         )
-        items = aggregate_trace_lineage_attempts(
+        raw_items: list[TraceLineageItemDTO] = aggregate_trace_lineage_attempts(
             stage_batches_in_pipeline_order=stage_batches,
             fallback_root_trace_id=orig_trace_id,
         )
-        items.sort(key=lambda x: (x.replay_count, str(x.created_at or "")))
-        return items
+        raw_items.sort(key=lambda x: (str(x.created_at or ""), x.replay_count))
+
+        trace_ids = [item.trace_id for item in raw_items]
+        gateways_by_trace = await self._uow.api_gateway_receipts.get_api_gateways_by_trace_ids(
+            query.tenant_id, trace_ids
+        )
+        events_by_trace = await self._uow.traces.list_trace_events_by_trace_ids(
+            query.tenant_id, trace_ids
+        )
+
+        enriched: list[EdiTraceLineageAttemptDTO] = []
+        for item in raw_items:
+            own_msg = msg_by_trace.get(item.trace_id)
+            own_jsons = jsons_by_trace.get(item.trace_id, ())
+            effective_msg = _resolve_upstream_msg(
+                own_msg=own_msg,
+                own_jsons=own_jsons,
+                msg_by_trace=msg_by_trace,
+                jsons_by_trace=jsons_by_trace,
+                orig_trace_id=orig_trace_id,
+            )
+            effective_jsons = (
+                own_jsons
+                if direction == EdiDirection.INBOUND
+                else _resolve_upstream_jsons(
+                    own_msg=own_msg,
+                    own_jsons=own_jsons,
+                    msg_by_trace=msg_by_trace,
+                    jsons_by_trace=jsons_by_trace,
+                    orig_trace_id=orig_trace_id,
+                )
+            )
+            gateways = gateways_by_trace.get(item.trace_id, [])
+            raw_events = events_by_trace.get(item.trace_id, [])
+            event_dtos = tuple(TraceEventDTO.from_domain(ev) for ev in raw_events)
+
+            latest_gw = gateways[-1] if gateways else None
+            diagnostics = derive_trace_diagnostics(
+                direction=direction.value,
+                msg=own_msg,
+                jsons=own_jsons,
+                gateways=gateways,
+                fallback_msg=effective_msg,
+                fallback_jsons=effective_jsons,
+            )
+
+            enriched.append(
+                EdiTraceLineageAttemptDTO(
+                    trace_id=item.trace_id,
+                    correlation_id=item.correlation_id,
+                    status=str(item.status),
+                    primary_layer=item.primary_layer,
+                    created_at=item.created_at,
+                    updated_at=_resolve_latest_updated_at(
+                        fallback=item.created_at,
+                        own_msg=own_msg,
+                        own_jsons=own_jsons,
+                        gateways=gateways,
+                        events=event_dtos,
+                    ),
+                    replay_count=item.replay_count,
+                    parent_trace_id=item.parent_trace_id,
+                    original_trace_id=item.original_trace_id,
+                    overall_status=diagnostics.pipeline.overall_status.value,
+                    ingest_status=diagnostics.pipeline.ingest.value,
+                    transform_status=diagnostics.pipeline.transform.value,
+                    delivery_status=diagnostics.pipeline.delivery.value,
+                    failed_stage=(
+                        diagnostics.pipeline.failed_stage.value
+                        if diagnostics.pipeline.failed_stage
+                        else None
+                    ),
+                    error_code=diagnostics.error_code,
+                    status_message=diagnostics.status_message,
+                    http_status_code=latest_gw.http_status_code if latest_gw else None,
+                    mdn_id=own_msg.mdn_id if own_msg else None,
+                    mdn_mode=own_msg.mdn_mode if own_msg else None,
+                    replay_trigger=_detect_replay_trigger(
+                        replay_count=item.replay_count,
+                        direction=direction,
+                        has_own_msg=own_msg is not None,
+                        has_own_jsons=bool(own_jsons),
+                        events=event_dtos,
+                    ),
+                    events=event_dtos,
+                )
+            )
+
+        return enriched

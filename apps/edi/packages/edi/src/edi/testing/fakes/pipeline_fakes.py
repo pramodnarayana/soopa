@@ -1721,6 +1721,16 @@ class FakeApiGatewayRepository(ApiGatewayRepositoryPort):
             )
         ]
 
+    async def get_api_gateways_by_trace_ids(
+        self, tenant_id: str, trace_ids: Sequence[str]
+    ) -> dict[str, list[ApiGatewayReceipt]]:
+        grouped: dict[str, list[ApiGatewayReceipt]] = {}
+        for tid in trace_ids:
+            items = await self.get_api_gateways_by_trace_id(tenant_id, tid)
+            if items:
+                grouped[tid] = items
+        return grouped
+
     async def update_api_payload_status(
         self,
         trace_id: str,

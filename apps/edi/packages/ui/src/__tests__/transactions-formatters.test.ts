@@ -1,16 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import type { TransactionDetailResponse } from '../features/transactions/types';
+import type { TraceLineageItem, TransactionDetailResponse } from '../features/transactions/types';
 import {
   computeTimeRangeAfter,
   deriveDetailPipelineStages,
   extractBusinessReferenceFromMetadata,
   extractPublicBusinessMetadata,
+  filterVisibleTimelineEvents,
   formatByteSize,
   formatRelativeTime,
+  formatReplayTriggerLabel,
+  formatTraceEventLabel,
   getDetailFailureInfo,
   getDetailHeaderTitle,
   getDetailOverallStatus,
   getEditableArtifact,
+  getLineageAttemptOverallStatus,
+  summarizeLineageAttempts,
 } from '../features/transactions/utils/transactionFormatters';
 
 const BASE_TS = '2026-11-30T05:00:00.000Z';
@@ -77,6 +82,13 @@ function makeInboundDeliveredDetail(): TransactionDetailResponse {
       },
     ],
     trace_events: [],
+    overall_status: 'DELIVERED',
+    ingest_status: 'COMPLETED',
+    transform_status: 'COMPLETED',
+    delivery_status: 'COMPLETED',
+    failed_stage: null,
+    error_code: null,
+    status_message: null,
   };
 }
 
@@ -125,10 +137,15 @@ describe('deriveDetailPipelineStages', () => {
     expect(getDetailHeaderTitle(detail, 'trc_1')).toBe('204 · LOAD-88412');
   });
 
-  it('uses latest webhook receipt status when an earlier delivery attempt failed', () => {
+  it('uses backend-derived overall DELIVERED status when an earlier delivery attempt failed', () => {
     const base = makeInboundDeliveredDetail();
     const detail: TransactionDetailResponse = {
       ...base,
+      overall_status: 'DELIVERED',
+      delivery_status: 'COMPLETED',
+      failed_stage: null,
+      error_code: null,
+      status_message: null,
       api_gateway: [
         {
           ...base.api_gateway[0],
@@ -174,6 +191,13 @@ describe('deriveDetailPipelineStages', () => {
       ],
       api_gateway: [],
       trace_events: [],
+      overall_status: 'FAILED',
+      ingest_status: 'COMPLETED',
+      transform_status: 'FAILED',
+      delivery_status: 'SKIPPED',
+      failed_stage: 'TRANSFORM',
+      error_code: 'ENVELOPE_MISSING',
+      status_message: 'No active EDI envelope configured for partner.',
     };
 
     const stages = deriveDetailPipelineStages(detail);
@@ -192,6 +216,13 @@ describe('deriveDetailPipelineStages', () => {
     const base = makeInboundDeliveredDetail();
     const detail: TransactionDetailResponse = {
       ...base,
+      overall_status: 'FAILED',
+      ingest_status: 'COMPLETED',
+      transform_status: 'COMPLETED',
+      delivery_status: 'FAILED',
+      failed_stage: 'DELIVERY',
+      error_code: 'WEBHOOK_502',
+      status_message: 'Webhook delivery failed with HTTP 502.',
       edi_json: [{ ...base.edi_json[0], status: 'FAILED', error_code: 'WEBHOOK_502' }],
       api_gateway: [
         {
@@ -226,5 +257,114 @@ describe('time formatting helpers', () => {
   it('formats byte sizes into human-readable units', () => {
     expect(formatByteSize(512)).toBe('512 B');
     expect(formatByteSize(2048)).toBe('2.0 KB');
+  });
+});
+
+function makeLineageAttempt(overrides: Partial<TraceLineageItem> = {}): TraceLineageItem {
+  return {
+    trace_id: 'trc_1',
+    correlation_id: null,
+    status: 'DELIVERED',
+    primary_layer: 'EDI_MESSAGE',
+    created_at: BASE_TS,
+    updated_at: BASE_TS,
+    replay_count: 0,
+    parent_trace_id: null,
+    original_trace_id: 'trc_1',
+    failed_stage: null,
+    error_code: null,
+    status_message: null,
+    http_status_code: null,
+    mdn_id: null,
+    mdn_mode: null,
+    replay_trigger: 'ORIGINAL',
+    events: [],
+    ...overrides,
+  };
+}
+
+describe('lineage normalization and summary helpers', () => {
+  it('normalizes legacy attempt status strings when overall_status is omitted', () => {
+    expect(getLineageAttemptOverallStatus(makeLineageAttempt({ status: 'DELIVERY_FAILED' }))).toBe(
+      'FAILED',
+    );
+    expect(getLineageAttemptOverallStatus(makeLineageAttempt({ status: 'PROCESSED' }))).toBe(
+      'DELIVERED',
+    );
+    expect(getLineageAttemptOverallStatus(makeLineageAttempt({ status: 'PENDING_DELIVERY' }))).toBe(
+      'IN_PROGRESS',
+    );
+  });
+
+  it('summarizes recovered lineage where initial attempt failed and replay succeeded', () => {
+    const summary = summarizeLineageAttempts([
+      makeLineageAttempt({
+        trace_id: 'trc_1',
+        status: 'FAILED',
+        overall_status: 'FAILED',
+        failed_stage: 'DELIVERY',
+        error_code: 'AS2_KEY_ERROR',
+        status_message: 'Missing key',
+        replay_count: 0,
+        replay_trigger: 'ORIGINAL',
+      }),
+      makeLineageAttempt({
+        trace_id: 'trc_2',
+        status: 'DELIVERED',
+        overall_status: 'DELIVERED',
+        parent_trace_id: 'trc_1',
+        replay_count: 1,
+        replay_trigger: 'DELIVERY',
+        mdn_id: '<mdn-ok>',
+        mdn_mode: 'SYNC',
+      }),
+    ]);
+
+    expect(summary.totalCount).toBe(2);
+    expect(summary.failedCount).toBe(1);
+    expect(summary.succeededCount).toBe(1);
+    expect(summary.isRecovered).toBe(true);
+    expect(summary.isUnresolvedFailure).toBe(false);
+    expect(summary.latestFailedAttempt?.attemptNumber).toBe(1);
+    expect(summary.latestSucceededAttempt?.attemptNumber).toBe(2);
+    expect(summary.latestSucceededAttempt?.triggerLabel).toBe('Replay · Delivery');
+  });
+
+  it('prioritizes MODIFIED trigger label and filters failure events only for DELIVERED status', () => {
+    expect(formatReplayTriggerLabel('MODIFIED', 0)).toBe('Edit & Replay');
+    expect(formatReplayTriggerLabel('MODIFIED', 1)).toBe('Edit & Replay');
+    expect(formatTraceEventLabel('DELIVERY_SUCCESSFUL')).toBe('Delivery Succeeded');
+    expect(formatTraceEventLabel('CUSTOM_AUDIT_STEP')).toBe('Custom Audit Step');
+
+    const mixedEvents = [
+      {
+        id: '1',
+        trace_id: 'trc_2',
+        event_type: 'DELIVERY_ATTEMPT_FAILED',
+        actor: 'DELIVERY_WORKER',
+        metadata: {},
+        created_at: BASE_TS,
+      },
+      {
+        id: '2',
+        trace_id: 'trc_2',
+        event_type: 'DELIVERY_FAILURE_RETRY',
+        actor: 'DELIVERY_WORKER',
+        metadata: {},
+        created_at: BASE_TS,
+      },
+      {
+        id: '3',
+        trace_id: 'trc_2',
+        event_type: 'DELIVERY_SUCCESSFUL',
+        actor: 'DELIVERY_WORKER',
+        metadata: {},
+        created_at: BASE_TS,
+      },
+    ];
+    expect(filterVisibleTimelineEvents(mixedEvents, 'DELIVERED').map((e) => e.event_type)).toEqual([
+      'DELIVERY_SUCCESSFUL',
+    ]);
+    expect(filterVisibleTimelineEvents(mixedEvents, 'FAILED')).toHaveLength(3);
   });
 });

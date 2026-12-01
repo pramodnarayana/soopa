@@ -8,6 +8,7 @@ from seedwork.domain.exceptions import Result
 from seedwork.utils import generate_id
 
 from ucp.application.use_cases._identity_error_translator import translate_identity_error
+from ucp.application.use_cases._security_guards import validate_role_scope_for_tenant
 from ucp.domain.exceptions import (
     MissingIdpOrganizationError,
     TenantNotFoundError,
@@ -61,6 +62,18 @@ class CreateUserUseCase:
                         message=f"Global PBAC Role '{command.role}' is not found in the database.",
                     )
                 )
+
+            role_scope_res = validate_role_scope_for_tenant(pbac_role, tenant.id)
+            if role_scope_res.is_err:
+                scope_err = role_scope_res.unwrap_err()
+                logger.error(
+                    "create_user.role_scope_forbidden",
+                    tenant_id=tenant.id,
+                    role_id=pbac_role.id,
+                    role_name=pbac_role.name,
+                    code=scope_err.code.value,
+                )
+                return Result.fail(scope_err)
 
             local_user_id = generate_id(User.ID_PREFIX)
             name = f"{command.first_name} {command.last_name}".strip()

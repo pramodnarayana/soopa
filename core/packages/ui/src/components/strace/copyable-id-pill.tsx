@@ -1,8 +1,8 @@
 import { Check, Copy } from 'lucide-react';
 import React from 'react';
+import { useClipboardCopy } from '../../lib/use-clipboard-copy';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
-import { useClipboardCopy } from './use-clipboard-copy';
 
 export interface CopyableIdPillProps {
   readonly value: string;

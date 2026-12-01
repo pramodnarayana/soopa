@@ -6,7 +6,10 @@ export { formatLocalTimeRangeChip as formatTimeWindowChip } from '@soopa/ui/lib/
 import type {
   EdiDirection,
   ReplayCheckpoint,
+  ReplayTrigger,
   TimeRangePreset,
+  TraceEventItem,
+  TraceLineageItem,
   TransactionDetailResponse,
   TransactionOverallStatus,
   TransactionStageState,
@@ -35,10 +38,6 @@ export interface EditableArtifactInfo {
   readonly label: string;
   readonly initialContent: string;
 }
-
-const FAILED_STATUSES = new Set(['FAILED', 'ERROR']);
-const DELIVERED_STATUSES = new Set(['DELIVERED', 'SUCCESS']);
-const TRANSFORMED_OR_LATER = new Set(['TRANSFORMED', 'PENDING_DELIVERY', 'DELIVERED', 'SUCCESS']);
 
 const PRIORITY_REF_KEYS = [
   'shipment_id',
@@ -132,15 +131,7 @@ export function getDetailDirection(detail: TransactionDetailResponse): EdiDirect
 export function getDetailOverallStatus(
   detail: TransactionDetailResponse,
 ): TransactionOverallStatus {
-  const stages = deriveDetailPipelineStages(detail);
-  if (stages.some((s) => s.state === 'FAILED')) {
-    return 'FAILED';
-  }
-  const delivery = stages.find((s) => s.id === 'deliver');
-  if (delivery?.state === 'COMPLETED') {
-    return 'DELIVERED';
-  }
-  return 'IN_PROGRESS';
+  return detail.overall_status;
 }
 
 export function deriveDetailPipelineStages(
@@ -150,48 +141,19 @@ export function deriveDetailPipelineStages(
   const msg = detail.edi_message;
   const jsons = detail.edi_json;
   const gateways = detail.api_gateway;
-
-  const msgStatus = msg?.status?.toUpperCase() ?? null;
-  const anyJsonFailed = jsons.some((j) => FAILED_STATUSES.has(j.status?.toUpperCase() ?? ''));
-  const allJsonDelivered =
-    jsons.length > 0 && jsons.every((j) => DELIVERED_STATUSES.has(j.status?.toUpperCase() ?? ''));
-  const jsonStatus =
-    jsons.length === 0
-      ? null
-      : anyJsonFailed
-        ? 'FAILED'
-        : allJsonDelivered
-          ? 'DELIVERED'
-          : (jsons[0]?.status?.toUpperCase() ?? null);
-
   const latestGw = gateways[gateways.length - 1] ?? null;
-  // Latest gateway receipt status governs delivery outcome so retried webhooks that succeed
-  // reflect DELIVERED rather than staying stuck as FAILED.
-  const gwStatus = latestGw?.status?.toUpperCase() ?? null;
+
+  const ingestState = detail.ingest_status;
+  const transformState = detail.transform_status;
+  const deliverState = detail.delivery_status;
 
   if (direction === 'OUTBOUND') {
-    const ingestState: TransactionStageState =
-      jsonStatus !== null || msgStatus !== null ? 'COMPLETED' : 'PENDING';
-    const transformState: TransactionStageState =
-      msgStatus !== null || (jsonStatus !== null && TRANSFORMED_OR_LATER.has(jsonStatus))
-        ? 'COMPLETED'
-        : jsonStatus !== null && FAILED_STATUSES.has(jsonStatus)
-          ? 'FAILED'
-          : 'PENDING';
     const routeState: TransactionStageState =
       transformState === 'FAILED'
         ? 'SKIPPED'
         : detail.trading_partner_name || msg?.trading_partner_id || jsons[0]?.trading_partner_id
           ? 'COMPLETED'
           : transformState === 'COMPLETED'
-            ? 'COMPLETED'
-            : 'PENDING';
-    const deliverState: TransactionStageState =
-      transformState === 'FAILED'
-        ? 'SKIPPED'
-        : msgStatus !== null && FAILED_STATUSES.has(msgStatus)
-          ? 'FAILED'
-          : msgStatus !== null && DELIVERED_STATUSES.has(msgStatus)
             ? 'COMPLETED'
             : 'PENDING';
 
@@ -239,30 +201,12 @@ export function deriveDetailPipelineStages(
     ];
   }
 
-  const ingestState: TransactionStageState =
-    msgStatus !== null || jsonStatus !== null ? 'COMPLETED' : 'PENDING';
-  const transformState: TransactionStageState =
-    jsonStatus !== null
-      ? 'COMPLETED'
-      : msgStatus !== null && FAILED_STATUSES.has(msgStatus)
-        ? 'FAILED'
-        : 'PENDING';
   const routeState: TransactionStageState =
     transformState === 'FAILED'
       ? 'SKIPPED'
       : detail.trading_partner_name || jsons[0]?.account_name || jsons[0]?.account_id
         ? 'COMPLETED'
         : transformState === 'COMPLETED'
-          ? 'COMPLETED'
-          : 'PENDING';
-  const deliverState: TransactionStageState =
-    transformState === 'FAILED'
-      ? 'SKIPPED'
-      : (gwStatus !== null && FAILED_STATUSES.has(gwStatus)) ||
-          (jsonStatus !== null && FAILED_STATUSES.has(jsonStatus))
-        ? 'FAILED'
-        : (gwStatus !== null && DELIVERED_STATUSES.has(gwStatus)) ||
-            (jsonStatus !== null && DELIVERED_STATUSES.has(jsonStatus))
           ? 'COMPLETED'
           : 'PENDING';
 
@@ -321,34 +265,21 @@ export function deriveDetailPipelineStages(
 export function getDetailFailureInfo(
   detail: TransactionDetailResponse,
 ): TransactionFailureInfo | null {
-  const stages = deriveDetailPipelineStages(detail);
-  const failedStage = stages.find((s) => s.state === 'FAILED');
-  if (!failedStage) return null;
+  if (detail.overall_status !== 'FAILED') return null;
 
-  const failedGw = detail.api_gateway.find((g) =>
-    FAILED_STATUSES.has(g.status?.toUpperCase() ?? ''),
-  );
-  const failedJson = detail.edi_json.find((j) =>
-    FAILED_STATUSES.has(j.status?.toUpperCase() ?? ''),
-  );
-  const msg = detail.edi_message;
-
-  const errorCode = failedGw?.error_code ?? failedJson?.error_code ?? msg?.error_code ?? null;
-  const message =
-    failedJson?.status_message ??
-    msg?.status_message ??
-    (failedGw?.http_status_code
-      ? `Webhook delivery failed with HTTP ${failedGw.http_status_code}.`
-      : null) ??
-    'Transaction processing failed at this stage.';
-
+  const stageLabel =
+    detail.failed_stage === 'INGEST'
+      ? 'Ingested'
+      : detail.failed_stage === 'TRANSFORM'
+        ? 'Transformed'
+        : 'Delivered';
   const recommendedCheckpoint: ReplayCheckpoint =
-    failedStage.id === 'deliver' ? 'DELIVERY' : 'TRANSFORM';
+    detail.failed_stage === 'DELIVERY' ? 'DELIVERY' : 'TRANSFORM';
 
   return {
-    stageLabel: failedStage.label,
-    errorCode,
-    message,
+    stageLabel,
+    errorCode: detail.error_code ?? null,
+    message: detail.status_message ?? 'Transaction processing failed at this stage.',
     recommendedCheckpoint,
   };
 }
@@ -419,4 +350,138 @@ export function downloadTextFile(filename: string, content: string, mimeType: st
   anchor.click();
   anchor.remove();
   URL.revokeObjectURL(url);
+}
+
+export interface NormalizedLineageAttempt {
+  readonly attemptNumber: number;
+  readonly overallStatus: TransactionOverallStatus;
+  readonly triggerLabel: string;
+  readonly item: TraceLineageItem;
+}
+
+export interface LineageSummary {
+  readonly attempts: readonly NormalizedLineageAttempt[];
+  readonly totalCount: number;
+  readonly succeededCount: number;
+  readonly failedCount: number;
+  readonly inProgressCount: number;
+  readonly latestAttempt: NormalizedLineageAttempt | null;
+  readonly latestSucceededAttempt: NormalizedLineageAttempt | null;
+  readonly latestFailedAttempt: NormalizedLineageAttempt | null;
+  readonly isRecovered: boolean;
+  readonly isUnresolvedFailure: boolean;
+}
+
+const TRACE_EVENT_LABELS: Readonly<Record<string, string>> = {
+  RECEIVED: 'Interchange Received',
+  TRANSFORMATION_SUCCESSFUL: 'Transformation Succeeded',
+  TRANSFORMATION_FAILED: 'Transformation Failed',
+  DELIVERY_SUCCESSFUL: 'Delivery Succeeded',
+  DELIVERY_ATTEMPT_FAILED: 'Delivery Attempt Retrying',
+  DELIVERY_FAILED: 'Delivery Failed',
+  REPLAY_TRIGGERED: 'Replay Queued',
+  REPLAY_TRANSFORM: 'Replay from Transform Requested',
+  REPLAY_DELIVER: 'Replay from Delivery Requested',
+  MODIFY_AND_REPLAY_TRANSFORM: 'Edited & Replayed (Transform)',
+  MODIFY_AND_REPLAY_DELIVER: 'Edited & Replayed (Delivery)',
+  CREATED_FROM_MODIFICATION: 'Created from Payload Edit',
+  MODIFIED_AND_REPLAYED: 'Modified & Replayed',
+};
+
+export function getLineageAttemptOverallStatus(item: TraceLineageItem): TransactionOverallStatus {
+  if (item.overall_status) {
+    return item.overall_status;
+  }
+  const normalized = item.status.toUpperCase();
+  if (normalized === 'FAILED' || normalized === 'ERROR' || normalized.endsWith('_FAILED')) {
+    return 'FAILED';
+  }
+  if (normalized === 'DELIVERED' || normalized === 'SUCCESS' || normalized === 'PROCESSED') {
+    return 'DELIVERED';
+  }
+  return 'IN_PROGRESS';
+}
+
+export function formatReplayTriggerLabel(trigger: ReplayTrigger, replayCount: number): string {
+  if (trigger === 'MODIFIED') return 'Edit & Replay';
+  if (replayCount === 0 || trigger === 'ORIGINAL') return 'Original';
+  switch (trigger) {
+    case 'TRANSFORM':
+      return 'Replay · Transform';
+    case 'DELIVERY':
+      return 'Replay · Delivery';
+  }
+}
+
+export function formatTraceEventLabel(eventType: string): string {
+  const mapped = TRACE_EVENT_LABELS[eventType.toUpperCase()];
+  if (mapped) return mapped;
+  return eventType
+    .toLowerCase()
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function isFailureTraceEvent(eventType: string): boolean {
+  const upper = eventType.toUpperCase();
+  return upper.includes('FAILED') || upper.includes('FAILURE');
+}
+
+export function filterVisibleTimelineEvents(
+  events: readonly TraceEventItem[],
+  overallStatus: TransactionOverallStatus,
+): readonly TraceEventItem[] {
+  if (overallStatus !== 'DELIVERED') {
+    return events;
+  }
+  return events.filter((ev) => !isFailureTraceEvent(ev.event_type));
+}
+
+export function summarizeLineageAttempts(lineage: readonly TraceLineageItem[]): LineageSummary {
+  const attempts: NormalizedLineageAttempt[] = lineage.map((item, idx) => {
+    const overallStatus = getLineageAttemptOverallStatus(item);
+    return {
+      attemptNumber: idx + 1,
+      overallStatus,
+      triggerLabel: formatReplayTriggerLabel(item.replay_trigger, item.replay_count),
+      item,
+    };
+  });
+
+  let succeededCount = 0;
+  let failedCount = 0;
+  let inProgressCount = 0;
+  let latestSucceededAttempt: NormalizedLineageAttempt | null = null;
+  let latestFailedAttempt: NormalizedLineageAttempt | null = null;
+
+  for (const attempt of attempts) {
+    if (attempt.overallStatus === 'DELIVERED') {
+      succeededCount += 1;
+      latestSucceededAttempt = attempt;
+    } else if (attempt.overallStatus === 'FAILED') {
+      failedCount += 1;
+      latestFailedAttempt = attempt;
+    } else {
+      inProgressCount += 1;
+    }
+  }
+
+  const latestAttempt = attempts[attempts.length - 1] ?? null;
+  const isRecovered =
+    failedCount > 0 && latestAttempt !== null && latestAttempt.overallStatus === 'DELIVERED';
+  const isUnresolvedFailure =
+    failedCount > 0 && latestAttempt !== null && latestAttempt.overallStatus === 'FAILED';
+
+  return {
+    attempts,
+    totalCount: attempts.length,
+    succeededCount,
+    failedCount,
+    inProgressCount,
+    latestAttempt,
+    latestSucceededAttempt,
+    latestFailedAttempt,
+    isRecovered,
+    isUnresolvedFailure,
+  };
 }

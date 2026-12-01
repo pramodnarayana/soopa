@@ -2,7 +2,6 @@ import type { ColumnDef } from '@tanstack/react-table';
 import { ChevronRight, Copy, MoreHorizontal, Network, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
-import { useClipboardCopy } from '../../components/observability/use-clipboard-copy';
 import { Button } from '../../components/ui/button';
 import { CopyableCodeCell } from '../../components/ui/copyable-code-cell';
 import { DataTable, DataTableColumnHeader } from '../../components/ui/data-table';
@@ -16,6 +15,7 @@ import {
 } from '../../components/ui/dropdown-menu';
 import { PageHeader } from '../../components/ui/page-header';
 import { StatusSwitchCell } from '../../components/ui/status-switch-cell';
+import { useClipboardCopy } from '../../lib/use-clipboard-copy';
 import type { WebhookHookConfig } from './api/webhookHooks';
 import { useUpdateWebhookMutation, useWebhooksQuery } from './api/webhookHooks';
 import {

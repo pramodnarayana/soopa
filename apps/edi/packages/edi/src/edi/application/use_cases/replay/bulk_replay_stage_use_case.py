@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import structlog
 from seedwork.domain.exceptions import Result
+from strace.domain import TraceBulkReplayResultDTO
 
 from edi.application.use_cases.replay.stage_replay_processor import (
     EdiBulkStageReplayRequest,
@@ -40,7 +41,9 @@ class BulkReplayStageUseCase:
         self._uow = uow
         self._stage_processors = stage_processors
 
-    async def execute(self, command: BulkReplayStageCommand) -> Result[int, EdiError]:
+    async def execute(
+        self, command: BulkReplayStageCommand
+    ) -> Result[TraceBulkReplayResultDTO, EdiError]:
         processor = self._stage_processors.get(command.checkpoint)
         if processor is None:
             return Result.fail(
@@ -62,12 +65,12 @@ class BulkReplayStageUseCase:
         if result.is_err:
             return result
 
-        processed_count = result.unwrap()
+        outcome = result.unwrap()
         await self._uow.commit()
         logger.info(
             "bulk_replay_stage.completed",
             tenant_id=command.tenant_id,
             checkpoint=command.checkpoint.value,
-            processed_count=processed_count,
+            processed_count=outcome.replayed_count,
         )
-        return Result.ok(processed_count)
+        return Result.ok(outcome)

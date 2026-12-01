@@ -2,12 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { CopyableIdPill } from '../components/observability/copyable-id-pill';
-import {
-  type ClipboardWriterPort,
-  useClipboardCopy,
-  writeTextSafely,
-} from '../components/observability/use-clipboard-copy';
+import { CopyableIdPill } from '../components/strace/copyable-id-pill';
 import * as productThemeModule from '../contexts/useProductTheme';
 import { applyProductTheme, useProductTheme } from '../contexts/useProductTheme';
 import { apiTokenKeys, useApiTokensQuery } from '../features/developers/api/apiTokenHooks';
@@ -22,6 +17,11 @@ import {
 import { notificationKeys, useNotifications } from '../features/notifications/api/useNotifications';
 import { useWebhooksQuery, webhookKeys } from '../features/webhooks/api/webhookHooks';
 import { HttpWebhookRepository } from '../features/webhooks/api/webhookRepository';
+import {
+  type ClipboardWriterPort,
+  useClipboardCopy,
+  writeTextSafely,
+} from '../lib/use-clipboard-copy';
 import {
   ApiErrorCode,
   err,

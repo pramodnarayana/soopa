@@ -18,8 +18,6 @@ import {
   Download,
   FileCode2,
   FileJson,
-  GitBranch,
-  History,
   Pencil,
   Send,
   Server,
@@ -30,13 +28,12 @@ import { CodeViewer } from '../../../components/ui/code-viewer';
 import { EdiEditorPane } from '../../../components/ui/edi-editor-pane';
 import { useToast } from '../../../hooks/use-toast';
 import { EdiHumanReadableViewer } from '../../../routes/tenant/-components/EdiHumanReadableViewer';
-import type { EdiJsonDetail, TraceLineageItem, TransactionDetailResponse } from '../types';
+import type { EdiJsonDetail, TransactionDetailResponse } from '../types';
 import {
   downloadTextFile,
   extractBusinessReferenceFromMetadata,
   extractPublicBusinessMetadata,
   formatByteSize,
-  formatRelativeTime,
   formatUtcTimestamp,
   getDetailDirection,
   getTransactionDocLabel,
@@ -751,7 +748,7 @@ export function DeliveryReceiptsArtifactTab({
                       isPending
                         ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
                         : isSuccess
-                          ? 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]'
+                          ? 'border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] text-[var(--status-healthy-fg)]'
                           : 'border-destructive/30 bg-destructive/10 text-destructive'
                     }`}
                   >
@@ -847,128 +844,6 @@ export function DeliveryReceiptsArtifactTab({
           </CardContent>
         </Card>
       ) : null}
-    </div>
-  );
-}
-
-export function TimelineReplaysArtifactTab({
-  detail,
-  traceId,
-  lineage,
-  onTraceClick,
-}: {
-  readonly detail: TransactionDetailResponse;
-  readonly traceId: string;
-  readonly lineage: readonly TraceLineageItem[];
-  readonly onTraceClick?: (traceId: string) => void;
-}) {
-  const events = detail.trace_events ?? [];
-
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader className="border-b border-border py-3">
-          <div className="flex items-center justify-between gap-2">
-            <CardTitle className="flex items-center gap-2 text-sm font-medium">
-              <GitBranch aria-hidden="true" className="h-4 w-4 text-muted-foreground" />
-              <span>Execution & Replay Lineage</span>
-            </CardTitle>
-            <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              {lineage.length || 1} {(lineage.length || 1) === 1 ? 'attempt' : 'attempts'}
-            </span>
-          </div>
-        </CardHeader>
-        <CardContent className="p-4">
-          {lineage.length <= 1 ? (
-            <p className="text-xs text-muted-foreground">
-              Original execution — no replay attempts have been triggered for this interchange yet.
-            </p>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              {lineage.map((item, index) => {
-                const isCurrent = item.trace_id === traceId;
-                const isFailed = ['FAILED', 'ERROR'].includes(item.status.toUpperCase());
-                return (
-                  <div key={item.trace_id} className="flex items-center gap-2">
-                    {index > 0 ? <span className="text-xs text-muted-foreground/50">→</span> : null}
-                    <button
-                      type="button"
-                      disabled={isCurrent || !onTraceClick}
-                      onClick={() => onTraceClick?.(item.trace_id)}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                        isCurrent
-                          ? 'cursor-default border-foreground bg-foreground text-background'
-                          : isFailed
-                            ? 'cursor-pointer border-destructive/30 bg-destructive/10 text-destructive hover:bg-destructive/15'
-                            : 'cursor-pointer border-border bg-card text-foreground hover:bg-muted'
-                      }`}
-                    >
-                      <span>Attempt {index + 1}</span>
-                      <span
-                        className={`font-mono text-[10px] ${
-                          isCurrent ? 'text-background/80' : 'text-muted-foreground'
-                        }`}
-                      >
-                        {item.status}
-                      </span>
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader className="border-b border-border py-3">
-          <div className="flex items-center justify-between gap-2">
-            <CardTitle className="flex items-center gap-2 text-sm font-medium">
-              <History aria-hidden="true" className="h-4 w-4 text-muted-foreground" />
-              <span>Audit Event Log</span>
-            </CardTitle>
-            <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              {events.length} {events.length === 1 ? 'event' : 'events'}
-            </span>
-          </div>
-        </CardHeader>
-        <CardContent className="p-0">
-          {events.length === 0 ? (
-            <div className="py-10 text-center text-xs text-muted-foreground">
-              No trace audit events recorded for this execution attempt.
-            </div>
-          ) : (
-            <div className="divide-y divide-border">
-              {events.map((ev) => (
-                <div
-                  key={ev.id}
-                  className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-xs"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <Badge variant="outline" className="font-mono text-[11px]">
-                        {ev.event_type}
-                      </Badge>
-                      <span className="text-muted-foreground">by {ev.actor}</span>
-                    </div>
-                    {Object.keys(ev.metadata).length > 0 ? (
-                      <pre className="max-w-2xl overflow-x-auto rounded bg-muted/50 px-2 py-1 font-mono text-[11px] text-muted-foreground">
-                        {JSON.stringify(ev.metadata)}
-                      </pre>
-                    ) : null}
-                  </div>
-                  <span
-                    className="whitespace-nowrap font-mono text-[11px] text-muted-foreground tabular-nums"
-                    title={formatUtcTimestamp(ev.created_at)}
-                  >
-                    {formatRelativeTime(ev.created_at)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
     </div>
   );
 }

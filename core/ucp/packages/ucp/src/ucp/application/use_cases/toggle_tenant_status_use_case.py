@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import structlog
 from seedwork.domain.exceptions import Result
 
+from ucp.application.use_cases._security_guards import validate_mutable_tenant
 from ucp.application.use_cases._tenant_helpers import resolve_tenant
 from ucp.domain.constants import LifecycleStatus
 from ucp.domain.exceptions import UcpError
@@ -36,6 +37,16 @@ class ToggleTenantStatusUseCase:
                 return Result.fail(tenant_res.unwrap_err())
 
             tenant = tenant_res.unwrap()
+            guard_res = validate_mutable_tenant(tenant.id, action="change status of")
+            if guard_res.is_err:
+                err = guard_res.unwrap_err()
+                bound_logger.error(
+                    "toggle_tenant_status.protected_tenant",
+                    resolved_tenant_id=tenant.id,
+                    code=err.code.value,
+                )
+                return Result.fail(err)
+
             status = LifecycleStatus.ACTIVE if command.is_active else LifecycleStatus.INACTIVE
             status_res = tenant.change_status(status)
             if status_res.is_err:

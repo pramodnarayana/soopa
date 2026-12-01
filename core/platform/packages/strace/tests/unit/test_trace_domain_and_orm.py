@@ -19,11 +19,14 @@ from strace.application import (
     extract_deepest_lineage_context,
 )
 from strace.domain import (
+    TraceBulkReplayFailureItemDTO,
+    TraceBulkReplayResultDTO,
     TracedAggregateRoot,
     TraceErrorDetails,
     TraceEvent,
     TraceEventType,
     TraceReplayMetadata,
+    TraceReplayResultDTO,
     TraceStatus,
 )
 from strace.orm import (
@@ -392,3 +395,32 @@ async def test_in_memory_trace_repository_satisfies_trace_repository_port() -> N
 
     replayed_recent = await repo.list_recent_traces("ten_1", min_replay_count=1, limit=10)
     assert [item.trace_id for item in replayed_recent] == ["trc_child"]
+
+
+def test_canonical_replay_outcome_dtos_preserve_lineage_fields() -> None:
+    single = TraceReplayResultDTO(
+        original_trace_id="trc_root",
+        parent_trace_id="trc_root",
+        new_trace_id="trc_child",
+        stage="DELIVERY",
+        replay_count=1,
+        correlation_id="CORR-1",
+    )
+    assert single.new_trace_id == "trc_child"
+    assert single.correlation_id == "CORR-1"
+
+    bulk = TraceBulkReplayResultDTO(
+        stage="TRANSFORM",
+        replayed_count=1,
+        succeeded_trace_ids=("trc_root",),
+        new_trace_ids=("trc_child",),
+        failed_items=(
+            TraceBulkReplayFailureItemDTO(
+                trace_id="trc_missing",
+                error_code="TRACE_NOT_FOUND",
+                message="Not found",
+            ),
+        ),
+    )
+    assert bulk.replayed_count == 1
+    assert bulk.failed_items[0].error_code == "TRACE_NOT_FOUND"

@@ -33,6 +33,9 @@ class UcpErrorCode(StrEnum):
     TOKEN_NOT_FOUND = "TOKEN_NOT_FOUND"  # noqa: S105 - Domain error code enum constant, not a secret credential
     TOKEN_STATE_CONFLICT = "TOKEN_STATE_CONFLICT"  # noqa: S105 - Domain error code enum constant, not a secret credential
     TOKEN_SCOPE_FORBIDDEN = "TOKEN_SCOPE_FORBIDDEN"  # noqa: S105 - Domain error code enum constant, not a secret credential
+    PROTECTED_TENANT_FORBIDDEN = "PROTECTED_TENANT_FORBIDDEN"
+    ROLE_SCOPE_FORBIDDEN = "ROLE_SCOPE_FORBIDDEN"
+    SELF_MODIFICATION_FORBIDDEN = "SELF_MODIFICATION_FORBIDDEN"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -306,6 +309,50 @@ class TokenScopeForbiddenError(UcpError):
     code: UcpErrorCode = UcpErrorCode.TOKEN_SCOPE_FORBIDDEN
 
 
+@dataclass(frozen=True, kw_only=True)
+class ProtectedPlatformTenantError(UcpError):
+    tenant_id: str = ""
+    code: UcpErrorCode = UcpErrorCode.PROTECTED_TENANT_FORBIDDEN
+
+    @classmethod
+    def for_tenant(cls, tenant_id: str, *, action: str) -> ProtectedPlatformTenantError:
+        return cls(
+            tenant_id=tenant_id,
+            message=f"Cannot {action} the protected global platform organization '{tenant_id}'.",
+            details={"tenant_id": tenant_id, "action": action},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoleScopeForbiddenError(UcpError):
+    role_id: str = ""
+    code: UcpErrorCode = UcpErrorCode.ROLE_SCOPE_FORBIDDEN
+
+    @classmethod
+    def for_mismatch(
+        cls, *, role_id: str, role_name: str, tenant_id: str, reason: str
+    ) -> RoleScopeForbiddenError:
+        return cls(
+            role_id=role_id,
+            message=reason,
+            details={"role_id": role_id, "role_name": role_name, "tenant_id": tenant_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SelfModificationForbiddenError(UcpError):
+    user_id: str = ""
+    code: UcpErrorCode = UcpErrorCode.SELF_MODIFICATION_FORBIDDEN
+
+    @classmethod
+    def for_action(cls, *, user_id: str, action: str) -> SelfModificationForbiddenError:
+        return cls(
+            user_id=user_id,
+            message=f"You cannot {action} your own user account.",
+            details={"user_id": user_id, "action": action},
+        )
+
+
 # ---------------------------------------------------------------------------
 # Infrastructure / Persistence Boundary Exceptions
 # ---------------------------------------------------------------------------
@@ -360,8 +407,11 @@ __all__ = [
     "InvalidTenantNameError",
     "InvalidTenantSlugError",
     "MissingIdpOrganizationError",
+    "ProtectedPlatformTenantError",
     "ResourceNotFoundError",
     "Result",
+    "RoleScopeForbiddenError",
+    "SelfModificationForbiddenError",
     "SlugExhaustedError",
     "StateConflictError",
     "TenantAlreadyDeletedError",

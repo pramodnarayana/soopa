@@ -11,6 +11,10 @@ from strace.domain import TraceEvent
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
+from edi.domain.transaction.summary import (
+    TransactionOverallStatus,
+    TransactionStageState,
+)
 
 
 def _parse_msg_headers(raw_headers: str | None) -> JsonDict | None:
@@ -222,12 +226,21 @@ class TraceEventDTO:
 
 @dataclass(frozen=True, kw_only=True)
 class EdiTraceDTO:
-    """Composed lifecycle view of a full trace: EdiMessage + EdiJson(s) + ApiGateway(s) + TraceEvents."""
+    """Composed lifecycle view of a full trace: stage records, events, and canonical pipeline state."""
 
     edi_message: EdiMessageDTO | None = None
     edi_jsons: tuple[EdiJsonDTO, ...] = ()
     api_gateways: tuple[ApiGatewayDTO, ...] = ()
     trace_events: tuple[TraceEventDTO, ...] = ()
+    trading_partner_id: str | None = None
+    trading_partner_name: str | None = None
+    overall_status: str = TransactionOverallStatus.IN_PROGRESS.value
+    ingest_status: str = TransactionStageState.PENDING.value
+    transform_status: str = TransactionStageState.PENDING.value
+    delivery_status: str = TransactionStageState.PENDING.value
+    failed_stage: str | None = None
+    error_code: str | None = None
+    status_message: str | None = None
 
 
 __all__ = [

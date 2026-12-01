@@ -135,7 +135,7 @@ sidecar = {
     "name": "edi-secrets-sidecar",
     "command": ["python", "/app/apps/edi/apps/edi-secrets-sidecar/main.py"],
     "essential": True,
-    "user": "0",
+    "user": "1000",
     "environment": [{"name": "SECRETS_MOUNT_PATH", "value": "/mnt/secrets"}],
     "mountPoints": [
         {"sourceVolume": "secrets", "containerPath": "/mnt/secrets", "readOnly": False}

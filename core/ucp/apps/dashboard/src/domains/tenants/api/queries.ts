@@ -1,6 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { useUcpApiClient } from '@/contexts/UcpApiClientContext';
 
+const TENANTS_PAGE_LIMIT = 1000;
+const MAX_TENANT_PAGES = 20;
+
 export interface Tenant {
   id: string;
   name: string;
@@ -26,8 +29,20 @@ export const useGetTenants = () => {
   return useQuery({
     queryKey: ['tenants'],
     queryFn: async () => {
-      const response = await apiClient.get<PaginatedTenants>('/tenants');
-      return response.items || [];
+      const firstPage = await apiClient.get<PaginatedTenants>(
+        `/tenants?page=1&limit=${TENANTS_PAGE_LIMIT}`,
+      );
+      const items = [...(firstPage.items ?? [])];
+      let page = 2;
+      while (items.length < firstPage.total && page <= MAX_TENANT_PAGES) {
+        const nextPage = await apiClient.get<PaginatedTenants>(
+          `/tenants?page=${page}&limit=${TENANTS_PAGE_LIMIT}`,
+        );
+        if (!nextPage.items?.length) break;
+        items.push(...nextPage.items);
+        page += 1;
+      }
+      return items;
     },
   });
 };

@@ -97,6 +97,7 @@ class EdiMessage(EdiRecordBase):
             trace_id=new_trace_id,
             parent_trace_id=self.trace_id,
             original_trace_id=root_trace_id,
+            replay_count=self.replay_count + 1,
             direction=self.direction,
             status=MessageStatus.RECEIVED if is_inbound else MessageStatus.TRANSFORMED,
             format_standard=self.format_standard,

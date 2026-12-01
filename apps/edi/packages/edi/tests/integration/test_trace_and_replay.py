@@ -88,7 +88,7 @@ async def test_replay_transform_queues_stage_record(tenant_session: AsyncSession
         )
     )
     assert replay_res.is_ok
-    new_trace_id = replay_res.unwrap()
+    new_trace_id = replay_res.unwrap().new_trace_id
 
     result = await tenant_session.execute(
         text(
@@ -132,7 +132,7 @@ async def test_replay_deliver_queues_stage_record(tenant_session: AsyncSession) 
         )
     )
     assert replay_res.is_ok
-    new_trace_id = replay_res.unwrap()
+    new_trace_id = replay_res.unwrap().new_trace_id
 
     result = await tenant_session.execute(
         text(
@@ -192,7 +192,7 @@ async def test_bulk_replay_queues_each_unique_stage_record(
         )
     )
     assert bulk_res.is_ok
-    count = bulk_res.unwrap()
+    count = bulk_res.unwrap().replayed_count
 
     assert count == 2
 
@@ -282,7 +282,7 @@ async def test_edi_trace_waterfall_s3_hydration_and_parent_fallback_against_post
         )
     )
     assert child_res.is_ok
-    child_trace_id = child_res.unwrap()
+    child_trace_id = child_res.unwrap().new_trace_id
 
     trace_svc = GetEdiTraceUseCase(uow)
     trace_res = await trace_svc.execute(
@@ -344,7 +344,7 @@ async def test_modify_and_replay_and_get_lineage_use_case_against_postgres(
         )
     )
     assert mod_res.is_ok
-    new_trace_id = mod_res.unwrap()
+    new_trace_id = mod_res.unwrap().new_trace_id
 
     root_events = await uow.traces.list_trace_events(tenant_id, root_trace_id)
     assert [e.event_type for e in root_events] == [

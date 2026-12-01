@@ -5,6 +5,7 @@ from database.router import DatabaseRouterPort
 from edi.application.use_cases.process_inbound_as2_message_use_case import (
     ProcessInboundAs2MessageUseCase,
 )
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.ports.outbound.crypto_service_port import CryptoServicePort
 from edi.ports.outbound.tenant_port import TenantPort
 from edi.ports.outbound.tenant_slug_resolver_port import TenantSlugResolverPort
@@ -32,6 +33,7 @@ def get_vault_service() -> SecretStorePort:
     settings = get_settings()
     return SecretStoreProvider.from_settings(
         settings.secrets,
+        namespace=EDI_CONFIG_APP_ID,
         aws_settings=settings.aws,
     )
 

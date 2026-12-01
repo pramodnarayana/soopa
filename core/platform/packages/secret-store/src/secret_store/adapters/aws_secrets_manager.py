@@ -18,7 +18,10 @@ from secret_store.ports.secret_path_resolver_port import MountedSecretPathResolv
 from secret_store.ports.secret_store_port import (
     Category,
     SecretStorePort,
+    build_prefixed_secret_ref,
+    compose_secret_prefix,
     normalize_prefixed_category_ref,
+    normalize_prefixed_ref,
 )
 
 logger = structlog.get_logger(__name__)
@@ -78,7 +81,7 @@ class AwsSecretsManagerAdapter(SecretStorePort):
 
             self.client = boto3.client("secretsmanager", **client_kwargs)
         self._secrets_mount_path = secrets_mount_path
-        self._secrets_prefix = (
+        self._secrets_prefix = compose_secret_prefix(
             secrets_prefix if secrets_prefix is not None else os.getenv("SECRETS_PREFIX", "")
         )
         self._path_resolver: MountedSecretPathResolverPort | None = path_resolver
@@ -102,16 +105,28 @@ class AwsSecretsManagerAdapter(SecretStorePort):
         )
 
     async def store_private_key(self, private_key_pem: bytes, category: str | None = None) -> str:
-        category_val = category if category else "keys"
         secret_id = generate_id(SystemIdPrefix.GENERIC)
-        prefix = f"{self._secrets_prefix}/" if self._secrets_prefix else ""
-        secret_name = f"{prefix}{category_val}/{secret_id}"
-        private_key_str = private_key_pem.decode("utf-8")
+        secret_name = build_prefixed_secret_ref(
+            category,
+            secret_id,
+            secrets_prefix=self._secrets_prefix,
+        )
+        return await self._write_aws_secret(secret_name, private_key_pem)
+
+    async def store_secret_at_ref(self, secret_ref: str, secret_value: bytes) -> str:
+        """Create a secret in AWS Secrets Manager at a validated namespace-scoped reference."""
+        canonical_ref = normalize_prefixed_ref(secret_ref, secrets_prefix=self._secrets_prefix)
+        return await self._write_aws_secret(canonical_ref, secret_value)
+
+    async def _write_aws_secret(self, secret_name: str, secret_value: bytes) -> str:
+        parts = secret_name.rsplit("/", maxsplit=2)
+        category_val = parts[-2] if len(parts) >= 2 else "keys"
+        secret_str = secret_value.decode("utf-8")
 
         await asyncio.to_thread(
             self.client.create_secret,
             Name=secret_name,
-            SecretString=private_key_str,
+            SecretString=secret_str,
             Description=f"Managed private key for {category_val}",
         )
         return secret_name
@@ -142,25 +157,26 @@ class AwsSecretsManagerAdapter(SecretStorePort):
         raise ValueError(f"Secret value is empty: {vault_ref}")
 
     async def retrieve_secret(self, vault_ref: str) -> bytes:
-        cached = self._cache.get(vault_ref)
+        canonical_ref = normalize_prefixed_ref(vault_ref, secrets_prefix=self._secrets_prefix)
+        cached = self._cache.get(canonical_ref)
         if cached is not None and time.time() < cached[1]:
             return cached[0]
 
-        lock = await self._get_lock(vault_ref)
+        lock = await self._get_lock(canonical_ref)
         async with lock:
-            cached = self._cache.get(vault_ref)
+            cached = self._cache.get(canonical_ref)
             if cached is not None and time.time() < cached[1]:
                 return cached[0]
 
-            mounted_path = self._resolve_mounted_path(vault_ref)
+            mounted_path = self._resolve_mounted_path(canonical_ref)
             if mounted_path is not None and mounted_path.is_file():
                 val = await asyncio.to_thread(self._read_file, str(mounted_path))
             else:
-                val = await self._fetch_from_aws(vault_ref)
+                val = await self._fetch_from_aws(canonical_ref)
 
             if len(self._cache) >= self._cache_max_size:
                 self._cache.clear()
-            self._cache[vault_ref] = (val, time.time() + self._cache_ttl_seconds)
+            self._cache[canonical_ref] = (val, time.time() + self._cache_ttl_seconds)
             return val
 
     def _resolve_mounted_path(self, vault_ref: str) -> Path | None:
@@ -189,26 +205,27 @@ class AwsSecretsManagerAdapter(SecretStorePort):
         return await self.retrieve_secret(vault_ref)
 
     async def delete_secret(self, vault_ref: str) -> None:
+        canonical_ref = normalize_prefixed_ref(vault_ref, secrets_prefix=self._secrets_prefix)
         async with self._locks_lock:
-            self._locks.pop(vault_ref, None)
-        self._cache.pop(vault_ref, None)
+            self._locks.pop(canonical_ref, None)
+        self._cache.pop(canonical_ref, None)
 
         # Remove local sidecar file if present
-        mounted_path = self._resolve_mounted_path(vault_ref)
+        mounted_path = self._resolve_mounted_path(canonical_ref)
         if mounted_path is not None and mounted_path.is_file():
             try:
                 await asyncio.to_thread(mounted_path.unlink, missing_ok=True)
             except OSError as e:
                 logger.error(
                     "local_secret_file_removal_failed",
-                    vault_ref=vault_ref,
+                    vault_ref=canonical_ref,
                     error=str(e),
                 )
 
         try:
             await asyncio.to_thread(
                 self.client.delete_secret,
-                SecretId=vault_ref,
+                SecretId=canonical_ref,
                 RecoveryWindowInDays=7,
             )
         except ClientError as e:

@@ -28,6 +28,20 @@ class InMemoryTraceRepository(TraceRepositoryPort):
         ]
         return sorted(matching, key=lambda evt: evt.created_at)
 
+    async def list_trace_events_by_trace_ids(
+        self,
+        tenant_id: str,
+        trace_ids: Sequence[str],
+    ) -> dict[str, list[TraceEvent]]:
+        if not trace_ids:
+            return {}
+        target_ids = set(trace_ids)
+        grouped: dict[str, list[TraceEvent]] = {}
+        for evt in sorted(self.events, key=lambda item: item.created_at):
+            if evt.tenant_id == tenant_id and evt.trace_id in target_ids:
+                grouped.setdefault(evt.trace_id, []).append(evt)
+        return grouped
+
     async def save_trace_event(
         self,
         event: TraceEvent,

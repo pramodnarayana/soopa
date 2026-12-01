@@ -6,7 +6,6 @@ requires-python = ">=3.12"
 dependencies = [
     "seedwork",
     "database",
-    "observability",
     "sqlalchemy>=2.0.0",
     "structlog>=24.0.0",
 ]
@@ -14,7 +13,6 @@ dependencies = [
 [tool.uv.sources]
 seedwork = { workspace = true }
 database = { workspace = true }
-observability = { workspace = true }
 
 [tool.ruff]
 extend = "../../../../pyproject.toml"

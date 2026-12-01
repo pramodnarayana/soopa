@@ -9,6 +9,7 @@ from enum import StrEnum
 import structlog
 from seedwork.domain.types import JsonDict
 from seedwork.utils import generate_id
+from strace.domain import TraceReplayResultDTO
 
 from ip.engine.application.use_cases.replay.stage_replay_processor import (
     StageReplayProcessorPort,
@@ -86,16 +87,7 @@ class ReplayStageCommand:
     modified_payload: JsonDict | None = None
 
 
-@dataclass(frozen=True, kw_only=True)
-class ReplayStageResultDTO:
-    """Structured result of a single deterministic stage replay."""
-
-    original_trace_id: str
-    parent_trace_id: str
-    new_trace_id: str
-    stage: ReplayStage
-    replay_count: int
-    correlation_id: str | None = None
+ReplayStageResultDTO = TraceReplayResultDTO
 
 
 class ReplayStageUseCase:
@@ -175,11 +167,11 @@ class ReplayStageUseCase:
             return Result.err(outcome_res.unwrap_err())
 
         outcome = outcome_res.unwrap()
-        dto = ReplayStageResultDTO(
+        dto = TraceReplayResultDTO(
             original_trace_id=outcome.original_trace_id,
             parent_trace_id=outcome.parent_trace_id,
             new_trace_id=outcome.new_trace_id,
-            stage=replay_stage,
+            stage=replay_stage.value,
             replay_count=outcome.replay_count,
             correlation_id=outcome.correlation_id,
         )

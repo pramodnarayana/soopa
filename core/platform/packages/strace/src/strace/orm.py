@@ -169,6 +169,14 @@ class TraceEventSpecPort(Protocol):
         trace_id: str,
     ) -> list[TraceEvent]: ...
 
+    async def list_by_trace_ids(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        trace_ids: Sequence[str],
+    ) -> dict[str, list[TraceEvent]]: ...
+
     def to_orm(self, event: TraceEvent) -> object: ...
 
 
@@ -197,6 +205,30 @@ class TraceEventSpec[TEventOrm: TraceEventMixin](TraceEventSpecPort):
         )
         res = await session.execute(stmt)
         return [self.to_domain_fn(row) for row in res.scalars().all()]
+
+    async def list_by_trace_ids(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        trace_ids: Sequence[str],
+    ) -> dict[str, list[TraceEvent]]:
+        if not trace_ids:
+            return {}
+        stmt = (
+            select(self.model_cls)
+            .where(
+                self.model_cls.tenant_id == tenant_id,
+                self.model_cls.trace_id.in_(trace_ids),
+            )
+            .order_by(self.model_cls.created_at.asc())
+        )
+        res = await session.execute(stmt)
+        grouped: dict[str, list[TraceEvent]] = {}
+        for row in res.scalars().all():
+            event = self.to_domain_fn(row)
+            grouped.setdefault(event.trace_id, []).append(event)
+        return grouped
 
     def to_orm(self, event: TraceEvent) -> TEventOrm:
         return self.to_orm_fn(event)

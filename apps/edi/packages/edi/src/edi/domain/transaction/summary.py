@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Protocol
 
 from seedwork.domain.types import JsonDict, JsonValue
 
@@ -88,6 +90,150 @@ class TransactionPipelineState:
     delivery: TransactionStageState
     overall_status: TransactionOverallStatus
     failed_stage: TransactionStageName | None = None
+
+
+class StageDiagnosticRecord(Protocol):
+    """Structural contract for stage records providing status and failure diagnostics."""
+
+    @property
+    def status(self) -> MessageStatus | str | None: ...
+
+    @property
+    def error_code(self) -> str | None: ...
+
+    @property
+    def status_message(self) -> str | None: ...
+
+
+class GatewayDiagnosticRecord(Protocol):
+    """Structural contract for gateway delivery receipts providing status and HTTP code."""
+
+    @property
+    def status(self) -> MessageStatus | str | None: ...
+
+    @property
+    def error_code(self) -> str | None: ...
+
+    @property
+    def http_status_code(self) -> int | None: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class TransactionTraceDiagnostics:
+    """Canonical pipeline state plus resolved failure error metadata for a single trace."""
+
+    pipeline: TransactionPipelineState
+    error_code: str | None = None
+    status_message: str | None = None
+
+
+def summarize_json_status(jsons: Sequence[StageDiagnosticRecord]) -> str | None:
+    """Derive a rolled-up status string across a trace's EdiJson records."""
+    if not jsons:
+        return None
+    if any(
+        (j.status.value if isinstance(j.status, StrEnum) else str(j.status or "")).upper()
+        in FAILED_STATUSES
+        for j in jsons
+    ):
+        return MessageStatus.FAILED.value
+    if all(
+        (j.status.value if isinstance(j.status, StrEnum) else str(j.status or "")).upper()
+        in DELIVERED_STATUSES
+        for j in jsons
+    ):
+        return MessageStatus.DELIVERED.value
+    first_status = jsons[0].status
+    if first_status is None:
+        return None
+    return (first_status.value if isinstance(first_status, StrEnum) else str(first_status)).upper()
+
+
+def _normalized_status(status: MessageStatus | str | None) -> str:
+    if status is None:
+        return ""
+    return (status.value if isinstance(status, StrEnum) else str(status)).upper()
+
+
+def extract_trace_failure_details(
+    *,
+    msg: StageDiagnosticRecord | None,
+    jsons: Sequence[StageDiagnosticRecord],
+    gateways: Sequence[GatewayDiagnosticRecord],
+) -> tuple[str | None, str | None]:
+    """Extract the highest-signal error_code and human message from failed stage records."""
+    failed_gw = next(
+        (g for g in reversed(gateways) if _normalized_status(g.status) in FAILED_STATUSES),
+        None,
+    )
+    failed_json = next(
+        (j for j in jsons if _normalized_status(j.status) in FAILED_STATUSES),
+        None,
+    )
+    failed_msg = (
+        msg if msg is not None and _normalized_status(msg.status) in FAILED_STATUSES else None
+    )
+
+    error_code = (
+        (failed_gw.error_code if failed_gw else None)
+        or (failed_json.error_code if failed_json else None)
+        or (failed_msg.error_code if failed_msg else None)
+    )
+    status_message = (
+        (failed_json.status_message if failed_json else None)
+        or (failed_msg.status_message if failed_msg else None)
+        or (
+            f"Webhook delivery failed with HTTP {failed_gw.http_status_code}."
+            if failed_gw and failed_gw.http_status_code is not None
+            else None
+        )
+    )
+    return error_code, status_message
+
+
+def derive_trace_diagnostics(
+    *,
+    direction: str,
+    msg: StageDiagnosticRecord | None,
+    jsons: Sequence[StageDiagnosticRecord],
+    gateways: Sequence[GatewayDiagnosticRecord],
+    fallback_msg: StageDiagnosticRecord | None = None,
+    fallback_jsons: Sequence[StageDiagnosticRecord] = (),
+) -> TransactionTraceDiagnostics:
+    """Single source of truth for trace 3-stage state and surfaceable failure diagnostics."""
+    effective_msg = msg if msg is not None else fallback_msg
+    effective_jsons = jsons if jsons else fallback_jsons
+    latest_gw = gateways[-1] if gateways else None
+
+    msg_status = _normalized_status(effective_msg.status) or None if effective_msg else None
+    json_status = summarize_json_status(effective_jsons)
+    gw_status = _normalized_status(latest_gw.status) or None if latest_gw else None
+
+    pipeline = derive_transaction_pipeline_state(
+        direction=direction,
+        msg_status=msg_status,
+        json_status=json_status,
+        gw_status=gw_status,
+    )
+    if pipeline.overall_status != TransactionOverallStatus.FAILED:
+        return TransactionTraceDiagnostics(pipeline=pipeline)
+
+    error_code, status_message = extract_trace_failure_details(
+        msg=msg,
+        jsons=jsons,
+        gateways=gateways,
+    )
+    if error_code is None and status_message is None:
+        error_code, status_message = extract_trace_failure_details(
+            msg=effective_msg,
+            jsons=effective_jsons,
+            gateways=gateways,
+        )
+    return TransactionTraceDiagnostics(
+        pipeline=pipeline,
+        error_code=error_code,
+        status_message=status_message,
+    )
 
 
 def _coerce_ref_scalar(value: JsonValue) -> str | None:
@@ -292,7 +438,9 @@ class TransactionPage:
 __all__ = [
     "DELIVERED_STATUSES",
     "FAILED_STATUSES",
+    "GatewayDiagnosticRecord",
     "SortOrder",
+    "StageDiagnosticRecord",
     "TransactionListCriteria",
     "TransactionOverallStatus",
     "TransactionPage",
@@ -301,6 +449,10 @@ __all__ = [
     "TransactionStageName",
     "TransactionStageState",
     "TransactionSummary",
+    "TransactionTraceDiagnostics",
+    "derive_trace_diagnostics",
     "derive_transaction_pipeline_state",
     "extract_business_reference",
+    "extract_trace_failure_details",
+    "summarize_json_status",
 ]

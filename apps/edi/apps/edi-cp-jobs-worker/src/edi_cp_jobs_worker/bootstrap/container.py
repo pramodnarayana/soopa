@@ -14,7 +14,7 @@ from edi.application.use_cases.local_as2_profiles.handle_edi_app_subscribed_use_
     PlatformSubscriptionEventType,
 )
 from edi.bootstrap.container import create_edi_control_plane_uow
-from edi.domain.enums import EdiJobName, EdiOutboxSource
+from edi.domain.enums import EDI_CONFIG_APP_ID, EdiJobName, EdiOutboxSource
 from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort
 from outbox.adapters.inbound.outbox_drain_relay import OutboxDrainRelay
 from outbox.adapters.outbound.sqlalchemy_global_outbox_repository import (
@@ -148,6 +148,7 @@ class WorkerContainer:
 
         secret_store = SecretStoreProvider.from_settings(
             self.settings.secrets,
+            namespace=EDI_CONFIG_APP_ID,
             aws_settings=self.settings.aws,
         )
         subscription_use_case = HandleEdiAppSubscribedUseCase(

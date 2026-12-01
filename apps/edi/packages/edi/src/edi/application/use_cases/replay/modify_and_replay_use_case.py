@@ -7,6 +7,7 @@ import structlog
 from seedwork import generate_id
 from seedwork.domain.exceptions import Result
 from seedwork.id_registry import SystemIdPrefix
+from strace.domain import TraceReplayResultDTO
 
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.exceptions import (
@@ -19,6 +20,8 @@ from edi.domain.transaction.edi_message import EdiMessage
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
+
+_MODIFIED_STAGE_LABEL = "MODIFIED"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -39,7 +42,9 @@ class ModifyAndReplayUseCase:
     def __init__(self, uow: DataPlaneUnitOfWorkPort) -> None:
         self._uow = uow
 
-    async def execute(self, command: ModifyAndReplayCommand) -> Result[str, EdiError]:
+    async def execute(
+        self, command: ModifyAndReplayCommand
+    ) -> Result[TraceReplayResultDTO, EdiError]:
         original_msg = await self._uow.edi_messages.get_edi_message(
             command.original_trace_id, tenant_id=command.tenant_id
         )
@@ -55,12 +60,12 @@ class ModifyAndReplayUseCase:
         )
 
         if original_msg is not None:
-            created_trace_id = await self._handle_edi_message(
+            outcome = await self._handle_edi_message(
                 command=command,
                 new_trace_id=new_trace_id,
                 original=original_msg,
             )
-            return Result.ok(created_trace_id)
+            return Result.ok(outcome)
 
         original_json = await self._uow.edi_jsons.get_edi_json(
             command.original_trace_id, tenant_id=command.tenant_id
@@ -87,7 +92,7 @@ class ModifyAndReplayUseCase:
         command: ModifyAndReplayCommand,
         new_trace_id: str,
         original: EdiMessage,
-    ) -> str:
+    ) -> TraceReplayResultDTO:
         new_msg = original.clone_with_modified_payload(
             new_id=generate_id(DomainIdPrefix.EDI_MESSAGE.value),
             new_trace_id=new_trace_id,
@@ -103,7 +108,14 @@ class ModifyAndReplayUseCase:
             original_trace_id=command.original_trace_id,
             new_trace_id=new_trace_id,
         )
-        return new_trace_id
+        return TraceReplayResultDTO(
+            original_trace_id=new_msg.original_trace_id or command.original_trace_id,
+            parent_trace_id=new_msg.parent_trace_id or command.original_trace_id,
+            new_trace_id=new_msg.trace_id,
+            stage=_MODIFIED_STAGE_LABEL,
+            replay_count=new_msg.replay_count,
+            correlation_id=new_msg.correlation_id,
+        )
 
     async def _handle_edi_json(
         self,
@@ -111,7 +123,7 @@ class ModifyAndReplayUseCase:
         command: ModifyAndReplayCommand,
         new_trace_id: str,
         original: EdiJson,
-    ) -> Result[str, EdiError]:
+    ) -> Result[TraceReplayResultDTO, EdiError]:
         try:
             parsed_payload = json.loads(command.modified_payload)
         except json.JSONDecodeError as e:
@@ -143,4 +155,13 @@ class ModifyAndReplayUseCase:
             original_trace_id=command.original_trace_id,
             new_trace_id=new_trace_id,
         )
-        return Result.ok(new_trace_id)
+        return Result.ok(
+            TraceReplayResultDTO(
+                original_trace_id=new_json.original_trace_id or command.original_trace_id,
+                parent_trace_id=new_json.parent_trace_id or command.original_trace_id,
+                new_trace_id=new_json.trace_id,
+                stage=_MODIFIED_STAGE_LABEL,
+                replay_count=new_json.replay_count,
+                correlation_id=new_json.correlation_id,
+            )
+        )

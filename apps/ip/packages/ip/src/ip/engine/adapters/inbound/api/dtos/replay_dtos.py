@@ -79,7 +79,7 @@ def map_replay_result_to_http(dto: ReplayStageResultDTO) -> ReplayStageHttpRespo
         original_trace_id=dto.original_trace_id,
         parent_trace_id=dto.parent_trace_id,
         new_trace_id=dto.new_trace_id,
-        stage=dto.stage.value,
+        stage=str(dto.stage),
         replay_count=dto.replay_count,
         correlation_id=dto.correlation_id,
     )
@@ -88,14 +88,14 @@ def map_replay_result_to_http(dto: ReplayStageResultDTO) -> ReplayStageHttpRespo
 def map_bulk_replay_result_to_http(dto: BulkReplayStageResultDTO) -> BulkReplayHttpResponse:
     return BulkReplayHttpResponse(
         status="ACCEPTED",
-        stage=dto.stage.value,
+        stage=str(dto.stage),
         replayed_count=dto.replayed_count,
         succeeded_trace_ids=list(dto.succeeded_trace_ids),
         new_trace_ids=list(dto.new_trace_ids),
         failed_items=[
             BulkReplayFailureItemHttpResponse(
                 trace_id=item.trace_id,
-                error_code=item.error_code.value,
+                error_code=str(item.error_code),
                 message=item.message,
             )
             for item in dto.failed_items

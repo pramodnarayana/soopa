@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -9,6 +9,7 @@ import structlog
 from seedwork import generate_id
 from seedwork.domain.exceptions import Result
 from seedwork.id_registry import SystemIdPrefix
+from strace.domain import TraceBulkReplayResultDTO, TraceReplayResultDTO
 
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.exceptions import EdiError, TraceNotFoundEdiError
@@ -43,13 +44,42 @@ class EdiStageReplayProcessorPort(Protocol):
         self,
         uow: DataPlaneUnitOfWorkPort,
         request: EdiStageReplayRequest,
-    ) -> Result[str, EdiError]: ...
+    ) -> Result[TraceReplayResultDTO, EdiError]: ...
 
     async def bulk_replay(
         self,
         uow: DataPlaneUnitOfWorkPort,
         request: EdiBulkStageReplayRequest,
-    ) -> Result[int, EdiError]: ...
+    ) -> Result[TraceBulkReplayResultDTO, EdiError]: ...
+
+
+def _to_trace_replay_result(
+    cloned: EdiMessage | EdiJson,
+    *,
+    fallback_trace_id: str,
+    stage: ReplayCheckpoint,
+) -> TraceReplayResultDTO:
+    return TraceReplayResultDTO(
+        original_trace_id=cloned.original_trace_id or fallback_trace_id,
+        parent_trace_id=cloned.parent_trace_id or fallback_trace_id,
+        new_trace_id=cloned.trace_id,
+        stage=stage.value,
+        replay_count=cloned.replay_count,
+        correlation_id=cloned.correlation_id,
+    )
+
+
+async def _load_bulk_replay_messages(
+    uow: DataPlaneUnitOfWorkPort,
+    tenant_id: str,
+    unique_trace_ids: tuple[str, ...],
+) -> Result[Sequence[EdiMessage], EdiError]:
+    originals = await uow.edi_messages.get_edi_messages_by_traces(tenant_id, unique_trace_ids)
+    if len(originals) != len(unique_trace_ids):
+        found_ids = {m.trace_id for m in originals}
+        missing = [tid for tid in unique_trace_ids if tid not in found_ids]
+        return Result.fail(TraceNotFoundEdiError.for_trace_id(missing[0]))
+    return Result.ok(originals)
 
 
 class TransformStageReplayProcessor:
@@ -59,7 +89,7 @@ class TransformStageReplayProcessor:
         self,
         uow: DataPlaneUnitOfWorkPort,
         request: EdiStageReplayRequest,
-    ) -> Result[str, EdiError]:
+    ) -> Result[TraceReplayResultDTO, EdiError]:
         original_msg = await uow.edi_messages.get_edi_message(
             request.trace_id, tenant_id=request.tenant_id
         )
@@ -111,7 +141,13 @@ class TransformStageReplayProcessor:
                 edi_message_id=cloned_msg.id,
             )
             await uow.edi_messages.save(cloned_msg)
-            return Result.ok(new_trace_id)
+            return Result.ok(
+                _to_trace_replay_result(
+                    cloned_msg,
+                    fallback_trace_id=request.trace_id,
+                    stage=ReplayCheckpoint.TRANSFORM,
+                )
+            )
 
         if direction == EdiDirection.OUTBOUND:
             source_json = original_json
@@ -129,7 +165,13 @@ class TransformStageReplayProcessor:
                 trading_partner_id=cloned_json.trading_partner_id,
             )
             await uow.edi_jsons.save(cloned_json)
-            return Result.ok(new_trace_id)
+            return Result.ok(
+                _to_trace_replay_result(
+                    cloned_json,
+                    fallback_trace_id=request.trace_id,
+                    stage=ReplayCheckpoint.TRANSFORM,
+                )
+            )
 
         return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
 
@@ -137,18 +179,23 @@ class TransformStageReplayProcessor:
         self,
         uow: DataPlaneUnitOfWorkPort,
         request: EdiBulkStageReplayRequest,
-    ) -> Result[int, EdiError]:
+    ) -> Result[TraceBulkReplayResultDTO, EdiError]:
         unique_trace_ids = tuple(dict.fromkeys(request.trace_ids))
         if not unique_trace_ids:
-            return Result.ok(0)
+            return Result.ok(
+                TraceBulkReplayResultDTO(
+                    stage=ReplayCheckpoint.TRANSFORM.value,
+                    replayed_count=0,
+                    succeeded_trace_ids=(),
+                    new_trace_ids=(),
+                    failed_items=(),
+                )
+            )
 
-        originals = await uow.edi_messages.get_edi_messages_by_traces(
-            request.tenant_id, unique_trace_ids
-        )
-        if len(originals) != len(unique_trace_ids):
-            found_ids = {m.trace_id for m in originals}
-            missing = [tid for tid in unique_trace_ids if tid not in found_ids]
-            return Result.fail(TraceNotFoundEdiError.for_trace_id(missing[0]))
+        loaded = await _load_bulk_replay_messages(uow, request.tenant_id, unique_trace_ids)
+        if loaded.is_err:
+            return Result.fail(loaded.unwrap_err())
+        originals = loaded.unwrap()
 
         logger.info(
             "bulk_replay_transform.started",
@@ -172,7 +219,15 @@ class TransformStageReplayProcessor:
         await uow.edi_messages.save_all(originals)
         await uow.edi_messages.increment_replay_count(request.tenant_id, unique_trace_ids)
         await uow.edi_jsons.increment_replay_count(request.tenant_id, unique_trace_ids)
-        return Result.ok(len(originals))
+        return Result.ok(
+            TraceBulkReplayResultDTO(
+                stage=ReplayCheckpoint.TRANSFORM.value,
+                replayed_count=len(originals),
+                succeeded_trace_ids=tuple(original.trace_id for original in originals),
+                new_trace_ids=(),
+                failed_items=(),
+            )
+        )
 
 
 class DeliveryStageReplayProcessor:
@@ -182,7 +237,7 @@ class DeliveryStageReplayProcessor:
         self,
         uow: DataPlaneUnitOfWorkPort,
         request: EdiStageReplayRequest,
-    ) -> Result[str, EdiError]:
+    ) -> Result[TraceReplayResultDTO, EdiError]:
         original_msg = await uow.edi_messages.get_edi_message(
             request.trace_id, tenant_id=request.tenant_id
         )
@@ -226,7 +281,7 @@ class DeliveryStageReplayProcessor:
         uow: DataPlaneUnitOfWorkPort,
         request: EdiStageReplayRequest,
         original_msg: EdiMessage | None,
-    ) -> Result[str, EdiError]:
+    ) -> Result[TraceReplayResultDTO, EdiError]:
         source_jsons = await uow.edi_jsons.get_edi_jsons_by_trace_id(
             request.trace_id, request.tenant_id
         )
@@ -238,6 +293,7 @@ class DeliveryStageReplayProcessor:
             return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
 
         new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
+        cloned_jsons: list[EdiJson] = []
         for index, source_json in enumerate(source_jsons):
             new_id = generate_id(DomainIdPrefix.EDI_JSON.value)
             cloned_json = source_json.clone_for_delivery_retry(new_id, new_trace_id)
@@ -248,7 +304,14 @@ class DeliveryStageReplayProcessor:
                     transaction_type=cloned_json.transaction_type,
                 )
             await uow.edi_jsons.save(cloned_json)
-        return Result.ok(new_trace_id)
+            cloned_jsons.append(cloned_json)
+        return Result.ok(
+            _to_trace_replay_result(
+                cloned_jsons[0],
+                fallback_trace_id=request.trace_id,
+                stage=ReplayCheckpoint.DELIVERY,
+            )
+        )
 
     async def _replay_outbound(
         self,
@@ -256,7 +319,7 @@ class DeliveryStageReplayProcessor:
         request: EdiStageReplayRequest,
         original_msg: EdiMessage | None,
         original_json: EdiJson | None,
-    ) -> Result[str, EdiError]:
+    ) -> Result[TraceReplayResultDTO, EdiError]:
         source_msg = original_msg
         if not source_msg and original_json and original_json.parent_trace_id:
             source_msg = await uow.edi_messages.get_edi_message(
@@ -274,24 +337,35 @@ class DeliveryStageReplayProcessor:
             transaction_type=cloned_msg.transaction_type,
         )
         await uow.edi_messages.save(cloned_msg)
-        return Result.ok(new_trace_id)
+        return Result.ok(
+            _to_trace_replay_result(
+                cloned_msg,
+                fallback_trace_id=request.trace_id,
+                stage=ReplayCheckpoint.DELIVERY,
+            )
+        )
 
     async def bulk_replay(
         self,
         uow: DataPlaneUnitOfWorkPort,
         request: EdiBulkStageReplayRequest,
-    ) -> Result[int, EdiError]:
+    ) -> Result[TraceBulkReplayResultDTO, EdiError]:
         unique_trace_ids = tuple(dict.fromkeys(request.trace_ids))
         if not unique_trace_ids:
-            return Result.ok(0)
+            return Result.ok(
+                TraceBulkReplayResultDTO(
+                    stage=ReplayCheckpoint.DELIVERY.value,
+                    replayed_count=0,
+                    succeeded_trace_ids=(),
+                    new_trace_ids=(),
+                    failed_items=(),
+                )
+            )
 
-        originals = await uow.edi_messages.get_edi_messages_by_traces(
-            request.tenant_id, unique_trace_ids
-        )
-        if len(originals) != len(unique_trace_ids):
-            found_ids = {m.trace_id for m in originals}
-            missing = [tid for tid in unique_trace_ids if tid not in found_ids]
-            return Result.fail(TraceNotFoundEdiError.for_trace_id(missing[0]))
+        loaded = await _load_bulk_replay_messages(uow, request.tenant_id, unique_trace_ids)
+        if loaded.is_err:
+            return Result.fail(loaded.unwrap_err())
+        originals = loaded.unwrap()
 
         logger.info(
             "bulk_replay_deliver.started",
@@ -314,7 +388,15 @@ class DeliveryStageReplayProcessor:
 
         await uow.edi_messages.save_all(originals)
         await uow.edi_messages.increment_replay_count(request.tenant_id, unique_trace_ids)
-        return Result.ok(len(originals))
+        return Result.ok(
+            TraceBulkReplayResultDTO(
+                stage=ReplayCheckpoint.DELIVERY.value,
+                replayed_count=len(originals),
+                succeeded_trace_ids=tuple(original.trace_id for original in originals),
+                new_trace_ids=(),
+                failed_items=(),
+            )
+        )
 
 
 def build_default_edi_stage_replay_processors() -> Mapping[

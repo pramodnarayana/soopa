@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import cast
 
 from seedwork.domain.types import JsonDict, JsonValue
@@ -112,6 +113,27 @@ class SqlAlchemyApiGatewayRepository(TenantSqlAlchemyRepository, ApiGatewayRepos
         result = await self.session.execute(stmt)
         gw_records = result.scalars().all()
         return [self._to_domain_model(record) for record in gw_records]
+
+    async def get_api_gateways_by_trace_ids(
+        self, tenant_id: str, trace_ids: Sequence[str]
+    ) -> dict[str, list[ApiGatewayReceipt]]:
+        if not trace_ids:
+            return {}
+        tid_str = tenant_id if tenant_id is not None else None
+        stmt = (
+            select(ApiGateway)
+            .where(
+                ApiGateway.tenant_id == tid_str,
+                ApiGateway.trace_id.in_([str(tid) for tid in trace_ids]),
+            )
+            .order_by(ApiGateway.created_at.asc())
+        )
+        result = await self.session.execute(stmt)
+        grouped: dict[str, list[ApiGatewayReceipt]] = {}
+        for record in result.scalars().all():
+            receipt = self._to_domain_model(record)
+            grouped.setdefault(receipt.trace_id, []).append(receipt)
+        return grouped
 
     async def update_api_payload_status(
         self,

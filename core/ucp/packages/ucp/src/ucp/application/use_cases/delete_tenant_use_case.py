@@ -4,6 +4,7 @@ import structlog
 from seedwork.domain.exceptions import Result
 
 from ucp.application.use_cases._identity_error_translator import translate_identity_error
+from ucp.application.use_cases._security_guards import validate_mutable_tenant
 from ucp.domain.exceptions import TenantNotFoundError, UcpError
 from ucp.ports.outbound.uow_port import UcpUnitOfWorkPort
 
@@ -19,6 +20,12 @@ class DeleteTenantUseCase:
     ) -> Result[None, UcpError]:
         bound_logger = logger.bind(tenant_id=tenant_id)
         bound_logger.info("delete_tenant.started", idempotency_key=idempotency_key)
+
+        guard_res = validate_mutable_tenant(tenant_id, action="delete")
+        if guard_res.is_err:
+            err = guard_res.unwrap_err()
+            bound_logger.error("delete_tenant.protected_tenant", code=err.code.value)
+            return Result.fail(err)
 
         async with self.uow:
             tenant = await self.uow.tenant_repo.find_by_id(tenant_id)

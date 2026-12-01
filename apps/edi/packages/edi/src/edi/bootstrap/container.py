@@ -114,7 +114,7 @@ from edi.adapters.outbound.sftp.paramiko_sftp_tester import ParamikoSftpTesterAd
 from edi.adapters.outbound.transformer.infrastructure.adapters.bots_adapter import BotsEDIAdapter
 from edi.bootstrap.publisher_factory import create_edi_pipeline_publisher
 from edi.domain.constants import EdiConstants
-from edi.domain.enums import EdiOutboxSource
+from edi.domain.enums import EDI_CONFIG_APP_ID, EdiOutboxSource
 from edi.ports.outbound.storage_port import StoragePort
 from edi.ports.outbound.tenant_port import TenantPort
 
@@ -263,6 +263,7 @@ class Container(containers.DeclarativeContainer):
     vault_port = providers.Singleton(
         SecretStoreProvider.from_settings,
         settings=secrets_settings,
+        namespace=EDI_CONFIG_APP_ID,
         aws_settings=aws_settings,
     )
     payload_storage = providers.Singleton(

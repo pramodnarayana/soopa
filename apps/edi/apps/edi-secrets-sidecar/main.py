@@ -6,18 +6,20 @@ from typing import Protocol, cast
 
 import boto3
 import structlog
+from botocore.exceptions import BotoCoreError, ClientError
 from edi.config.constants import SecretCategory
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from secret_store import (
     PlatformSecretStoreSettings,
     atomic_write_secure_file,
+    compose_secret_prefix,
     ensure_secure_directory,
+    normalize_prefixed_ref,
 )
 from seedwork.infra.config import load_settings_safely
 from seedwork.infra.config_models import PlatformAwsSettings
 
 logger = structlog.get_logger(__name__)
-
-_DEFAULT_FILTER_PREFIX = "edi/"
 
 
 def _load_sidecar_settings() -> PlatformSecretStoreSettings:
@@ -51,37 +53,52 @@ def get_client(aws_settings: PlatformAwsSettings | None = None) -> SecretsManage
     return cast(SecretsManagerClient, boto3.client("secretsmanager", **client_kwargs))
 
 
+def _parse_expected_secret_parts(
+    secret_name: str,
+    *,
+    expected_prefix_parts: tuple[str, ...],
+) -> tuple[list[str], SecretCategory, str] | None:
+    """Validate ``[<prefix>/]<category>/<leaf_id>`` before fetching secret material from AWS."""
+    expected_prefix = "/".join(expected_prefix_parts)
+    try:
+        canonical = normalize_prefixed_ref(secret_name, secrets_prefix=expected_prefix)
+    except ValueError:
+        return None
+    parts = canonical.split("/")
+    if len(parts) != len(expected_prefix_parts) + 2:
+        return None
+
+    category_str, ref_id = parts[-2], parts[-1]
+    try:
+        category = SecretCategory(category_str)
+    except ValueError:
+        return None
+    return parts, category, ref_id
+
+
 def _process_secret(
     client: SecretsManagerClient,
     secret: dict[str, object],
     *,
     secrets_mount_path: str,
+    expected_prefix_parts: tuple[str, ...] = (),
 ) -> str | None:
     secret_name = str(secret.get("Name", ""))
     if not secret_name:
         return None
+
+    parsed = _parse_expected_secret_parts(
+        secret_name,
+        expected_prefix_parts=expected_prefix_parts,
+    )
+    if parsed is None:
+        logger.debug("ignoring_non_managed_secret", secret_name=secret_name)
+        return None
+    parts, category, ref_id = parsed
+
     response = client.get_secret_value(SecretId=secret_name)
     secret_string = response.get("SecretString")
     if not secret_string:
-        return None
-
-    parts = secret_name.strip("/").split("/")
-    if len(parts) == 2:
-        category_str, ref_id = parts[0], parts[1]
-    elif len(parts) == 3:
-        category_str, ref_id = parts[1], parts[2]
-    else:
-        logger.debug(
-            "ignoring_non_certificate_secret",
-            secret_name=secret_name,
-            parts_count=len(parts),
-        )
-        return None
-
-    try:
-        SecretCategory(category_str)
-    except ValueError:
-        logger.error("unknown_secret_category", category=category_str)
         return None
 
     file_path = os.path.join(secrets_mount_path, *parts)
@@ -98,7 +115,7 @@ def _process_secret(
 
     atomic_write_secure_file(resolved_path, secret_string.encode("utf-8"))
 
-    logger.info("secret_updated", secret_id=ref_id, category=category_str)
+    logger.info("secret_updated", secret_id=ref_id, category=category.value)
     return os.path.realpath(file_path)
 
 
@@ -139,7 +156,11 @@ def _reconcile_files(
                     )
 
 
-def sync_secrets(settings: PlatformSecretStoreSettings | None = None) -> None:
+def sync_secrets(
+    settings: PlatformSecretStoreSettings | None = None,
+    *,
+    client: SecretsManagerClient | None = None,
+) -> None:
     resolved_settings = settings or _load_sidecar_settings()
     if not resolved_settings.backend.requires_sync_sidecar:
         ensure_secure_directory(Path(resolved_settings.mount_path))
@@ -150,13 +171,22 @@ def sync_secrets(settings: PlatformSecretStoreSettings | None = None) -> None:
         )
         return
 
-    aws_settings = load_settings_safely(PlatformAwsSettings)
-    resolved_settings.validate_against_aws(aws_settings)
-    client = get_client(aws_settings)
+    if client is None:
+        aws_settings = load_settings_safely(PlatformAwsSettings)
+        resolved_settings.validate_against_aws(aws_settings)
+        resolved_client = get_client(aws_settings)
+    else:
+        resolved_client = client
+    effective_prefix = (
+        compose_secret_prefix(resolved_settings.filter_prefix)
+        if resolved_settings.filter_prefix
+        else compose_secret_prefix(resolved_settings.prefix, EDI_CONFIG_APP_ID)
+    )
+    prefix_parts = tuple(effective_prefix.split("/")) if effective_prefix else ()
+    filter_prefix = f"{effective_prefix}/" if effective_prefix else ""
+
     try:
-        paginator = client.get_paginator("list_secrets")
-        filter_prefix = resolved_settings.filter_prefix or _DEFAULT_FILTER_PREFIX
-        prefix_parts = [p for p in filter_prefix.strip("/").split("/") if p]
+        paginator = resolved_client.get_paginator("list_secrets")
 
         if prefix_parts:
             filters = [{"Key": "name", "Values": [filter_prefix]}]
@@ -174,9 +204,10 @@ def sync_secrets(settings: PlatformSecretStoreSettings | None = None) -> None:
                 for secret in secret_list:
                     if isinstance(secret, dict):
                         file_path = _process_secret(
-                            client,
+                            resolved_client,
                             secret,
                             secrets_mount_path=resolved_settings.mount_path,
+                            expected_prefix_parts=prefix_parts,
                         )
                         if file_path:
                             active_files.add(file_path)
@@ -188,8 +219,8 @@ def sync_secrets(settings: PlatformSecretStoreSettings | None = None) -> None:
         )
 
         logger.info("secrets_sync_completed", mount_path=resolved_settings.mount_path)
-    except Exception as e:
-        logger.exception("secrets_sync_failed", error=str(e))
+    except (BotoCoreError, ClientError, OSError, ValueError, RuntimeError) as exc:
+        logger.exception("secrets_sync_failed", error=str(exc))
 
 
 async def async_main() -> None:

@@ -181,7 +181,7 @@ async def update_user(
 async def toggle_status(
     request: Request,
     dto: ToggleUserStatusRequest,
-    _: Annotated[IdentityContext, Depends(require_tenant_member)],
+    identity: Annotated[IdentityContext, Depends(require_tenant_member)],
     tenant_id: str = Path(...),
     user_id: str = Path(...),
     session: AsyncSession = Depends(get_db_session),
@@ -195,6 +195,7 @@ async def toggle_status(
         tenant_id=canonical_tenant_id,
         user_id=user_id,
         is_active=(dto.action == ToggleUserAction.ACTIVATE),
+        actor_user_id=identity.subject,
     )
 
     res = await use_case.execute(command)
@@ -208,7 +209,7 @@ async def toggle_status(
 @inject
 async def delete_user(
     request: Request,
-    _: Annotated[IdentityContext, Depends(require_tenant_member)],
+    identity: Annotated[IdentityContext, Depends(require_tenant_member)],
     tenant_id: str = Path(...),
     user_id: str = Path(...),
     session: AsyncSession = Depends(get_db_session),
@@ -221,6 +222,7 @@ async def delete_user(
     command = DeleteUserCommand(
         tenant_id=canonical_tenant_id,
         user_id=user_id,
+        actor_user_id=identity.subject,
     )
 
     res = await use_case.execute(command)

@@ -16,12 +16,14 @@ from secret_store.ports.secret_path_resolver_port import MountedSecretPathResolv
 from secret_store.ports.secret_store_port import (
     Category,
     SecretStorePort,
+    build_prefixed_secret_ref,
+    compose_secret_prefix,
     normalize_prefixed_category_ref,
+    normalize_prefixed_ref,
 )
 
 logger = structlog.get_logger(__name__)
 
-DEFAULT_KEY_CATEGORY = "keys"
 SECURE_DIRECTORY_MODE = 0o700
 SECURE_FILE_MODE = 0o600
 
@@ -76,9 +78,9 @@ class FileSystemSecretStoreAdapter(SecretStorePort):
     ) -> None:
         self._secrets_mount_path = Path(secrets_mount_path).resolve()
         ensure_secure_directory(self._secrets_mount_path)
-        self._secrets_prefix = (
+        self._secrets_prefix = compose_secret_prefix(
             secrets_prefix if secrets_prefix is not None else os.getenv("SECRETS_PREFIX", "")
-        ).strip("/")
+        )
         self._path_resolver = path_resolver
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._locks_lock = asyncio.Lock()
@@ -118,23 +120,30 @@ class FileSystemSecretStoreAdapter(SecretStorePort):
         self, private_key_pem: bytes, category: Category | None = None
     ) -> str:
         """Stores a private key on the filesystem and returns its reference path."""
-        category_name = (category if category else DEFAULT_KEY_CATEGORY).strip("/")
         key_id = generate_id(SystemIdPrefix.GENERIC)
-        relative_path = (
-            f"{self._secrets_prefix}/{category_name}/{key_id}"
-            if self._secrets_prefix
-            else f"{category_name}/{key_id}"
+        relative_path = build_prefixed_secret_ref(
+            category,
+            key_id,
+            secrets_prefix=self._secrets_prefix,
         )
-        target_path = self._resolve_mounted_path(relative_path)
+        return await self._write_canonical_secret(relative_path, private_key_pem)
+
+    async def store_secret_at_ref(self, secret_ref: str, secret_value: bytes) -> str:
+        """Store secret bytes atomically at a validated namespace-scoped reference path."""
+        canonical_ref = normalize_prefixed_ref(secret_ref, secrets_prefix=self._secrets_prefix)
+        return await self._write_canonical_secret(canonical_ref, secret_value)
+
+    async def _write_canonical_secret(self, canonical_ref: str, secret_value: bytes) -> str:
+        target_path = self._resolve_mounted_path(canonical_ref)
         if target_path is None:
-            raise ValueError(f"Invalid secret path reference: {relative_path}")
+            raise ValueError(f"Invalid secret path reference: {canonical_ref}")
 
-        lock = await self._get_lock(relative_path)
+        lock = await self._get_lock(canonical_ref)
         async with lock:
-            await asyncio.to_thread(self._atomic_write_key, target_path, private_key_pem)
+            await asyncio.to_thread(self._atomic_write_key, target_path, secret_value)
 
-        logger.info("secret_stored_on_filesystem", path=str(target_path), ref=relative_path)
-        return relative_path
+        logger.info("secret_stored_on_filesystem", path=str(target_path), ref=canonical_ref)
+        return canonical_ref
 
     @staticmethod
     def _atomic_write_key(target_path: Path, data: bytes) -> None:
@@ -142,15 +151,16 @@ class FileSystemSecretStoreAdapter(SecretStorePort):
 
     async def retrieve_secret(self, vault_ref: str) -> bytes:
         """Retrieves any secret (private key, certificate, or credential) from the filesystem."""
-        target_path = self._resolve_mounted_path(vault_ref)
+        canonical_ref = normalize_prefixed_ref(vault_ref, secrets_prefix=self._secrets_prefix)
+        target_path = self._resolve_mounted_path(canonical_ref)
         if target_path is None or not target_path.is_file():
-            raise ValueError(f"Secret not found: {vault_ref}")
+            raise ValueError(f"Secret not found: {canonical_ref}")
 
-        lock = await self._get_lock(vault_ref)
+        lock = await self._get_lock(canonical_ref)
         async with lock:
             val = await asyncio.to_thread(target_path.read_bytes)
             if not val:
-                raise ValueError(f"Secret value is empty: {vault_ref}")
+                raise ValueError(f"Secret value is empty: {canonical_ref}")
             return val
 
     async def retrieve_private_key(self, vault_ref: str) -> bytes:
@@ -159,10 +169,11 @@ class FileSystemSecretStoreAdapter(SecretStorePort):
 
     async def delete_secret(self, vault_ref: str) -> None:
         """Deletes a secret reference from the filesystem."""
+        canonical_ref = normalize_prefixed_ref(vault_ref, secrets_prefix=self._secrets_prefix)
         async with self._locks_lock:
-            self._locks.pop(vault_ref, None)
+            self._locks.pop(canonical_ref, None)
 
-        target_path = self._resolve_mounted_path(vault_ref)
+        target_path = self._resolve_mounted_path(canonical_ref)
         if target_path is not None and target_path.is_file():
             await asyncio.to_thread(target_path.unlink, missing_ok=True)
-            logger.info("secret_deleted_from_filesystem", ref=vault_ref)
+            logger.info("secret_deleted_from_filesystem", ref=canonical_ref)

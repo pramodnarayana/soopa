@@ -12,6 +12,11 @@ from strace.domain.lineage import (
     aggregate_trace_lineage_attempts,
     extract_deepest_lineage_context,
 )
+from strace.domain.replay import (
+    TraceBulkReplayFailureItemDTO,
+    TraceBulkReplayResultDTO,
+    TraceReplayResultDTO,
+)
 from strace.domain.trace_event import (
     TracedAggregateRoot,
     TraceErrorDetails,
@@ -20,12 +25,15 @@ from strace.domain.trace_event import (
 
 __all__ = [
     "HasTraceLineageFields",
+    "TraceBulkReplayFailureItemDTO",
+    "TraceBulkReplayResultDTO",
     "TraceErrorDetails",
     "TraceEvent",
     "TraceEventType",
     "TraceLineageContext",
     "TraceLineageItemDTO",
     "TraceReplayMetadata",
+    "TraceReplayResultDTO",
     "TraceStageAttemptRow",
     "TraceStatus",
     "TracedAggregateRoot",

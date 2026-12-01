@@ -23,11 +23,8 @@ from edi.application.use_cases.replay.replay_stage_use_case import (
 from edi.application.use_cases.replay.stage_replay_processor import (
     EdiStageReplayProcessorPort,
 )
-from edi.application.use_cases.routing_resolution_use_case import (
-    ResolveRoutingContextQuery,
-    RoutingResolutionUseCase,
-)
 from edi.application.use_cases.trace.get_edi_trace_lineage_use_case import (
+    EdiTraceLineageAttemptDTO,
     GetEdiTraceLineageQuery,
     GetEdiTraceLineageUseCase,
 )
@@ -46,13 +43,14 @@ from edi.domain.transaction.summary import (
     SortOrder,
     TransactionOverallStatus,
     TransactionSortField,
+    TransactionStageState,
 )
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 from fastapi import APIRouter, Depends, Header, Query
 from identity.domain.authorization import Capability
 from identity.domain.identity_context import IdentityContext
 from pydantic import BaseModel, Field
-from strace.domain import TraceLineageItemDTO
+from strace.domain import TraceBulkReplayResultDTO, TraceReplayResultDTO
 
 from unified_api.adapters.inbound.http.dependencies.edi.auth import (
     get_current_tenant_id,
@@ -100,6 +98,13 @@ class EdiTraceResponse(BaseModel):
     trace_events: list[TraceEventDTO] = Field(default_factory=list)
     trading_partner_id: str | None = None
     trading_partner_name: str | None = None
+    overall_status: str = TransactionOverallStatus.IN_PROGRESS.value
+    ingest_status: str = TransactionStageState.PENDING.value
+    transform_status: str = TransactionStageState.PENDING.value
+    delivery_status: str = TransactionStageState.PENDING.value
+    failed_stage: str | None = None
+    error_code: str | None = None
+    status_message: str | None = None
 
 
 class BulkReplayRequest(BaseModel):
@@ -112,24 +117,62 @@ class ReplayRequest(BaseModel):
 
 
 class ReplayResponse(BaseModel):
-    status: str
+    status: str = "accepted"
+    original_trace_id: str
+    parent_trace_id: str
+    new_trace_id: str
+    stage: str
+    replay_count: int
+    correlation_id: str | None = None
+
+
+class BulkReplayFailureItemResponse(BaseModel):
     trace_id: str
-    replay_trace_id: str
+    error_code: str
+    message: str
 
 
 class BulkReplayResponse(BaseModel):
-    status: str
-    processed_count: int
+    status: str = "accepted"
+    stage: str
+    replayed_count: int
+    succeeded_trace_ids: list[str] = Field(default_factory=list)
+    new_trace_ids: list[str] = Field(default_factory=list)
+    failed_items: list[BulkReplayFailureItemResponse] = Field(default_factory=list)
 
 
 class ModifyAndReplayRequest(BaseModel):
     modified_payload: str
 
 
-class ModifyAndReplayResponse(BaseModel):
-    status: str
-    original_trace_id: str
-    new_trace_id: str
+def _map_replay_outcome_to_http(outcome: TraceReplayResultDTO) -> ReplayResponse:
+    return ReplayResponse(
+        status="accepted",
+        original_trace_id=outcome.original_trace_id,
+        parent_trace_id=outcome.parent_trace_id,
+        new_trace_id=outcome.new_trace_id,
+        stage=outcome.stage,
+        replay_count=outcome.replay_count,
+        correlation_id=outcome.correlation_id,
+    )
+
+
+def _map_bulk_replay_outcome_to_http(outcome: TraceBulkReplayResultDTO) -> BulkReplayResponse:
+    return BulkReplayResponse(
+        status="accepted",
+        stage=outcome.stage,
+        replayed_count=outcome.replayed_count,
+        succeeded_trace_ids=list(outcome.succeeded_trace_ids),
+        new_trace_ids=list(outcome.new_trace_ids),
+        failed_items=[
+            BulkReplayFailureItemResponse(
+                trace_id=item.trace_id,
+                error_code=item.error_code,
+                message=item.message,
+            )
+            for item in outcome.failed_items
+        ],
+    )
 
 
 @router.get("", response_model=TransactionListResponse, dependencies=[_REQUIRE_TRANSACTIONS_READ])
@@ -194,7 +237,7 @@ async def list_transactions(
 @router.post(
     "/{trace_id}/modify-and-replay",
     status_code=202,
-    response_model=ModifyAndReplayResponse,
+    response_model=ReplayResponse,
     dependencies=[_REQUIRE_TRANSACTIONS_WRITE],
 )
 async def modify_and_replay_transaction(
@@ -203,7 +246,7 @@ async def modify_and_replay_transaction(
     tenant_id: str = Depends(get_current_tenant_id),
     identity: IdentityContext = Depends(get_identity_context),
     uow: DataPlaneUnitOfWorkPort = Depends(get_data_plane_uow),
-) -> ModifyAndReplayResponse:
+) -> ReplayResponse:
     actor = _resolve_actor(identity)
     log = logger.bind(tenant_id=tenant_id, trace_id=trace_id, actor=actor)
     log.info("modify_and_replay_transaction.received")
@@ -225,11 +268,9 @@ async def modify_and_replay_transaction(
                 reason=err.message,
             )
             raise_http_for_edi_error(err)
-        new_trace_id = replay_res.unwrap()
-    log.info("modify_and_replay_transaction.accepted", new_trace_id=new_trace_id)
-    return ModifyAndReplayResponse(
-        status="accepted", original_trace_id=trace_id, new_trace_id=new_trace_id
-    )
+        outcome = replay_res.unwrap()
+    log.info("modify_and_replay_transaction.accepted", new_trace_id=outcome.new_trace_id)
+    return _map_replay_outcome_to_http(outcome)
 
 
 @router.get(
@@ -247,7 +288,7 @@ async def get_edi_trace(
     log.info("get_edi_trace.received")
 
     async with uow:
-        trace_res = await GetEdiTraceUseCase(uow).execute(
+        trace_res = await GetEdiTraceUseCase(uow, routing_uow=uow).execute(
             GetEdiTraceQuery(tenant_id=tenant_id, trace_id=trace_id)
         )
         if trace_res.is_err:
@@ -256,49 +297,42 @@ async def get_edi_trace(
             raise_http_for_edi_error(err)
         result = trace_res.unwrap()
 
-        log.info(
-            "get_edi_trace.use_case_result",
-            has_edi_message=result.edi_message is not None,
-            edi_json_count=len(result.edi_jsons),
-            api_gateway_count=len(result.api_gateways),
-            trace_event_count=len(result.trace_events),
-        )
+    log.info(
+        "get_edi_trace.use_case_result",
+        has_edi_message=result.edi_message is not None,
+        edi_json_count=len(result.edi_jsons),
+        api_gateway_count=len(result.api_gateways),
+        trace_event_count=len(result.trace_events),
+    )
 
-        routing_ctx = await RoutingResolutionUseCase(uow).execute(
-            ResolveRoutingContextQuery(
-                tenant_id=tenant_id,
-                edi_message=result.edi_message,
-                edi_jsons=result.edi_jsons,
-            )
-        )
-
-        resolved_partner_id = (
-            routing_ctx.trading_partner_id
-            or (result.edi_message.trading_partner_id if result.edi_message else None)
-            or (result.edi_jsons[0].trading_partner_id if result.edi_jsons else None)
-        )
-
-        return EdiTraceResponse(
-            edi_message=routing_ctx.enrich_message(result.edi_message),
-            edi_json=list(result.edi_jsons),
-            api_gateway=list(result.api_gateways),
-            trace_events=list(result.trace_events),
-            trading_partner_id=resolved_partner_id,
-            trading_partner_name=routing_ctx.trading_partner_name,
-        )
+    return EdiTraceResponse(
+        edi_message=result.edi_message,
+        edi_json=list(result.edi_jsons),
+        api_gateway=list(result.api_gateways),
+        trace_events=list(result.trace_events),
+        trading_partner_id=result.trading_partner_id,
+        trading_partner_name=result.trading_partner_name,
+        overall_status=result.overall_status,
+        ingest_status=result.ingest_status,
+        transform_status=result.transform_status,
+        delivery_status=result.delivery_status,
+        failed_stage=result.failed_stage,
+        error_code=result.error_code,
+        status_message=result.status_message,
+    )
 
 
 @router.get(
     "/{trace_id}/lineage",
-    response_model=list[TraceLineageItemDTO],
+    response_model=list[EdiTraceLineageAttemptDTO],
     dependencies=[_REQUIRE_TRANSACTIONS_READ],
 )
 async def get_edi_trace_lineage(
     trace_id: str,
     tenant_id: str = Depends(get_current_tenant_id),
     uow: DataPlaneUnitOfWorkPort = Depends(get_data_plane_uow),
-) -> list[TraceLineageItemDTO]:
-    """Returns the full lineage of replay attempts for a given trace."""
+) -> list[EdiTraceLineageAttemptDTO]:
+    """Returns enriched replay attempt lineage and per-attempt diagnostics for a trace."""
     log = logger.bind(tenant_id=tenant_id, trace_id=trace_id)
     log.info("get_edi_trace_lineage.received")
     async with uow:
@@ -342,9 +376,9 @@ async def replay_transaction(
             err = replay_res.unwrap_err()
             log.error("replay_transaction.failed", error_code=err.code, reason=err.message)
             raise_http_for_edi_error(err)
-        replay_trace_id = replay_res.unwrap()
-    log.info("replay_transaction.accepted", replay_trace_id=replay_trace_id)
-    return ReplayResponse(status="accepted", trace_id=trace_id, replay_trace_id=replay_trace_id)
+        outcome = replay_res.unwrap()
+    log.info("replay_transaction.accepted", replay_trace_id=outcome.new_trace_id)
+    return _map_replay_outcome_to_http(outcome)
 
 
 @router.post(
@@ -385,7 +419,7 @@ async def bulk_replay(
             err = bulk_res.unwrap_err()
             log.error("bulk_replay_transaction.failed", error_code=err.code, reason=err.message)
             raise_http_for_edi_error(err)
-        processed = bulk_res.unwrap()
+        outcome = bulk_res.unwrap()
 
-    log.info("bulk_replay_transaction.accepted", processed_count=processed)
-    return BulkReplayResponse(status="accepted", processed_count=processed)
+    log.info("bulk_replay_transaction.accepted", processed_count=outcome.replayed_count)
+    return _map_bulk_replay_outcome_to_http(outcome)

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import structlog
+from strace.domain import TraceBulkReplayFailureItemDTO, TraceBulkReplayResultDTO
 
 from ip.engine.application.use_cases.replay.replay_stage_use_case import (
     ReplayStage,
@@ -15,30 +16,14 @@ from ip.engine.application.use_cases.replay.replay_stage_use_case import (
 )
 from ip.engine.application.use_cases.replay.stage_replay_processor import StageReplayProcessorPort
 from ip.engine.domain.enums import PipelineStage
-from ip.engine.domain.exceptions import IpError, IpErrorCode, Result
+from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkProviderPort
 
 logger = structlog.get_logger(__name__)
 
 
-@dataclass(frozen=True, kw_only=True)
-class BulkReplayFailureItemDTO:
-    """Details of a single trace that could not be replayed during a bulk replay operation."""
-
-    trace_id: str
-    error_code: IpErrorCode
-    message: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class BulkReplayStageResultDTO:
-    """Structured result of a bulk stage replay operation."""
-
-    stage: ReplayStage
-    replayed_count: int
-    succeeded_trace_ids: tuple[str, ...]
-    new_trace_ids: tuple[str, ...]
-    failed_items: tuple[BulkReplayFailureItemDTO, ...] = ()
+BulkReplayFailureItemDTO = TraceBulkReplayFailureItemDTO
+BulkReplayStageResultDTO = TraceBulkReplayResultDTO
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -83,8 +68,8 @@ class BulkReplayStageUseCase:
         unique_trace_ids = list(dict.fromkeys(t for t in command.trace_ids if t))
         if not unique_trace_ids:
             return Result.ok(
-                BulkReplayStageResultDTO(
-                    stage=replay_stage,
+                TraceBulkReplayResultDTO(
+                    stage=replay_stage.value,
                     replayed_count=0,
                     succeeded_trace_ids=(),
                     new_trace_ids=(),
@@ -95,7 +80,7 @@ class BulkReplayStageUseCase:
         shard_id, shard_dsn = shard_res.unwrap()
         succeeded: list[str] = []
         new_traces: list[str] = []
-        failures: list[BulkReplayFailureItemDTO] = []
+        failures: list[TraceBulkReplayFailureItemDTO] = []
 
         async with self._uow_provider.get_data_plane_uow(
             command.tenant_id, shard_id, shard_dsn
@@ -117,9 +102,9 @@ class BulkReplayStageUseCase:
                 else:
                     err = res.unwrap_err()
                     failures.append(
-                        BulkReplayFailureItemDTO(
+                        TraceBulkReplayFailureItemDTO(
                             trace_id=trace_id,
-                            error_code=err.code,
+                            error_code=err.code.value,
                             message=err.message,
                         )
                     )
@@ -136,8 +121,8 @@ class BulkReplayStageUseCase:
             actor=command.actor,
         )
         return Result.ok(
-            BulkReplayStageResultDTO(
-                stage=replay_stage,
+            TraceBulkReplayResultDTO(
+                stage=replay_stage.value,
                 replayed_count=len(succeeded),
                 succeeded_trace_ids=tuple(succeeded),
                 new_trace_ids=tuple(new_traces),

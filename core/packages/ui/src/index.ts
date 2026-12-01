@@ -1,6 +1,6 @@
 export * from './components/AppNotSubscribed';
 export * from './components/code-editor';
-export * from './components/observability';
+export * from './components/strace';
 export * from './components/ui/activity-heatmap';
 export * from './components/ui/alert';
 export * from './components/ui/badge';
@@ -61,6 +61,7 @@ export * from './features/webhooks/types';
 export * from './features/webhooks/WebhooksPage';
 export * from './lib/date-time';
 export * from './lib/time-series';
+export * from './lib/use-clipboard-copy';
 export * from './lib/utils';
 export * from './network';
 export * from './observability';
