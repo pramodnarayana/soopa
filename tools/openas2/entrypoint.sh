@@ -3,12 +3,24 @@ set -e
 
 echo "Starting Mock OpenAS2 Partner..."
 
-if [ -n "$FLOWWOLF_AS2_URL" ]; then
-    RESOLVED_URL=$(printf '%s\n' "$FLOWWOLF_AS2_URL" | sed -E \
+replace_url_placeholder() {
+    local placeholder="$1"
+    local raw_url="$2"
+    local resolved_url escaped_url
+    resolved_url=$(printf '%s\n' "$raw_url" | sed -E \
         -e 's#^([a-zA-Z][a-zA-Z0-9+.-]*://([^@/]+@)?)(localhost|127\.0\.0\.1)([:/?#]|$)#\1host.docker.internal\4#')
-    ESCAPED_URL=$(printf '%s\n' "$RESOLVED_URL" | sed -e 's/\\/\\\\/g; s/|/\\|/g; s/&/\\&/g')
-    sed -i "s|__FLOWWOLF_AS2_URL_PLACEHOLDER__|${ESCAPED_URL}|g" /opt/openas2/config/partnerships.xml
-    echo "Configured OpenAS2 target AS2 URL: $RESOLVED_URL"
+    escaped_url=$(printf '%s\n' "$resolved_url" | sed -e 's/\\/\\\\/g; s/|/\\|/g; s/&/\\&/g')
+    sed -i "s|${placeholder}|${escaped_url}|g" /opt/openas2/config/partnerships.xml
+    echo "Configured OpenAS2 ${placeholder} -> ${resolved_url}"
+}
+
+GREATLAKES_RESOLVED_URL="${FLOWWOLF_AS2_URL:-http://greatlakes.as2.localhost:8001/inbox}"
+GREATLAKES_TEST_RESOLVED_URL="${FLOWWOLF_TEST_AS2_URL:-http://greatlakes.test.as2.localhost:8001/inbox}"
+replace_url_placeholder "__GREATLAKES_AS2_URL_PLACEHOLDER__" "$GREATLAKES_RESOLVED_URL"
+replace_url_placeholder "__GREATLAKES_TEST_AS2_URL_PLACEHOLDER__" "$GREATLAKES_TEST_RESOLVED_URL"
+
+if [ -n "$FLOWWOLF_AS2_URL" ]; then
+    replace_url_placeholder "__FLOWWOLF_AS2_URL_PLACEHOLDER__" "$FLOWWOLF_AS2_URL"
 fi
 
 if [ "$#" -gt 0 ]; then

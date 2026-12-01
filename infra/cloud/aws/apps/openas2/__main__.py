@@ -8,6 +8,7 @@ import json
 
 import pulumi
 import pulumi_aws as aws
+from config_validation import derive_default_test_as2_id, validate_as2_id
 from infra_seedwork import ObservabilityDefaults, StackEnvironment
 from infra_seedwork.ecr import attach_ecr_lifecycle_policy
 from infra_seedwork.ecs import provision_fargate_service
@@ -172,8 +173,19 @@ test_tenant_slug = validate_dns_label(
     "staging-test" if raw_test_tenant_slug is None else raw_test_tenant_slug,
     field_name="test_tenant_slug",
 )
+raw_test_as2_id = config.get("test_as2_id")
+test_as2_id = (
+    derive_default_test_as2_id(test_tenant_slug)
+    if raw_test_as2_id is None
+    else validate_as2_id(raw_test_as2_id, field_name="test_as2_id")
+)
+outbox_container_path = f"/opt/openas2/data/outbox/{test_as2_id}"
+
 flowwolf_as2_url = pulumi.Output.concat(
     "https://", test_tenant_slug, ".as2.", staging_domain, "/inbox"
+)
+flowwolf_test_as2_url = pulumi.Output.concat(
+    "https://", test_tenant_slug, ".test.as2.", staging_domain, "/inbox"
 )
 
 fargate_service = provision_fargate_service(
@@ -191,13 +203,14 @@ fargate_service = provision_fargate_service(
     memory="1024",
     environment_vars=[
         {"name": "FLOWWOLF_AS2_URL", "value": flowwolf_as2_url},
+        {"name": "FLOWWOLF_TEST_AS2_URL", "value": flowwolf_test_as2_url},
     ],
     bucket_arns=[outbox_bucket.arn, outbox_bucket.arn.apply(lambda arn: f"{arn}/*")],
     volumes=[{"name": "outbox-volume"}],
     app_mount_points=[
         {
             "sourceVolume": "outbox-volume",
-            "containerPath": f"/opt/openas2/data/outbox/FLOWWOLF_{_env.upper()}_AS2",
+            "containerPath": outbox_container_path,
             "readOnly": False,
         }
     ],
@@ -206,10 +219,10 @@ fargate_service = provision_fargate_service(
         "image": "amazon/aws-cli:2.15.11",
         "entryPoint": ["sh", "-c"],
         "command": [
-            f"mkdir -p /opt/openas2/data/outbox/FLOWWOLF_{_env.upper()}_AS2/.staging && while true; do "
-            f"if aws s3 mv s3://{target_bucket_name} /opt/openas2/data/outbox/FLOWWOLF_{_env.upper()}_AS2/.staging --recursive; then "
-            f"for f in /opt/openas2/data/outbox/FLOWWOLF_{_env.upper()}_AS2/.staging/*; do "
-            f'[ -e "$f" ] && (mv "$f" /opt/openas2/data/outbox/FLOWWOLF_{_env.upper()}_AS2/ || echo "Failed to move $f" >&2); '
+            f"mkdir -p {outbox_container_path}/.staging && while true; do "
+            f"if aws s3 mv s3://{target_bucket_name} {outbox_container_path}/.staging --recursive; then "
+            f"for f in {outbox_container_path}/.staging/*; do "
+            f'[ -e "$f" ] && (mv "$f" {outbox_container_path}/ || echo "Failed to move $f" >&2); '
             f"done; "
             f"fi; "
             f"sleep 30; done",
@@ -218,7 +231,7 @@ fargate_service = provision_fargate_service(
         "mountPoints": [
             {
                 "sourceVolume": "outbox-volume",
-                "containerPath": f"/opt/openas2/data/outbox/FLOWWOLF_{_env.upper()}_AS2",
+                "containerPath": outbox_container_path,
                 "readOnly": False,
             }
         ],

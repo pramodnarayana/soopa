@@ -7,22 +7,22 @@
              email="as2@openas2.local"/>
 
     <!-- ========================================== -->
-    <!--      GREATLAKES LOCAL (SELF-SERVICE)       -->
+    <!--      GREATLAKES (LOCAL & STAGING)          -->
     <!-- ========================================== -->
-    <partner name="GREATLAKES_LOCAL"
+    <partner name="GREATLAKES"
              as2_id="GREATLAKES_AS2"
              x509_alias="flowwolf_as2_alias"
              email="as2@greatlakes.as2.localhost"/>
 
-    <!-- OUTBOUND: OpenAS2 -> Greatlakes PROD (Host-Routed Local AS2 Server) -->
-    <partnership name="OPENAS2-to-GREATLAKES-LOCAL">
+    <!-- OUTBOUND: OpenAS2 -> Greatlakes PROD (Host-Routed AS2 Server) -->
+    <partnership name="OPENAS2-to-GREATLAKES">
         <sender name="OPENAS2"/>
-        <receiver name="GREATLAKES_LOCAL"/>
+        <receiver name="GREATLAKES"/>
         <pollerConfig enabled="true"/>
         <attribute name="protocol"                         value="as2"/>
         <attribute name="content_transfer_encoding"        value="binary"/>
         <attribute name="subject"                          value="Inbound test from OPEN_AS2 to GREATLAKES_AS2"/>
-        <attribute name="as2_url"                          value="http://greatlakes.as2.localhost:8001/inbox"/>
+        <attribute name="as2_url"                          value="__GREATLAKES_AS2_URL_PLACEHOLDER__"/>
         <attribute name="as2_mdn_to"                       value="as2@openas2.local"/>
         <attribute name="as2_mdn_options"                  value="signed-receipt-protocol=optional, pkcs7-signature; signed-receipt-micalg=optional, sha256"/>
         <attribute name="encrypt"                          value="3DES"/>
@@ -31,18 +31,18 @@
     </partnership>
 
     <!-- INBOUND: Greatlakes PROD -> OpenAS2 -->
-    <partnership name="GREATLAKES-LOCAL-to-OPENAS2">
-        <sender name="GREATLAKES_LOCAL"/>
+    <partnership name="GREATLAKES-to-OPENAS2">
+        <sender name="GREATLAKES"/>
         <receiver name="OPENAS2"/>
         <attribute name="reject_unsigned_messages"         value="false"/>
     </partnership>
 
     <partner name="GREATLAKES_TEST"
              as2_id="GREATLAKES_AS2_TEST"
-             x509_alias="greatlakes_as2_test_alias"
+             x509_alias="flowwolf_as2_alias"
              email="as2@greatlakes.test.as2.localhost"/>
 
-    <!-- OUTBOUND: OpenAS2 -> Greatlakes TEST (Host-Routed Local AS2 Server) -->
+    <!-- OUTBOUND: OpenAS2 -> Greatlakes TEST (Host-Routed AS2 Server) -->
     <partnership name="OPENAS2-to-GREATLAKES-TEST">
         <sender name="OPENAS2"/>
         <receiver name="GREATLAKES_TEST"/>
@@ -50,7 +50,7 @@
         <attribute name="protocol"                         value="as2"/>
         <attribute name="content_transfer_encoding"        value="binary"/>
         <attribute name="subject"                          value="Inbound test from OPEN_AS2 to GREATLAKES_AS2_TEST"/>
-        <attribute name="as2_url"                          value="http://greatlakes.test.as2.localhost:8001/inbox"/>
+        <attribute name="as2_url"                          value="__GREATLAKES_TEST_AS2_URL_PLACEHOLDER__"/>
         <attribute name="as2_mdn_to"                       value="as2@openas2.local"/>
         <attribute name="as2_mdn_options"                  value="signed-receipt-protocol=optional, pkcs7-signature; signed-receipt-micalg=optional, sha256"/>
         <attribute name="encrypt"                          value="3DES"/>
