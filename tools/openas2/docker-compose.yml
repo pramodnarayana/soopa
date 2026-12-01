@@ -6,8 +6,8 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        REGISTRY_URL: ${OPENAS2_REGISTRY_URL:-openas2-openas2}
-        OPENAS2_VERSION: ${OPENAS2_VERSION:-3.3.0}
+        OPENAS2_VERSION: ${OPENAS2_VERSION:-4.8.3}
+        OPENAS2_SHA256: ${OPENAS2_SHA256:-65eda9b93f29a37cc9009e6903d463738fa64eb9154122ae9cfc5351aa692507}
     container_name: openas2_testing_partner
     extra_hosts:
       - "host.docker.internal:host-gateway"

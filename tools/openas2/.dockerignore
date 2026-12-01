@@ -1,0 +1,5 @@
+data/
+logs/
+*.edi
+docker-compose.yml
+.DS_Store
