@@ -16,6 +16,7 @@ on:
       - '!infra/cloud/aws/platform/migrator/**'
       - '!infra/cloud/aws/zitadel/**'
       - 'versions.env'
+      - 'tools/openas2/**'
       - '.github/workflows/provision-infra.yml'
       - '.github/workflows/preview-infra.yml'
       - '.github/workflows/check-infra.yml'
@@ -171,7 +172,7 @@ jobs:
           stack-name: ${{ env.TARGET_ENV }}
 
       - name: Preview OpenAS2
-        if: steps.check-fork.outputs.is_fork != 'true'
+        if: steps.check-fork.outputs.is_fork != 'true' && env.TARGET_ENV != 'production'
         uses: ./.github/actions/pulumi-stack-preview
         with:
           stack-dir: infra/cloud/aws/apps/openas2

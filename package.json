@@ -95,7 +95,7 @@
     "infra:init-edi": "cd apps/edi && make db-init",
     "infra:start-identity": "docker compose --env-file .env --env-file versions.env -f docker-compose.identity.yml up -d",
     "infra:stop-identity": "docker compose --env-file .env --env-file versions.env -f docker-compose.identity.yml stop",
-    "openas2:start": "docker image inspect openas2-openas2:3.3.0 >/dev/null 2>&1 || (docker image inspect openas2-openas2:latest >/dev/null 2>&1 && docker tag openas2-openas2:latest openas2-openas2:3.3.0) || true; docker network inspect soopa_mono_default >/dev/null 2>&1 || docker network create soopa_mono_default; docker compose -f tools/openas2/docker-compose.yml up --build -d",
+    "openas2:start": "docker network inspect soopa_mono_default >/dev/null 2>&1 || docker network create soopa_mono_default; docker compose --env-file versions.env -f tools/openas2/docker-compose.yml up --build -d",
     "openas2:stop": "docker compose -f tools/openas2/docker-compose.yml down",
     "openas2:clean": "uv run python infra/local/scripts/clean_openas2.py",
     "infra:sync-identity": "uv run python infra/local/identity/bootstrap.py",

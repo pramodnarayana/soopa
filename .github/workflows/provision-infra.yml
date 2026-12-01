@@ -19,6 +19,7 @@ on:
       - '!infra/cloud/aws/platform/migrator/**'
       - '!infra/cloud/aws/zitadel/**'
       - 'versions.env'
+      - 'tools/openas2/**'
       - '.github/workflows/provision-infra.yml'
       - '.github/workflows/preview-infra.yml'
       - '.github/workflows/check-infra.yml'
@@ -190,11 +191,96 @@ jobs:
             --region "${{ env.AWS_REGION }}"
 
       # Step 5: Tools, Dashboard Infra & Global Routing
+      - name: Resolve OpenAS2 Content-Addressed Image Metadata
+        if: env.TARGET_ENV != 'production'
+        id: openas2-meta
+        shell: bash
+        run: |
+          set -eo pipefail
+          set -a
+          source versions.env
+          set +a
+          if [ -z "$OPENAS2_VERSION" ] || [ -z "$OPENAS2_SHA256" ]; then
+            echo "ERROR: OPENAS2_VERSION and OPENAS2_SHA256 must be set in versions.env"
+            exit 1
+          fi
+
+          CONTENT_HASH=$(
+            {
+              printf 'version=%s\nsha256=%s\n' "$OPENAS2_VERSION" "$OPENAS2_SHA256"
+              find tools/openas2/Dockerfile tools/openas2/entrypoint.sh tools/openas2/config -type f \
+                | LC_ALL=C sort \
+                | while IFS= read -r file; do
+                    sha256sum "$file"
+                  done
+            } | sha256sum | awk '{print substr($1, 1, 12)}'
+          )
+          OPENAS2_TAG="${OPENAS2_VERSION}-${CONTENT_HASH}"
+          REPO_NAME="${TARGET_ENV}-openas2"
+
+          if ! aws ecr describe-repositories --repository-names "$REPO_NAME" --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "ECR repository ${REPO_NAME} does not exist yet; bootstrapping via targeted Pulumi apply..."
+            OPENAS2_DIR="$GITHUB_WORKSPACE/infra/cloud/aws/apps/openas2"
+            if pulumi stack ls -C "$OPENAS2_DIR" 2>/dev/null | grep -qE "(^|[[:space:]])${TARGET_ENV}\\*?([[:space:]]|$)"; then
+              pulumi stack select "$TARGET_ENV" -C "$OPENAS2_DIR"
+            else
+              pulumi stack init "$TARGET_ENV" -C "$OPENAS2_DIR"
+            fi
+            pulumi up -y \
+              --target "urn:pulumi:${TARGET_ENV}::openas2::aws:ecr/repository:Repository::${REPO_NAME}" \
+              -s "$TARGET_ENV" \
+              -C "$OPENAS2_DIR"
+          fi
+
+          if aws ecr describe-images \
+            --repository-name "$REPO_NAME" \
+            --image-ids "imageTag=${OPENAS2_TAG}" \
+            --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "✅ OpenAS2 image ${REPO_NAME}:${OPENAS2_TAG} already exists in ECR; skipping build."
+            SHOULD_BUILD="false"
+          else
+            echo "OpenAS2 image ${REPO_NAME}:${OPENAS2_TAG} missing from ECR; scheduling build."
+            SHOULD_BUILD="true"
+          fi
+
+          echo "version=${OPENAS2_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${OPENAS2_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${OPENAS2_TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Amazon ECR (OpenAS2)
+        if: env.TARGET_ENV != 'production' && steps.openas2-meta.outputs.should_build == 'true'
+        id: login-ecr-openas2
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.0.1
+
+      - name: Set up Docker Buildx (OpenAS2)
+        if: env.TARGET_ENV != 'production' && steps.openas2-meta.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@6524bf65af31da8d45b59e8c27de4bd072b392f5 # v3.8.0
+
+      - name: Build and Push OpenAS2 Image to ECR
+        if: env.TARGET_ENV != 'production' && steps.openas2-meta.outputs.should_build == 'true'
+        uses: docker/build-push-action@b32b51a8eda65d6793cd0494a773d4f6bcef32dc # v6.11.0
+        with:
+          context: ./tools/openas2
+          file: ./tools/openas2/Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            OPENAS2_VERSION=${{ steps.openas2-meta.outputs.version }}
+            OPENAS2_SHA256=${{ steps.openas2-meta.outputs.sha256 }}
+          tags: |
+            ${{ steps.login-ecr-openas2.outputs.registry }}/${{ env.TARGET_ENV }}-openas2:${{ steps.openas2-meta.outputs.image_tag }}
+            ${{ steps.login-ecr-openas2.outputs.registry }}/${{ env.TARGET_ENV }}-openas2:latest
+          cache-from: type=gha,scope=openas2
+          cache-to: type=gha,mode=max,scope=openas2
+
       - name: Deploy OpenAS2 Partner Server
+        if: env.TARGET_ENV != 'production'
         uses: ./.github/actions/pulumi-stack-up
         with:
           stack-dir: infra/cloud/aws/apps/openas2
           stack-name: ${{ env.TARGET_ENV }}
+          image-tag: ${{ steps.openas2-meta.outputs.image_tag }}
           refresh: ${{ env.REFRESH_STATE }}
 
       - name: Deploy Dashboard Infra (S3 & CloudFront)
