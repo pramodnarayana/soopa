@@ -27,7 +27,9 @@ class EdiMessageRepositoryPort(Protocol):
         original_trace_id: str,
         direction: EdiDirection,
         limit: int = 50,
-    ) -> Sequence[EdiMessage]: ...
+    ) -> Sequence[EdiMessage]:
+        """List metadata-only lineage messages (including root trace_id) without S3 hydration."""
+        ...
 
     async def save(self, aggregate: EdiMessage) -> Sequence[EventEnvelope]: ...
 

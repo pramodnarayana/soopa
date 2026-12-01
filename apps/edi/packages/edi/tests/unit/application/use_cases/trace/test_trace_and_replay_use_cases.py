@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
 from database.outbox_serializer import serialize_domain_event
+from seedwork.domain.types import JsonValue
 from seedwork.events import EventEnvelope
 from seedwork.utils import generate_id
 from strace.domain import TraceEvent
@@ -100,6 +102,8 @@ class FakeEdiMessageRepository:
     ) -> None:
         self._models: dict[str, EdiMessage] = {}
         self._ordered_list: list[EdiMessage] = []
+        self._storage_blobs: dict[str, str] = {}
+        self.list_by_original_trace_id_calls = 0
         self.outbox_events = outbox_events
         self._trace_repo = trace_repo
 
@@ -107,11 +111,16 @@ class FakeEdiMessageRepository:
         self._models[model.id] = model
         self._ordered_list.append(model)
 
+    def seed_storage_blob(self, storage_uri: str, content: str) -> None:
+        self._storage_blobs[storage_uri] = content
+
     async def get_edi_message(
         self, trace_id: str, tenant_id: str | None = None
     ) -> EdiMessage | None:
         for model in self._models.values():
             if model.trace_id == trace_id and (tenant_id is None or model.tenant_id == tenant_id):
+                if model.storage_uri and model.storage_uri in self._storage_blobs:
+                    return replace(model, edi_data=self._storage_blobs[model.storage_uri])
                 return model
         return None
 
@@ -129,6 +138,7 @@ class FakeEdiMessageRepository:
         direction: EdiDirection,
         limit: int = 50,
     ) -> Sequence[EdiMessage]:
+        self.list_by_original_trace_id_calls += 1
         results = [
             m
             for m in self._models.values()
@@ -164,23 +174,33 @@ class FakeEdiJsonRepository:
         trace_repo: InMemoryTraceRepository,
     ) -> None:
         self._models: dict[str, EdiJson] = {}
+        self._storage_blobs: dict[str, JsonValue] = {}
+        self.list_by_original_trace_id_calls = 0
         self.outbox_events = outbox_events
         self._trace_repo = trace_repo
 
     def seed(self, model: EdiJson) -> None:
         self._models[model.id] = model
 
+    def seed_storage_blob(self, storage_uri: str, payload: JsonValue) -> None:
+        self._storage_blobs[storage_uri] = payload
+
+    def _hydrate(self, model: EdiJson) -> EdiJson:
+        if model.storage_uri and model.storage_uri in self._storage_blobs:
+            return replace(model, payload=self._storage_blobs[model.storage_uri])
+        return model
+
     async def get_edi_json(self, trace_id: str, tenant_id: str | None = None) -> EdiJson | None:
         for model in self._models.values():
             if model.trace_id == trace_id and (tenant_id is None or model.tenant_id == tenant_id):
-                return model
+                return self._hydrate(model)
         return None
 
     async def get_edi_jsons_by_trace_id(
         self, trace_id: str, tenant_id: str | None = None
     ) -> list[EdiJson]:
         return [
-            model
+            self._hydrate(model)
             for model in self._models.values()
             if model.trace_id == trace_id and (tenant_id is None or model.tenant_id == tenant_id)
         ]
@@ -192,6 +212,7 @@ class FakeEdiJsonRepository:
         direction: EdiDirection,
         limit: int = 50,
     ) -> Sequence[EdiJson]:
+        self.list_by_original_trace_id_calls += 1
         results = [
             j
             for j in self._models.values()
@@ -384,6 +405,234 @@ class TestGetEdiTraceUseCase:
         assert result.transform_status == "COMPLETED"
         assert result.delivery_status == "COMPLETED"
         assert result.failed_stage is None
+
+    @pytest.mark.asyncio
+    async def test_hydrates_storage_backed_parent_edi_message_on_inbound_replay(
+        self,
+    ) -> None:
+        now = datetime.now(UTC)
+        storage_uri = "s3://fake-bucket/edi/raw/msg1.edi"
+        self.uow.edi_messages.seed_storage_blob(storage_uri, "ISA*00*HYDRATED_EDI~")
+        parent_msg = EdiMessage(
+            id="msg-parent-s3",
+            tenant_id=self.tenant_id,
+            trace_id="trace-s3-root",
+            connection_type="AS2",
+            direction=Direction.INBOUND,
+            status=RecordStatus.TRANSFORMED,
+            edi_data=None,
+            storage_uri=storage_uri,
+            original_trace_id="trace-s3-root",
+            created_at=now,
+            updated_at=now,
+        )
+        child_json = EdiJson(
+            id="json-child-s3",
+            trace_id="trace-s3-child",
+            tenant_id=self.tenant_id,
+            direction=Direction.INBOUND,
+            status=RecordStatus.PENDING_DELIVERY,
+            parent_trace_id="trace-s3-root",
+            original_trace_id="trace-s3-root",
+            replay_count=1,
+            created_at=now,
+            updated_at=now,
+        )
+        self.uow.edi_messages.seed(parent_msg)
+        self.uow.edi_jsons.seed(child_json)
+
+        res = await self.use_case.execute(
+            GetEdiTraceQuery(tenant_id=self.tenant_id, trace_id="trace-s3-child")
+        )
+        assert res.is_ok
+        result = res.unwrap()
+        assert result.edi_message is not None
+        assert result.edi_message.trace_id == "trace-s3-root"
+        assert result.edi_message.edi_data == "ISA*00*HYDRATED_EDI~"
+        assert self.uow.edi_messages.list_by_original_trace_id_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_hydrates_storage_backed_parent_edi_json_on_outbound_replay(
+        self,
+    ) -> None:
+        now = datetime.now(UTC)
+        storage_uri = "s3://fake-bucket/edi/json/doc1.json"
+        self.uow.edi_jsons.seed_storage_blob(storage_uri, {"BEG": {"BEG03": "PO-9901"}})
+        parent_json = EdiJson(
+            id="json-parent-s3",
+            trace_id="trace-out-s3-root",
+            tenant_id=self.tenant_id,
+            direction=Direction.OUTBOUND,
+            status=RecordStatus.TRANSFORMED,
+            payload=None,
+            storage_uri=storage_uri,
+            original_trace_id="trace-out-s3-root",
+            created_at=now,
+            updated_at=now,
+        )
+        child_msg = EdiMessage(
+            id="msg-out-child-s3",
+            tenant_id=self.tenant_id,
+            trace_id="trace-out-s3-child",
+            direction=Direction.OUTBOUND,
+            status=RecordStatus.DELIVERED,
+            parent_trace_id="trace-out-s3-root",
+            original_trace_id="trace-out-s3-root",
+            replay_count=1,
+            created_at=now,
+            updated_at=now,
+        )
+        self.uow.edi_jsons.seed(parent_json)
+        self.uow.edi_messages.seed(child_msg)
+
+        res = await self.use_case.execute(
+            GetEdiTraceQuery(tenant_id=self.tenant_id, trace_id="trace-out-s3-child")
+        )
+        assert res.is_ok
+        result = res.unwrap()
+        assert len(result.edi_jsons) == 1
+        assert result.edi_jsons[0].trace_id == "trace-out-s3-root"
+        assert result.edi_jsons[0].payload == {"BEG": {"BEG03": "PO-9901"}}
+        assert self.uow.edi_jsons.list_by_original_trace_id_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_hydrates_storage_backed_multi_hop_ancestor_edi_message(
+        self,
+    ) -> None:
+        now = datetime.now(UTC)
+        storage_uri = "s3://fake-bucket/edi/raw/multi_hop.edi"
+        self.uow.edi_messages.seed_storage_blob(storage_uri, "ISA*00*AUTHORITATIVE_S3~")
+        root_msg = EdiMessage(
+            id="msg-multi-root",
+            tenant_id=self.tenant_id,
+            trace_id="trace-multi-root",
+            connection_type="AS2",
+            direction=Direction.INBOUND,
+            status=RecordStatus.TRANSFORMED,
+            edi_data="ISA*00*STALE_PREVIEW~",
+            storage_uri=storage_uri,
+            original_trace_id="trace-multi-root",
+            created_at=now,
+            updated_at=now,
+        )
+        hop1_json = EdiJson(
+            id="json-multi-hop1",
+            trace_id="trace-multi-hop1",
+            tenant_id=self.tenant_id,
+            direction=Direction.INBOUND,
+            status=RecordStatus.FAILED,
+            parent_trace_id="trace-multi-root",
+            original_trace_id="trace-multi-root",
+            replay_count=1,
+            created_at=now + timedelta(seconds=1),
+            updated_at=now + timedelta(seconds=1),
+        )
+        hop2_json = EdiJson(
+            id="json-multi-hop2",
+            trace_id="trace-multi-hop2",
+            tenant_id=self.tenant_id,
+            direction=Direction.INBOUND,
+            status=RecordStatus.DELIVERED,
+            parent_trace_id="trace-multi-hop1",
+            original_trace_id="trace-multi-root",
+            replay_count=2,
+            created_at=now + timedelta(seconds=2),
+            updated_at=now + timedelta(seconds=2),
+        )
+        self.uow.edi_messages.seed(root_msg)
+        self.uow.edi_jsons.seed(hop1_json)
+        self.uow.edi_jsons.seed(hop2_json)
+
+        res = await self.use_case.execute(
+            GetEdiTraceQuery(tenant_id=self.tenant_id, trace_id="trace-multi-hop2")
+        )
+        assert res.is_ok
+        result = res.unwrap()
+        assert result.edi_message is not None
+        assert result.edi_message.trace_id == "trace-multi-root"
+        assert result.edi_message.edi_data == "ISA*00*AUTHORITATIVE_S3~"
+        assert self.uow.edi_messages.list_by_original_trace_id_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_hydrates_storage_backed_multi_hop_ancestor_edi_json(
+        self,
+    ) -> None:
+        now = datetime.now(UTC)
+        storage_uri = "s3://fake-bucket/edi/json/multi_hop.json"
+        self.uow.edi_jsons.seed_storage_blob(storage_uri, {"BEG": {"BEG03": "PO-MULTI"}})
+        root_json = EdiJson(
+            id="json-out-multi-root",
+            trace_id="trace-out-multi-root",
+            tenant_id=self.tenant_id,
+            direction=Direction.OUTBOUND,
+            status=RecordStatus.TRANSFORMED,
+            payload=None,
+            storage_uri=storage_uri,
+            original_trace_id="trace-out-multi-root",
+            created_at=now,
+            updated_at=now,
+        )
+        hop1_msg = EdiMessage(
+            id="msg-out-multi-hop1",
+            tenant_id=self.tenant_id,
+            trace_id="trace-out-multi-hop1",
+            direction=Direction.OUTBOUND,
+            status=RecordStatus.FAILED,
+            parent_trace_id="trace-out-multi-root",
+            original_trace_id="trace-out-multi-root",
+            replay_count=1,
+            created_at=now + timedelta(seconds=1),
+            updated_at=now + timedelta(seconds=1),
+        )
+        hop2_msg = EdiMessage(
+            id="msg-out-multi-hop2",
+            tenant_id=self.tenant_id,
+            trace_id="trace-out-multi-hop2",
+            direction=Direction.OUTBOUND,
+            status=RecordStatus.DELIVERED,
+            parent_trace_id="trace-out-multi-hop1",
+            original_trace_id="trace-out-multi-root",
+            replay_count=2,
+            created_at=now + timedelta(seconds=2),
+            updated_at=now + timedelta(seconds=2),
+        )
+        self.uow.edi_jsons.seed(root_json)
+        self.uow.edi_messages.seed(hop1_msg)
+        self.uow.edi_messages.seed(hop2_msg)
+
+        res = await self.use_case.execute(
+            GetEdiTraceQuery(tenant_id=self.tenant_id, trace_id="trace-out-multi-hop2")
+        )
+        assert res.is_ok
+        result = res.unwrap()
+        assert len(result.edi_jsons) == 1
+        assert result.edi_jsons[0].trace_id == "trace-out-multi-root"
+        assert result.edi_jsons[0].payload == {"BEG": {"BEG03": "PO-MULTI"}}
+        assert self.uow.edi_jsons.list_by_original_trace_id_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_skips_lineage_batch_scan_for_untransformed_root_trace(self) -> None:
+        now = datetime.now(UTC)
+        root_msg = EdiMessage(
+            id="msg-root-only",
+            tenant_id=self.tenant_id,
+            trace_id="trace-root-only",
+            connection_type="AS2",
+            direction=Direction.INBOUND,
+            status=RecordStatus.RECEIVED,
+            edi_data="ISA*00*PENDING~",
+            original_trace_id="trace-root-only",
+            created_at=now,
+            updated_at=now,
+        )
+        self.uow.edi_messages.seed(root_msg)
+
+        res = await self.use_case.execute(
+            GetEdiTraceQuery(tenant_id=self.tenant_id, trace_id="trace-root-only")
+        )
+        assert res.is_ok
+        assert self.uow.edi_messages.list_by_original_trace_id_calls == 0
+        assert self.uow.edi_jsons.list_by_original_trace_id_calls == 0
 
     @pytest.mark.asyncio
     async def test_derives_pipeline_state_and_uses_latest_webhook_outcome(self) -> None:

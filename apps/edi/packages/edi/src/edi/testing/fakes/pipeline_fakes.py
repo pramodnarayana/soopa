@@ -1166,7 +1166,9 @@ class FakeEdiMessageRepository:
             if (
                 msg is not None
                 and msg.tenant_id == tenant_id
-                and msg.original_trace_id == original_trace_id
+                and (
+                    msg.original_trace_id == original_trace_id or msg.trace_id == original_trace_id
+                )
                 and msg.direction == direction
             ):
                 items.append(msg)
@@ -1242,7 +1244,10 @@ class FakeEdiJsonRepository:
             if (
                 model is not None
                 and model.tenant_id == tenant_id
-                and model.original_trace_id == original_trace_id
+                and (
+                    model.original_trace_id == original_trace_id
+                    or model.trace_id == original_trace_id
+                )
                 and model.direction == direction
             ):
                 results.append(model)

@@ -128,36 +128,21 @@ async def load_edi_lineage_index(
     direction: EdiDirection,
     limit: int = MAX_LINEAGE_ATTEMPTS,
 ) -> EdiLineageLoadResult:
-    """Batch-loads all stage records in a lineage chain with root fallback."""
-    lineage_msgs = list(
-        await uow.edi_messages.list_by_original_trace_id(
-            tenant_id, original_trace_id, direction, limit=limit
-        )
+    """Batch-loads all metadata-only stage records in a lineage chain (including root)."""
+    lineage_msgs = await uow.edi_messages.list_by_original_trace_id(
+        tenant_id, original_trace_id, direction, limit=limit
     )
-    lineage_jsons = list(
-        await uow.edi_jsons.list_by_original_trace_id(
-            tenant_id, original_trace_id, direction, limit=limit
-        )
+    lineage_jsons = await uow.edi_jsons.list_by_original_trace_id(
+        tenant_id, original_trace_id, direction, limit=limit
     )
     limit_reached = len(lineage_msgs) >= limit or len(lineage_jsons) >= limit
 
-    messages: list[EdiMessage] = []
-    if all(m.trace_id != original_trace_id for m in lineage_msgs):
-        root_msg = await uow.edi_messages.get_edi_message(original_trace_id, tenant_id=tenant_id)
-        if root_msg is not None:
-            messages.append(root_msg)
-    messages.extend(lineage_msgs)
-
-    jsons: list[EdiJson] = []
-    if all(j.trace_id != original_trace_id for j in lineage_jsons):
-        root_jsons = await uow.edi_jsons.get_edi_jsons_by_trace_id(
-            original_trace_id, tenant_id=tenant_id
-        )
-        jsons.extend(root_jsons)
-    jsons.extend(lineage_jsons)
-
     return EdiLineageLoadResult(
-        index=EdiLineageIndex.build(messages=messages, jsons=jsons, direction=direction),
+        index=EdiLineageIndex.build(
+            messages=lineage_msgs,
+            jsons=lineage_jsons,
+            direction=direction,
+        ),
         limit_reached=limit_reached,
     )
 

@@ -54,52 +54,116 @@ class GetEdiTraceUseCase:
         if not edi_jsons:
             return None
         first_json = edi_jsons[0]
-        orig_id = first_json.original_trace_id
-        if orig_id:
-            loaded = await load_edi_lineage_index(
-                self._uow,
-                tenant_id=tenant_id,
-                original_trace_id=orig_id,
-                direction=first_json.direction,
-                limit=MAX_LINEAGE_ATTEMPTS,
-            )
-            return loaded.index.resolve_upstream_message(
-                own_msg=None,
-                own_jsons=edi_jsons,
-                orig_trace_id=orig_id,
-            )
+        direction = first_json.direction
+
         if first_json.parent_trace_id:
-            return await self._uow.edi_messages.get_edi_message(
+            direct = await self._uow.edi_messages.get_edi_message(
                 first_json.parent_trace_id, tenant_id=tenant_id
             )
-        return None
+            if direct is not None and direct.direction == direction:
+                return direct
+
+        orig_id = first_json.original_trace_id
+        if not orig_id or orig_id in (first_json.trace_id, first_json.parent_trace_id):
+            return None
+
+        if not first_json.parent_trace_id:
+            root_msg = await self._uow.edi_messages.get_edi_message(orig_id, tenant_id=tenant_id)
+            return root_msg if root_msg is not None and root_msg.direction == direction else None
+
+        loaded = await load_edi_lineage_index(
+            self._uow,
+            tenant_id=tenant_id,
+            original_trace_id=orig_id,
+            direction=direction,
+            limit=MAX_LINEAGE_ATTEMPTS,
+        )
+        if loaded.limit_reached:
+            logger.warning(
+                "get_edi_trace.lineage_attempt_limit_reached",
+                tenant_id=tenant_id,
+                trace_id=first_json.trace_id,
+                original_trace_id=orig_id,
+                limit=MAX_LINEAGE_ATTEMPTS,
+            )
+        resolved = loaded.index.resolve_upstream_message(
+            own_msg=None,
+            own_jsons=edi_jsons,
+            orig_trace_id=orig_id,
+        )
+        if resolved is None:
+            return None
+        if resolved.storage_uri:
+            hydrated = await self._uow.edi_messages.get_edi_message(
+                resolved.trace_id, tenant_id=tenant_id
+            )
+            return hydrated if hydrated is not None else resolved
+        return resolved
 
     async def _hydrate_edi_jsons(
         self, tenant_id: str, edi_message: EdiMessage | None
     ) -> list[EdiJson]:
         if edi_message is None:
             return []
+        direction = edi_message.direction
+
+        if edi_message.parent_trace_id:
+            direct = [
+                j
+                for j in await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
+                    edi_message.parent_trace_id, tenant_id=tenant_id
+                )
+                if j.direction == direction
+            ]
+            if direct:
+                return direct
+
         orig_id = edi_message.original_trace_id
-        if orig_id:
-            loaded = await load_edi_lineage_index(
-                self._uow,
+        if not orig_id or orig_id in (edi_message.trace_id, edi_message.parent_trace_id):
+            return []
+
+        if not edi_message.parent_trace_id:
+            return [
+                j
+                for j in await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
+                    orig_id, tenant_id=tenant_id
+                )
+                if j.direction == direction
+            ]
+
+        loaded = await load_edi_lineage_index(
+            self._uow,
+            tenant_id=tenant_id,
+            original_trace_id=orig_id,
+            direction=direction,
+            limit=MAX_LINEAGE_ATTEMPTS,
+        )
+        if loaded.limit_reached:
+            logger.warning(
+                "get_edi_trace.lineage_attempt_limit_reached",
                 tenant_id=tenant_id,
+                trace_id=edi_message.trace_id,
                 original_trace_id=orig_id,
-                direction=edi_message.direction,
                 limit=MAX_LINEAGE_ATTEMPTS,
             )
-            return list(
-                loaded.index.resolve_upstream_jsons(
-                    own_msg=edi_message,
-                    own_jsons=(),
-                    orig_trace_id=orig_id,
+        resolved_jsons = loaded.index.resolve_upstream_jsons(
+            own_msg=edi_message,
+            own_jsons=(),
+            orig_trace_id=orig_id,
+        )
+        if not resolved_jsons:
+            return []
+        if any(j.storage_uri for j in resolved_jsons):
+            hydrated = [
+                j
+                for j in await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
+                    resolved_jsons[0].trace_id, tenant_id=tenant_id
                 )
-            )
-        if edi_message.parent_trace_id:
-            return await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
-                edi_message.parent_trace_id, tenant_id=tenant_id
-            )
-        return []
+                if j.direction == direction
+            ]
+            if hydrated:
+                return hydrated
+        return list(resolved_jsons)
 
     async def execute(self, query: GetEdiTraceQuery) -> Result[EdiTraceDTO, EdiError]:
         """

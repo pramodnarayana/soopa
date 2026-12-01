@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import structlog
 from seedwork.events import EventEnvelope
 from seedwork.utils import generate_id
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, or_, select, update
 
 from database.exceptions import DuplicateEntityError
 from database.outbox_serializer import serialize_domain_event
@@ -360,7 +360,10 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
             select(OrmEdiMessage)
             .where(
                 OrmEdiMessage.tenant_id == tenant_id,
-                OrmEdiMessage.original_trace_id == original_trace_id,
+                or_(
+                    OrmEdiMessage.original_trace_id == original_trace_id,
+                    OrmEdiMessage.trace_id == original_trace_id,
+                ),
                 OrmEdiMessage.direction == direction.value,
             )
             .order_by(OrmEdiMessage.created_at.asc())
