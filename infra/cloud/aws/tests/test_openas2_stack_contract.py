@@ -70,8 +70,26 @@ def test_openas2_stack_validates_explicit_test_as2_id_config() -> None:
 
 def test_openas2_stack_mounts_shared_outbox_path() -> None:
     openas2_source = (AWS_ROOT / "apps" / "openas2" / "__main__.py").read_text(encoding="utf-8")
-    assert 'outbox_container_path = f"/opt/openas2/data/outbox/{test_as2_id}"' in openas2_source
-    assert openas2_source.count('"containerPath": outbox_container_path') == 2
+    assert 'outbox_root_path = "/opt/openas2/data/outbox"' in openas2_source
+    assert openas2_source.count('"containerPath": outbox_root_path') == 2
+
+
+def test_openas2_stack_creates_station_s3_folders_and_preserves_markers() -> None:
+    openas2_source = (AWS_ROOT / "apps" / "openas2" / "__main__.py").read_text(encoding="utf-8")
+    assert "aws.s3.BucketObjectv2(" in openas2_source
+    assert 'key=f"{station_id}/"' in openas2_source
+    assert "object_size_greater_than=1" in openas2_source
+    assert "!ends_with(Key, '/')" in openas2_source
+    assert "2>/dev/null" not in openas2_source
+
+
+def test_openas2_stack_grants_least_privilege_s3_and_sidecar_logging() -> None:
+    openas2_source = (AWS_ROOT / "apps" / "openas2" / "__main__.py").read_text(encoding="utf-8")
+    assert "s3:ListBucket" in openas2_source
+    assert "s3:GetObject" in openas2_source
+    assert "s3:DeleteObject" in openas2_source
+    assert "bucket_arns=" not in openas2_source
+    assert 'stream_prefix="s3-poller"' in openas2_source
 
 
 def test_openas2_stack_injects_tenant_agnostic_as2_urls() -> None:
