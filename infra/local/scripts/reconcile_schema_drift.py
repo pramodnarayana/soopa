@@ -29,11 +29,14 @@ from sqlalchemy.schema import CreateIndex
 
 logger = structlog.get_logger(__name__)
 
-SUPPORTED_RECONCILE_DOMAINS: tuple[str, ...] = ("all", "platform", "identity", "ip")
-RECONCILABLE_APP_DOMAINS: frozenset[str] = frozenset({"ip"})
+SUPPORTED_RECONCILE_DOMAINS: tuple[str, ...] = ("all", "platform", "identity", "ip", "edi")
+RECONCILABLE_APP_DOMAINS: frozenset[str] = frozenset({"ip", "edi"})
 IP_SHARD_PREFIX = "ip_"
 IP_DEFAULT_SHARD_ID = "ip_shard_1"
 IP_DEFAULT_DSN_ENV_VAR = "IP_DATABASE_URL"
+EDI_SHARD_PREFIX = "edi_"
+EDI_DEFAULT_SHARD_ID = "edi_shard_1"
+EDI_DEFAULT_DSN_ENV_VAR = "EDI_DATABASE_URL"
 RECONCILE_BATCH_SIZE = 500
 RECONCILE_BATCH_YIELD_SECONDS = 0.1
 
@@ -80,23 +83,59 @@ async def _execute_chunked_mutation(
     return total_affected
 
 
+async def resolve_domain_shard_urls(
+    global_url: str,
+    settings: PlatformDatabaseSettings,
+    environ: Mapping[str, str],
+    *,
+    shard_prefix: str,
+    default_shard_id: str,
+    default_dsn_env_var: str,
+) -> list[str]:
+    """Discover and deduplicate all shard URLs for a bounded context."""
+    overrides = collect_prefixed_shard_overrides(
+        environ,
+        settings.shard_overrides,
+        shard_prefix=shard_prefix,
+        default_shard_id=default_shard_id,
+        default_dsn_env_var=default_dsn_env_var,
+    )
+    return await fetch_prefixed_shard_urls(
+        global_url,
+        overrides,
+        shard_prefix=shard_prefix,
+    )
+
+
 async def resolve_ip_shard_urls(
     global_url: str,
     settings: PlatformDatabaseSettings,
     environ: Mapping[str, str],
 ) -> list[str]:
     """Discover and deduplicate all IP shard URLs using the migration runner's override logic."""
-    overrides = collect_prefixed_shard_overrides(
+    return await resolve_domain_shard_urls(
+        global_url,
+        settings,
         environ,
-        settings.shard_overrides,
         shard_prefix=IP_SHARD_PREFIX,
         default_shard_id=IP_DEFAULT_SHARD_ID,
         default_dsn_env_var=IP_DEFAULT_DSN_ENV_VAR,
     )
-    return await fetch_prefixed_shard_urls(
+
+
+async def resolve_edi_shard_urls(
+    global_url: str,
+    settings: PlatformDatabaseSettings,
+    environ: Mapping[str, str],
+) -> list[str]:
+    """Discover and deduplicate all EDI shard URLs using the migration runner's override logic."""
+    return await resolve_domain_shard_urls(
         global_url,
-        overrides,
-        shard_prefix=IP_SHARD_PREFIX,
+        settings,
+        environ,
+        shard_prefix=EDI_SHARD_PREFIX,
+        default_shard_id=EDI_DEFAULT_SHARD_ID,
+        default_dsn_env_var=EDI_DEFAULT_DSN_ENV_VAR,
     )
 
 
@@ -1236,6 +1275,234 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
         await shard_provider.close()
 
 
+_EDI_ACK_MODE_DDL: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "edi": (
+        (
+            "edi.trading_partners",
+            (
+                "ALTER TABLE edi.trading_partners ADD COLUMN IF NOT EXISTS functional_ack_mode VARCHAR(24) NOT NULL DEFAULT 'NONE';",
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class rel ON rel.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = c.connamespace
+                        WHERE n.nspname = 'edi'
+                          AND rel.relname = 'trading_partners'
+                          AND c.conname = 'chk_trading_partners_ack_mode'
+                    ) THEN
+                        ALTER TABLE edi.trading_partners
+                        ADD CONSTRAINT chk_trading_partners_ack_mode
+                        CHECK (functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS'));
+                    END IF;
+                END $$;
+                """,
+            ),
+        ),
+        (
+            "edi.inbound_routes",
+            (
+                "ALTER TABLE edi.inbound_routes ADD COLUMN IF NOT EXISTS functional_ack_mode VARCHAR(24);",
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class rel ON rel.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = c.connamespace
+                        WHERE n.nspname = 'edi'
+                          AND rel.relname = 'inbound_routes'
+                          AND c.conname = 'chk_inbound_routes_ack_mode'
+                    ) THEN
+                        ALTER TABLE edi.inbound_routes
+                        ADD CONSTRAINT chk_inbound_routes_ack_mode
+                        CHECK (functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS'));
+                    END IF;
+                END $$;
+                """,
+            ),
+        ),
+    ),
+    "public": (
+        (
+            "public.trading_partners",
+            (
+                "ALTER TABLE public.trading_partners ADD COLUMN IF NOT EXISTS functional_ack_mode VARCHAR(24) NOT NULL DEFAULT 'NONE';",
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class rel ON rel.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = c.connamespace
+                        WHERE n.nspname = 'public'
+                          AND rel.relname = 'trading_partners'
+                          AND c.conname = 'chk_trading_partners_ack_mode'
+                    ) THEN
+                        ALTER TABLE public.trading_partners
+                        ADD CONSTRAINT chk_trading_partners_ack_mode
+                        CHECK (functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS'));
+                    END IF;
+                END $$;
+                """,
+            ),
+        ),
+        (
+            "public.inbound_routes",
+            (
+                "ALTER TABLE public.inbound_routes ADD COLUMN IF NOT EXISTS functional_ack_mode VARCHAR(24);",
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class rel ON rel.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = c.connamespace
+                        WHERE n.nspname = 'public'
+                          AND rel.relname = 'inbound_routes'
+                          AND c.conname = 'chk_inbound_routes_ack_mode'
+                    ) THEN
+                        ALTER TABLE public.inbound_routes
+                        ADD CONSTRAINT chk_inbound_routes_ack_mode
+                        CHECK (functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS'));
+                    END IF;
+                END $$;
+                """,
+            ),
+        ),
+    ),
+}
+
+
+async def _table_exists(session: AsyncSession, qualified_table: str) -> bool:
+    result = await session.execute(
+        text("SELECT to_regclass(:qualified_table) IS NOT NULL;"),
+        {"qualified_table": qualified_table},
+    )
+    return bool(result.scalar_one())
+
+
+async def _reconcile_edi_ack_mode_columns(
+    session: AsyncSession,
+    *,
+    schema_name: str,
+) -> None:
+    """Idempotently add functional_ack_mode columns and check constraints for EDI tables."""
+    table_ddl_pairs = _EDI_ACK_MODE_DDL[schema_name]
+    for qualified_table, statements in table_ddl_pairs:
+        if not await _table_exists(session, qualified_table):
+            continue
+        for stmt in statements:
+            await session.execute(text(stmt))
+
+
+async def _reconcile_edi_global_schema(session: AsyncSession) -> None:
+    """Reconciles amended single-migration EDI columns on the Control Plane (global_db)."""
+    await _reconcile_edi_ack_mode_columns(session, schema_name="edi")
+
+
+async def _reconcile_edi_ack_receipts_table(shard_session: AsyncSession) -> None:
+    """Idempotently reconciles public.ack_receipts columns, indexes, and RLS policy."""
+    if not await _table_exists(shard_session, "public.ack_receipts"):
+        return
+
+    for stmt in (
+        "ALTER TABLE public.ack_receipts ADD COLUMN IF NOT EXISTS ack_trace_id VARCHAR(128);",
+        "ALTER TABLE public.ack_receipts ADD COLUMN IF NOT EXISTS direction VARCHAR(16) NOT NULL DEFAULT 'OUTBOUND';",
+        "ALTER TABLE public.ack_receipts ADD COLUMN IF NOT EXISTS control_number VARCHAR(64);",
+        "ALTER TABLE public.ack_receipts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();",
+        "CREATE INDEX IF NOT EXISTS ix_ack_receipts_ack_trace_id ON public.ack_receipts (ack_trace_id);",
+        "CREATE INDEX IF NOT EXISTS ix_ack_receipts_tenant_id ON public.ack_receipts (tenant_id);",
+        "CREATE INDEX IF NOT EXISTS ix_ack_receipts_trace_id ON public.ack_receipts (trace_id);",
+    ):
+        await shard_session.execute(text(stmt))
+
+    idx_def_result = await shard_session.execute(
+        text(
+            """
+            SELECT pg_get_indexdef(c.oid)
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = :schema_name
+              AND c.relname = :index_name;
+            """
+        ),
+        {
+            "schema_name": "public",
+            "index_name": "uq_ack_receipts_outbound_trace_type",
+        },
+    )
+    existing_idx_def = idx_def_result.scalar_one_or_none()
+    if isinstance(existing_idx_def, str) and "WHERE (direction" not in existing_idx_def:
+        await shard_session.execute(
+            text("DROP INDEX IF EXISTS public.uq_ack_receipts_outbound_trace_type;")
+        )
+
+    edi_reconcile_metadata = MetaData()
+    ack_receipts_table = Table(
+        "ack_receipts",
+        edi_reconcile_metadata,
+        Column("tenant_id", String(128)),
+        Column("trace_id", String(128)),
+        Column("type", String(50)),
+        Column("direction", String(16)),
+        schema="public",
+    )
+    outbound_ack_idx = Index(
+        "uq_ack_receipts_outbound_trace_type",
+        ack_receipts_table.c.tenant_id,
+        ack_receipts_table.c.trace_id,
+        ack_receipts_table.c.type,
+        unique=True,
+        postgresql_where=column("direction") == literal("OUTBOUND"),
+    )
+    await shard_session.execute(CreateIndex(outbound_ack_idx, if_not_exists=True))
+
+    await shard_session.execute(text("ALTER TABLE public.ack_receipts ENABLE ROW LEVEL SECURITY;"))
+    await shard_session.execute(
+        text("DROP POLICY IF EXISTS tenant_isolation_ack_receipts ON public.ack_receipts;")
+    )
+    await shard_session.execute(
+        text(
+            """
+            CREATE POLICY tenant_isolation_ack_receipts ON public.ack_receipts
+                USING (tenant_id = current_setting('platform.current_tenant_id', true))
+                WITH CHECK (tenant_id = current_setting('platform.current_tenant_id', true));
+            """
+        )
+    )
+
+
+async def _reconcile_edi_shard(shard_url: str) -> None:
+    """Reconciles amended single-migration EDI columns, indexes, and RLS on an edi_shard DB."""
+    shard_provider = DatabaseProvider.from_url(shard_url)
+    try:
+        async with shard_provider.session() as shard_session:
+            await _reconcile_edi_ack_mode_columns(shard_session, schema_name="public")
+            await _reconcile_edi_ack_receipts_table(shard_session)
+            await shard_session.commit()
+    finally:
+        await shard_provider.close()
+
+
+async def _reconcile_target_shards(target: str, settings: PlatformDatabaseSettings) -> None:
+    if target in ("all", "ip"):
+        shard_urls = await resolve_ip_shard_urls(settings.global_url, settings, os.environ)
+        for shard_url in shard_urls:
+            await _reconcile_ip_shard(shard_url)
+        logger.info("ip_schema_reconciled", shards_reconciled=len(shard_urls))
+    if target in ("all", "edi"):
+        edi_shard_urls = await resolve_edi_shard_urls(settings.global_url, settings, os.environ)
+        for shard_url in edi_shard_urls:
+            await _reconcile_edi_shard(shard_url)
+        logger.info("edi_schema_reconciled", shards_reconciled=len(edi_shard_urls))
+
+
 async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
     """Applies missing DDL and initial reference data to eliminate schema drift."""
     target = validate_reconcile_domain(domain)
@@ -1709,16 +1976,11 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                 await _reconcile_pubsub_schema(session)
                 await _reconcile_config_sync_schema(session)
 
+            if target in ("all", "edi"):
+                await _reconcile_edi_global_schema(session)
+
             await session.commit()
-            if target in ("all", "ip"):
-                shard_urls = await resolve_ip_shard_urls(
-                    settings.global_url,
-                    settings,
-                    os.environ,
-                )
-                for shard_url in shard_urls:
-                    await _reconcile_ip_shard(shard_url)
-                logger.info("ip_schema_reconciled", shards_reconciled=len(shard_urls))
+            await _reconcile_target_shards(target, settings)
             if target in ("all", "platform", "identity"):
                 logger.info("platform_schema_reconciled")
             logger.info("reconcile_schema_drift_completed_successfully", domain=target)
