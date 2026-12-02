@@ -37,8 +37,6 @@ _RECONCILE_SCRIPT_PATH = _REPO_ROOT / "infra" / "local" / "scripts" / "reconcile
 
 
 class _ReconcileModule(Protocol):
-    RECONCILABLE_APP_DOMAINS: frozenset[str]
-    validate_reconcile_domain: Callable[[str], str]
     reconcile: Callable[..., Awaitable[None]]
     _reconcile_edi_ack_mode_columns: Callable[..., Awaitable[None]]
     _reconcile_edi_ack_receipts_table: Callable[[AsyncSession], Awaitable[None]]
@@ -110,12 +108,6 @@ def _compare_edi_tenant_metadata(sync_conn: Connection) -> list[tuple[object, ..
         },
     )
     return list(compare_metadata(ctx, TenantBase.metadata))
-
-
-def test_edi_is_registered_reconcilable_domain() -> None:
-    module = _load_reconcile_module()
-    assert module.validate_reconcile_domain("edi") == "edi"
-    assert "edi" in module.RECONCILABLE_APP_DOMAINS
 
 
 async def test_reconcile_edi_global_restores_ack_mode_columns(

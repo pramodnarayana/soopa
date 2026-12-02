@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,9 +15,11 @@ from ensure_test_databases import (
 )
 from reconcile_schema_drift import (
     RECONCILABLE_APP_DOMAINS,
+    SUPPORTED_RECONCILE_DOMAINS,
     _load_database_settings,
     _parse_cli_args,
     reconcile,
+    resolve_edi_shard_urls,
     resolve_ip_shard_urls,
     validate_reconcile_domain,
 )
@@ -79,23 +82,47 @@ class _FakeDatabaseProvider:
 
 
 @pytest.mark.asyncio
-async def test_reconcile_rejects_unsupported_domain_before_database_connection() -> None:
+async def test_reconcile_rejects_unsupported_domain_before_database_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail_on_db_access(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("reconcile() must reject unsupported domains before DB initialization")
+
+    monkeypatch.setattr("reconcile_schema_drift._load_database_settings", _fail_on_db_access)
+    monkeypatch.setattr("reconcile_schema_drift.DatabaseProvider.from_url", _fail_on_db_access)
+
     with pytest.raises(ValueError, match="Unsupported reconciliation domain 'ipp'"):
         await reconcile(domain="ipp", skip_dotenv=True)
 
-    with pytest.raises(ValueError, match="Unsupported reconciliation domain 'edi'"):
-        validate_reconcile_domain("edi")
+    with pytest.raises(ValueError, match="Unsupported reconciliation domain 'unknown'"):
+        validate_reconcile_domain("unknown")
 
-    assert "ip" in RECONCILABLE_APP_DOMAINS
-    assert "edi" not in RECONCILABLE_APP_DOMAINS
+
+def test_reconcile_domain_registry_invariants() -> None:
+    assert sorted(RECONCILABLE_APP_DOMAINS) == ["edi", "ip"]
+    assert RECONCILABLE_APP_DOMAINS.issubset(SUPPORTED_RECONCILE_DOMAINS)
+    assert {"all", "platform", "identity"}.isdisjoint(RECONCILABLE_APP_DOMAINS)
 
 
 def test_reconcile_cli_rejects_unknown_domain_argument() -> None:
     with pytest.raises(SystemExit):
         _parse_cli_args(["--domain", "ipp"])
 
-    parsed = _parse_cli_args(["--domain", "IP", "--skip-dotenv"])
-    assert parsed.domain == "ip"
+
+@pytest.mark.parametrize(
+    ("raw_domain", "expected_domain"),
+    [
+        ("IP", "ip"),
+        ("EDI", "edi"),
+        (" All ", "all"),
+    ],
+)
+def test_reconcile_cli_normalizes_supported_domain_arguments(
+    raw_domain: str,
+    expected_domain: str,
+) -> None:
+    parsed = _parse_cli_args(["--domain", raw_domain, "--skip-dotenv"])
+    assert parsed.domain == expected_domain
     assert parsed.skip_dotenv is True
 
 
@@ -203,39 +230,63 @@ def test_skip_dotenv_prevents_reconcile_from_loading_unrewritten_url_from_disk(
     assert "IP_DATABASE_URL" not in os.environ
 
 
+ShardResolver = Callable[
+    [str, PlatformDatabaseSettings, Mapping[str, str]],
+    Awaitable[list[str]],
+]
+
+
+@pytest.mark.parametrize(
+    ("domain_prefix", "other_prefix", "default_dsn_env_var", "resolver"),
+    [
+        ("ip_", "edi_", "IP_DATABASE_URL", resolve_ip_shard_urls),
+        ("edi_", "ip_", "EDI_DATABASE_URL", resolve_edi_shard_urls),
+    ],
+)
 @pytest.mark.asyncio
-async def test_resolve_ip_shard_urls_discovers_all_distinct_shards_with_overrides(
+async def test_resolve_domain_shard_urls_discovers_distinct_shards_with_overrides(
+    domain_prefix: str,
+    other_prefix: str,
+    default_dsn_env_var: str,
+    resolver: ShardResolver,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    domain_user = domain_prefix.rstrip("_")
+    other_user = other_prefix.rstrip("_")
+    shard_1_id = f"{domain_prefix}shard_1"
+    shard_2_id = f"{domain_prefix}shard_2"
+    shard_3_id = f"{domain_prefix}shard_3"
+    other_shard_id = f"{other_prefix}shard_1"
+
     shard_1_docker = _build_pg_dsn(
         drivername="postgresql+asyncpg",
-        username="ip",
+        username=domain_user,
         db_cred="pw",
-        host="ip_postgres_shard",
+        host=f"{domain_user}_postgres_shard",
         port=5432,
-        database="ip_shard",
+        database=f"{domain_user}_shard",
     )
     shard_2_sync = _build_pg_dsn(
         drivername="postgresql",
-        username="ip",
+        username=domain_user,
         db_cred="pw",
         host="localhost",
         port=5435,
-        database="ip_shard_2",
+        database=shard_2_id,
     )
-    edi_shard = _build_pg_dsn(
+    other_shard_dsn = _build_pg_dsn(
         drivername="postgresql+asyncpg",
-        username="edi",
+        username=other_user,
         db_cred="pw",
         host="localhost",
         port=5433,
-        database="edi_shard",
+        database=f"{other_user}_shard",
     )
     fake_provider = _FakeDatabaseProvider(
         rows=[
-            ("ip_shard_1", shard_1_docker),
-            ("ip_shard_2", shard_2_sync),
-            ("edi_shard_1", edi_shard),
+            (shard_1_id, shard_1_docker),
+            (shard_2_id, shard_2_sync),
+            (other_shard_id, other_shard_dsn),
         ]
     )
     monkeypatch.setattr(
@@ -253,68 +304,68 @@ async def test_resolve_ip_shard_urls_discovers_all_distinct_shards_with_override
     )
     from_settings = _build_pg_dsn(
         drivername="postgresql+asyncpg",
-        username="ip",
+        username=domain_user,
         db_cred="pw",
         host="localhost",
         port=5434,
         database="from_settings",
     )
-    from_ip_db_url = _build_pg_dsn(
+    from_default_db_url = _build_pg_dsn(
         drivername="postgresql+asyncpg",
-        username="ip",
+        username=domain_user,
         db_cred="pw",
         host="localhost",
         port=5434,
-        database="from_ip_db_url",
+        database="from_default_db_url",
     )
-    ip_shard_test = _build_pg_dsn(
+    shard_1_test = _build_pg_dsn(
         drivername="postgresql+asyncpg",
-        username="ip",
+        username=domain_user,
         db_cred="pw",
         host="localhost",
         port=5434,
-        database="ip_shard_test",
+        database=f"{domain_user}_shard_test",
     )
-    ip_shard_2_async = _build_pg_dsn(
+    shard_2_async = _build_pg_dsn(
         drivername="postgresql+asyncpg",
-        username="ip",
+        username=domain_user,
         db_cred="pw",
         host="localhost",
         port=5435,
-        database="ip_shard_2",
+        database=shard_2_id,
     )
-    ip_shard_3_test = _build_pg_dsn(
+    shard_3_test = _build_pg_dsn(
         drivername="postgresql+asyncpg",
-        username="ip",
+        username=domain_user,
         db_cred="pw",
         host="localhost",
         port=5436,
-        database="ip_shard_3_test",
+        database=f"{shard_3_id}_test",
     )
 
     settings = PlatformDatabaseSettings(
         DATABASE_URL=global_test,
-        shard_overrides={"ip_shard_1": from_settings},
+        shard_overrides={shard_1_id: from_settings},
     )
     environ = {
-        "IP_DATABASE_URL": from_ip_db_url,
-        "SHARD_OVERRIDES__IP_SHARD_1": ip_shard_test,
-        "SHARD_OVERRIDES__IP_SHARD_3": ip_shard_3_test,
+        default_dsn_env_var: from_default_db_url,
+        f"SHARD_OVERRIDES__{shard_1_id.upper()}": shard_1_test,
+        f"SHARD_OVERRIDES__{shard_3_id.upper()}": shard_3_test,
     }
 
     overrides = collect_prefixed_shard_overrides(
         environ,
         settings.shard_overrides,
-        shard_prefix="ip_",
-        default_shard_id="ip_shard_1",
-        default_dsn_env_var="IP_DATABASE_URL",
+        shard_prefix=domain_prefix,
+        default_shard_id=shard_1_id,
+        default_dsn_env_var=default_dsn_env_var,
     )
-    assert overrides["ip_shard_1"] == ip_shard_test
+    assert overrides[shard_1_id] == shard_1_test
 
-    urls = await resolve_ip_shard_urls(settings.global_url, settings, environ)
+    urls = await resolver(settings.global_url, settings, environ)
     assert urls == [
-        ip_shard_test,
-        ip_shard_2_async,
-        ip_shard_3_test,
+        shard_1_test,
+        shard_2_async,
+        shard_3_test,
     ]
     assert fake_provider.closed is True
