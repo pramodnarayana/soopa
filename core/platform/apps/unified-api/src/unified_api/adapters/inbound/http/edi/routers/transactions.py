@@ -3,10 +3,12 @@ from datetime import datetime
 
 import structlog
 from edi.application.responses import (
+    AckReceiptDTO,
     ApiGatewayDTO,
     EdiJsonDTO,
     EdiMessageDTO,
     TraceEventDTO,
+    TraceProcessingMetricsDTO,
 )
 from edi.application.use_cases.replay.bulk_replay_stage_use_case import (
     BulkReplayStageCommand,
@@ -96,6 +98,7 @@ class EdiTraceResponse(BaseModel):
     edi_json: list[EdiJsonDTO]
     api_gateway: list[ApiGatewayDTO]
     trace_events: list[TraceEventDTO] = Field(default_factory=list)
+    ack_receipts: list[AckReceiptDTO] = Field(default_factory=list)
     trading_partner_id: str | None = None
     trading_partner_name: str | None = None
     overall_status: str = TransactionOverallStatus.IN_PROGRESS.value
@@ -105,6 +108,8 @@ class EdiTraceResponse(BaseModel):
     failed_stage: str | None = None
     error_code: str | None = None
     status_message: str | None = None
+    processing_time_ms: int | None = None
+    stage_timings: TraceProcessingMetricsDTO | None = None
 
 
 class BulkReplayRequest(BaseModel):
@@ -310,6 +315,7 @@ async def get_edi_trace(
         edi_json=list(result.edi_jsons),
         api_gateway=list(result.api_gateways),
         trace_events=list(result.trace_events),
+        ack_receipts=list(result.ack_receipts),
         trading_partner_id=result.trading_partner_id,
         trading_partner_name=result.trading_partner_name,
         overall_status=result.overall_status,
@@ -319,6 +325,8 @@ async def get_edi_trace(
         failed_stage=result.failed_stage,
         error_code=result.error_code,
         status_message=result.status_message,
+        processing_time_ms=result.processing_time_ms,
+        stage_timings=result.stage_timings,
     )
 
 

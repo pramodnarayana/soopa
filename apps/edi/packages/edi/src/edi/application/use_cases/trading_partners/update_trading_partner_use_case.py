@@ -23,10 +23,11 @@ logger = structlog.get_logger(__name__)
 
 @dataclass(frozen=True)
 class UpdateTradingPartnerCmd:
-    name: str | UnsetType = UNSET
+    name: str | None | UnsetType = UNSET
     status: TradingPartnerStatus | UnsetType = UNSET
     contact_name: str | None | UnsetType = UNSET
     contact_email: str | None | UnsetType = UNSET
+    functional_ack_mode: str | UnsetType | None = UNSET
 
 
 class UpdateTradingPartnerUseCase:
@@ -43,33 +44,63 @@ class UpdateTradingPartnerUseCase:
     ) -> Result[TradingPartner, EdiError]:
         partner = await self._uow.trading_partners.get_by_id(tenant_id, partner_id)
         if partner is None:
-            return Result.fail(TradingPartnerNotFoundEdiError.for_id(partner_id, tenant_id))
+            not_found_err = TradingPartnerNotFoundEdiError.for_id(partner_id, tenant_id)
+            logger.error(
+                "trading_partner_update_not_found",
+                tenant_id=tenant_id,
+                trading_partner_id=partner_id,
+                error_code=not_found_err.code,
+            )
+            return Result.fail(not_found_err)
 
-        if not isinstance(cmd.name, UnsetType):
+        if not isinstance(cmd.name, UnsetType) and cmd.name is not None:
             normalized_name = cmd.name.strip()
             if normalized_name and normalized_name.lower() != partner.name.lower():
                 conflict = await self._uow.trading_partners.get_by_name(tenant_id, normalized_name)
                 if conflict is not None and conflict.id != partner.id:
-                    return Result.fail(
-                        TradingPartnerAlreadyExistsEdiError.for_name(normalized_name, tenant_id)
+                    conflict_err = TradingPartnerAlreadyExistsEdiError.for_name(
+                        normalized_name, tenant_id
                     )
+                    logger.error(
+                        "trading_partner_update_conflict",
+                        tenant_id=tenant_id,
+                        trading_partner_id=partner_id,
+                        partner_name=normalized_name,
+                        error_code=conflict_err.code,
+                    )
+                    return Result.fail(conflict_err)
 
         upd_res = partner.update(
             name=cmd.name,
             status=cmd.status,
             contact_name=cmd.contact_name,
             contact_email=cmd.contact_email,
+            functional_ack_mode=cmd.functional_ack_mode,
             idempotency_key=idempotency_key,
         )
         if upd_res.is_err:
-            return Result.fail(upd_res.unwrap_err())
+            upd_err = upd_res.unwrap_err()
+            logger.error(
+                "trading_partner_update_validation_failed",
+                tenant_id=tenant_id,
+                trading_partner_id=partner_id,
+                error_code=upd_err.code,
+                reason=upd_err.message,
+            )
+            return Result.fail(upd_err)
 
         try:
             await self._uow.trading_partners.save(partner)
         except DuplicateEntityError:
-            return Result.fail(
-                TradingPartnerAlreadyExistsEdiError.for_name(partner.name, tenant_id)
+            dup_err = TradingPartnerAlreadyExistsEdiError.for_name(partner.name, tenant_id)
+            logger.error(
+                "trading_partner_update_duplicate_constraint",
+                tenant_id=tenant_id,
+                trading_partner_id=partner_id,
+                partner_name=partner.name,
+                error_code=dup_err.code,
             )
+            return Result.fail(dup_err)
 
         logger.info(
             "trading_partner_updated",

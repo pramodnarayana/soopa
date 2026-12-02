@@ -84,10 +84,31 @@ class EdiTraceEventType(StrEnum):
     MODIFIED_AND_REPLAYED = "MODIFIED_AND_REPLAYED"
 
 
+class FunctionalAckMode(StrEnum):
+    """Automated X12 997 Functional Acknowledgment policy (Partner default or Route override)."""
+
+    NONE = "NONE"
+    ON_ACCEPT = "ON_ACCEPT"
+    ALWAYS = "ALWAYS"
+
+
+def coerce_functional_ack_mode(value: str | FunctionalAckMode) -> FunctionalAckMode | None:
+    """Parse a valid FunctionalAckMode enum member, returning None when unrecognized."""
+    if isinstance(value, FunctionalAckMode):
+        return value
+    normalized = value.strip().upper()
+    for member in FunctionalAckMode:
+        if member.value == normalized:
+            return member
+    return None
+
+
 __all__ = [
     "EDI_CONFIG_APP_ID",
     "EdiEventType",
     "EdiJobName",
     "EdiOutboxSource",
     "EdiTraceEventType",
+    "FunctionalAckMode",
+    "coerce_functional_ack_mode",
 ]

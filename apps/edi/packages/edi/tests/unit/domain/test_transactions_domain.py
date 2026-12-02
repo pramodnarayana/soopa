@@ -257,6 +257,30 @@ class TestEdiAggregateReplayCloningAndFactories:
         assert cloned_deliver.replay_count == 1
         assert cloned_deliver.status == MessageStatus.PENDING_DELIVERY
 
+    def test_clone_with_modified_payload_preserves_as2_connection_id(self) -> None:
+        inbound = EdiMessage(
+            id=generate_id(EdiIdPrefix.EDI_MESSAGE),
+            tenant_id=generate_id(EdiIdPrefix.TENANT),
+            trace_id=generate_id(SystemIdPrefix.TRACE),
+            direction=EdiDirection.INBOUND,
+            status=MessageStatus.FAILED,
+            trading_partner_id=generate_id(EdiIdPrefix.EDI_TRADING_PARTNER),
+            as2_connection_id=generate_id(EdiIdPrefix.EDI_AS2_CONNECTION),
+            format_standard="X12",
+            transaction_type="204",
+            sender_id="PARTNER",
+            receiver_id="SOOPA",
+            edi_data="ISA*00*...",
+        )
+        cloned = inbound.clone_with_modified_payload(
+            new_id=generate_id(EdiIdPrefix.EDI_MESSAGE),
+            new_trace_id=generate_id(SystemIdPrefix.TRACE),
+            modified_payload="ISA*00*FIXED~",
+            actor="ops@soopa.io",
+        )
+        assert cloned.as2_connection_id == inbound.as2_connection_id
+        assert cloned.trading_partner_id == inbound.trading_partner_id
+
     def test_api_gateway_receipt(self) -> None:
         receipt = ApiGatewayReceipt(
             id=generate_id(EdiIdPrefix.EDI_API_GATEWAY),

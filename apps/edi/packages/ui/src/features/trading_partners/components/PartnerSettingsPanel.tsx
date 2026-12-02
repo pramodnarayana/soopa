@@ -3,11 +3,19 @@ import { ConfirmActionDialog } from '@soopa/ui/components/ui/confirm-action-dial
 import { FormSection } from '@soopa/ui/components/ui/form-section';
 import { Input } from '@soopa/ui/components/ui/input';
 import { Label } from '@soopa/ui/components/ui/label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@soopa/ui/components/ui/select';
 import { Skeleton } from '@soopa/ui/components/ui/skeleton';
 import { AlertCircle, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import type React from 'react';
 import { useMemo, useState } from 'react';
 import { useToast } from '../../../hooks/use-toast';
+import { FUNCTIONAL_ACK_MODE_OPTIONS, type FunctionalAckMode } from '../../routes/types';
 import {
   useDeleteTradingPartnerMutation,
   useTradingPartnersQuery,
@@ -75,12 +83,16 @@ function PartnerSettingsForm({
   const [name, setName] = useState(partner.name);
   const [contactName, setContactName] = useState(partner.contact_name ?? '');
   const [contactEmail, setContactEmail] = useState(partner.contact_email ?? '');
+  const [functionalAckMode, setFunctionalAckMode] = useState<FunctionalAckMode>(
+    partner.functional_ack_mode ?? 'NONE',
+  );
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const isDirty =
     name.trim() !== partner.name ||
     contactName.trim() !== (partner.contact_name ?? '') ||
-    contactEmail.trim() !== (partner.contact_email ?? '');
+    contactEmail.trim() !== (partner.contact_email ?? '') ||
+    functionalAckMode !== (partner.functional_ack_mode ?? 'NONE');
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,6 +108,7 @@ function PartnerSettingsForm({
           name: name.trim(),
           contact_name: contactName.trim() || null,
           contact_email: contactEmail.trim() || null,
+          functional_ack_mode: functionalAckMode,
         },
       },
       {
@@ -167,6 +180,34 @@ function PartnerSettingsForm({
                 className="h-9 text-sm"
               />
             </div>
+          </div>
+
+          <div className="mt-4 space-y-1.5 sm:max-w-md">
+            <Label htmlFor="partner-settings-ack-mode" className="text-xs font-medium">
+              Default X12 997 Acknowledgment Policy
+            </Label>
+            <Select
+              value={functionalAckMode}
+              onValueChange={(val) => setFunctionalAckMode(val as FunctionalAckMode)}
+              disabled={updatePartner.isPending}
+            >
+              <SelectTrigger id="partner-settings-ack-mode" className="h-9 text-sm">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {FUNCTIONAL_ACK_MODE_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-[11px] text-muted-foreground">
+              Applies to all inbound X12 interchanges across this partner&apos;s accounts unless
+              overridden on an individual inbound route. Replies via partner Outbound{' '}
+              <span className="font-mono text-foreground">997</span> /{' '}
+              <span className="font-mono text-foreground">*</span> Route or inbound AS2 connection.
+            </p>
           </div>
         </FormSection>
       </form>

@@ -5,6 +5,9 @@ import { LocalAs2ProfileSchema, PartnerEnvironmentSchema } from '../local_as2_pr
 export const TradingPartnerStatusSchema = z.enum(['ACTIVE', 'INACTIVE']);
 export type TradingPartnerStatus = z.infer<typeof TradingPartnerStatusSchema>;
 
+export const TradingPartnerAckModeSchema = z.enum(['NONE', 'ON_ACCEPT', 'ALWAYS']);
+export type TradingPartnerAckMode = z.infer<typeof TradingPartnerAckModeSchema>;
+
 export const MdnModeSchema = z.enum(['SYNC', 'ASYNC', 'NONE']);
 export type MdnMode = z.infer<typeof MdnModeSchema>;
 
@@ -93,6 +96,7 @@ export const TradingPartnerSchema = z.object({
   status: TradingPartnerStatusSchema,
   contact_name: z.string().nullable().optional(),
   contact_email: z.string().nullable().optional(),
+  functional_ack_mode: TradingPartnerAckModeSchema.optional().default('NONE'),
   as2_connections: z.array(As2ConnectionSchema).default([]),
   sftp_connections: z.array(SftpConnectionSchema).default([]),
   created_at: z.string(),
@@ -151,6 +155,7 @@ export const OnboardAs2FormSchema = z.object({
   remote_signing_cert_pem: z.string().optional(),
   contact_name: z.string().trim().max(255).optional(),
   contact_email: z.string().trim().max(255).optional(),
+  functional_ack_mode: TradingPartnerAckModeSchema.optional().default('NONE'),
   connection_name: z.string().trim().max(255).optional(),
   local_profile_id: z.string().optional(),
   environment: PartnerEnvironmentSchema.default('PROD'),
@@ -175,6 +180,7 @@ export interface CreateTradingPartnerPayload {
   readonly contact_name?: string;
   readonly contact_email?: string;
   readonly status?: TradingPartnerStatus;
+  readonly functional_ack_mode?: TradingPartnerAckMode;
 }
 
 export interface UpdateTradingPartnerPayload {
@@ -182,6 +188,7 @@ export interface UpdateTradingPartnerPayload {
   readonly contact_name?: string | null;
   readonly contact_email?: string | null;
   readonly status?: TradingPartnerStatus;
+  readonly functional_ack_mode?: TradingPartnerAckMode;
 }
 
 export interface CreateAs2ConnectionPayload {

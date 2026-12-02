@@ -10,12 +10,9 @@ import { SubpageBreadcrumb } from '../../../components/ui/subpage-breadcrumb';
 import { useToast } from '../../../hooks/use-toast';
 import { useTradingPartnersQuery } from '../../trading_partners/api/tradingPartnerHooks';
 import type { TradingPartner } from '../../trading_partners/types';
-import {
-  useCreatePartnerAccountMutation,
-  usePartnerAccountsQuery,
-  useUpdatePartnerAccountMutation,
-} from '../api/partnerAccountsApi';
+import { usePartnerAccountsQuery } from '../api/partnerAccountsApi';
 import type { PartnerAccountItem, PartnerAccountStatus } from '../types';
+import { useSavePartnerAccount, validatePartnerAccountInput } from '../utils/partnerAccountForm';
 
 export interface AccountFormPageProps {
   readonly partnerId: string;
@@ -125,45 +122,34 @@ function AccountFormContent({
   readonly onBack: () => void;
 }) {
   const { toast } = useToast();
-  const createAccount = useCreatePartnerAccountMutation();
-  const updateAccount = useUpdatePartnerAccountMutation();
+  const { saveAccount, isPending: isSubmitting } = useSavePartnerAccount();
 
   const [name, setName] = useState(account?.name ?? '');
   const [accountId, setAccountId] = useState(account?.account_id ?? '');
   const [status, setStatus] = useState<PartnerAccountStatus>(account?.status ?? 'ACTIVE');
 
   const isEdit = account !== null;
-  const isSubmitting = createAccount.isPending || updateAccount.isPending;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedName = name.trim();
-    const trimmedAccountId = accountId.trim();
-    if (!trimmedName || !trimmedAccountId) {
-      toast({ title: 'Account Name and Account ID are required', variant: 'destructive' });
+    const validated = validatePartnerAccountInput(name, accountId);
+    if (!validated.ok) {
+      toast({ title: validated.error, variant: 'destructive' });
       return;
     }
 
     try {
-      if (account) {
-        await updateAccount.mutateAsync({
-          partnerAccountId: account.id,
-          payload: {
-            name: trimmedName,
-            account_id: trimmedAccountId,
-            status,
-          },
-        });
-        toast({ title: `Updated "${trimmedName}"`, variant: 'success' });
-      } else {
-        await createAccount.mutateAsync({
-          trading_partner_id: partner.id,
-          name: trimmedName,
-          account_id: trimmedAccountId,
-          status,
-        });
-        toast({ title: `Created "${trimmedName}"`, variant: 'success' });
-      }
+      await saveAccount({
+        tradingPartnerId: partner.id,
+        account,
+        name: validated.name,
+        accountId: validated.accountId,
+        status,
+      });
+      toast({
+        title: isEdit ? `Updated "${validated.name}"` : `Created "${validated.name}"`,
+        variant: 'success',
+      });
       onBack();
     } catch (err) {
       toast({

@@ -29,7 +29,7 @@ from edi.domain.routing.enums import EdiDirection, ProcessingMode
 from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort
 from fastapi import APIRouter, Depends, status
 from identity.domain.authorization import Capability
-from seedwork.domain.types import UNSET, UnsetType
+from seedwork.domain.types import UNSET
 from seedwork.utils import trim
 
 from unified_api.adapters.inbound.http.dependencies.edi.auth import get_current_tenant_id
@@ -127,6 +127,9 @@ def _to_item(view: InboundRouteReadModel) -> InboundRouteItem:
             if domain.processing_mode
             else ProcessingMode.TRANSFORM.value
         ),
+        functional_ack_mode=(
+            domain.functional_ack_mode.value if domain.functional_ack_mode is not None else None
+        ),
     )
 
 
@@ -176,6 +179,7 @@ async def create_inbound_route(
             webhook_id=request.webhook_id,
             as2_connection_id=request.as2_connection_id,
             sftp_connection_id=request.sftp_connection_id,
+            functional_ack_mode=request.functional_ack_mode,
         )
         create_res = await use_case.create_inbound_route(
             tenant_id, cmd, idempotency_key=idempotency_key
@@ -208,25 +212,41 @@ async def update_inbound_route(
     """Updates an Inbound Route for the current Tenant."""
     async with uow:
         use_case = UpdateInboundRouteUseCase(uow=uow)
-        dump = request.model_dump(exclude_unset=True)
-        content_rule_val: ContentMatchRule | None | UnsetType = UNSET
-        if "content_match_rule" in dump:
-            content_rule_val = _payload_to_rule(request.content_match_rule)
+        fields_set = request.model_fields_set
         cmd = UpdateInboundRouteCmd(
-            name=dump.get("name", UNSET),
-            trading_partner_id=dump.get("trading_partner_id", UNSET),
-            partner_account_id=dump.get("partner_account_id", UNSET),
-            isa_sender_id=dump.get("isa_sender_id", UNSET),
-            isa_receiver_id=dump.get("isa_receiver_id", UNSET),
-            gs_sender_id=dump.get("gs_sender_id", UNSET),
-            gs_receiver_id=dump.get("gs_receiver_id", UNSET),
-            transaction_type=dump.get("transaction_type", UNSET),
-            content_match_rule=content_rule_val,
-            processing_mode=dump.get("processing_mode", UNSET),
-            webhook_id=dump.get("webhook_id", UNSET),
-            as2_connection_id=dump.get("as2_connection_id", UNSET),
-            sftp_connection_id=dump.get("sftp_connection_id", UNSET),
-            active=dump.get("active", UNSET),
+            name=request.name if "name" in fields_set else UNSET,
+            trading_partner_id=(
+                request.trading_partner_id if "trading_partner_id" in fields_set else UNSET
+            ),
+            partner_account_id=(
+                request.partner_account_id if "partner_account_id" in fields_set else UNSET
+            ),
+            isa_sender_id=request.isa_sender_id if "isa_sender_id" in fields_set else UNSET,
+            isa_receiver_id=request.isa_receiver_id if "isa_receiver_id" in fields_set else UNSET,
+            gs_sender_id=request.gs_sender_id if "gs_sender_id" in fields_set else UNSET,
+            gs_receiver_id=request.gs_receiver_id if "gs_receiver_id" in fields_set else UNSET,
+            transaction_type=(
+                request.transaction_type if "transaction_type" in fields_set else UNSET
+            ),
+            content_match_rule=(
+                _payload_to_rule(request.content_match_rule)
+                if "content_match_rule" in fields_set
+                else UNSET
+            ),
+            processing_mode=(request.processing_mode if "processing_mode" in fields_set else UNSET),
+            webhook_id=request.webhook_id if "webhook_id" in fields_set else UNSET,
+            as2_connection_id=(
+                request.as2_connection_id if "as2_connection_id" in fields_set else UNSET
+            ),
+            sftp_connection_id=(
+                request.sftp_connection_id if "sftp_connection_id" in fields_set else UNSET
+            ),
+            functional_ack_mode=(
+                request.functional_ack_mode if "functional_ack_mode" in fields_set else UNSET
+            ),
+            active=(
+                request.active if "active" in fields_set and request.active is not None else UNSET
+            ),
         )
         upd_res = await use_case.update_inbound_route(
             tenant_id, route_id, cmd, idempotency_key=idempotency_key

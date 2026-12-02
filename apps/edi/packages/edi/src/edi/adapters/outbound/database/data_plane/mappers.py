@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from edi.adapters.outbound.database._domain_mappers import map_trading_partner_record
 from edi.adapters.outbound.database.models.data_plane import (
     As2Connection as OrmAs2Connection,
 )
@@ -22,7 +23,6 @@ from edi.domain.partner.as2.local_profile import LocalAs2Profile
 from edi.domain.partner.enums import (
     PartnerAccountStatus,
     PartnerEnvironment,
-    TradingPartnerStatus,
 )
 from edi.domain.partner.partner_account import PartnerAccount
 from edi.domain.partner.sftp.connection import SftpConnection
@@ -56,17 +56,7 @@ def local_as2_profile_to_domain(record: OrmLocalAs2Profile) -> LocalAs2Profile:
 
 def trading_partner_to_domain(record: OrmTradingPartner) -> TradingPartner:
     """Explicit data-plane mapper from SQLAlchemy TradingPartner record to domain model."""
-    return TradingPartner(
-        id=record.id,
-        tenant_id=record.tenant_id,
-        name=record.name,
-        status=TradingPartnerStatus(record.status),
-        contact_name=record.contact_name,
-        contact_email=record.contact_email,
-        created_at=record.created_at,
-        updated_at=record.updated_at,
-        deleted_at=None,
-    )
+    return map_trading_partner_record(record, deleted_at=None)
 
 
 def as2_connection_to_domain(record: OrmAs2Connection) -> As2Connection:

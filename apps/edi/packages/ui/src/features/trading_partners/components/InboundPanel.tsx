@@ -28,6 +28,7 @@ import {
 } from '../../routes/api/inboundRouteHooks';
 import {
   describeContentMatchRule,
+  formatFunctionalAckShortLabel,
   type InboundRouteItem,
   ProcessingMode,
 } from '../../routes/types';
@@ -36,6 +37,7 @@ import {
   findConflictingInboundRouteIds,
   normalizeTxType,
 } from '../../routes/utils/routeRules';
+import { useTradingPartnersQuery } from '../api/tradingPartnerHooks';
 
 const SHARED_ACCOUNT_KEY = '__SHARED__';
 
@@ -86,6 +88,7 @@ export function InboundPanel({
   const { toast } = useToast();
   const routesQuery = useInboundRoutesQuery();
   const accountsQuery = usePartnerAccountsQuery(partnerId);
+  const partnersQuery = useTradingPartnersQuery();
   const deleteInbound = useDeleteInboundRouteMutation();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -95,6 +98,10 @@ export function InboundPanel({
   const [deleteTarget, setDeleteTarget] = useState<InboundRouteItem | null>(null);
 
   const partnerAccounts = useMemo(() => accountsQuery.data ?? [], [accountsQuery.data]);
+  const partnerAckMode = useMemo(
+    () => partnersQuery.data?.find((p) => p.id === partnerId)?.functional_ack_mode ?? 'NONE',
+    [partnersQuery.data, partnerId],
+  );
   const accountById = useMemo(() => {
     const map = new Map<string, PartnerAccountItem>();
     for (const acct of partnerAccounts) {
@@ -120,7 +127,11 @@ export function InboundPanel({
     }
     const opts: FacetedFilterOption[] = [];
     if (sharedCount > 0) {
-      opts.push({ value: SHARED_ACCOUNT_KEY, label: 'All accounts (Shared)', count: sharedCount });
+      opts.push({
+        value: SHARED_ACCOUNT_KEY,
+        label: 'Unassigned / Partner-level',
+        count: sharedCount,
+      });
     }
     for (const acct of partnerAccounts) {
       opts.push({
@@ -249,15 +260,24 @@ export function InboundPanel({
       {
         id: 'account',
         accessorFn: (r) =>
-          (r.partner_account_id ? accountById.get(r.partner_account_id)?.name : 'All accounts') ??
-          '',
+          (r.partner_account_id
+            ? accountById.get(r.partner_account_id)?.name
+            : r.processing_mode === ProcessingMode.PASSTHROUGH
+              ? 'Partner-level'
+              : 'Unassigned') ?? '',
         header: ({ column }) => <DataTableColumnHeader column={column} label="Account" />,
         cell: ({ row }) => {
           const linkedAccount = row.original.partner_account_id
             ? accountById.get(row.original.partner_account_id)
             : null;
           if (!linkedAccount) {
-            return <span className="text-xs text-muted-foreground">All accounts</span>;
+            return (
+              <span className="text-xs text-muted-foreground">
+                {row.original.processing_mode === ProcessingMode.PASSTHROUGH
+                  ? 'Partner-level'
+                  : 'Unassigned'}
+              </span>
+            );
           }
           return (
             <div className="space-y-0.5">
@@ -339,6 +359,37 @@ export function InboundPanel({
         },
       },
       {
+        id: 'functional_ack',
+        accessorFn: (r) => r.functional_ack_mode ?? `INHERIT:${partnerAckMode}`,
+        header: ({ column }) => <DataTableColumnHeader column={column} label="997 ACK" />,
+        meta: { headerClassName: 'w-40' },
+        cell: ({ row }) => {
+          const override = row.original.functional_ack_mode;
+          if (override != null) {
+            const label = formatFunctionalAckShortLabel(override);
+            return (
+              <Badge
+                variant="outline"
+                title={`Route override: ${label} (overrides partner default)`}
+                className="text-[11px] font-normal"
+              >
+                Override · {label}
+              </Badge>
+            );
+          }
+          const inheritedLabel = formatFunctionalAckShortLabel(partnerAckMode);
+          return (
+            <Badge
+              variant="outline"
+              title={`Inherits Trading Partner default: ${inheritedLabel}`}
+              className="border-border/70 text-[11px] font-normal text-muted-foreground"
+            >
+              Inherit · {inheritedLabel}
+            </Badge>
+          );
+        },
+      },
+      {
         id: 'status',
         accessorFn: (r) => (r.active ? 0 : 1),
         header: ({ column }) => <DataTableColumnHeader column={column} label="Status" />,
@@ -390,7 +441,7 @@ export function InboundPanel({
         },
       },
     ],
-    [accountById, conflictingIds, onEditInboundRoute],
+    [accountById, conflictingIds, onEditInboundRoute, partnerAckMode],
   );
 
   return (

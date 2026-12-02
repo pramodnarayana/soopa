@@ -26,10 +26,14 @@ def upgrade() -> None:
         "ack_receipts",
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("trace_id", sa.String(length=128), nullable=False),
+        sa.Column("ack_trace_id", sa.String(length=128), nullable=True),
         sa.Column("type", sa.String(length=50), nullable=False),
+        sa.Column("direction", sa.String(length=16), server_default="OUTBOUND", nullable=False),
+        sa.Column("control_number", sa.String(length=64), nullable=True),
         sa.Column("status", sa.String(length=50), nullable=False),
         sa.Column("raw_content", sa.Text(), nullable=True),
         sa.Column("received_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column(
             "tenant_id",
             sa.String(length=128),
@@ -38,8 +42,18 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id"),
     )
+    op.create_index(
+        op.f("ix_ack_receipts_ack_trace_id"), "ack_receipts", ["ack_trace_id"], unique=False
+    )
     op.create_index(op.f("ix_ack_receipts_tenant_id"), "ack_receipts", ["tenant_id"], unique=False)
     op.create_index(op.f("ix_ack_receipts_trace_id"), "ack_receipts", ["trace_id"], unique=False)
+    op.create_index(
+        "uq_ack_receipts_outbound_trace_type",
+        "ack_receipts",
+        ["tenant_id", "trace_id", "type"],
+        unique=True,
+        postgresql_where=sa.text("direction = 'OUTBOUND'"),
+    )
     op.create_table(
         "api_gateway",
         sa.Column("id", sa.String(length=128), nullable=False),
@@ -131,8 +145,15 @@ def upgrade() -> None:
         sa.Column("status", sa.String(length=32), server_default="ACTIVE", nullable=False),
         sa.Column("contact_name", sa.String(length=255), nullable=True),
         sa.Column("contact_email", sa.String(length=255), nullable=True),
+        sa.Column(
+            "functional_ack_mode", sa.String(length=24), server_default="NONE", nullable=False
+        ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
+            name="chk_trading_partners_ack_mode",
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
@@ -630,6 +651,7 @@ def upgrade() -> None:
             "connection_type", sa.String(length=50), server_default="WEBHOOK", nullable=False
         ),
         sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
+        sa.Column("functional_ack_mode", sa.String(length=24), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
@@ -639,6 +661,10 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "processing_mode != 'PASSTHROUGH' OR content_match_rule IS NULL",
             name="chk_inbound_routes_content_rule_requires_transform",
+        ),
+        sa.CheckConstraint(
+            "functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
+            name="chk_inbound_routes_ack_mode",
         ),
         sa.ForeignKeyConstraint(
             ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"

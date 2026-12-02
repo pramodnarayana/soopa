@@ -57,6 +57,10 @@ class TradingPartner(EdiGlobalBase, TradingPartnerMixin, TimestampMixin, SoftDel
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
 
     __table_args__ = (
+        CheckConstraint(
+            "functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
+            name="chk_trading_partners_ack_mode",
+        ),
         Index(
             "uq_trading_partner_tenant_name_active",
             "tenant_id",
@@ -149,6 +153,10 @@ class InboundRoute(EdiGlobalBase, InboundRouteMixin, TimestampMixin, SoftDeleteM
         CheckConstraint(
             "processing_mode != 'PASSTHROUGH' OR content_match_rule IS NULL",
             name="chk_inbound_routes_content_rule_requires_transform",
+        ),
+        CheckConstraint(
+            "functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
+            name="chk_inbound_routes_ack_mode",
         ),
         {"schema": "edi"},
     )

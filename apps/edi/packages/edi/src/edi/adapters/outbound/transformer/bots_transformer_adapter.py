@@ -88,6 +88,9 @@ class BotsTransformerAdapter(TransformerPort):
             self._adapter.serialize_to_edi,
             ast_dict,
             standard=standard.lower(),
+            segment_terminator=edi_headers.segment_terminator,
+            element_separator=edi_headers.element_separator,
+            subelement_separator=edi_headers.subelement_separator,
         )
 
         fatal_errors = [e for e in errors if not e.startswith("[W")]

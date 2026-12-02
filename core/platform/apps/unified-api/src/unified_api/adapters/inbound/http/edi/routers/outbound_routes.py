@@ -136,16 +136,28 @@ async def update_outbound_route(
     """Updates an Outbound Route for the current Tenant."""
     async with uow:
         use_case = UpdateOutboundRouteUseCase(uow=uow)
-        dump = request.model_dump(exclude_unset=True)
+        fields_set = request.model_fields_set
         cmd = UpdateOutboundRouteCmd(
-            trading_partner_id=dump.get("trading_partner_id", UNSET),
-            partner_account_id=dump.get("partner_account_id", UNSET),
-            name=dump.get("name", UNSET),
-            transaction_type=dump.get("transaction_type", UNSET),
-            edi_envelope_id=dump.get("edi_envelope_id", UNSET),
-            as2_connection_id=dump.get("as2_connection_id", UNSET),
-            sftp_connection_id=dump.get("sftp_connection_id", UNSET),
-            active=dump.get("active", UNSET),
+            trading_partner_id=(
+                request.trading_partner_id if "trading_partner_id" in fields_set else UNSET
+            ),
+            partner_account_id=(
+                request.partner_account_id if "partner_account_id" in fields_set else UNSET
+            ),
+            name=request.name if "name" in fields_set else UNSET,
+            transaction_type=(
+                request.transaction_type if "transaction_type" in fields_set else UNSET
+            ),
+            edi_envelope_id=request.edi_envelope_id if "edi_envelope_id" in fields_set else UNSET,
+            as2_connection_id=(
+                request.as2_connection_id if "as2_connection_id" in fields_set else UNSET
+            ),
+            sftp_connection_id=(
+                request.sftp_connection_id if "sftp_connection_id" in fields_set else UNSET
+            ),
+            active=(
+                request.active if "active" in fields_set and request.active is not None else UNSET
+            ),
         )
         upd_res = await use_case.execute(tenant_id, route_id, cmd, idempotency_key=idempotency_key)
         if upd_res.is_err:

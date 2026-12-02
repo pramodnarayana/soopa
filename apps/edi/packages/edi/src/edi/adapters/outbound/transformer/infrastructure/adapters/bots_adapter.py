@@ -12,6 +12,7 @@ from edi.adapters.outbound.transformer.domain.parsed_payload import (
 )
 from edi.core.bots.facade import edi_to_json, json_to_edi
 from edi.domain.exceptions import InvalidMessageFormatError
+from edi.domain.routing.edi_envelope import resolve_segment_terminator_syntax
 from edi.domain.transaction.enums import EdiStandard, EdiTransactionType
 from edi.ports.outbound.edi_ast_codec_port import EdiAstCodecPort
 
@@ -79,15 +80,29 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
             raise TransformationError(f"AST generation failed: {e}", errors=[]) from e
 
     def serialize_to_edi(
-        self, ast_dict: JsonDict | list[JsonDict], standard: str = EdiStandard.X12
+        self,
+        ast_dict: JsonDict | list[JsonDict],
+        standard: str = EdiStandard.X12,
+        *,
+        segment_terminator: str | None = None,
+        element_separator: str | None = None,
+        subelement_separator: str | None = None,
     ) -> tuple[str, list[str]]:
         """
         Serializes a JSON AST back into raw EDI format using the Bots engine.
         """
         try:
             ast_json_str = json.dumps(ast_dict)
+            syntax = resolve_segment_terminator_syntax(segment_terminator, standard)
             result = json_to_edi(
-                json_ast=ast_json_str, editype=standard, messagetype="envelope", return_errors=True
+                json_ast=ast_json_str,
+                editype=standard,
+                messagetype="envelope",
+                return_errors=True,
+                record_sep=syntax.record_sep,
+                add_crlfafterrecord_sep=syntax.add_crlfafterrecord_sep,
+                field_sep=element_separator,
+                sfield_sep=subelement_separator,
             )
 
             data = json.loads(result)

@@ -22,9 +22,9 @@ from edi.domain.partner.partner_account import PartnerAccount
 from edi.ports.outbound.partner_account_repository import PartnerAccountRepositoryPort
 
 
-class SqlAlchemyPartnerAccountRepository(PartnerAccountRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyPartnerAccountRepository(GlobalSqlAlchemyRepository, PartnerAccountRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _to_domain_model(record: OrmPartnerAccount) -> PartnerAccount:

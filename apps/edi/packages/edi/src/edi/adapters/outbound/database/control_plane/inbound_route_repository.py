@@ -8,6 +8,7 @@ from seedwork.domain.types import JsonValue
 from sqlalchemy import select, update
 
 from edi.adapters.outbound.database._content_rule_hydration import hydrate_content_match_rule
+from edi.adapters.outbound.database._domain_mappers import map_inbound_route_record
 from edi.adapters.outbound.database.base_repository import GlobalSession, GlobalSqlAlchemyRepository
 from edi.adapters.outbound.database.models.control_plane import (
     InboundRoute as OrmInboundRoute,
@@ -23,9 +24,9 @@ from edi.domain.routing.inbound_route import InboundRoute
 from edi.ports.outbound.inbound_route_repository import InboundRouteRepositoryPort
 
 
-class SqlAlchemyInboundRouteRepository(InboundRouteRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyInboundRouteRepository(GlobalSqlAlchemyRepository, InboundRouteRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _update_record_from_domain(record: OrmInboundRoute, aggregate: InboundRoute) -> None:
@@ -52,6 +53,11 @@ class SqlAlchemyInboundRouteRepository(InboundRouteRepositoryPort, GlobalSqlAlch
         record.webhook_id = aggregate.webhook_id
         record.as2_connection_id = aggregate.as2_connection_id
         record.sftp_connection_id = aggregate.sftp_connection_id
+        record.functional_ack_mode = (
+            aggregate.functional_ack_mode.value
+            if aggregate.functional_ack_mode is not None
+            else None
+        )
         record.connection_type = (
             aggregate.connection_type.value
             if aggregate.connection_type
@@ -60,35 +66,7 @@ class SqlAlchemyInboundRouteRepository(InboundRouteRepositoryPort, GlobalSqlAlch
 
     @staticmethod
     def _to_domain_model(record: OrmInboundRoute) -> InboundRoute:
-        return InboundRoute(
-            id=record.id,
-            tenant_id=record.tenant_id,
-            name=record.name,
-            isa_sender_id=record.isa_sender_id,
-            isa_receiver_id=record.isa_receiver_id,
-            active=record.active,
-            created_at=record.created_at,
-            updated_at=record.updated_at,
-            trading_partner_id=record.trading_partner_id,
-            partner_account_id=record.partner_account_id,
-            gs_sender_id=record.gs_sender_id,
-            gs_receiver_id=record.gs_receiver_id,
-            transaction_type=record.transaction_type,
-            content_match_rule=hydrate_content_match_rule(
-                record.content_match_rule,
-                route_id=record.id,
-                tenant_id=record.tenant_id,
-            ),
-            processing_mode=ProcessingMode(record.processing_mode)
-            if record.processing_mode
-            else None,
-            webhook_id=record.webhook_id,
-            as2_connection_id=record.as2_connection_id,
-            sftp_connection_id=record.sftp_connection_id,
-            connection_type=EdiConnectionType(record.connection_type)
-            if record.connection_type
-            else None,
-        )
+        return map_inbound_route_record(record)
 
     async def save(self, aggregate: InboundRoute) -> None:
         async with self.session.begin_nested():

@@ -35,6 +35,7 @@ import {
   type DetailPipelineStage,
   deriveDetailPipelineStages,
   filterVisibleTimelineEvents,
+  formatDurationMs,
   formatRelativeTime,
   formatUtcTimestamp,
   getDetailDirection,
@@ -232,15 +233,22 @@ function TransactionDetailContent({
   const accountLabel = primaryJson?.account_name ?? primaryJson?.account_id ?? null;
 
   const receiptSummary = useMemo(() => {
+    const primaryAck = detail.ack_receipts?.[0] ?? null;
+    const ackSuffix = primaryAck ? ` · ${primaryAck.type} ${primaryAck.status}` : '';
     if (direction === 'INBOUND') {
-      if (latestGw?.http_status_code) return `HTTP ${latestGw.http_status_code}`;
-      if (latestGw?.status) return latestGw.status;
-      return 'Pending';
+      if (latestGw?.http_status_code) return `HTTP ${latestGw.http_status_code}${ackSuffix}`;
+      if (latestGw?.status) return `${latestGw.status}${ackSuffix}`;
+      return `Pending${ackSuffix}`;
     }
-    if (msg?.mdn_id) return `MDN · ${msg.mdn_mode ?? 'SYNC'}`;
-    if (msg?.status) return msg.status;
-    return 'Pending';
-  }, [direction, latestGw, msg]);
+    if (msg?.mdn_id) return `MDN · ${msg.mdn_mode ?? 'SYNC'}${ackSuffix}`;
+    if (msg?.status) return `${msg.status}${ackSuffix}`;
+    return `Pending${ackSuffix}`;
+  }, [detail.ack_receipts, direction, latestGw, msg]);
+
+  const processingTimeLabel =
+    formatDurationMs(detail.processing_time_ms, {
+      isInProgress: overallStatus === 'IN_PROGRESS',
+    }) ?? '—';
 
   const triggerReplay = (checkpoint: ReplayCheckpoint) => {
     replayMutation.mutate(
@@ -309,7 +317,10 @@ function TransactionDetailContent({
       {
         id: 'delivery',
         label: 'Delivery & Receipts',
-        count: detail.api_gateway.length > 0 ? detail.api_gateway.length : undefined,
+        count:
+          detail.api_gateway.length + (detail.ack_receipts?.length ?? 0) > 0
+            ? detail.api_gateway.length + (detail.ack_receipts?.length ?? 0)
+            : undefined,
         icon: Send,
       },
       {
@@ -319,7 +330,12 @@ function TransactionDetailContent({
         icon: History,
       },
     ],
-    [detail.edi_json.length, detail.api_gateway.length, visibleTimelineCount],
+    [
+      detail.edi_json.length,
+      detail.api_gateway.length,
+      detail.ack_receipts?.length,
+      visibleTimelineCount,
+    ],
   );
 
   const tabListRef = useRef<HTMLDivElement | null>(null);
@@ -488,7 +504,7 @@ function TransactionDetailContent({
       ) : null}
 
       {/* Compact Operational Identity Strip */}
-      <div className="grid grid-cols-2 gap-x-6 gap-y-3 rounded-lg border border-border bg-card px-4 py-3.5 text-xs sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-x-6 gap-y-3 rounded-lg border border-border bg-card px-4 py-3.5 text-xs sm:grid-cols-3 lg:grid-cols-7">
         <div className="min-w-0">
           <p className="text-[11px] font-medium text-muted-foreground">Trading Partner</p>
           {partnerName && partnerId && onSelectPartner ? (
@@ -560,8 +576,42 @@ function TransactionDetailContent({
         </div>
 
         <div className="min-w-0">
+          <p className="text-[11px] font-medium text-muted-foreground">Processing Time</p>
+          <p
+            className="mt-0.5 truncate font-mono font-medium text-foreground tabular-nums"
+            title={
+              detail.processing_time_ms !== null && detail.processing_time_ms !== undefined
+                ? `End-to-end processing time: ${detail.processing_time_ms} ms`
+                : undefined
+            }
+          >
+            {processingTimeLabel}
+          </p>
+          {detail.stage_timings?.transform_duration_ms != null ||
+          detail.stage_timings?.delivery_duration_ms != null ? (
+            <p className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
+              {[
+                detail.stage_timings.transform_duration_ms != null
+                  ? `T ${formatDurationMs(detail.stage_timings.transform_duration_ms)}`
+                  : null,
+                detail.stage_timings.delivery_duration_ms != null
+                  ? `D ${formatDurationMs(detail.stage_timings.delivery_duration_ms)}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          ) : null}
+        </div>
+
+        <div className="min-w-0">
           <p className="text-[11px] font-medium text-muted-foreground">Receipt</p>
-          <p className="mt-0.5 truncate font-mono font-medium text-foreground">{receiptSummary}</p>
+          <p
+            className="mt-0.5 truncate font-mono font-medium text-foreground"
+            title={receiptSummary}
+          >
+            {receiptSummary}
+          </p>
         </div>
 
         <div className="min-w-0">
@@ -600,14 +650,18 @@ function TransactionDetailContent({
                     {index + 1}. {stage.label}
                   </span>
                 </div>
-                {stage.timestamp ? (
-                  <span
-                    className="font-mono text-[10px] text-muted-foreground tabular-nums"
-                    title={formatUtcTimestamp(stage.timestamp)}
-                  >
-                    {formatRelativeTime(stage.timestamp)}
-                  </span>
-                ) : null}
+                <div className="flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {stage.durationMs !== null && stage.durationMs !== undefined ? (
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-foreground/80">
+                      {formatDurationMs(stage.durationMs)}
+                    </span>
+                  ) : null}
+                  {stage.timestamp ? (
+                    <span title={formatUtcTimestamp(stage.timestamp)}>
+                      {formatRelativeTime(stage.timestamp)}
+                    </span>
+                  ) : null}
+                </div>
               </div>
               <p className="truncate text-[11px] text-muted-foreground" title={stage.subtitle}>
                 {stage.subtitle}
@@ -703,7 +757,9 @@ function TransactionDetailContent({
           />
         ) : null}
 
-        {activeTab === 'delivery' ? <DeliveryReceiptsArtifactTab detail={detail} /> : null}
+        {activeTab === 'delivery' ? (
+          <DeliveryReceiptsArtifactTab detail={detail} onTraceClick={onTraceClick} />
+        ) : null}
 
         {activeTab === 'timeline' ? (
           <TransactionTimelinePanel
@@ -711,6 +767,7 @@ function TransactionDetailContent({
             overallStatus={overallStatus}
             summary={lineageSummary}
             fallbackEvents={detail.trace_events ?? []}
+            processingTimeMs={detail.processing_time_ms ?? null}
           />
         ) : null}
       </div>

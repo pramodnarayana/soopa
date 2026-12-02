@@ -71,7 +71,7 @@ async def validate_inbound_route_references(
     sftp_connection_id: str | None,
     webhook_id: str | None,
 ) -> Result[None, EdiError]:
-    """Verify every referenced partner/account/connection/webhook exists and belongs to `tenant_id`."""
+    """Verify every referenced partner/account/connection/webhook target exists and belongs to `tenant_id`."""
     if not trading_partner_id.strip():
         return Result.fail(
             EdiValidationError.with_message("InboundRoute requires a valid trading_partner_id.")

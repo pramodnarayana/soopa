@@ -28,7 +28,7 @@ import { CodeViewer } from '../../../components/ui/code-viewer';
 import { EdiEditorPane } from '../../../components/ui/edi-editor-pane';
 import { useToast } from '../../../hooks/use-toast';
 import { EdiHumanReadableViewer } from '../../../routes/tenant/-components/EdiHumanReadableViewer';
-import type { EdiJsonDetail, TransactionDetailResponse } from '../types';
+import type { AckReceiptItem, EdiJsonDetail, TransactionDetailResponse } from '../types';
 import {
   downloadTextFile,
   extractBusinessReferenceFromMetadata,
@@ -593,14 +593,103 @@ export function JsonArtifactTab({
   );
 }
 
+function AckReceiptsCard({
+  acks,
+  currentTraceId,
+  onTraceClick,
+}: {
+  readonly acks: readonly AckReceiptItem[];
+  readonly currentTraceId?: string | null;
+  readonly onTraceClick?: (traceId: string) => void;
+}) {
+  if (acks.length === 0) return null;
+
+  return (
+    <Card>
+      <CardHeader className="border-b border-border py-3">
+        <CardTitle className="text-sm font-medium">Functional Acknowledgments (X12 997)</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4 p-4">
+        {acks.map((ack) => {
+          const isSent = ack.status === 'SENT' || ack.status === 'RECEIVED';
+          const isFailed = ack.status === 'FAILED';
+          const targetTraceId =
+            ack.ack_trace_id && ack.ack_trace_id !== currentTraceId
+              ? ack.ack_trace_id
+              : ack.trace_id !== currentTraceId
+                ? ack.trace_id
+                : null;
+          const targetTraceLabel =
+            ack.ack_trace_id && ack.ack_trace_id !== currentTraceId
+              ? 'View 997 Trace'
+              : 'View Inbound Trace';
+
+          return (
+            <div key={ack.id} className="space-y-3 rounded-md border border-border p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge variant="secondary" className="font-mono text-[11px]">
+                    {ack.type} · {ack.direction}
+                  </Badge>
+                  <Badge
+                    variant="outline"
+                    className={`font-mono text-[11px] ${
+                      isSent
+                        ? 'border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] text-[var(--status-healthy-fg)]'
+                        : isFailed
+                          ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                          : 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'
+                    }`}
+                  >
+                    {ack.status}
+                  </Badge>
+                  {ack.control_number ? (
+                    <span className="font-mono text-muted-foreground">
+                      Control #{ack.control_number}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {formatUtcTimestamp(ack.updated_at)}
+                  </span>
+                  {targetTraceId && onTraceClick ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() => onTraceClick(targetTraceId)}
+                    >
+                      {targetTraceLabel}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+              {ack.raw_content ? (
+                <div className="overflow-hidden rounded-md border border-border">
+                  <CodeViewer language="plaintext" height={160} value={ack.raw_content} />
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </CardContent>
+    </Card>
+  );
+}
+
 export function DeliveryReceiptsArtifactTab({
   detail,
+  onTraceClick,
 }: {
   readonly detail: TransactionDetailResponse;
+  readonly onTraceClick?: (traceId: string) => void;
 }) {
   const direction = getDetailDirection(detail);
   const msg = detail.edi_message;
   const gateways = detail.api_gateway;
+  const acks = detail.ack_receipts ?? [];
 
   if (direction === 'OUTBOUND') {
     if (!msg) {
@@ -683,6 +772,8 @@ export function DeliveryReceiptsArtifactTab({
             </CardContent>
           </Card>
         ) : null}
+
+        <AckReceiptsCard acks={acks} currentTraceId={msg.trace_id} onTraceClick={onTraceClick} />
       </div>
     );
   }
@@ -844,6 +935,12 @@ export function DeliveryReceiptsArtifactTab({
           </CardContent>
         </Card>
       ) : null}
+
+      <AckReceiptsCard
+        acks={acks}
+        currentTraceId={msg?.trace_id ?? null}
+        onTraceClick={onTraceClick}
+      />
     </div>
   );
 }

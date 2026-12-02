@@ -7,11 +7,13 @@ import structlog
 from seedwork.domain.exceptions import Result
 
 from edi.application.responses import (
+    AckReceiptDTO,
     ApiGatewayDTO,
     EdiJsonDTO,
     EdiMessageDTO,
     EdiTraceDTO,
     TraceEventDTO,
+    TraceProcessingMetricsDTO,
 )
 from edi.application.use_cases.routing_resolution_use_case import (
     ResolveRoutingContextQuery,
@@ -26,7 +28,10 @@ from edi.domain.exceptions import EdiError, TraceNotFoundEdiError
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.summary import derive_trace_diagnostics
+from edi.domain.transaction.summary import (
+    compute_trace_processing_metrics,
+    derive_trace_diagnostics,
+)
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -247,12 +252,31 @@ class GetEdiTraceUseCase:
             resolved_partner_id = routing_ctx.trading_partner_id or resolved_partner_id
             resolved_partner_name = routing_ctx.trading_partner_name
 
+        metrics = compute_trace_processing_metrics(
+            direction=raw_direction,
+            pipeline=diagnostics.pipeline,
+            msg=own_message or edi_message,
+            jsons=own_jsons or edi_jsons,
+            gateways=api_gateways,
+            events=trace_events,
+        )
+        ack_records = list(
+            await self._uow.ack_receipts.get_by_trace_id(query.tenant_id, query.trace_id)
+        )
+        if not ack_records:
+            linked_ack = await self._uow.ack_receipts.get_by_ack_trace_id(
+                query.tenant_id, query.trace_id
+            )
+            if linked_ack is not None:
+                ack_records = [linked_ack]
+
         return Result.ok(
             EdiTraceDTO(
                 edi_message=msg_dto,
                 edi_jsons=json_dtos,
                 api_gateways=tuple(ApiGatewayDTO.from_domain(r) for r in api_gateways),
                 trace_events=tuple(TraceEventDTO.from_domain(ev) for ev in trace_events),
+                ack_receipts=tuple(AckReceiptDTO.from_domain(a) for a in ack_records),
                 trading_partner_id=resolved_partner_id,
                 trading_partner_name=resolved_partner_name,
                 overall_status=diagnostics.pipeline.overall_status.value,
@@ -266,5 +290,7 @@ class GetEdiTraceUseCase:
                 ),
                 error_code=diagnostics.error_code,
                 status_message=diagnostics.status_message,
+                processing_time_ms=metrics.total_duration_ms,
+                stage_timings=TraceProcessingMetricsDTO.from_domain(metrics),
             )
         )

@@ -15,16 +15,118 @@ from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.enums import EdiEventType
 from edi.domain.events import ProvisioningEvent
 from edi.domain.exceptions import EdiErrorCode, EdiRoutingError
-from edi.domain.routing.enums import EdiEnvelopeStandard, EdiUsageIndicator
+from edi.domain.routing.enums import (
+    EdiEnvelopeStandard,
+    EdifactSegmentTerminator,
+    EdiUsageIndicator,
+    X12SegmentTerminator,
+)
 
 __all__ = [
     "EdiEnvelope",
     "EdiEnvelopeHeaders",
+    "SegmentTerminatorSyntax",
+    "normalize_segment_terminator",
+    "resolve_segment_terminator_syntax",
 ]
 
 DEFAULT_X12_VERSION = "005010"
 DEFAULT_EDIFACT_VERSION = "D96A"
 DEFAULT_EDIFACT_SYNTAX = "UNOA:3"
+
+_DEFAULT_ELEMENT_SEPARATOR: dict[EdiEnvelopeStandard, str] = {
+    EdiEnvelopeStandard.X12: "*",
+    EdiEnvelopeStandard.EDIFACT: "+",
+}
+_DEFAULT_SUBELEMENT_SEPARATOR: dict[EdiEnvelopeStandard, str] = {
+    EdiEnvelopeStandard.X12: ">",
+    EdiEnvelopeStandard.EDIFACT: ":",
+}
+_ALLOWED_TERMINATORS_BY_STANDARD: dict[EdiEnvelopeStandard, frozenset[str]] = {
+    EdiEnvelopeStandard.X12: frozenset(item.value for item in X12SegmentTerminator),
+    EdiEnvelopeStandard.EDIFACT: frozenset(item.value for item in EdifactSegmentTerminator),
+}
+
+_ESCAPED_TERMINATOR_ALIASES: dict[str, str] = {
+    "\\n": X12SegmentTerminator.NEWLINE.value,
+    "~\\n": X12SegmentTerminator.TILDE_NEWLINE.value,
+    "~\\r\\n": X12SegmentTerminator.TILDE_CRLF.value,
+    "\\r\\n": X12SegmentTerminator.TILDE_CRLF.value,
+    "'\\n": EdifactSegmentTerminator.APOSTROPHE_NEWLINE.value,
+    "'\\r\\n": EdifactSegmentTerminator.APOSTROPHE_CRLF.value,
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class SegmentTerminatorSyntax:
+    """Resolved wire-format record terminator and trailing line break."""
+
+    record_sep: str
+    add_crlfafterrecord_sep: str = ""
+
+
+_TERMINATOR_SYNTAX_BY_VALUE: dict[str, SegmentTerminatorSyntax] = {
+    X12SegmentTerminator.TILDE.value: SegmentTerminatorSyntax(
+        record_sep="~", add_crlfafterrecord_sep=""
+    ),
+    X12SegmentTerminator.NEWLINE.value: SegmentTerminatorSyntax(
+        record_sep="\n", add_crlfafterrecord_sep=""
+    ),
+    X12SegmentTerminator.TILDE_NEWLINE.value: SegmentTerminatorSyntax(
+        record_sep="~", add_crlfafterrecord_sep="\n"
+    ),
+    X12SegmentTerminator.TILDE_CRLF.value: SegmentTerminatorSyntax(
+        record_sep="~", add_crlfafterrecord_sep="\r\n"
+    ),
+    EdifactSegmentTerminator.APOSTROPHE.value: SegmentTerminatorSyntax(
+        record_sep="'", add_crlfafterrecord_sep=""
+    ),
+    EdifactSegmentTerminator.APOSTROPHE_NEWLINE.value: SegmentTerminatorSyntax(
+        record_sep="'", add_crlfafterrecord_sep="\n"
+    ),
+    EdifactSegmentTerminator.APOSTROPHE_CRLF.value: SegmentTerminatorSyntax(
+        record_sep="'", add_crlfafterrecord_sep="\r\n"
+    ),
+}
+
+_DEFAULT_TERMINATOR_SYNTAX_BY_STANDARD: dict[EdiEnvelopeStandard, SegmentTerminatorSyntax] = {
+    EdiEnvelopeStandard.X12: SegmentTerminatorSyntax(
+        record_sep="~", add_crlfafterrecord_sep="\r\n"
+    ),
+    EdiEnvelopeStandard.EDIFACT: SegmentTerminatorSyntax(
+        record_sep="'", add_crlfafterrecord_sep="\r\n"
+    ),
+}
+
+
+def normalize_segment_terminator(value: str | None) -> str | None:
+    """Normalize escaped UI/JSON terminator strings while preserving wire newlines losslessly."""
+    if value is None:
+        return None
+    normalized = value.strip(" \t")
+    if not normalized:
+        return None
+    return _ESCAPED_TERMINATOR_ALIASES.get(normalized, normalized)
+
+
+def resolve_segment_terminator_syntax(
+    segment_terminator: str | None,
+    standard: str | EdiEnvelopeStandard = EdiEnvelopeStandard.X12,
+) -> SegmentTerminatorSyntax:
+    """Map an envelope's stored terminator setting to serializer record_sep + line ending."""
+    normalized = normalize_segment_terminator(segment_terminator)
+    if normalized is not None and normalized in _TERMINATOR_SYNTAX_BY_VALUE:
+        return _TERMINATOR_SYNTAX_BY_VALUE[normalized]
+    std_enum = (
+        standard
+        if isinstance(standard, EdiEnvelopeStandard)
+        else (
+            EdiEnvelopeStandard.EDIFACT
+            if standard.strip().upper() == EdiEnvelopeStandard.EDIFACT.value
+            else EdiEnvelopeStandard.X12
+        )
+    )
+    return _DEFAULT_TERMINATOR_SYNTAX_BY_STANDARD[std_enum]
 
 
 def _parse_standard(
@@ -144,6 +246,56 @@ def _validate_standard_specific_fields(
     return Result.ok(None)
 
 
+def _validate_delimiters(
+    *,
+    standard: EdiEnvelopeStandard,
+    segment_terminator: str | None,
+    element_separator: str | None,
+    subelement_separator: str | None,
+) -> Result[None, EdiRoutingError]:
+    if segment_terminator is not None:
+        allowed = _ALLOWED_TERMINATORS_BY_STANDARD[standard]
+        if segment_terminator not in allowed:
+            return Result.fail(
+                EdiRoutingError(
+                    code=EdiErrorCode.VALIDATION_FAILED,
+                    message=(
+                        f"Unsupported segment_terminator for {standard.value}. "
+                        "Use '~', '\\n', or '~\\n' for X12 (or \"'\", \"'\\n\" for EDIFACT)."
+                    ),
+                )
+            )
+
+    if element_separator is not None and len(element_separator) != 1:
+        return Result.fail(
+            EdiRoutingError(
+                code=EdiErrorCode.VALIDATION_FAILED,
+                message="element_separator must be a single character.",
+            )
+        )
+    if subelement_separator is not None and len(subelement_separator) != 1:
+        return Result.fail(
+            EdiRoutingError(
+                code=EdiErrorCode.VALIDATION_FAILED,
+                message="subelement_separator must be a single character.",
+            )
+        )
+
+    eff_term = resolve_segment_terminator_syntax(segment_terminator, standard).record_sep
+    eff_elem = element_separator or _DEFAULT_ELEMENT_SEPARATOR[standard]
+    eff_sub = subelement_separator or _DEFAULT_SUBELEMENT_SEPARATOR[standard]
+    if len({eff_term, eff_elem, eff_sub}) < 3:
+        return Result.fail(
+            EdiRoutingError(
+                code=EdiErrorCode.VALIDATION_FAILED,
+                message=(
+                    "segment_terminator, element_separator, and subelement_separator must be distinct."
+                ),
+            )
+        )
+    return Result.ok(None)
+
+
 def _validate_envelope_invariants(
     *,
     trading_partner_id: str,
@@ -157,6 +309,9 @@ def _validate_envelope_invariants(
     gs_sender_id: str | None,
     gs_receiver_id: str | None,
     syntax_identifier: str | None,
+    segment_terminator: str | None = None,
+    element_separator: str | None = None,
+    subelement_separator: str | None = None,
 ) -> Result[None, EdiRoutingError]:
     if not trading_partner_id.strip():
         return Result.fail(
@@ -191,11 +346,19 @@ def _validate_envelope_invariants(
                 ),
             )
         )
-    return _validate_standard_specific_fields(
+    std_res = _validate_standard_specific_fields(
         standard=standard,
         gs_sender_id=gs_sender_id,
         gs_receiver_id=gs_receiver_id,
         syntax_identifier=syntax_identifier,
+    )
+    if std_res.is_err:
+        return std_res
+    return _validate_delimiters(
+        standard=standard,
+        segment_terminator=segment_terminator,
+        element_separator=element_separator,
+        subelement_separator=subelement_separator,
     )
 
 
@@ -224,6 +387,10 @@ class EdiEnvelope(AggregateRoot):
     segment_terminator: str | None = None
     element_separator: str | None = None
     subelement_separator: str | None = None
+
+    def resolve_terminator_syntax(self) -> SegmentTerminatorSyntax:
+        """Return resolved serializer record_sep + line ending for this envelope."""
+        return resolve_segment_terminator_syntax(self.segment_terminator, self.standard)
 
     @classmethod
     def create(
@@ -279,6 +446,10 @@ class EdiEnvelope(AggregateRoot):
             norm_gs_receiver = trim(gs_receiver_id)
             norm_syntax = trim(syntax_identifier) or DEFAULT_EDIFACT_SYNTAX
 
+        norm_seg_term = normalize_segment_terminator(segment_terminator)
+        norm_elem_sep = trim(element_separator)
+        norm_sub_sep = trim(subelement_separator)
+
         inv_res = _validate_envelope_invariants(
             trading_partner_id=norm_tp,
             name=norm_name,
@@ -291,6 +462,9 @@ class EdiEnvelope(AggregateRoot):
             gs_sender_id=norm_gs_sender,
             gs_receiver_id=norm_gs_receiver,
             syntax_identifier=norm_syntax,
+            segment_terminator=norm_seg_term,
+            element_separator=norm_elem_sep,
+            subelement_separator=norm_sub_sep,
         )
         if inv_res.is_err:
             return Result.fail(inv_res.unwrap_err())
@@ -312,9 +486,9 @@ class EdiEnvelope(AggregateRoot):
             gs_sender_id=norm_gs_sender,
             gs_receiver_id=norm_gs_receiver,
             syntax_identifier=norm_syntax,
-            segment_terminator=trim(segment_terminator),
-            element_separator=trim(element_separator),
-            subelement_separator=trim(subelement_separator),
+            segment_terminator=norm_seg_term,
+            element_separator=norm_elem_sep,
+            subelement_separator=norm_sub_sep,
             created_at=now,
             updated_at=now,
         )
@@ -392,7 +566,9 @@ class EdiEnvelope(AggregateRoot):
             syntax_identifier=syntax_identifier,
         )
 
-        next_seg_term = trim(resolve_unset(segment_terminator, self.segment_terminator))
+        next_seg_term = normalize_segment_terminator(
+            resolve_unset(segment_terminator, self.segment_terminator)
+        )
         next_elem_sep = trim(resolve_unset(element_separator, self.element_separator))
         next_sub_sep = trim(resolve_unset(subelement_separator, self.subelement_separator))
 
@@ -408,6 +584,9 @@ class EdiEnvelope(AggregateRoot):
             gs_sender_id=next_gs_sender,
             gs_receiver_id=next_gs_receiver,
             syntax_identifier=next_syntax,
+            segment_terminator=next_seg_term,
+            element_separator=next_elem_sep,
+            subelement_separator=next_sub_sep,
         )
         if inv_res.is_err:
             return Result.fail(inv_res.unwrap_err())
@@ -524,3 +703,7 @@ class EdiEnvelopeHeaders:
     segment_terminator: str | None = None
     element_separator: str | None = None
     subelement_separator: str | None = None
+
+    def resolve_terminator_syntax(self) -> SegmentTerminatorSyntax:
+        """Return resolved serializer record_sep + line ending for this envelope."""
+        return resolve_segment_terminator_syntax(self.segment_terminator, self.standard)

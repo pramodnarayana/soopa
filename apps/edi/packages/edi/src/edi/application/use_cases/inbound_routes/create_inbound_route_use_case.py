@@ -35,6 +35,7 @@ class CreateInboundRouteCmd:
     gs_receiver_id: str | None = None
     content_match_rule: ContentMatchRule | None = None
     processing_mode: str | None = None
+    functional_ack_mode: str | None = None
     active: bool = True
 
 
@@ -85,6 +86,7 @@ class CreateInboundRouteUseCase:
             sftp_connection_id=str(cmd.sftp_connection_id) if cmd.sftp_connection_id else None,
             connection_type=cmd.connection_type,
             processing_mode=mode,
+            functional_ack_mode=cmd.functional_ack_mode,
             active=cmd.active,
             idempotency_key=idempotency_key,
         )

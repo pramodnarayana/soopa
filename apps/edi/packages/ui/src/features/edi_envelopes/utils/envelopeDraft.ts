@@ -18,6 +18,20 @@ export interface EdiEnvelopeDraft {
   readonly subelementSeparator: string;
 }
 
+export function normalizeSegmentTerminator(
+  rawValue: string | null | undefined,
+  standard: EdiEnvelopeStandard,
+): string {
+  const defaultTerm = standard === 'EDIFACT' ? "'" : '~';
+  if (!rawValue) return defaultTerm;
+  if (rawValue === '\\n') return '\n';
+  if (rawValue === '~\\n') return '~\n';
+  if (rawValue === '~\\r\\n' || rawValue === '\\r\\n') return '~\r\n';
+  if (rawValue === "'\\n") return "'\n";
+  if (rawValue === "'\\r\\n") return "'\r\n";
+  return rawValue;
+}
+
 export function createEmptyEnvelopeDraft(partnerName?: string): EdiEnvelopeDraft {
   return {
     name: partnerName ? `${partnerName} Outbound X12` : '',
@@ -58,9 +72,9 @@ export function envelopeDraftFromItem(env: EdiEnvelopeItem): EdiEnvelopeDraft {
     gsSenderId: env.gs_sender_id ?? '',
     gsReceiverId: env.gs_receiver_id ?? '',
     syntaxIdentifier: env.syntax_identifier ?? 'UNOA:3',
-    segmentTerminator: env.segment_terminator ?? '~',
-    elementSeparator: env.element_separator ?? '*',
-    subelementSeparator: env.subelement_separator ?? '>',
+    segmentTerminator: normalizeSegmentTerminator(env.segment_terminator, env.standard),
+    elementSeparator: env.element_separator ?? (env.standard === 'EDIFACT' ? '+' : '*'),
+    subelementSeparator: env.subelement_separator ?? (env.standard === 'EDIFACT' ? ':' : '>'),
   };
 }
 
@@ -125,6 +139,29 @@ export function validateAndBuildEnvelopeFields(
     : `Outbound ${draft.standard} Envelope`;
   const finalName = draft.name.trim() || fallbackName;
 
+  const resolvedSegTerm =
+    draft.segmentTerminator && draft.segmentTerminator.length > 0
+      ? normalizeSegmentTerminator(draft.segmentTerminator, draft.standard)
+      : draft.standard === 'EDIFACT'
+        ? "'"
+        : '~';
+  const resolvedElemSep = draft.standard === 'X12' ? draft.elementSeparator.trim() || '*' : null;
+  const resolvedSubSep = draft.standard === 'X12' ? draft.subelementSeparator.trim() || '>' : null;
+
+  if (draft.standard === 'X12' && resolvedElemSep && resolvedSubSep) {
+    const baseRecordSep = resolvedSegTerm.startsWith('~') ? '~' : resolvedSegTerm;
+    if (
+      resolvedElemSep === resolvedSubSep ||
+      baseRecordSep === resolvedElemSep ||
+      baseRecordSep === resolvedSubSep
+    ) {
+      return {
+        ok: false,
+        error: 'Segment terminator, element separator, and subelement separator must be distinct.',
+      };
+    }
+  }
+
   return {
     ok: true,
     payload: {
@@ -141,10 +178,9 @@ export function validateAndBuildEnvelopeFields(
       gs_sender_id: effectiveGsSender,
       gs_receiver_id: effectiveGsReceiver,
       syntax_identifier: effectiveSyntax,
-      segment_terminator: draft.standard === 'X12' ? draft.segmentTerminator.trim() || null : null,
-      element_separator: draft.standard === 'X12' ? draft.elementSeparator.trim() || null : null,
-      subelement_separator:
-        draft.standard === 'X12' ? draft.subelementSeparator.trim() || null : null,
+      segment_terminator: resolvedSegTerm,
+      element_separator: resolvedElemSep,
+      subelement_separator: resolvedSubSep,
     },
   };
 }

@@ -6,7 +6,6 @@ import {
   ArrowUpRight,
   Building2,
   Cable,
-  FileCode2,
   PauseCircle,
   RefreshCw,
   Settings,
@@ -14,7 +13,6 @@ import {
 import type React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useToast } from '../../../hooks/use-toast';
-import { useEdiEnvelopesQuery } from '../../edi_envelopes/api/ediEnvelopesApi';
 import { usePartnerAccountsQuery } from '../../partner_accounts/api/partnerAccountsApi';
 import { useInboundRoutesQuery } from '../../routes/api/inboundRouteHooks';
 import { useOutboundRoutesQuery } from '../../routes/api/outboundRouteHooks';
@@ -25,13 +23,7 @@ import {
 import type { TradingPartner } from '../types';
 import { PartnerActiveSwitch } from './PartnerTablePrimitives';
 
-export type PartnerWorkspaceTab =
-  | 'accounts'
-  | 'connections'
-  | 'inbound'
-  | 'outbound'
-  | 'envelopes'
-  | 'settings';
+export type PartnerWorkspaceTab = 'accounts' | 'connections' | 'inbound' | 'outbound' | 'settings';
 
 interface UnderlineIndicator {
   readonly left: number;
@@ -71,7 +63,6 @@ export function PartnerWorkspaceShell({
         <div className="flex items-center gap-7 border-b border-border pb-3">
           <Skeleton className="h-5 w-20 rounded-sm" />
           <Skeleton className="h-5 w-24 rounded-sm" />
-          <Skeleton className="h-5 w-20 rounded-sm" />
           <Skeleton className="h-5 w-20 rounded-sm" />
           <Skeleton className="h-5 w-20 rounded-sm" />
           <Skeleton className="h-5 w-20 rounded-sm" />
@@ -149,7 +140,6 @@ function PartnerWorkspaceShellInner({
   const { data: partnerAccounts = [] } = usePartnerAccountsQuery(partner.id);
   const { data: allInbound = [] } = useInboundRoutesQuery();
   const { data: allOutbound = [] } = useOutboundRoutesQuery();
-  const { data: envelopes = [] } = useEdiEnvelopesQuery(partner.id);
 
   const inboundCount = useMemo(
     () => allInbound.filter((r) => r.trading_partner_id === partner.id).length,
@@ -167,7 +157,6 @@ function PartnerWorkspaceShellInner({
     connections: null,
     inbound: null,
     outbound: null,
-    envelopes: null,
     settings: null,
   });
   const [indicator, setIndicator] = useState<UnderlineIndicator>({
@@ -188,14 +177,7 @@ function PartnerWorkspaceShellInner({
 
   useLayoutEffect(() => {
     measureIndicator();
-  }, [
-    measureIndicator,
-    partnerAccounts.length,
-    totalConnections,
-    inboundCount,
-    outboundCount,
-    envelopes.length,
-  ]);
+  }, [measureIndicator, partnerAccounts.length, totalConnections, inboundCount, outboundCount]);
 
   useEffect(() => {
     const listEl = tabListRef.current;
@@ -213,7 +195,6 @@ function PartnerWorkspaceShellInner({
     `${partnerAccounts.length} ${partnerAccounts.length === 1 ? 'account' : 'accounts'}`,
     `${inboundCount} inbound`,
     `${outboundCount} outbound`,
-    `${envelopes.length} ${envelopes.length === 1 ? 'envelope' : 'envelopes'}`,
   ].filter(Boolean);
 
   const tabs: readonly {
@@ -226,7 +207,6 @@ function PartnerWorkspaceShellInner({
     { id: 'connections', label: 'Connections', count: totalConnections, icon: Cable },
     { id: 'inbound', label: 'Inbound', count: inboundCount, icon: ArrowDownLeft },
     { id: 'outbound', label: 'Outbound', count: outboundCount, icon: ArrowUpRight },
-    { id: 'envelopes', label: 'Envelopes', count: envelopes.length, icon: FileCode2 },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 

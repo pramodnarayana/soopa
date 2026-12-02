@@ -20,10 +20,10 @@ from edi.ports.outbound.edi_envelope_repository import EdiEnvelopeRepositoryPort
 
 
 class SqlAlchemyDataPlaneEdiEnvelopeRepository(
-    EdiEnvelopeRepositoryPort, TenantSqlAlchemyRepository
+    TenantSqlAlchemyRepository, EdiEnvelopeRepositoryPort
 ):
     def __init__(self, session: TenantSession) -> None:
-        TenantSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def save(self, aggregate: EdiEnvelope) -> None:
         raise ReadOnlyDataPlaneRepositoryError("Data Plane configs are read-only")

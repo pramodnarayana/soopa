@@ -75,6 +75,10 @@ class CreateInboundRouteRequest(BaseModel):
     sftp_connection_id: ConstrainedId | None = Field(
         None, description="ID of SFTP Connection for Direct Bridging"
     )
+    functional_ack_mode: Literal["NONE", "ON_ACCEPT", "ALWAYS"] | None = Field(
+        None,
+        description="Optional route override for X12 997 policy (omit or null to inherit Trading Partner default)",
+    )
 
 
 class UpdateInboundRouteRequest(BaseModel):
@@ -96,6 +100,7 @@ class UpdateInboundRouteRequest(BaseModel):
     webhook_id: ConstrainedId | None = None
     as2_connection_id: ConstrainedId | None = None
     sftp_connection_id: ConstrainedId | None = None
+    functional_ack_mode: Literal["NONE", "ON_ACCEPT", "ALWAYS"] | None = None
 
 
 class InboundRouteItem(BaseRouteItem):
@@ -107,3 +112,4 @@ class InboundRouteItem(BaseRouteItem):
     transaction_type: str
     content_match_rule: ContentMatchRulePayload | None = None
     processing_mode: str = "TRANSFORM"
+    functional_ack_mode: str | None = None

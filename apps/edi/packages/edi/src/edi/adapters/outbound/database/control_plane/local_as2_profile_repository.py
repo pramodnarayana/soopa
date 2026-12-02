@@ -19,10 +19,10 @@ from edi.ports.outbound.local_as2_profile_repository import LocalAs2ProfileRepos
 
 
 class SqlAlchemyLocalAs2ProfileRepository(
-    LocalAs2ProfileRepositoryPort, GlobalSqlAlchemyRepository
+    GlobalSqlAlchemyRepository, LocalAs2ProfileRepositoryPort
 ):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _to_domain_model(record: OrmLocalAs2Profile) -> LocalAs2Profile:

@@ -29,7 +29,13 @@ class EDITransformerPort(Protocol):
         ...
 
     def serialize_to_edi(
-        self, ast_dict: JsonDict | list[JsonDict], standard: str = EdiStandard.X12
+        self,
+        ast_dict: JsonDict | list[JsonDict],
+        standard: str = EdiStandard.X12,
+        *,
+        segment_terminator: str | None = None,
+        element_separator: str | None = None,
+        subelement_separator: str | None = None,
     ) -> tuple[str, list[str]]:
         """
         Serializes a JSON AST back into raw EDI format.

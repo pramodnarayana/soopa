@@ -414,7 +414,13 @@ export function TransactionsPage({
         id: 'created_at',
         accessorKey: 'created_at',
         header: ({ column }) => <DataTableColumnHeader column={column} label="Time" />,
-        cell: ({ row }) => <TransactionTimeCell iso={row.original.created_at} />,
+        cell: ({ row }) => (
+          <TransactionTimeCell
+            iso={row.original.created_at}
+            processingTimeMs={row.original.processing_time_ms}
+            overallStatus={row.original.overall_status}
+          />
+        ),
         meta: {
           headerClassName: 'text-right',
           cellClassName: 'text-right',

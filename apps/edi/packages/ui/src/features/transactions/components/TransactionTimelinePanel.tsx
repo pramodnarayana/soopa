@@ -11,7 +11,9 @@ import { History } from 'lucide-react';
 import { useState } from 'react';
 import type { TraceEventItem, TransactionOverallStatus } from '../types';
 import {
+  computeAttemptElapsedMs,
   filterVisibleTimelineEvents,
+  formatDurationMs,
   formatRelativeTime,
   formatTraceEventLabel,
   formatUtcTimestamp,
@@ -139,11 +141,13 @@ export function TransactionTimelinePanel({
   overallStatus,
   summary,
   fallbackEvents,
+  processingTimeMs,
 }: {
   readonly traceId: string;
   readonly overallStatus: TransactionOverallStatus;
   readonly summary: LineageSummary;
   readonly fallbackEvents: readonly TraceEventItem[];
+  readonly processingTimeMs?: number | null;
 }) {
   const [selectedAttemptId, setSelectedAttemptId] = useState(traceId);
 
@@ -172,6 +176,20 @@ export function TransactionTimelinePanel({
     tone: TRANSACTION_STATUS_TONES[attempt.overallStatus],
   }));
 
+  const selectedElapsedLabel = formatDurationMs(
+    selectedAttempt?.item.processing_time_ms ??
+      (selectedAttempt?.item.trace_id === traceId &&
+      processingTimeMs !== undefined &&
+      processingTimeMs !== null
+        ? processingTimeMs
+        : computeAttemptElapsedMs(
+            selectedAttempt?.item.created_at,
+            selectedAttempt?.item.updated_at,
+            activeOverallStatus,
+          )),
+    { isInProgress: activeOverallStatus === 'IN_PROGRESS' },
+  );
+
   return (
     <div className="space-y-4">
       <AttemptTabStrip
@@ -192,6 +210,11 @@ export function TransactionTimelinePanel({
               </span>
             </CardTitle>
             <div className="flex items-center gap-3 text-xs text-muted-foreground">
+              {selectedElapsedLabel ? (
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground/85 tabular-nums">
+                  {selectedElapsedLabel}
+                </span>
+              ) : null}
               {selectedAttempt?.item.created_at ? (
                 <span
                   className="font-mono tabular-nums"

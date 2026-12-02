@@ -16,9 +16,9 @@ from edi.domain.routing.outbound_route import OutboundRoute, select_outbound_rou
 from edi.ports.outbound.outbound_route_repository import OutboundRouteRepositoryPort
 
 
-class SqlAlchemyOutboundRouteRepository(OutboundRouteRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyOutboundRouteRepository(GlobalSqlAlchemyRepository, OutboundRouteRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _to_domain_model(record: OrmOutboundRoute) -> OutboundRoute:

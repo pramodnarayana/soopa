@@ -19,9 +19,9 @@ from edi.domain.routing.enums import EdiEnvelopeStandard, EdiUsageIndicator
 from edi.ports.outbound.edi_envelope_repository import EdiEnvelopeRepositoryPort
 
 
-class SqlAlchemyEdiEnvelopeRepository(EdiEnvelopeRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyEdiEnvelopeRepository(GlobalSqlAlchemyRepository, EdiEnvelopeRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _update_record_from_domain(record: OrmEdiEnvelope, aggregate: EdiEnvelope) -> None:

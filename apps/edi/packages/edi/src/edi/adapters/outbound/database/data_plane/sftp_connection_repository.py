@@ -26,10 +26,10 @@ from edi.ports.outbound.sftp_connection_repository import SftpConnectionReposito
 
 
 class SqlAlchemyDataPlaneSftpConnectionRepository(
-    SftpConnectionRepositoryPort, TenantSqlAlchemyRepository
+    TenantSqlAlchemyRepository, SftpConnectionRepositoryPort
 ):
     def __init__(self, session: TenantSession) -> None:
-        TenantSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def save(self, connection: SftpConnection) -> None:
         raise ReadOnlyDataPlaneRepositoryError("Data Plane configs are read-only")

@@ -33,9 +33,9 @@ from edi.domain.partner.enums import TradingPartnerStatus
 from edi.ports.outbound.as2_connection_repository import As2ConnectionRepositoryPort
 
 
-class SqlAlchemyAs2ConnectionRepository(As2ConnectionRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyAs2ConnectionRepository(GlobalSqlAlchemyRepository, As2ConnectionRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _to_domain_model(record: OrmAs2Connection) -> As2Connection:

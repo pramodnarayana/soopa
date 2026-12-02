@@ -6,13 +6,13 @@ from seedwork.domain.types import JsonValue
 from sqlalchemy import select
 
 from edi.adapters.outbound.database._content_rule_hydration import hydrate_content_match_rule
+from edi.adapters.outbound.database._domain_mappers import map_inbound_route_record
 from edi.adapters.outbound.database.base_repository import (
     TenantSession,
     TenantSqlAlchemyRepository,
 )
 from edi.adapters.outbound.database.data_plane.exceptions import ReadOnlyDataPlaneRepositoryError
 from edi.adapters.outbound.database.models.data_plane import InboundRoute as OrmInboundRoute
-from edi.domain.routing.enums import EdiConnectionType, ProcessingMode
 from edi.domain.routing.inbound_resolution import (
     InboundRouteCandidate,
     InboundRouteResolution,
@@ -24,10 +24,10 @@ from edi.ports.outbound.inbound_route_repository import InboundRouteRepositoryPo
 
 
 class SqlAlchemyDataPlaneInboundRouteRepository(
-    InboundRouteRepositoryPort, TenantSqlAlchemyRepository
+    TenantSqlAlchemyRepository, InboundRouteRepositoryPort
 ):
     def __init__(self, session: TenantSession) -> None:
-        TenantSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def save(self, aggregate: InboundRoute) -> None:
         raise ReadOnlyDataPlaneRepositoryError("Data Plane configs are read-only")
@@ -125,32 +125,4 @@ class SqlAlchemyDataPlaneInboundRouteRepository(
 
     @staticmethod
     def _to_domain_model(record: OrmInboundRoute) -> InboundRoute:
-        return InboundRoute(
-            id=record.id,
-            tenant_id=record.tenant_id,
-            name=record.name,
-            isa_sender_id=record.isa_sender_id,
-            isa_receiver_id=record.isa_receiver_id,
-            active=record.active,
-            created_at=record.created_at,
-            updated_at=record.updated_at,
-            trading_partner_id=record.trading_partner_id,
-            partner_account_id=record.partner_account_id,
-            gs_sender_id=record.gs_sender_id,
-            gs_receiver_id=record.gs_receiver_id,
-            transaction_type=record.transaction_type,
-            content_match_rule=hydrate_content_match_rule(
-                record.content_match_rule,
-                route_id=record.id,
-                tenant_id=record.tenant_id,
-            ),
-            processing_mode=ProcessingMode(record.processing_mode)
-            if record.processing_mode
-            else None,
-            webhook_id=record.webhook_id,
-            as2_connection_id=record.as2_connection_id,
-            sftp_connection_id=record.sftp_connection_id,
-            connection_type=EdiConnectionType(record.connection_type)
-            if record.connection_type
-            else None,
-        )
+        return map_inbound_route_record(record)

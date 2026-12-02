@@ -9,7 +9,6 @@ function resolveActiveTab(pathname: string): PartnerWorkspaceTab {
   if (/\/connections(\/|$)/.test(pathname)) return 'connections';
   if (/\/inbound(\/|$)/.test(pathname)) return 'inbound';
   if (/\/outbound(\/|$)/.test(pathname)) return 'outbound';
-  if (/\/envelopes(\/|$)/.test(pathname)) return 'envelopes';
   if (/\/settings(\/|$)/.test(pathname)) return 'settings';
   return 'accounts';
 }
@@ -37,9 +36,6 @@ function PartnerWorkspaceLayout() {
         break;
       case 'outbound':
         void navigate({ to: '/tenant/edi/partners/$partnerId/outbound', params: { partnerId } });
-        break;
-      case 'envelopes':
-        void navigate({ to: '/tenant/edi/partners/$partnerId/envelopes', params: { partnerId } });
         break;
       case 'settings':
         void navigate({ to: '/tenant/edi/partners/$partnerId/settings', params: { partnerId } });

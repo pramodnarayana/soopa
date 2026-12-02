@@ -62,6 +62,7 @@ class OnboardAs2TradingPartnerCmd:
     # Optional Trading Partner metadata
     contact_name: str | None = None
     contact_email: str | None = None
+    functional_ack_mode: str | None = None
 
     # Optional AS2 Connection overrides (enterprise defaults apply automatically)
     connection_name: str | None = None
@@ -232,6 +233,7 @@ class OnboardAs2TradingPartnerUseCase:
                     name=cmd.partner_name,
                     contact_name=cmd.contact_name,
                     contact_email=cmd.contact_email,
+                    functional_ack_mode=cmd.functional_ack_mode,
                 ),
                 idempotency_key=f"{idempotency_key}:tp" if idempotency_key else None,
             )

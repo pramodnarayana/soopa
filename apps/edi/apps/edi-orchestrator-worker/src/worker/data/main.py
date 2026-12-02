@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from edi.adapters.outbound.database.tenant_resolver import SqlAlchemyTenantResolver
 from edi.adapters.outbound.database.tenant_uow_provider import SqlAlchemyTenantUoWProvider
 from edi.adapters.outbound.transformer.bots_transformer_adapter import BotsTransformerAdapter
+from edi.adapters.outbound.transformer.x12_functional_ack_adapter import X12FunctionalAckAdapter
 from edi.application.use_cases.pipeline.delivery_router_use_case import DeliveryRouterUseCase
 from edi.application.use_cases.pipeline.delivery_use_case import DeliveryUseCase
 from edi.application.use_cases.pipeline.dispatch_inbound_transform_use_case import (
@@ -15,6 +16,10 @@ from edi.application.use_cases.pipeline.dispatch_inbound_transform_use_case impo
 )
 from edi.application.use_cases.pipeline.dispatch_outbound_transform_use_case import (
     DispatchOutboundTransformUseCase,
+)
+from edi.application.use_cases.pipeline.issue_functional_ack_use_case import (
+    IssueFunctionalAckUseCase,
+    functional_ack_command_from_transform_event,
 )
 from edi.application.use_cases.pipeline.pipeline_lifecycle_use_case import PipelineLifecycleUseCase
 from edi.bootstrap.container import (
@@ -27,6 +32,7 @@ from edi.bootstrap.publisher_factory import (
 )
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.enums import PipelineEventType
+from edi.ports.outbound.functional_ack_generator_port import FunctionalAckGeneratorPort
 from edi.ports.outbound.transformer_port import TransformerPort
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 from outbox.ports.outbox_publisher_port import OutboxPublisherPort
@@ -50,10 +56,31 @@ load_dotenv()
 logger = structlog.get_logger(__name__)
 
 
+async def _maybe_issue_functional_ack(
+    e: EdiDataPlaneEventMessage,
+    uow_fact: UowFactory,
+    *,
+    ack_generator: FunctionalAckGeneratorPort | None,
+    publisher: OutboxPublisherPort | None,
+    transform_succeeded: bool,
+) -> None:
+    ack_cmd = functional_ack_command_from_transform_event(
+        tenant_id=e.tenant_id,
+        trace_id=e.trace_id,
+        payload=e.payload,
+        transform_succeeded=transform_succeeded,
+    )
+    if ack_cmd is not None:
+        await IssueFunctionalAckUseCase(
+            uow_fact, ack_generator=ack_generator, publisher=publisher
+        ).execute(ack_cmd)
+
+
 def _build_orchestrator_route_registry(
     transformer: TransformerPort,
     settings: WorkerSettings,
     publisher: OutboxPublisherPort | None,
+    ack_generator: FunctionalAckGeneratorPort | None = None,
 ) -> EdiDataPlaneRouteRegistry:
     def router_factory(uow_fact: UowFactory) -> DeliveryRouterUseCase:
         return DeliveryRouterUseCase(uow_factory=uow_fact, publisher=publisher)
@@ -74,10 +101,24 @@ def _build_orchestrator_route_registry(
         await PipelineLifecycleUseCase(uow_fact, publisher=publisher).handle_transform_successful(
             e.tenant_id, e.idempotency_key, e.payload
         )
+        await _maybe_issue_functional_ack(
+            e,
+            uow_fact,
+            ack_generator=ack_generator,
+            publisher=publisher,
+            transform_succeeded=True,
+        )
 
     async def run_transform_failed(e: EdiDataPlaneEventMessage, uow_fact: UowFactory) -> None:
         await PipelineLifecycleUseCase(uow_fact, publisher=publisher).handle_transform_failed(
             e.tenant_id, e.idempotency_key, e.payload
+        )
+        await _maybe_issue_functional_ack(
+            e,
+            uow_fact,
+            ack_generator=ack_generator,
+            publisher=publisher,
+            transform_succeeded=False,
         )
 
     async def run_delivery_successful(e: EdiDataPlaneEventMessage, uow_fact: UowFactory) -> None:
@@ -138,6 +179,7 @@ def _setup_registry(
     settings: WorkerSettings,
     uow_provider: SqlAlchemyTenantUoWProvider,
     db_router: DatabaseRouter | None = None,
+    ack_generator: FunctionalAckGeneratorPort | None = None,
 ) -> EdiDataPlaneEventDispatcher:
     orch_uri = settings.sqs.orchestrator_queue_url or "db://edi-orchestrator"
     publisher: OutboxPublisherPort | None = (
@@ -153,7 +195,9 @@ def _setup_registry(
             database_url=settings.database.global_url,
         )
     )
-    registry = _build_orchestrator_route_registry(transformer, settings, publisher)
+    registry = _build_orchestrator_route_registry(
+        transformer, settings, publisher, ack_generator=ack_generator
+    )
 
     async def route_event(event: EdiDataPlaneEventMessage) -> None:
         try:
@@ -188,6 +232,7 @@ class EdiOrchestratorWorkerModule(LaunchableWorker):
         resolver = SqlAlchemyTenantResolver(self.db_router)
 
         transformer = BotsTransformerAdapter()
+        ack_generator = X12FunctionalAckAdapter()
 
         uow_provider = create_edi_tenant_uow_provider(
             resolver=resolver,
@@ -196,7 +241,13 @@ class EdiOrchestratorWorkerModule(LaunchableWorker):
             aws_settings=settings.aws,
         )
 
-        consumer = _setup_registry(transformer, settings, uow_provider, db_router=self.db_router)
+        consumer = _setup_registry(
+            transformer,
+            settings,
+            uow_provider,
+            db_router=self.db_router,
+            ack_generator=ack_generator,
+        )
         orch_uri = settings.sqs.orchestrator_queue_url or "db://edi-orchestrator"
         orch_shard_repo = (
             create_edi_dp_filtered_outbox_drain_repo(

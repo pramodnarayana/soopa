@@ -19,6 +19,10 @@ class CreateTradingPartnerRequest(BaseModel):
     contact_name: str | None = Field(None, max_length=255)
     contact_email: str | None = Field(None, max_length=255)
     status: Literal["ACTIVE", "INACTIVE"] = Field(default="ACTIVE")
+    functional_ack_mode: Literal["NONE", "ON_ACCEPT", "ALWAYS"] = Field(
+        default="NONE",
+        description="Default X12 997 Functional Acknowledgment policy across inbound traffic from this partner",
+    )
 
 
 class UpdateTradingPartnerRequest(BaseModel):
@@ -28,6 +32,7 @@ class UpdateTradingPartnerRequest(BaseModel):
     contact_name: str | None = Field(None, max_length=255)
     contact_email: str | None = Field(None, max_length=255)
     status: Literal["ACTIVE", "INACTIVE"] | None = None
+    functional_ack_mode: Literal["NONE", "ON_ACCEPT", "ALWAYS"] | None = None
 
 
 class OnboardAs2TradingPartnerRequest(BaseModel):
@@ -42,6 +47,7 @@ class OnboardAs2TradingPartnerRequest(BaseModel):
     # Optional business metadata
     contact_name: str | None = Field(None, max_length=255)
     contact_email: str | None = Field(None, max_length=255)
+    functional_ack_mode: Literal["NONE", "ON_ACCEPT", "ALWAYS"] = Field(default="NONE")
 
     # Optional Advanced AS2 overrides
     connection_name: str | None = Field(None, max_length=255)
@@ -69,6 +75,7 @@ class TradingPartnerResponse(BaseModel):
     status: Literal["ACTIVE", "INACTIVE"]
     contact_name: str | None = None
     contact_email: str | None = None
+    functional_ack_mode: Literal["NONE", "ON_ACCEPT", "ALWAYS"] = "NONE"
     as2_connections: list[As2ConnectionResponse] = Field(default_factory=list)
     sftp_connections: list[SftpConnectionResponse] = Field(default_factory=list)
     created_at: datetime

@@ -1,5 +1,3 @@
-from collections.abc import Callable
-
 from seedwork.domain.types import JsonValue
 
 
@@ -24,17 +22,17 @@ class ASTUtils:
         return False
 
     @staticmethod
-    def _count_segment_node(k: str, v: JsonValue, traverse_fn: Callable[[JsonValue], None]) -> int:
+    def _count_segment_node(k: str, v: JsonValue) -> int:
         if ASTUtils._is_segment_key(k):
             if isinstance(v, list) and len(v) > 0:
                 if ASTUtils._is_loop_list(v):
-                    traverse_fn(v)
-                else:
-                    return len(v)
-            elif isinstance(v, dict):
+                    return ASTUtils.count_segments(v)
+                return len(v)
+            if isinstance(v, dict):
                 return 1
-        elif isinstance(v, (dict, list)):
-            traverse_fn(v)
+            return 0
+        if isinstance(v, (dict, list)):
+            return ASTUtils.count_segments(v)
         return 0
 
     @staticmethod
@@ -42,16 +40,8 @@ class ASTUtils:
         """
         Recursively counts the number of valid EDI segments in a transaction AST dictionary.
         """
-        count = 0
-
-        def traverse(node: JsonValue) -> None:
-            nonlocal count
-            if isinstance(node, dict):
-                for k, v in node.items():
-                    count += ASTUtils._count_segment_node(k, v, traverse)
-            elif isinstance(node, list):
-                for item in node:
-                    traverse(item)
-
-        traverse(txn)
-        return count
+        if isinstance(txn, dict):
+            return sum(ASTUtils._count_segment_node(k, v) for k, v in txn.items())
+        if isinstance(txn, list):
+            return sum(ASTUtils.count_segments(item) for item in txn)
+        return 0

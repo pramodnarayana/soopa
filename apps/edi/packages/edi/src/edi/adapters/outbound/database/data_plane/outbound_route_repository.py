@@ -18,10 +18,10 @@ from edi.ports.outbound.outbound_route_repository import OutboundRouteRepository
 
 
 class SqlAlchemyDataPlaneOutboundRouteRepository(
-    OutboundRouteRepositoryPort, TenantSqlAlchemyRepository
+    TenantSqlAlchemyRepository, OutboundRouteRepositoryPort
 ):
     def __init__(self, session: TenantSession) -> None:
-        TenantSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def save(self, aggregate: OutboundRoute) -> None:
         raise ReadOnlyDataPlaneRepositoryError("Data Plane configs are read-only")

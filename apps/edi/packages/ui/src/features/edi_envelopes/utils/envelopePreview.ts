@@ -29,6 +29,17 @@ export const EDI_VERSIONS_BY_STANDARD: Record<EdiEnvelopeStandard, readonly stri
   EDIFACT: ['D96A', 'D01B', 'D03A', 'D93A'],
 };
 
+export const X12_SEGMENT_TERMINATORS = [
+  { value: '~', label: '~ — Tilde (~)' },
+  { value: '\n', label: '\\n — Line Feed (LF)' },
+  { value: '~\n', label: '~\\n — Tilde + Newline (~\\n)' },
+] as const;
+
+export const EDIFACT_SEGMENT_TERMINATORS = [
+  { value: "'", label: "' — Apostrophe (')" },
+  { value: "'\n", label: "'\\n — Apostrophe + Newline ('\\n)" },
+] as const;
+
 export interface EnvelopePreviewInput {
   readonly standard: EdiEnvelopeStandard;
   readonly version: string;
@@ -41,6 +52,9 @@ export interface EnvelopePreviewInput {
   readonly gsSenderId?: string | null;
   readonly gsReceiverId?: string | null;
   readonly transactionType?: string | null;
+  readonly segmentTerminator?: string | null;
+  readonly elementSeparator?: string | null;
+  readonly subelementSeparator?: string | null;
 }
 
 function normalizePreviewTxType(value: string | null | undefined): string {
@@ -65,10 +79,13 @@ export function formatEdiEnvelopePreview(input: EnvelopePreviewInput): string {
     const msgType = tx === '*' ? 'ORDERS' : tx;
     const release = ver.length >= 2 && /^[A-Z]\d/.test(ver) ? `${ver[0]}:${ver.slice(1)}` : ver;
     const testSuffix = usage === 'T' ? '+++++1' : '';
+    const edifactTerm =
+      input.segmentTerminator && input.segmentTerminator.length > 0 ? input.segmentTerminator : "'";
+    const displayEdifactTerm = edifactTerm.replace(/\r?\n$/, '');
 
     return [
-      `UNB+${syntax}+${senderId}:${sQual}+${receiverId}:${rQual}+261129:0001+000000001${testSuffix}'`,
-      `UNH+1+${msgType}:${release}:UN'`,
+      `UNB+${syntax}+${senderId}:${sQual}+${receiverId}:${rQual}+261129:0001+000000001${testSuffix}${displayEdifactTerm}`,
+      `UNH+1+${msgType}:${release}:UN${displayEdifactTerm}`,
     ].join('\n');
   }
 
@@ -88,9 +105,21 @@ export function formatEdiEnvelopePreview(input: EnvelopePreviewInput): string {
   const isaVersion = ver.slice(0, 5).padEnd(5, '0');
   const paddedS = senderId.padEnd(15, ' ').slice(0, 15);
   const paddedR = receiverId.padEnd(15, ' ').slice(0, 15);
+  const elemSep = input.elementSeparator?.trim() || '*';
+  const subSep = input.subelementSeparator?.trim() || ':';
+  const segTerm =
+    input.segmentTerminator && input.segmentTerminator.length > 0 ? input.segmentTerminator : '~';
+  const visibleTerm = segTerm.replace(/\r?\n$/, '');
+
+  if (segTerm === '~') {
+    return (
+      `ISA${elemSep}00${elemSep}          ${elemSep}00${elemSep}          ${elemSep}${sQual}${elemSep}${paddedS}${elemSep}${rQual}${elemSep}${paddedR}${elemSep}261129${elemSep}0001${elemSep}U${elemSep}${isaVersion}${elemSep}000000001${elemSep}0${elemSep}${usage}${elemSep}${subSep}~` +
+      `GS${elemSep}PO${elemSep}${gsS}${elemSep}${gsR}${elemSep}20261129${elemSep}0001${elemSep}1${elemSep}X${elemSep}${ver}~`
+    );
+  }
 
   return [
-    `ISA*00*          *00*          *${sQual}*${paddedS}*${rQual}*${paddedR}*261129*0001*^*${isaVersion}*000000001*0*${usage}*:~`,
-    `GS*PO*${gsS}*${gsR}*20261129*0001*1*X*${ver}~`,
+    `ISA${elemSep}00${elemSep}          ${elemSep}00${elemSep}          ${elemSep}${sQual}${elemSep}${paddedS}${elemSep}${rQual}${elemSep}${paddedR}${elemSep}261129${elemSep}0001${elemSep}U${elemSep}${isaVersion}${elemSep}000000001${elemSep}0${elemSep}${usage}${elemSep}${subSep}${visibleTerm}`,
+    `GS${elemSep}PO${elemSep}${gsS}${elemSep}${gsR}${elemSep}20261129${elemSep}0001${elemSep}1${elemSep}X${elemSep}${ver}${visibleTerm}`,
   ].join('\n');
 }

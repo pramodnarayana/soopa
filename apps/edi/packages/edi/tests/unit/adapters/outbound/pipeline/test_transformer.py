@@ -26,7 +26,16 @@ class FakeBotsEDIAdapter:
             ],
         )
 
-    def serialize_to_edi(self, ast: dict, standard: str) -> tuple[str, list[str]]:
+    def serialize_to_edi(
+        self,
+        ast: dict,
+        standard: str,
+        *,
+        segment_terminator: str | None = None,
+        element_separator: str | None = None,
+        subelement_separator: str | None = None,
+    ) -> tuple[str, list[str]]:
+        _ = (ast, standard, segment_terminator, element_separator, subelement_separator)
         return "ISA*...~", []
 
 

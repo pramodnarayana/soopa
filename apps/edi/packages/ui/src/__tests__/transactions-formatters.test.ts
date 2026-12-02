@@ -7,6 +7,7 @@ import {
   extractPublicBusinessMetadata,
   filterVisibleTimelineEvents,
   formatByteSize,
+  formatDurationMs,
   formatRelativeTime,
   formatReplayTriggerLabel,
   formatTraceEventLabel,
@@ -82,6 +83,7 @@ function makeInboundDeliveredDetail(): TransactionDetailResponse {
       },
     ],
     trace_events: [],
+    ack_receipts: [],
     overall_status: 'DELIVERED',
     ingest_status: 'COMPLETED',
     transform_status: 'COMPLETED',
@@ -89,6 +91,8 @@ function makeInboundDeliveredDetail(): TransactionDetailResponse {
     failed_stage: null,
     error_code: null,
     status_message: null,
+    processing_time_ms: null,
+    stage_timings: null,
   };
 }
 
@@ -366,5 +370,13 @@ describe('lineage normalization and summary helpers', () => {
       'DELIVERY_SUCCESSFUL',
     ]);
     expect(filterVisibleTimelineEvents(mixedEvents, 'FAILED')).toHaveLength(3);
+  });
+
+  it('formats processing durations across ms, seconds, minutes, and in-progress states', () => {
+    expect(formatDurationMs(342)).toBe('342 ms');
+    expect(formatDurationMs(1974)).toBe('1.97 s');
+    expect(formatDurationMs(65_000)).toBe('1m 5s');
+    expect(formatDurationMs(null, { isInProgress: true })).toBe('In progress');
+    expect(formatDurationMs(null)).toBeNull();
   });
 });

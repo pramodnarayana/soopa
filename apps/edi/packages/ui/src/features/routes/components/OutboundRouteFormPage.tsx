@@ -11,23 +11,14 @@ import {
   SelectValue,
 } from '@soopa/ui/components/ui/select';
 import { Skeleton } from '@soopa/ui/components/ui/skeleton';
-import { AlertTriangle, Loader2 } from 'lucide-react';
+import { AlertTriangle, Edit3, Loader2, Plus } from 'lucide-react';
 import type React from 'react';
 import { useMemo, useState } from 'react';
 import { SubpageBreadcrumb } from '../../../components/ui/subpage-breadcrumb';
 import { useToast } from '../../../hooks/use-toast';
-import {
-  useCreateEdiEnvelopeMutation,
-  useDeleteEdiEnvelopeMutation,
-  useEdiEnvelopesQuery,
-} from '../../edi_envelopes/api/ediEnvelopesApi';
-import { EdiEnvelopeFormFields } from '../../edi_envelopes/components/EdiEnvelopeFormFields';
+import { useEdiEnvelopesQuery } from '../../edi_envelopes/api/ediEnvelopesApi';
+import { EnvelopeSheet } from '../../edi_envelopes/components/EnvelopeSheet';
 import type { EdiEnvelopeItem } from '../../edi_envelopes/types';
-import {
-  createEmptyEnvelopeDraft,
-  type EdiEnvelopeDraft,
-  validateAndBuildEnvelopeFields,
-} from '../../edi_envelopes/utils/envelopeDraft';
 import { formatEdiEnvelopePreview } from '../../edi_envelopes/utils/envelopePreview';
 import { usePartnerAccountsQuery } from '../../partner_accounts/api/partnerAccountsApi';
 import type { PartnerAccountItem } from '../../partner_accounts/types';
@@ -44,6 +35,7 @@ import {
   findOutboundConflictForDraft,
   normalizeTxType,
 } from '../utils/routeRules';
+import { PartnerAccountSelectField } from './PartnerAccountSelectField';
 
 const CUSTOM_DOC_SENTINEL = '__CUSTOM__';
 const NEW_ENVELOPE_SENTINEL = '__NEW_ENVELOPE__';
@@ -216,18 +208,9 @@ function OutboundRouteFormContent({
   const { toast } = useToast();
   const createOutbound = useCreateOutboundRouteMutation();
   const updateOutbound = useUpdateOutboundRouteMutation();
-  const createEnvelope = useCreateEdiEnvelopeMutation();
-  const deleteEnvelope = useDeleteEdiEnvelopeMutation();
 
   const isEdit = existingRoute !== null;
   const [active, setActive] = useState(existingRoute?.active ?? true);
-
-  const initialEnvelope = useMemo(() => {
-    if (existingRoute?.edi_envelope_id) {
-      return partnerEnvelopes.find((e) => e.id === existingRoute.edi_envelope_id) ?? null;
-    }
-    return partnerEnvelopes[0] ?? null;
-  }, [existingRoute, partnerEnvelopes]);
 
   const initialDoc = resolveInitialDocType(existingRoute?.transaction_type);
 
@@ -242,19 +225,19 @@ function OutboundRouteFormContent({
     resolveInitialConnValue(existingRoute),
   );
 
-  // Outbound EDI Envelope selection or inline creation
   const [selectedEnvelopeId, setSelectedEnvelopeId] = useState<string>(
-    initialEnvelope?.id ?? NEW_ENVELOPE_SENTINEL,
+    existingRoute?.edi_envelope_id ?? partnerEnvelopes[0]?.id ?? '',
   );
-  const [newEnvelopeDraft, setNewEnvelopeDraft] = useState<EdiEnvelopeDraft>(() =>
-    createEmptyEnvelopeDraft(partner.name),
-  );
+  const [envelopeSheetState, setEnvelopeSheetState] = useState<{
+    readonly open: boolean;
+    readonly editing: EdiEnvelopeItem | null;
+  }>({ open: false, editing: null });
 
   const selectedEnvelope = useMemo(
     () =>
-      selectedEnvelopeId !== NEW_ENVELOPE_SENTINEL
+      selectedEnvelopeId
         ? (partnerEnvelopes.find((e) => e.id === selectedEnvelopeId) ?? null)
-        : null,
+        : (partnerEnvelopes[0] ?? null),
     [partnerEnvelopes, selectedEnvelopeId],
   );
 
@@ -301,10 +284,11 @@ function OutboundRouteFormContent({
   }, [partnerConnectionOptions, selectedConnValue]);
 
   const handleEnvelopeSelectionChange = (nextId: string) => {
-    setSelectedEnvelopeId(nextId);
     if (nextId === NEW_ENVELOPE_SENTINEL) {
-      setNewEnvelopeDraft(createEmptyEnvelopeDraft(partner.name));
+      setEnvelopeSheetState({ open: true, editing: null });
+      return;
     }
+    setSelectedEnvelopeId(nextId);
   };
 
   const selectedAccount = useMemo(
@@ -337,14 +321,13 @@ function OutboundRouteFormContent({
       gsSenderId: selectedEnvelope.standard === 'X12' ? selectedEnvelope.gs_sender_id : null,
       gsReceiverId: selectedEnvelope.standard === 'X12' ? selectedEnvelope.gs_receiver_id : null,
       transactionType: effectiveTxType,
+      segmentTerminator: selectedEnvelope.segment_terminator,
+      elementSeparator: selectedEnvelope.element_separator,
+      subelementSeparator: selectedEnvelope.subelement_separator,
     });
   }, [effectiveTxType, selectedEnvelope]);
 
-  const isPending =
-    createOutbound.isPending ||
-    updateOutbound.isPending ||
-    createEnvelope.isPending ||
-    deleteEnvelope.isPending;
+  const isPending = createOutbound.isPending || updateOutbound.isPending;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -366,26 +349,16 @@ function OutboundRouteFormContent({
       });
       return;
     }
+    if (!selectedEnvelope) {
+      toast({
+        title: 'Outbound envelope is required',
+        description: 'Select an existing envelope or create a new one from the dropdown.',
+        variant: 'destructive',
+      });
+      return;
+    }
 
-    let newlyCreatedEnvelopeId: string | null = null;
     try {
-      let resolvedEnvelopeId: string;
-      if (selectedEnvelope) {
-        resolvedEnvelopeId = selectedEnvelope.id;
-      } else {
-        const built = validateAndBuildEnvelopeFields(newEnvelopeDraft, partner.name);
-        if (!built.ok) {
-          toast({ title: built.error, variant: 'destructive' });
-          return;
-        }
-        const created = await createEnvelope.mutateAsync({
-          trading_partner_id: partner.id,
-          ...built.payload,
-        });
-        resolvedEnvelopeId = created.id;
-        newlyCreatedEnvelopeId = created.id;
-      }
-
       if (isEdit && existingRoute) {
         await updateOutbound.mutateAsync({
           routeId: existingRoute.route_id,
@@ -393,7 +366,7 @@ function OutboundRouteFormContent({
             name: finalName,
             partner_account_id: resolvedAccountId,
             transaction_type: effectiveTxType,
-            edi_envelope_id: resolvedEnvelopeId,
+            edi_envelope_id: selectedEnvelope.id,
             as2_connection_id: chosenConn.kind === 'AS2' ? chosenConn.id : null,
             sftp_connection_id: chosenConn.kind === 'SFTP' ? chosenConn.id : null,
             active,
@@ -405,7 +378,7 @@ function OutboundRouteFormContent({
           partner_account_id: resolvedAccountId ?? undefined,
           name: finalName,
           transaction_type: effectiveTxType,
-          edi_envelope_id: resolvedEnvelopeId,
+          edi_envelope_id: selectedEnvelope.id,
           as2_connection_id: chosenConn.kind === 'AS2' ? chosenConn.id : undefined,
           sftp_connection_id: chosenConn.kind === 'SFTP' ? chosenConn.id : undefined,
         });
@@ -417,13 +390,6 @@ function OutboundRouteFormContent({
       });
       onBack();
     } catch (err) {
-      if (newlyCreatedEnvelopeId) {
-        try {
-          await deleteEnvelope.mutateAsync(newlyCreatedEnvelopeId);
-        } catch {
-          // Best-effort compensation; primary route error is surfaced below
-        }
-      }
       toast({
         title: isEdit ? 'Failed to update outbound route' : 'Failed to create outbound route',
         description: err instanceof Error ? err.message : String(err),
@@ -482,28 +448,16 @@ function OutboundRouteFormContent({
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {partnerAccounts.length > 0 || existingRoute?.partner_account_id ? (
-              <div className="space-y-2">
-                <Label htmlFor="outb_account">Account</Label>
-                <Select
-                  value={partnerAccountId}
-                  onValueChange={setPartnerAccountId}
-                  disabled={isPending}
-                >
-                  <SelectTrigger id="outb_account">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={ALL_ACCOUNTS_SENTINEL}>All accounts</SelectItem>
-                    {partnerAccounts.map((acct) => (
-                      <SelectItem key={acct.id} value={acct.id}>
-                        {acct.name} ({acct.account_id})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            ) : null}
+            <PartnerAccountSelectField
+              id="outb_account"
+              tradingPartnerId={partner.id}
+              partnerName={partner.name}
+              accounts={partnerAccounts}
+              value={partnerAccountId}
+              onValueChange={setPartnerAccountId}
+              allAccountsValue={ALL_ACCOUNTS_SENTINEL}
+              disabled={isPending}
+            />
 
             <div className="space-y-2">
               <Label htmlFor="outb_doc">Document Type *</Label>
@@ -584,29 +538,46 @@ function OutboundRouteFormContent({
         </FormSection>
 
         <FormSection title="Outbound EDI Envelope">
-          <div className="space-y-5">
-            {partnerEnvelopes.length > 0 ? (
-              <div className="space-y-2">
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
                 <Label htmlFor="outb_env_select">Outbound Envelope *</Label>
-                <Select
-                  value={selectedEnvelope ? selectedEnvelope.id : NEW_ENVELOPE_SENTINEL}
-                  onValueChange={handleEnvelopeSelectionChange}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
                   disabled={isPending}
+                  onClick={() => setEnvelopeSheetState({ open: true, editing: null })}
                 >
-                  <SelectTrigger id="outb_env_select">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {partnerEnvelopes.map((env) => (
-                      <SelectItem key={env.id} value={env.id}>
-                        {env.name} ({env.standard} · {env.version} · {env.usage_indicator})
-                      </SelectItem>
-                    ))}
-                    <SelectItem value={NEW_ENVELOPE_SENTINEL}>+ Create new envelope</SelectItem>
-                  </SelectContent>
-                </Select>
+                  <Plus aria-hidden="true" className="mr-1 h-3 w-3" />
+                  New Envelope
+                </Button>
               </div>
-            ) : null}
+
+              <Select
+                value={selectedEnvelope?.id ?? ''}
+                onValueChange={handleEnvelopeSelectionChange}
+                disabled={isPending}
+              >
+                <SelectTrigger id="outb_env_select">
+                  <SelectValue placeholder="Select an envelope or create new…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {partnerEnvelopes.map((env) => (
+                    <SelectItem key={env.id} value={env.id}>
+                      {env.name} ({env.standard} · {env.version} · {env.usage_indicator})
+                    </SelectItem>
+                  ))}
+                  <SelectItem value={NEW_ENVELOPE_SENTINEL} className="font-medium text-primary">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+                      Create new envelope…
+                    </span>
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
 
             {selectedEnvelope ? (
               <div className="space-y-3 rounded-md border border-border bg-muted/20 p-4">
@@ -620,22 +591,39 @@ function OutboundRouteFormContent({
                       {selectedEnvelope.usage_indicator === 'T' ? 'Test (T)' : 'Prod (P)'}
                     </Badge>
                   </div>
-                  <span className="text-[11px] text-muted-foreground">Shared · Envelopes tab</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    disabled={isPending}
+                    onClick={() => setEnvelopeSheetState({ open: true, editing: selectedEnvelope })}
+                  >
+                    <Edit3 aria-hidden="true" className="mr-1.5 h-3 w-3" />
+                    Edit Envelope
+                  </Button>
                 </div>
                 <pre className="overflow-x-auto rounded-md border border-border bg-background px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-foreground">
                   {selectedEnvelopePreview}
                 </pre>
               </div>
             ) : (
-              <div className="rounded-md border border-border bg-muted/10 p-4">
-                <EdiEnvelopeFormFields
-                  draft={newEnvelopeDraft}
-                  onChange={setNewEnvelopeDraft}
-                  partnerName={partner.name}
-                  transactionType={effectiveTxType}
+              <div className="flex items-center justify-between gap-3 rounded-md border border-dashed border-border bg-muted/10 px-4 py-3 text-xs text-muted-foreground">
+                <span>
+                  {partner.name} does not have any outbound EDI envelopes yet. Create one to attach
+                  ISA/GS or UNB interchange headers.
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
                   disabled={isPending}
-                  idPrefix="outb_env"
-                />
+                  onClick={() => setEnvelopeSheetState({ open: true, editing: null })}
+                >
+                  <Plus aria-hidden="true" className="mr-1.5 h-3.5 w-3.5" />
+                  Create Envelope
+                </Button>
               </div>
             )}
           </div>
@@ -653,6 +641,15 @@ function OutboundRouteFormContent({
           </Button>
         </div>
       </form>
+
+      <EnvelopeSheet
+        open={envelopeSheetState.open}
+        onOpenChange={(open) => setEnvelopeSheetState((prev) => ({ ...prev, open }))}
+        partner={partner}
+        envelope={envelopeSheetState.editing}
+        transactionType={effectiveTxType}
+        onSaved={(saved) => setSelectedEnvelopeId(saved.id)}
+      />
     </div>
   );
 }

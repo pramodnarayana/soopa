@@ -11,6 +11,7 @@ from edi.application.use_cases.pipeline.classify_inbound_accounts_service import
     ClassifyInboundAccountsService,
 )
 from edi.domain.routing.enums import EdiDirection
+from edi.domain.transaction.ack_receipt import AckReceiptStatus
 from edi.domain.transaction.enums import MessageStatus, PipelineEventType
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
@@ -57,6 +58,7 @@ class PipelineLifecycleUseCase:
                     logger.info("pipeline_lifecycle.duplicate_skipped", trace_id=trace_id)
                     return
 
+            transaction_type: str | None = None
             if direction == EdiDirection.INBOUND.value:
                 isa_sender_val = payload.get("isa_sender_id")
                 isa_receiver_val = payload.get("isa_receiver_id")
@@ -187,6 +189,9 @@ class PipelineLifecycleUseCase:
                 await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.DELIVERED)
             else:
                 await uow.edi_messages.update_edi_message_status(trace_id, MessageStatus.DELIVERED)
+                await uow.ack_receipts.update_status_by_ack_trace_id(
+                    tenant_id, trace_id, AckReceiptStatus.SENT
+                )
             await uow.commit()
 
     async def handle_delivery_failed(
@@ -220,4 +225,7 @@ class PipelineLifecycleUseCase:
                 await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.FAILED)
             else:
                 await uow.edi_messages.update_edi_message_status(trace_id, MessageStatus.FAILED)
+                await uow.ack_receipts.update_status_by_ack_trace_id(
+                    tenant_id, trace_id, AckReceiptStatus.FAILED
+                )
             await uow.commit()

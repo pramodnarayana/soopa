@@ -22,6 +22,7 @@ class CreateTradingPartnerCmd:
     contact_name: str | None = None
     contact_email: str | None = None
     status: TradingPartnerStatus = TradingPartnerStatus.ACTIVE
+    functional_ack_mode: str | None = None
 
 
 class CreateTradingPartnerUseCase:
@@ -41,24 +42,42 @@ class CreateTradingPartnerUseCase:
             contact_name=cmd.contact_name,
             contact_email=cmd.contact_email,
             status=cmd.status,
+            functional_ack_mode=cmd.functional_ack_mode,
             idempotency_key=idempotency_key,
         )
         if create_res.is_err:
-            return Result.fail(create_res.unwrap_err())
+            err = create_res.unwrap_err()
+            logger.error(
+                "trading_partner_create_validation_failed",
+                tenant_id=tenant_id,
+                error_code=err.code,
+                reason=err.message,
+            )
+            return Result.fail(err)
 
         partner = create_res.unwrap()
         existing = await self._uow.trading_partners.get_by_name(tenant_id, partner.name)
         if existing is not None:
-            return Result.fail(
-                TradingPartnerAlreadyExistsEdiError.for_name(partner.name, tenant_id)
+            conflict_err = TradingPartnerAlreadyExistsEdiError.for_name(partner.name, tenant_id)
+            logger.error(
+                "trading_partner_create_conflict",
+                tenant_id=tenant_id,
+                partner_name=partner.name,
+                error_code=conflict_err.code,
             )
+            return Result.fail(conflict_err)
 
         try:
             await self._uow.trading_partners.save(partner)
         except DuplicateEntityError:
-            return Result.fail(
-                TradingPartnerAlreadyExistsEdiError.for_name(partner.name, tenant_id)
+            dup_err = TradingPartnerAlreadyExistsEdiError.for_name(partner.name, tenant_id)
+            logger.error(
+                "trading_partner_create_duplicate_constraint",
+                tenant_id=tenant_id,
+                partner_name=partner.name,
+                error_code=dup_err.code,
             )
+            return Result.fail(dup_err)
 
         logger.info(
             "trading_partner_created",

@@ -103,6 +103,7 @@ export const TransactionSummarySchema = z.object({
   replay_count: z.number().int().default(0),
   parent_trace_id: z.string().nullable().default(null),
   original_trace_id: z.string().nullable().default(null),
+  processing_time_ms: z.number().int().nullable().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 });
@@ -239,11 +240,35 @@ export const TraceEventItemSchema = z.object({
 
 export type TraceEventItem = z.infer<typeof TraceEventItemSchema>;
 
+export const TraceProcessingMetricsSchema = z.object({
+  total_duration_ms: z.number().int().nullable().default(null),
+  transform_duration_ms: z.number().int().nullable().default(null),
+  delivery_duration_ms: z.number().int().nullable().default(null),
+});
+
+export type TraceProcessingMetrics = z.infer<typeof TraceProcessingMetricsSchema>;
+
+export const AckReceiptItemSchema = z.object({
+  id: z.string(),
+  trace_id: z.string(),
+  ack_trace_id: z.string().nullable().default(null),
+  type: z.string(),
+  direction: z.string(),
+  control_number: z.string().nullable().default(null),
+  status: z.string(),
+  raw_content: z.string().nullable().default(null),
+  received_at: z.string(),
+  updated_at: z.string(),
+});
+
+export type AckReceiptItem = z.infer<typeof AckReceiptItemSchema>;
+
 export const TransactionDetailResponseSchema = z.object({
   edi_message: EdiMessageDetailSchema.nullable().default(null),
   edi_json: z.array(EdiJsonDetailSchema).default([]),
   api_gateway: z.array(ApiGatewayDetailSchema).default([]),
   trace_events: z.array(TraceEventItemSchema).optional().default([]),
+  ack_receipts: z.array(AckReceiptItemSchema).optional(),
   trading_partner_id: z.string().nullable().optional(),
   trading_partner_name: z.string().nullable().optional(),
   overall_status: TransactionOverallStatusSchema,
@@ -253,6 +278,8 @@ export const TransactionDetailResponseSchema = z.object({
   failed_stage: TransactionStageNameSchema.nullable().default(null),
   error_code: z.string().nullable().default(null),
   status_message: z.string().nullable().default(null),
+  processing_time_ms: z.number().int().nullable().optional(),
+  stage_timings: TraceProcessingMetricsSchema.nullable().optional(),
 });
 
 export type TransactionDetailResponse = z.infer<typeof TransactionDetailResponseSchema>;
@@ -280,6 +307,7 @@ export const TraceLineageItemSchema = z.object({
   http_status_code: z.number().int().nullable().optional().default(null),
   mdn_id: z.string().nullable().optional().default(null),
   mdn_mode: z.string().nullable().optional().default(null),
+  processing_time_ms: z.number().int().nullable().optional(),
   replay_trigger: ReplayTriggerSchema.optional().default('ORIGINAL'),
   events: z.array(TraceEventItemSchema).optional().default([]),
 });

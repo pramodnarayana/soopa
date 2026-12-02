@@ -39,6 +39,7 @@ from edi.domain.routing.enums import (
     EdiDirection,
     EdiEnvelopeStandard,
     EdiUsageIndicator,
+    FunctionalAckMode,
     ProcessingMode,
 )
 from edi.domain.routing.inbound_resolution import (
@@ -50,6 +51,7 @@ from edi.domain.routing.inbound_resolution import (
 from edi.domain.routing.inbound_route import InboundRoute
 from edi.domain.routing.outbound_route import OutboundRoute, select_outbound_route
 from edi.domain.routing.webhook import Webhook
+from edi.domain.transaction.ack_receipt import AckReceipt, AckReceiptStatus
 from edi.domain.transaction.dashboard import (
     UNKNOWN_TRANSACTION_TYPE,
     DashboardKpis,
@@ -74,6 +76,7 @@ from edi.domain.transaction.summary import (
     TransactionStageName,
     TransactionSummary,
 )
+from edi.ports.outbound.ack_receipt_repository import AckReceiptRepositoryPort
 from edi.ports.outbound.api_gateway_repository import ApiGatewayRepositoryPort
 from edi.ports.outbound.storage_port import StoragePort
 from edi.ports.outbound.transaction_query_repository import TransactionQueryRepositoryPort
@@ -270,6 +273,7 @@ def _trading_partner_from_dict(data: dict[str, object] | None) -> TradingPartner
         return None
     now = datetime.now(UTC)
     raw_status = data.get("status", "ACTIVE")
+    raw_ack = _opt_str(data.get("functional_ack_mode"))
     return TradingPartner(
         id=str(data.get("id") or "tp-fake"),
         tenant_id=str(data.get("tenant_id") or ""),
@@ -277,6 +281,7 @@ def _trading_partner_from_dict(data: dict[str, object] | None) -> TradingPartner
         status=TradingPartnerStatus(str(raw_status)),
         contact_name=_opt_str(data.get("contact_name")),
         contact_email=_opt_str(data.get("contact_email")),
+        functional_ack_mode=(FunctionalAckMode(raw_ack) if raw_ack else FunctionalAckMode.NONE),
         created_at=_req_datetime(data.get("created_at"), now),
         updated_at=_req_datetime(data.get("updated_at"), now),
         deleted_at=_opt_datetime(data.get("deleted_at")),
@@ -402,6 +407,11 @@ def _inbound_route_from_dict(data: dict[str, object] | None) -> InboundRoute | N
         sftp_connection_id=_opt_str(data.get("sftp_connection_id")),
         connection_type=EdiConnectionType(str(raw_conn)) if raw_conn else None,
         destination_name=_opt_str(data.get("destination_name")),
+        functional_ack_mode=(
+            FunctionalAckMode(str(data["functional_ack_mode"]))
+            if _opt_str(data.get("functional_ack_mode"))
+            else None
+        ),
     )
 
 
@@ -642,13 +652,95 @@ class InMemoryRepositoryAdapter:
             self.edi_messages[trace_id]["status_message"] = aggregate.status_message
             self.edi_messages[trace_id]["error_details"] = aggregate.error_details
 
-    async def save(self, aggregate: EdiMessage) -> list[EventEnvelope]:
+    async def save(
+        self, aggregate: EdiMessage | InboundRoute | OutboundRoute | TradingPartner
+    ) -> list[EventEnvelope]:
+        if isinstance(aggregate, TradingPartner):
+            self.trading_partners[aggregate.id] = {
+                "id": aggregate.id,
+                "tenant_id": aggregate.tenant_id,
+                "name": aggregate.name,
+                "status": aggregate.status.value,
+                "contact_name": aggregate.contact_name,
+                "contact_email": aggregate.contact_email,
+                "functional_ack_mode": aggregate.functional_ack_mode.value,
+                "created_at": aggregate.created_at,
+                "updated_at": aggregate.updated_at,
+                "deleted_at": aggregate.deleted_at,
+            }
+            aggregate.clear_domain_events()
+            return []
+        if isinstance(aggregate, InboundRoute):
+            route_dict: dict[str, object] = {
+                "id": aggregate.id,
+                "tenant_id": aggregate.tenant_id,
+                "trading_partner_id": aggregate.trading_partner_id,
+                "partner_account_id": aggregate.partner_account_id,
+                "name": aggregate.name,
+                "direction": "INBOUND",
+                "isa_sender_id": aggregate.isa_sender_id,
+                "isa_receiver_id": aggregate.isa_receiver_id,
+                "gs_sender_id": aggregate.gs_sender_id,
+                "gs_receiver_id": aggregate.gs_receiver_id,
+                "transaction_type": aggregate.transaction_type,
+                "content_match_rule": aggregate.content_match_rule,
+                "processing_mode": aggregate.processing_mode.value
+                if aggregate.processing_mode
+                else None,
+                "webhook_id": aggregate.webhook_id,
+                "as2_connection_id": aggregate.as2_connection_id,
+                "sftp_connection_id": aggregate.sftp_connection_id,
+                "connection_type": aggregate.connection_type.value
+                if aggregate.connection_type
+                else None,
+                "destination_name": aggregate.destination_name,
+                "functional_ack_mode": (
+                    aggregate.functional_ack_mode.value
+                    if aggregate.functional_ack_mode is not None
+                    else None
+                ),
+                "active": aggregate.active,
+                "created_at": aggregate.created_at,
+                "updated_at": aggregate.updated_at,
+            }
+            self.routes = [r for r in self.routes if r.get("id") != aggregate.id]
+            self.routes.append(route_dict)
+            aggregate.clear_domain_events()
+            return []
+        if isinstance(aggregate, OutboundRoute):
+            out_dict: dict[str, object] = {
+                "id": aggregate.id,
+                "tenant_id": aggregate.tenant_id,
+                "trading_partner_id": aggregate.trading_partner_id,
+                "partner_account_id": aggregate.partner_account_id,
+                "name": aggregate.name,
+                "direction": "OUTBOUND",
+                "transaction_type": aggregate.transaction_type,
+                "edi_envelope_id": aggregate.edi_envelope_id,
+                "as2_connection_id": aggregate.as2_connection_id,
+                "sftp_connection_id": aggregate.sftp_connection_id,
+                "connection_type": aggregate.connection_type.value
+                if aggregate.connection_type
+                else None,
+                "destination_name": aggregate.destination_name,
+                "active": aggregate.active,
+                "created_at": aggregate.created_at,
+                "updated_at": aggregate.updated_at,
+            }
+            self.routes = [r for r in self.routes if r.get("id") != aggregate.id]
+            self.routes.append(out_dict)
+            aggregate.clear_domain_events()
+            return []
+
         trace_id = aggregate.trace_id or str(uuid.uuid4())
         aggregate.trace_id = trace_id
         msg = self.edi_messages.setdefault(trace_id, {})
         msg["id"] = str(aggregate.id) if aggregate.id else str(uuid.uuid4())
         msg["trace_id"] = trace_id
         msg["tenant_id"] = aggregate.tenant_id
+        msg["parent_trace_id"] = aggregate.parent_trace_id
+        msg["original_trace_id"] = aggregate.original_trace_id
+        msg["interchange_control_no"] = aggregate.interchange_control_no
         msg["direction"] = aggregate.direction.value if aggregate.direction else None
         msg["status"] = aggregate.status.value if aggregate.status else None
         msg["format_standard"] = aggregate.format_standard
@@ -837,6 +929,16 @@ class InMemoryRepositoryAdapter:
         for idx, r in enumerate(self.routes):
             rid = str(r.get("id") or f"route-{idx}")
             if rid == res.route_id and r.get("tenant_id") == tenant_id:
+                return _inbound_route_from_dict(r)
+        return None
+
+    async def get_inbound_route_by_id(self, tenant_id: str, route_id: str) -> InboundRoute | None:
+        for r in self.routes:
+            if (
+                r.get("direction", "INBOUND") == "INBOUND"
+                and r.get("tenant_id") == tenant_id
+                and r.get("id") == route_id
+            ):
                 return _inbound_route_from_dict(r)
         return None
 
@@ -1297,6 +1399,29 @@ class FakeDataPlaneEdiEnvelopeRepository:
     def __init__(self, backing: InMemoryRepositoryAdapter) -> None:
         self._backing = backing
 
+    async def save(self, aggregate: EdiEnvelope) -> None:
+        self._backing.edi_envelopes[aggregate.id] = {
+            "id": aggregate.id,
+            "tenant_id": aggregate.tenant_id,
+            "trading_partner_id": aggregate.trading_partner_id,
+            "name": aggregate.name,
+            "standard": aggregate.standard.value,
+            "version": aggregate.version,
+            "usage_indicator": aggregate.usage_indicator.value,
+            "interchange_sender_qualifier": aggregate.interchange_sender_qualifier,
+            "interchange_sender_id": aggregate.interchange_sender_id,
+            "interchange_receiver_qualifier": aggregate.interchange_receiver_qualifier,
+            "interchange_receiver_id": aggregate.interchange_receiver_id,
+            "gs_sender_id": aggregate.gs_sender_id,
+            "gs_receiver_id": aggregate.gs_receiver_id,
+            "syntax_identifier": aggregate.syntax_identifier,
+            "segment_terminator": aggregate.segment_terminator,
+            "element_separator": aggregate.element_separator,
+            "subelement_separator": aggregate.subelement_separator,
+            "created_at": aggregate.created_at,
+            "updated_at": aggregate.updated_at,
+        }
+
     async def get_by_id(self, tenant_id: str, envelope_id: str) -> EdiEnvelope | None:
         raw = self._backing.edi_envelopes.get(envelope_id)
         if not raw:
@@ -1598,6 +1723,7 @@ class FakeDataPlaneUnitOfWork:
         self.edi_messages = FakeEdiMessageRepository(self.repository)
         self.edi_jsons = FakeEdiJsonRepository(self.repository)
         self.api_gateway_receipts = FakeApiGatewayRepository()
+        self.ack_receipts = FakeAckReceiptRepository()
         self.transactions = FakeTransactionQueryRepository()
         self.traces = InMemoryTraceRepository()
         self.outbound_routes = self.repository
@@ -1756,3 +1882,37 @@ class FakeApiGatewayRepository(ApiGatewayRepositoryPort):
                 self.api_gateway[trace_id]["http_status_code"] = http_status_code
             if response is not None:
                 self.api_gateway[trace_id]["response"] = response
+
+
+class FakeAckReceiptRepository(AckReceiptRepositoryPort):
+    def __init__(self) -> None:
+        self.receipts: dict[str, AckReceipt] = {}
+
+    async def save(self, receipt: AckReceipt) -> AckReceipt:
+        self.receipts[receipt.id] = receipt
+        return receipt
+
+    async def get_by_trace_id(self, tenant_id: str, trace_id: str) -> Sequence[AckReceipt]:
+        return [
+            r for r in self.receipts.values() if r.tenant_id == tenant_id and r.trace_id == trace_id
+        ]
+
+    async def get_by_ack_trace_id(self, tenant_id: str, ack_trace_id: str) -> AckReceipt | None:
+        return next(
+            (
+                r
+                for r in self.receipts.values()
+                if r.tenant_id == tenant_id and r.ack_trace_id == ack_trace_id
+            ),
+            None,
+        )
+
+    async def update_status_by_ack_trace_id(
+        self,
+        tenant_id: str,
+        ack_trace_id: str,
+        status: AckReceiptStatus,
+    ) -> None:
+        receipt = await self.get_by_ack_trace_id(tenant_id, ack_trace_id)
+        if receipt is not None:
+            receipt.status = status
