@@ -37,6 +37,7 @@ class UpdateInboundRouteCmd:
     gs_sender_id: str | UnsetType | None = UNSET
     gs_receiver_id: str | UnsetType | None = UNSET
     processing_mode: str | UnsetType | None = UNSET
+    functional_ack_mode: str | UnsetType | None = UNSET
 
 
 class UpdateInboundRouteUseCase:
@@ -115,6 +116,7 @@ class UpdateInboundRouteUseCase:
             as2_connection_id=as2,
             sftp_connection_id=sftp,
             connection_type=cmd.connection_type,
+            functional_ack_mode=cmd.functional_ack_mode,
             active=cmd.active,
             idempotency_key=idempotency_key,
         )

@@ -10,6 +10,7 @@ from typing import Protocol
 
 from seedwork.domain.types import JsonDict, JsonValue
 
+from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.enums import MessageStatus
 
@@ -391,6 +392,141 @@ class TransactionListCriteria:
     offset: int = 0
 
 
+class StageTimestampRecord(Protocol):
+    """Structural contract for pipeline records carrying created/updated timestamps."""
+
+    @property
+    def created_at(self) -> datetime: ...
+
+    @property
+    def updated_at(self) -> datetime: ...
+
+
+class EventTimestampRecord(Protocol):
+    """Structural contract for immutable trace audit events carrying timestamp & type."""
+
+    @property
+    def event_type(self) -> str: ...
+
+    @property
+    def created_at(self) -> datetime: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class TraceProcessingMetrics:
+    """End-to-end and stage-level elapsed processing durations in milliseconds."""
+
+    total_duration_ms: int | None = None
+    transform_duration_ms: int | None = None
+    delivery_duration_ms: int | None = None
+
+
+_INGEST_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        EdiTraceEventType.RECEIVED.value,
+        EdiTraceEventType.CREATED_FROM_MODIFICATION.value,
+    }
+)
+_TRANSFORM_DONE_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        EdiTraceEventType.TRANSFORMATION_SUCCESSFUL.value,
+        EdiTraceEventType.TRANSFORMATION_FAILED.value,
+    }
+)
+_TERMINAL_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        EdiTraceEventType.DELIVERY_SUCCESSFUL.value,
+        EdiTraceEventType.DELIVERY_FAILED.value,
+        EdiTraceEventType.TRANSFORMATION_FAILED.value,
+    }
+)
+
+
+def _diff_ms(start: datetime | None, end: datetime | None) -> int | None:
+    if start is None or end is None:
+        return None
+    return max(0, round((end - start).total_seconds() * 1000))
+
+
+def compute_trace_processing_metrics(
+    *,
+    direction: str,
+    pipeline: TransactionPipelineState,
+    msg: StageTimestampRecord | None,
+    jsons: Sequence[StageTimestampRecord],
+    gateways: Sequence[StageTimestampRecord],
+    events: Sequence[EventTimestampRecord],
+) -> TraceProcessingMetrics:
+    """Compute immutable E2E and stage processing latencies from trace events & records."""
+    ingest_ev_ts = [ev.created_at for ev in events if ev.event_type.upper() in _INGEST_EVENT_TYPES]
+    transform_ev_ts = [
+        ev.created_at for ev in events if ev.event_type.upper() in _TRANSFORM_DONE_EVENT_TYPES
+    ]
+    terminal_ev_ts = [
+        ev.created_at for ev in events if ev.event_type.upper() in _TERMINAL_EVENT_TYPES
+    ]
+
+    all_starts = [
+        ts
+        for ts in (
+            *ingest_ev_ts,
+            msg.created_at if msg else None,
+            jsons[0].created_at if jsons else None,
+        )
+        if ts is not None
+    ]
+    started_at = min(all_starts) if all_starts else None
+
+    is_outbound = direction.upper() == EdiDirection.OUTBOUND.value
+    record_transform_at = (
+        (msg.created_at if msg else None)
+        if is_outbound
+        else (jsons[0].created_at if jsons else None)
+    )
+    transformed_at = (
+        min(transform_ev_ts)
+        if transform_ev_ts
+        else (
+            record_transform_at
+            if pipeline.transform == TransactionStageState.COMPLETED
+            or pipeline.transform == TransactionStageState.FAILED
+            else None
+        )
+    )
+
+    transform_duration_ms = _diff_ms(started_at, transformed_at)
+
+    if pipeline.overall_status == TransactionOverallStatus.IN_PROGRESS:
+        return TraceProcessingMetrics(
+            total_duration_ms=None,
+            transform_duration_ms=transform_duration_ms,
+            delivery_duration_ms=None,
+        )
+
+    fallback_terminal: datetime | None
+    if is_outbound:
+        fallback_terminal = msg.updated_at if msg else (jsons[-1].updated_at if jsons else None)
+    elif gateways:
+        fallback_terminal = gateways[-1].created_at
+    elif jsons:
+        fallback_terminal = jsons[-1].updated_at
+    else:
+        fallback_terminal = msg.updated_at if msg else None
+
+    terminal_at = max(terminal_ev_ts) if terminal_ev_ts else fallback_terminal
+    total_duration_ms = _diff_ms(started_at, terminal_at)
+
+    delivery_duration_ms: int | None = None
+    if pipeline.failed_stage != TransactionStageName.TRANSFORM:
+        delivery_duration_ms = _diff_ms(transformed_at, terminal_at)
+
+    return TraceProcessingMetrics(
+        total_duration_ms=total_duration_ms,
+        transform_duration_ms=transform_duration_ms,
+        delivery_duration_ms=delivery_duration_ms,
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class TransactionSummary:
     """Unified interchange-level projection (one row per trace_id)."""
@@ -421,6 +557,7 @@ class TransactionSummary:
     replay_count: int = 0
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
+    processing_time_ms: int | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -438,9 +575,12 @@ class TransactionPage:
 __all__ = [
     "DELIVERED_STATUSES",
     "FAILED_STATUSES",
+    "EventTimestampRecord",
     "GatewayDiagnosticRecord",
     "SortOrder",
     "StageDiagnosticRecord",
+    "StageTimestampRecord",
+    "TraceProcessingMetrics",
     "TransactionListCriteria",
     "TransactionOverallStatus",
     "TransactionPage",
@@ -450,6 +590,7 @@ __all__ = [
     "TransactionStageState",
     "TransactionSummary",
     "TransactionTraceDiagnostics",
+    "compute_trace_processing_metrics",
     "derive_trace_diagnostics",
     "derive_transaction_pipeline_state",
     "extract_business_reference",

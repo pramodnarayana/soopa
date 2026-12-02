@@ -49,6 +49,7 @@ def map_trading_partner(entity: TradingPartner) -> Mapping[str, object]:
         "status": entity.status,
         "contact_name": entity.contact_name,
         "contact_email": entity.contact_email,
+        "functional_ack_mode": entity.functional_ack_mode,
         "created_at": entity.created_at,
         "updated_at": entity.updated_at,
     }
@@ -177,6 +178,7 @@ def map_inbound_route(entity: InboundRoute) -> Mapping[str, object]:
         "webhook_id": entity.webhook_id,
         "as2_connection_id": entity.as2_connection_id,
         "sftp_connection_id": entity.sftp_connection_id,
+        "functional_ack_mode": entity.functional_ack_mode,
         "created_at": entity.created_at,
         "updated_at": entity.updated_at,
     }

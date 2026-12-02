@@ -36,7 +36,14 @@ export const useCreatePartnerAccountMutation = () => {
       const response = await api.post<PartnerAccountItem>('accounts', payload);
       return response.data;
     },
-    onSuccess: () => {
+    onSuccess: (created) => {
+      queryClient.setQueryData<PartnerAccountItem[]>(
+        ['partner_accounts', tenantId, created.trading_partner_id],
+        (prev) => {
+          const list = prev ?? [];
+          return list.some((item) => item.id === created.id) ? list : [...list, created];
+        },
+      );
       void queryClient.invalidateQueries({ queryKey: ['partner_accounts', tenantId] });
     },
   });

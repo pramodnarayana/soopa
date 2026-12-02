@@ -1,7 +1,5 @@
 import { createRoute } from '@tanstack/react-router';
 import { useState } from 'react';
-import { EnvelopeFormPage } from '../../features/edi_envelopes/components/EnvelopeFormPage';
-import { EnvelopesPanel } from '../../features/edi_envelopes/components/EnvelopesPanel';
 import { AccountFormPage } from '../../features/partner_accounts/components/AccountFormPage';
 import { InboundRouteFormPage } from '../../features/routes/components/InboundRouteFormPage';
 import { OutboundRouteFormPage } from '../../features/routes/components/OutboundRouteFormPage';
@@ -28,8 +26,7 @@ type PartnerSubView =
   | { readonly kind: 'edit-connection'; readonly connectionId: string }
   | { readonly kind: 'rotate-cert'; readonly connectionId: string }
   | { readonly kind: 'inbound-form'; readonly routeId?: string }
-  | { readonly kind: 'outbound-form'; readonly routeId?: string }
-  | { readonly kind: 'envelope-form'; readonly envelopeId?: string };
+  | { readonly kind: 'outbound-form'; readonly routeId?: string };
 
 type PartnersView =
   | { readonly kind: 'list' }
@@ -50,8 +47,6 @@ function getActiveTab(sub: PartnerSubView): PartnerWorkspaceTab {
       return 'inbound';
     case 'outbound-form':
       return 'outbound';
-    case 'envelope-form':
-      return 'envelopes';
   }
 }
 
@@ -163,18 +158,6 @@ function StandalonePartnersRoute() {
           />
         ) : null}
 
-        {sub.kind === 'tab' && sub.tab === 'envelopes' ? (
-          <EnvelopesPanel
-            partnerId={partnerId}
-            onAddEnvelope={() =>
-              setView({ kind: 'workspace', partnerId, sub: { kind: 'envelope-form' } })
-            }
-            onEditEnvelope={(envelopeId) =>
-              setView({ kind: 'workspace', partnerId, sub: { kind: 'envelope-form', envelopeId } })
-            }
-          />
-        ) : null}
-
         {sub.kind === 'tab' && sub.tab === 'settings' ? (
           <PartnerSettingsPanel partnerId={partnerId} onDeleted={() => setView({ kind: 'list' })} />
         ) : null}
@@ -227,14 +210,6 @@ function StandalonePartnersRoute() {
             partnerId={partnerId}
             routeId={sub.routeId}
             onBack={() => goTab('outbound')}
-          />
-        ) : null}
-
-        {sub.kind === 'envelope-form' ? (
-          <EnvelopeFormPage
-            partnerId={partnerId}
-            envelopeId={sub.envelopeId}
-            onBack={() => goTab('envelopes')}
           />
         ) : null}
       </PartnerWorkspaceShell>

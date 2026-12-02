@@ -88,6 +88,13 @@ class LocalAs2Profile(TenantBase, TenantAwareMixin, LocalAs2ProfileMixin, Timest
 class TradingPartner(TenantBase, TenantAwareMixin, TradingPartnerMixin, TimestampMixin):
     __tablename__ = "trading_partners"
 
+    __table_args__ = (
+        CheckConstraint(
+            "functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
+            name="chk_trading_partners_ack_mode",
+        ),
+    )
+
 
 class As2Connection(TenantBase, TenantAwareMixin, As2ConnectionMixin, TimestampMixin):
     __tablename__ = "as2_connections"
@@ -154,6 +161,10 @@ class InboundRoute(TenantBase, TenantAwareMixin, InboundRouteMixin, TimestampMix
         CheckConstraint(
             "processing_mode != 'PASSTHROUGH' OR content_match_rule IS NULL",
             name="chk_inbound_routes_content_rule_requires_transform",
+        ),
+        CheckConstraint(
+            "functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
+            name="chk_inbound_routes_ack_mode",
         ),
     )
 
@@ -441,9 +452,30 @@ class AckReceipt(TenantBase, TenantAwareMixin):
         default=lambda: generate_id(DomainIdPrefix.EDI_ACK.value),
     )
     trace_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    ack_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     type: Mapped[str] = mapped_column(String(50), nullable=False)  # MDN, 997, CONTRL
+    direction: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="OUTBOUND", server_default="OUTBOUND"
+    )
+    control_number: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(50), nullable=False)
     raw_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_ack_receipts_outbound_trace_type",
+            "tenant_id",
+            "trace_id",
+            "type",
+            unique=True,
+            postgresql_where=text("direction = 'OUTBOUND'"),
+        ),
     )

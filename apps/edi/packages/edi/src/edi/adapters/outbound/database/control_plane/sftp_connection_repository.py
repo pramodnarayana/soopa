@@ -22,9 +22,9 @@ from edi.domain.partner.sftp.connection import SftpConnection
 from edi.ports.outbound.sftp_connection_repository import SftpConnectionRepositoryPort
 
 
-class SqlAlchemySftpConnectionRepository(SftpConnectionRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemySftpConnectionRepository(GlobalSqlAlchemyRepository, SftpConnectionRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _to_domain_model(record: OrmSftpConnection) -> SftpConnection:

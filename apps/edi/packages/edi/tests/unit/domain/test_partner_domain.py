@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from edi.domain.enums import FunctionalAckMode
 from edi.domain.exceptions import EdiErrorCode
 from edi.domain.partner.as2.connection import As2Connection, validate_as2_remote_url
 from edi.domain.partner.as2.local_profile import (
@@ -178,6 +179,48 @@ def test_trading_partner_creates_cleanly() -> None:
     assert partner.id.startswith("tp_")
     assert partner.name == "Walmart Supply Chain"
     assert partner.status == TradingPartnerStatus.ACTIVE
+    assert partner.functional_ack_mode == FunctionalAckMode.NONE
+
+
+def test_trading_partner_functional_ack_mode_lifecycle() -> None:
+    created = TradingPartner.create(
+        tenant_id="ten_1",
+        name="Walmart",
+        functional_ack_mode="ON_ACCEPT",
+    )
+    assert created.is_ok
+    partner = created.unwrap()
+    assert partner.functional_ack_mode == FunctionalAckMode.ON_ACCEPT
+
+    bad = partner.update(functional_ack_mode="INVALID")
+    assert bad.is_err
+    assert bad.unwrap_err().code == EdiErrorCode.VALIDATION_FAILED
+
+    updated = partner.update(functional_ack_mode=FunctionalAckMode.ALWAYS)
+    assert updated.is_ok
+    assert partner.functional_ack_mode == FunctionalAckMode.ALWAYS
+
+
+def test_trading_partner_noop_update_skips_mutation() -> None:
+    partner = TradingPartner.create(
+        tenant_id="ten_1",
+        name="Walmart",
+        contact_name="EDI Team",
+        contact_email="edi@walmart.com",
+        functional_ack_mode=FunctionalAckMode.ON_ACCEPT,
+    ).unwrap()
+    partner.pull_domain_events()
+    original_updated_at = partner.updated_at
+
+    noop_res = partner.update(
+        name=" Walmart ",
+        contact_name="EDI Team",
+        contact_email="edi@walmart.com",
+        functional_ack_mode="on_accept",
+    )
+    assert noop_res.is_ok
+    assert partner.updated_at == original_updated_at
+    assert partner.pull_domain_events() == []
 
 
 def test_trading_partner_status_only_allows_active_or_inactive() -> None:

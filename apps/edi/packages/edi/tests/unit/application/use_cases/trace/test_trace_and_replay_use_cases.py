@@ -57,7 +57,10 @@ from edi.domain.transaction.summary import (
     TransactionSummary,
 )
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
-from edi.testing.fakes.pipeline_fakes import FakeTransactionQueryRepository
+from edi.testing.fakes.pipeline_fakes import (
+    FakeAckReceiptRepository,
+    FakeTransactionQueryRepository,
+)
 
 
 async def _drain_events(
@@ -266,6 +269,7 @@ class FakeDataPlaneUnitOfWork:
         self.edi_messages = FakeEdiMessageRepository(self.outbox_events, trace_repo)
         self.edi_jsons = FakeEdiJsonRepository(self.outbox_events, trace_repo)
         self.api_gateway_receipts = FakeApiGatewayRepository()
+        self.ack_receipts = FakeAckReceiptRepository()
         self.transactions = FakeTransactionQueryRepository()
         self.committed = False
 

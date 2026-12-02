@@ -24,10 +24,10 @@ from edi.ports.outbound.local_as2_profile_repository import LocalAs2ProfileRepos
 
 
 class SqlAlchemyDataPlaneLocalAs2ProfileRepository(
-    LocalAs2ProfileRepositoryPort, TenantSqlAlchemyRepository
+    TenantSqlAlchemyRepository, LocalAs2ProfileRepositoryPort
 ):
     def __init__(self, session: TenantSession) -> None:
-        TenantSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def save(self, profile: LocalAs2Profile) -> None:
         raise ReadOnlyDataPlaneRepositoryError("Data Plane configs are read-only")

@@ -120,6 +120,10 @@ class TradingPartnerMixin(TimestampMixin):
     def contact_email(cls) -> Mapped[str | None]:
         return mapped_column(String(255), nullable=True)
 
+    @declared_attr
+    def functional_ack_mode(cls) -> Mapped[str]:
+        return mapped_column(String(24), nullable=False, default="NONE", server_default="NONE")
+
 
 class As2ConnectionMixin(TimestampMixin):
     """Shared columns for As2Connection across Global and Tenant schemas."""
@@ -355,6 +359,10 @@ class InboundRouteMixin(TimestampMixin):
     @declared_attr
     def active(cls) -> Mapped[bool]:
         return mapped_column(Boolean, default=True, server_default=text("true"))
+
+    @declared_attr
+    def functional_ack_mode(cls) -> Mapped[str | None]:
+        return mapped_column(String(24), nullable=True, default=None)
 
 
 class EdiEnvelopeMixin(TimestampMixin):

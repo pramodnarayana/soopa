@@ -27,18 +27,28 @@ import {
 } from '../api/inboundRouteHooks';
 import { type RouteDestinationOption, useTenantDestinations } from '../hooks/useTenantDestinations';
 import {
-  type ContentMatchRulePayload,
   DestinationType,
   Direction,
+  FunctionalAckMode,
   type InboundRouteItem,
   ProcessingMode,
-  SEGMENT_RULE_PRESETS,
 } from '../types';
 import { EDI_DOCUMENT_TYPES, findConflictsForDraft } from '../utils/routeRules';
+import {
+  buildContentRulePayload,
+  ContentMatchRuleFields,
+  type ContentRuleBuildResult,
+  type ContentRuleFormState,
+  resolveInitialRuleState,
+} from './ContentMatchRuleFields';
+import {
+  FunctionalAckOverrideSection,
+  INHERIT_ACK_MODE_VALUE,
+} from './FunctionalAckOverrideSection';
+import { PartnerAccountSelectField } from './PartnerAccountSelectField';
 
 const CUSTOM_DOC_VALUE = '__custom__';
 const NO_ACCOUNT_VALUE = '__ALL_ACCOUNTS__';
-const JSONPATH_PRESET_ID = '__JSONPATH__';
 
 export interface InboundRouteFormPageProps {
   readonly partnerId: string;
@@ -195,119 +205,6 @@ function resolveInitialTargetId(route: InboundRouteItem | null): string {
   return route.webhook_id ?? route.as2_connection_id ?? route.sftp_connection_id ?? '';
 }
 
-interface ContentRuleFormState {
-  readonly enabled: boolean;
-  readonly presetId: string;
-  readonly segment: string;
-  readonly qualifierElement: string;
-  readonly qualifierValue: string;
-  readonly valueElement: string;
-  readonly jsonPath: string;
-  readonly equalsValue: string;
-}
-
-function resolveInitialRuleState(
-  rule: ContentMatchRulePayload | null | undefined,
-): ContentRuleFormState {
-  const firstPreset = SEGMENT_RULE_PRESETS[0];
-  if (!rule) {
-    return {
-      enabled: false,
-      presetId: firstPreset.id,
-      segment: firstPreset.segment,
-      qualifierElement: firstPreset.qualifierElement,
-      qualifierValue: firstPreset.defaultQualifierValue,
-      valueElement: firstPreset.valueElement,
-      jsonPath: '',
-      equalsValue: '',
-    };
-  }
-  if (rule.rule_type === 'JSONPATH') {
-    return {
-      enabled: true,
-      presetId: JSONPATH_PRESET_ID,
-      segment: firstPreset.segment,
-      qualifierElement: firstPreset.qualifierElement,
-      qualifierValue: firstPreset.defaultQualifierValue,
-      valueElement: firstPreset.valueElement,
-      jsonPath: rule.path,
-      equalsValue: rule.equals,
-    };
-  }
-  const matchedPreset = SEGMENT_RULE_PRESETS.find(
-    (p) =>
-      p.segment === rule.segment.toUpperCase() &&
-      p.valueElement === rule.value_element.toUpperCase(),
-  );
-  return {
-    enabled: true,
-    presetId: matchedPreset?.id ?? firstPreset.id,
-    segment: rule.segment,
-    qualifierElement: rule.qualifier_element ?? '',
-    qualifierValue: rule.qualifier_value ?? '',
-    valueElement: rule.value_element,
-    jsonPath: '',
-    equalsValue: rule.equals,
-  };
-}
-
-type ContentRuleBuildResult =
-  | { readonly ok: true; readonly payload: ContentMatchRulePayload | null }
-  | { readonly ok: false; readonly error: string };
-
-function buildContentRulePayload(
-  ruleForm: ContentRuleFormState,
-  effectiveDocType: string,
-): ContentRuleBuildResult {
-  if (!ruleForm.enabled) {
-    return { ok: true, payload: null };
-  }
-  const trimmedEquals = ruleForm.equalsValue.trim();
-  if (!trimmedEquals) {
-    return { ok: false, error: 'Enter the expected match value for the content rule.' };
-  }
-  if (ruleForm.presetId === JSONPATH_PRESET_ID) {
-    const trimmedPath = ruleForm.jsonPath.trim();
-    if (!trimmedPath.startsWith('$')) {
-      return { ok: false, error: 'JSONPath expression must start with "$".' };
-    }
-    return {
-      ok: true,
-      payload: {
-        rule_type: 'JSONPATH',
-        transaction_type: effectiveDocType,
-        path: trimmedPath,
-        equals: trimmedEquals,
-      },
-    };
-  }
-  const trimmedSeg = ruleForm.segment.trim().toUpperCase();
-  const trimmedValEl = ruleForm.valueElement.trim().toUpperCase();
-  const trimmedQualEl = ruleForm.qualifierElement.trim().toUpperCase();
-  const trimmedQualVal = ruleForm.qualifierValue.trim();
-  if (!trimmedSeg || !trimmedValEl) {
-    return { ok: false, error: 'Segment tag and value element are required.' };
-  }
-  if (Boolean(trimmedQualEl) !== Boolean(trimmedQualVal)) {
-    return {
-      ok: false,
-      error: 'Provide both Qualifier Element and Qualifier Value, or leave both empty.',
-    };
-  }
-  return {
-    ok: true,
-    payload: {
-      rule_type: 'SEGMENT_QUALIFIER',
-      transaction_type: effectiveDocType,
-      segment: trimmedSeg,
-      qualifier_element: trimmedQualEl || null,
-      qualifier_value: trimmedQualVal || null,
-      value_element: trimmedValEl,
-      equals: trimmedEquals,
-    },
-  };
-}
-
 function InboundRouteFormContent({
   partner,
   existingRoute,
@@ -323,10 +220,16 @@ function InboundRouteFormContent({
   const isEdit = existingRoute !== null;
   const initialDoc = resolveInitialDocState(existingRoute?.transaction_type);
 
+  const [processingMode, setProcessingMode] = useState<ProcessingMode>(
+    existingRoute?.processing_mode ?? ProcessingMode.TRANSFORM,
+  );
   const [name, setName] = useState(existingRoute?.name ?? '');
   const [nameTouched, setNameTouched] = useState(isEdit);
   const [partnerAccountId, setPartnerAccountId] = useState(
-    existingRoute?.partner_account_id ?? NO_ACCOUNT_VALUE,
+    existingRoute?.partner_account_id ??
+      ((existingRoute?.processing_mode ?? ProcessingMode.TRANSFORM) === ProcessingMode.PASSTHROUGH
+        ? NO_ACCOUNT_VALUE
+        : (partnerAccounts[0]?.id ?? '')),
   );
   const [docPreset, setDocPreset] = useState(initialDoc.preset);
   const [customDocCode, setCustomDocCode] = useState(initialDoc.custom);
@@ -346,22 +249,46 @@ function InboundRouteFormContent({
     resolveInitialRuleState(existingRoute?.content_match_rule),
   );
 
-  const [processingMode, setProcessingMode] = useState<ProcessingMode>(
-    existingRoute?.processing_mode ?? ProcessingMode.TRANSFORM,
-  );
   const [active, setActive] = useState(existingRoute?.active ?? true);
   const [targetId, setTargetId] = useState(resolveInitialTargetId(existingRoute));
+  const [functionalAckValue, setFunctionalAckValue] = useState<string>(
+    existingRoute?.functional_ack_mode ?? INHERIT_ACK_MODE_VALUE,
+  );
+  const partnerDefaultAckMode: FunctionalAckMode =
+    partner.functional_ack_mode ?? FunctionalAckMode.NONE;
+  const resolvedAckOverride: FunctionalAckMode | null =
+    functionalAckValue === INHERIT_ACK_MODE_VALUE
+      ? null
+      : (functionalAckValue as FunctionalAckMode);
 
   const effectiveDocType =
     docPreset === CUSTOM_DOC_VALUE ? customDocCode.trim().toUpperCase() || '*' : docPreset;
 
-  const resolvedAccountId = partnerAccountId !== NO_ACCOUNT_VALUE ? partnerAccountId : null;
+  const isTransformMode = processingMode === ProcessingMode.TRANSFORM;
+  const allowAllAccounts = !isTransformMode;
+
+  const effectiveAccountValue = useMemo(() => {
+    if (isTransformMode) {
+      if (partnerAccountId && partnerAccountId !== NO_ACCOUNT_VALUE) {
+        return partnerAccountId;
+      }
+      return partnerAccounts[0]?.id ?? '';
+    }
+    return partnerAccountId || NO_ACCOUNT_VALUE;
+  }, [isTransformMode, partnerAccountId, partnerAccounts]);
 
   const selectedAccount = useMemo(
     () =>
-      resolvedAccountId ? (partnerAccounts.find((a) => a.id === resolvedAccountId) ?? null) : null,
-    [partnerAccounts, resolvedAccountId],
+      effectiveAccountValue && effectiveAccountValue !== NO_ACCOUNT_VALUE
+        ? (partnerAccounts.find((a) => a.id === effectiveAccountValue) ?? null)
+        : null,
+    [effectiveAccountValue, partnerAccounts],
   );
+
+  const resolvedAccountId =
+    effectiveAccountValue && effectiveAccountValue !== NO_ACCOUNT_VALUE
+      ? effectiveAccountValue
+      : null;
 
   const suggestedName = useMemo(() => {
     const docLabel = effectiveDocType === '*' ? 'All Inbound' : `${effectiveDocType} Inbound`;
@@ -420,23 +347,6 @@ function InboundRouteFormContent({
 
   const isPending = createInbound.isPending || updateInbound.isPending;
 
-  const handleSelectRulePreset = (presetId: string) => {
-    if (presetId === JSONPATH_PRESET_ID) {
-      setRuleForm((prev) => ({ ...prev, presetId }));
-      return;
-    }
-    const preset = SEGMENT_RULE_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
-    setRuleForm((prev) => ({
-      ...prev,
-      presetId: preset.id,
-      segment: preset.segment,
-      qualifierElement: preset.qualifierElement,
-      qualifierValue: preset.defaultQualifierValue,
-      valueElement: preset.valueElement,
-    }));
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const finalName = displayedName.trim();
@@ -483,6 +393,16 @@ function InboundRouteFormContent({
       return;
     }
 
+    if (isTransformMode && !resolvedAccountId) {
+      toast({
+        title: 'Partner account is required',
+        description:
+          'Select or create an account so transformed inbound documents deliver an account_id to the webhook.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
     const dest = destinations.find((d) => d.id === targetId);
     if (!dest) {
       toast({
@@ -512,6 +432,7 @@ function InboundRouteFormContent({
             webhook_id: dest.type === DestinationType.WEBHOOK ? dest.id : null,
             as2_connection_id: dest.type === DestinationType.AS2 ? dest.id : null,
             sftp_connection_id: dest.type === DestinationType.SFTP ? dest.id : null,
+            functional_ack_mode: resolvedAckOverride,
             active,
           },
         });
@@ -531,6 +452,7 @@ function InboundRouteFormContent({
           webhook_id: dest.type === DestinationType.WEBHOOK ? dest.id : undefined,
           as2_connection_id: dest.type === DestinationType.AS2 ? dest.id : undefined,
           sftp_connection_id: dest.type === DestinationType.SFTP ? dest.id : undefined,
+          functional_ack_mode: resolvedAckOverride,
         });
         toast({ title: 'Inbound route created', variant: 'success' });
       }
@@ -707,158 +629,11 @@ function InboundRouteFormContent({
               </div>
 
               {processingMode === ProcessingMode.TRANSFORM ? (
-                <div className="space-y-3 border-t border-border pt-4">
-                  <div className="flex items-center justify-between gap-4">
-                    <Label
-                      htmlFor="inb_content_rule_toggle"
-                      className="cursor-pointer text-xs font-medium"
-                    >
-                      Content Match Rule
-                    </Label>
-                    <Switch
-                      id="inb_content_rule_toggle"
-                      checked={ruleForm.enabled}
-                      onCheckedChange={(checked) =>
-                        setRuleForm((prev) => ({ ...prev, enabled: checked }))
-                      }
-                      disabled={isPending}
-                    />
-                  </div>
-
-                  {ruleForm.enabled ? (
-                    <div className="space-y-3.5 rounded-md border border-input bg-card p-3.5">
-                      <div className="space-y-1.5">
-                        <Label htmlFor="inb_rule_preset">Segment Rule Preset</Label>
-                        <Select
-                          value={ruleForm.presetId}
-                          onValueChange={handleSelectRulePreset}
-                          disabled={isPending}
-                        >
-                          <SelectTrigger id="inb_rule_preset">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {SEGMENT_RULE_PRESETS.map((preset) => (
-                              <SelectItem key={preset.id} value={preset.id}>
-                                {preset.label}
-                              </SelectItem>
-                            ))}
-                            <SelectItem value={JSONPATH_PRESET_ID}>
-                              Advanced: Custom JSONPath Expression
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-
-                      {ruleForm.presetId === JSONPATH_PRESET_ID ? (
-                        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-                          <div className="space-y-1.5">
-                            <Label htmlFor="inb_rule_jsonpath">JSONPath Expression *</Label>
-                            <Input
-                              id="inb_rule_jsonpath"
-                              value={ruleForm.jsonPath}
-                              onChange={(e) =>
-                                setRuleForm((prev) => ({ ...prev, jsonPath: e.target.value }))
-                              }
-                              placeholder="$..N1[?(@.N101=='BT')].N104"
-                              className="font-mono text-xs"
-                              disabled={isPending}
-                              required
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="inb_rule_jp_equals">Expected Value *</Label>
-                            <Input
-                              id="inb_rule_jp_equals"
-                              value={ruleForm.equalsValue}
-                              onChange={(e) =>
-                                setRuleForm((prev) => ({ ...prev, equalsValue: e.target.value }))
-                              }
-                              placeholder="e.g. BLUEBUFFALO"
-                              className="font-mono text-xs uppercase"
-                              disabled={isPending}
-                              required
-                            />
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-                          <div className="space-y-1.5">
-                            <Label htmlFor="inb_rule_seg">Segment *</Label>
-                            <Input
-                              id="inb_rule_seg"
-                              value={ruleForm.segment}
-                              onChange={(e) =>
-                                setRuleForm((prev) => ({ ...prev, segment: e.target.value }))
-                              }
-                              placeholder="L11"
-                              className="font-mono text-xs uppercase"
-                              disabled={isPending}
-                              required
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="inb_rule_qual_el">Qual. Element</Label>
-                            <Input
-                              id="inb_rule_qual_el"
-                              value={ruleForm.qualifierElement}
-                              onChange={(e) =>
-                                setRuleForm((prev) => ({
-                                  ...prev,
-                                  qualifierElement: e.target.value,
-                                }))
-                              }
-                              placeholder="L1102"
-                              className="font-mono text-xs uppercase"
-                              disabled={isPending}
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="inb_rule_qual_val">Qual. Value</Label>
-                            <Input
-                              id="inb_rule_qual_val"
-                              value={ruleForm.qualifierValue}
-                              onChange={(e) =>
-                                setRuleForm((prev) => ({ ...prev, qualifierValue: e.target.value }))
-                              }
-                              placeholder="CR"
-                              className="font-mono text-xs uppercase"
-                              disabled={isPending}
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="inb_rule_val_el">Value Element *</Label>
-                            <Input
-                              id="inb_rule_val_el"
-                              value={ruleForm.valueElement}
-                              onChange={(e) =>
-                                setRuleForm((prev) => ({ ...prev, valueElement: e.target.value }))
-                              }
-                              placeholder="L1101"
-                              className="font-mono text-xs uppercase"
-                              disabled={isPending}
-                              required
-                            />
-                          </div>
-                          <div className="col-span-2 space-y-1.5 sm:col-span-1">
-                            <Label htmlFor="inb_rule_equals">Equals *</Label>
-                            <Input
-                              id="inb_rule_equals"
-                              value={ruleForm.equalsValue}
-                              onChange={(e) =>
-                                setRuleForm((prev) => ({ ...prev, equalsValue: e.target.value }))
-                              }
-                              placeholder="BLUEBUFFALO"
-                              className="font-mono text-xs uppercase"
-                              disabled={isPending}
-                              required
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ) : null}
-                </div>
+                <ContentMatchRuleFields
+                  ruleForm={ruleForm}
+                  setRuleForm={setRuleForm}
+                  disabled={isPending}
+                />
               ) : null}
             </div>
 
@@ -886,26 +661,20 @@ function InboundRouteFormContent({
                 Target Account
               </p>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="inb_account">Account</Label>
-                <Select
-                  value={partnerAccountId}
-                  onValueChange={setPartnerAccountId}
-                  disabled={isPending}
-                >
-                  <SelectTrigger id="inb_account" className="bg-background">
-                    <SelectValue placeholder="Select an account" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={NO_ACCOUNT_VALUE}>All accounts</SelectItem>
-                    {partnerAccounts.map((acct) => (
-                      <SelectItem key={acct.id} value={acct.id}>
-                        {acct.name} ({acct.account_id})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+              <PartnerAccountSelectField
+                id="inb_account"
+                label={isTransformMode ? 'Account *' : 'Account'}
+                tradingPartnerId={partner.id}
+                partnerName={partner.name}
+                accounts={partnerAccounts}
+                value={effectiveAccountValue}
+                onValueChange={setPartnerAccountId}
+                allowAllAccounts={allowAllAccounts}
+                allAccountsValue={NO_ACCOUNT_VALUE}
+                allAccountsLabel="Partner-level (no account)"
+                triggerClassName="bg-background"
+                disabled={isPending}
+              />
 
               <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-xs">
                 {selectedAccount ? (
@@ -925,9 +694,15 @@ function InboundRouteFormContent({
                       {selectedAccount.status === 'ACTIVE' ? 'Active' : 'Inactive'}
                     </span>
                   </>
+                ) : isTransformMode ? (
+                  <span className="text-[11px] text-muted-foreground">
+                    {partnerAccounts.length === 0
+                      ? 'Create a partner account so webhooks receive metadata.account_id.'
+                      : 'Select or create an account for webhook metadata.account_id.'}
+                  </span>
                 ) : (
                   <span className="font-mono text-[11px] text-muted-foreground">
-                    Partner-level (all accounts)
+                    Partner-level (raw passthrough — no account)
                   </span>
                 )}
               </div>
@@ -978,6 +753,8 @@ function InboundRouteFormContent({
                       setTargetId('');
                       if (opt.value === ProcessingMode.PASSTHROUGH) {
                         setRuleForm((prev) => ({ ...prev, enabled: false }));
+                      } else if (partnerAccountId === NO_ACCOUNT_VALUE) {
+                        setPartnerAccountId(partnerAccounts[0]?.id ?? '');
                       }
                     }}
                     className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors ${
@@ -1025,6 +802,14 @@ function InboundRouteFormContent({
             </div>
           </div>
         </FormSection>
+
+        <FunctionalAckOverrideSection
+          partnerName={partner.name}
+          partnerDefaultAckMode={partnerDefaultAckMode}
+          value={functionalAckValue}
+          onChange={setFunctionalAckValue}
+          disabled={isPending}
+        />
 
         <div className="flex items-center justify-end gap-2.5 pt-6">
           <Button type="button" variant="outline" size="sm" onClick={onBack} disabled={isPending}>

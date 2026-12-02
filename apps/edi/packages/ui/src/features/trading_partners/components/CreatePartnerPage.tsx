@@ -3,6 +3,13 @@ import { FormSection } from '@soopa/ui/components/ui/form-section';
 import { Input } from '@soopa/ui/components/ui/input';
 import { Label } from '@soopa/ui/components/ui/label';
 import { PageHeader } from '@soopa/ui/components/ui/page-header';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@soopa/ui/components/ui/select';
 import { Loader2 } from 'lucide-react';
 import type React from 'react';
 import { useState } from 'react';
@@ -10,6 +17,7 @@ import { CertificateInput } from '../../../components/ui/certificate-input';
 import { useToast } from '../../../hooks/use-toast';
 import { useLocalAs2ProfilesQuery } from '../../local_as2_profiles/api/localAs2ProfileHooks';
 import type { PartnerEnvironment } from '../../local_as2_profiles/types';
+import { FUNCTIONAL_ACK_MODE_OPTIONS, FunctionalAckMode } from '../../routes/types';
 import {
   useCreateSftpConnectionMutation,
   useCreateTradingPartnerMutation,
@@ -44,6 +52,9 @@ export function CreatePartnerPage({ onBack, onCreated }: CreatePartnerPageProps)
   const [name, setName] = useState('');
   const [contactName, setContactName] = useState('');
   const [contactEmail, setContactEmail] = useState('');
+  const [functionalAckMode, setFunctionalAckMode] = useState<FunctionalAckMode>(
+    FunctionalAckMode.NONE,
+  );
 
   // Connection protocol
   const [protocol, setProtocol] = useState<ConnectionProtocol>('AS2');
@@ -106,6 +117,7 @@ export function CreatePartnerPage({ onBack, onCreated }: CreatePartnerPageProps)
           partner_name: trimmedName,
           contact_name: contactName.trim() || undefined,
           contact_email: contactEmail.trim() || undefined,
+          functional_ack_mode: functionalAckMode,
           connection_name: as2ConnectionName.trim() || undefined,
           local_profile_id: localProfileId === AUTO_STATION_VALUE ? undefined : localProfileId,
           environment: as2Env,
@@ -161,6 +173,7 @@ export function CreatePartnerPage({ onBack, onCreated }: CreatePartnerPageProps)
         name: trimmedName,
         contact_name: contactName.trim() || undefined,
         contact_email: contactEmail.trim() || undefined,
+        functional_ack_mode: functionalAckMode,
       });
       createdPartnerId = created.id;
 
@@ -261,6 +274,30 @@ export function CreatePartnerPage({ onBack, onCreated }: CreatePartnerPageProps)
                 disabled={isPending}
               />
             </div>
+          </div>
+
+          <div className="space-y-1.5 sm:max-w-md">
+            <Label htmlFor="tp_ack_mode">Default X12 997 Acknowledgment Policy</Label>
+            <Select
+              value={functionalAckMode}
+              onValueChange={(val) => setFunctionalAckMode(val as FunctionalAckMode)}
+              disabled={isPending}
+            >
+              <SelectTrigger id="tp_ack_mode">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {FUNCTIONAL_ACK_MODE_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-[11px] text-muted-foreground">
+              Applies to all inbound X12 interchanges across this partner&apos;s accounts unless
+              overridden on an individual inbound route.
+            </p>
           </div>
         </FormSection>
 

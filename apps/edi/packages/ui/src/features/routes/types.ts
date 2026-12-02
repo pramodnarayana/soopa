@@ -20,6 +20,41 @@ export const DestinationType = {
 
 export type DestinationType = (typeof DestinationType)[keyof typeof DestinationType];
 
+export const FunctionalAckMode = {
+  NONE: 'NONE',
+  ON_ACCEPT: 'ON_ACCEPT',
+  ALWAYS: 'ALWAYS',
+} as const;
+
+export type FunctionalAckMode = (typeof FunctionalAckMode)[keyof typeof FunctionalAckMode];
+
+export const FUNCTIONAL_ACK_MODE_OPTIONS: readonly {
+  readonly value: FunctionalAckMode;
+  readonly shortLabel: string;
+  readonly label: string;
+}[] = [
+  {
+    value: FunctionalAckMode.NONE,
+    shortLabel: 'None',
+    label: 'None — Do not send 997 automatically',
+  },
+  {
+    value: FunctionalAckMode.ON_ACCEPT,
+    shortLabel: 'On Accept',
+    label: 'On Accept — Send 997 (AK9=A) when transform succeeds',
+  },
+  {
+    value: FunctionalAckMode.ALWAYS,
+    shortLabel: 'Always',
+    label: 'Always — Send 997 on accept (AK9=A) or failure (AK9=R)',
+  },
+];
+
+export function formatFunctionalAckShortLabel(mode: FunctionalAckMode | null | undefined): string {
+  const resolved = mode ?? FunctionalAckMode.NONE;
+  return FUNCTIONAL_ACK_MODE_OPTIONS.find((opt) => opt.value === resolved)?.shortLabel ?? 'None';
+}
+
 export type ContentMatchRuleType = 'SEGMENT_QUALIFIER' | 'JSONPATH';
 
 export interface SegmentQualifierRulePayload {
@@ -123,6 +158,7 @@ export interface InboundRouteItem extends BaseRouteItem {
   transaction_type?: string | null;
   content_match_rule?: ContentMatchRulePayload | null;
   processing_mode: ProcessingMode;
+  functional_ack_mode?: FunctionalAckMode | null;
 }
 
 export interface OutboundRouteItem extends BaseRouteItem {
@@ -144,6 +180,7 @@ export interface CreateInboundRoutePayload {
   webhook_id?: string;
   as2_connection_id?: string;
   sftp_connection_id?: string;
+  functional_ack_mode?: FunctionalAckMode | null;
 }
 
 export interface CreateOutboundRoutePayload {
@@ -169,6 +206,7 @@ export interface UpdateInboundRoutePayload {
   webhook_id?: string | null;
   as2_connection_id?: string | null;
   sftp_connection_id?: string | null;
+  functional_ack_mode?: FunctionalAckMode | null;
   active?: boolean;
 }
 

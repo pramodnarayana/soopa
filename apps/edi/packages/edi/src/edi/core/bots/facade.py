@@ -5,9 +5,6 @@ from typing import cast
 import edi.core.bots.domain.parsers  # noqa: F401 - Must be imported to register parsers
 from edi.core.bots.domain import inmessage, outmessage
 from edi.core.bots.domain.node import Node
-from edi.core.bots.domain.x12_ack import (
-    generate_997_ast as internal_generate_997,
-)
 from edi.domain.transaction.enums import EdiStandard
 
 
@@ -77,6 +74,11 @@ def json_to_edi(
     messagetype: str,
     output_file_path: str | None = None,
     return_errors: bool = False,
+    *,
+    record_sep: str | None = None,
+    add_crlfafterrecord_sep: str | None = None,
+    field_sep: str | None = None,
+    sfield_sep: str | None = None,
 ) -> str:
     """
     Takes a JSON string representing a parsed AST and writes/returns raw EDI format.
@@ -91,7 +93,7 @@ def json_to_edi(
     ast_dict = json.loads(json_ast)
     root_node = Node.from_dict(ast_dict)
 
-    ta_info = {
+    ta_info: dict[str, object] = {
         "editype": editype,
         "messagetype": messagetype,
         "charset": "utf-8",
@@ -99,6 +101,22 @@ def json_to_edi(
         "merge": False,
         "ignore_out_errors": return_errors,
     }
+    syntax_overrides: dict[str, str] = {}
+    if record_sep is not None:
+        ta_info["record_sep"] = record_sep
+        syntax_overrides["record_sep"] = record_sep
+        if record_sep in ("\n", "\r", "\r\n"):
+            ta_info["skip_char"] = ""
+            syntax_overrides["skip_char"] = ""
+    if add_crlfafterrecord_sep is not None:
+        ta_info["add_crlfafterrecord_sep"] = add_crlfafterrecord_sep
+        syntax_overrides["add_crlfafterrecord_sep"] = add_crlfafterrecord_sep
+    if field_sep is not None:
+        ta_info["field_sep"] = field_sep
+        syntax_overrides["field_sep"] = field_sep
+    if sfield_sep is not None:
+        ta_info["sfield_sep"] = sfield_sep
+        syntax_overrides["sfield_sep"] = sfield_sep
 
     if output_file_path:
         ta_info["filename"] = output_file_path
@@ -107,6 +125,8 @@ def json_to_edi(
 
     try:
         out = outmessage.outmessage_init(**ta_info)
+        if syntax_overrides:
+            out.syntax.update(syntax_overrides)
         out.root = root_node
         out.writeall()
 
@@ -119,19 +139,19 @@ def json_to_edi(
 
         # Ensure X12 ISA fixed-length structural integrity
         if editype == EdiStandard.X12 and result.startswith("ISA"):
-            field_sep = out.ta_info.get("field_sep", "*")
-            sfield_sep = out.ta_info.get("sfield_sep", ">")
-            record_sep = out.ta_info.get("record_sep", "~")
+            resolved_field_sep = out.ta_info.get("field_sep", "*")
+            resolved_sfield_sep = out.ta_info.get("sfield_sep", ">")
+            resolved_record_sep = out.ta_info.get("record_sep", "~")
 
-            isa_end_idx = result.find(record_sep)
+            isa_end_idx = result.find(resolved_record_sep)
             if isa_end_idx != -1:
                 isa_segment = result[:isa_end_idx]
-                elements = isa_segment.split(field_sep)
+                elements = isa_segment.split(resolved_field_sep)
                 # X12 ISA requires exactly 16 field separators (17 elements when split)
                 if len(elements) < 17:
                     # Pad missing empty trailing elements (like ISA16)
                     padding_needed = 17 - len(elements)
-                    padding = (field_sep * padding_needed) + sfield_sep
+                    padding = (resolved_field_sep * padding_needed) + resolved_sfield_sep
                     # Notice: ISA16 value is effectively the sfield_sep character itself
 
                     isa_segment = isa_segment + padding
@@ -188,18 +208,3 @@ def json_to_edi(
             errors = out.errorlist if (hasattr(out, "errorlist") and out.errorlist) else [str(e)]
             return json.dumps({"edi": result, "errors": errors}, indent=2)
         raise RuntimeError(f"Failed to generate EDI: {e}") from e
-
-
-def generate_997_ast(inmessage_ast: str, error_list: list[str] | None = None) -> str:
-    """
-    Generates a stateless 997 Functional Acknowledgment JSON AST from an incoming X12 JSON AST.
-
-    :param inmessage_ast: The incoming JSON AST (as a string) to acknowledge.
-    :param error_list: Optional list of errors to append.
-    :return: The generated 997 Functional Acknowledgment JSON AST as a string.
-    """
-    data = json.loads(inmessage_ast)
-    root_node = Node.from_dict(data)
-
-    ack_node = internal_generate_997(root_node, list(error_list) if error_list is not None else [])
-    return json.dumps(ack_node.to_dict(), indent=2)

@@ -4,6 +4,7 @@ import { AlertCircle, ArrowDownLeft, ArrowUpRight, CheckCircle2, Clock } from 'l
 import { OVERALL_STATUS_LABELS } from '../constants';
 import type { TransactionOverallStatus, TransactionStageState, TransactionSummary } from '../types';
 import {
+  formatDurationMs,
   formatRelativeTime,
   formatUtcTimestamp,
   getTransactionDocLabel,
@@ -278,13 +279,39 @@ export function TransactionStatusCell({ tx }: { readonly tx: TransactionSummary 
   );
 }
 
-export function TransactionTimeCell({ iso }: { readonly iso: string }) {
+export function TransactionTimeCell({
+  iso,
+  processingTimeMs,
+  overallStatus,
+}: {
+  readonly iso: string;
+  readonly processingTimeMs?: number | null;
+  readonly overallStatus?: TransactionOverallStatus;
+}) {
+  const durationLabel = formatDurationMs(processingTimeMs, {
+    isInProgress: overallStatus === 'IN_PROGRESS',
+  });
+
   return (
-    <span
-      className="whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums"
-      title={formatUtcTimestamp(iso)}
-    >
-      {formatRelativeTime(iso)}
-    </span>
+    <div className="flex flex-col items-end gap-0.5">
+      <span
+        className="whitespace-nowrap font-mono text-xs text-muted-foreground tabular-nums"
+        title={formatUtcTimestamp(iso)}
+      >
+        {formatRelativeTime(iso)}
+      </span>
+      {durationLabel ? (
+        <span
+          className="whitespace-nowrap font-mono text-[11px] text-muted-foreground/80 tabular-nums"
+          title={
+            processingTimeMs !== null && processingTimeMs !== undefined
+              ? `End-to-end processing time: ${processingTimeMs} ms`
+              : 'Processing in progress'
+          }
+        >
+          {durationLabel}
+        </span>
+      ) : null}
+    </div>
   );
 }

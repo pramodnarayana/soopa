@@ -9,6 +9,7 @@ from typing import cast
 from seedwork.domain.types import JsonDict
 from sqlalchemy import (
     CTE,
+    BigInteger,
     Boolean,
     ColumnElement,
     DateTime,
@@ -44,8 +45,12 @@ from edi.adapters.outbound.database.models.data_plane import (
     PartnerAccount as OrmPartnerAccount,
 )
 from edi.adapters.outbound.database.models.data_plane import (
+    TraceEvent as OrmTraceEvent,
+)
+from edi.adapters.outbound.database.models.data_plane import (
     TradingPartner as OrmTradingPartner,
 )
+from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.dashboard import (
     UNKNOWN_TRANSACTION_TYPE,
@@ -495,6 +500,36 @@ class SqlAlchemyTransactionQueryRepository(
             .cte("api_gw_latest")
         )
 
+        trace_timing_cte = (
+            select(
+                OrmTraceEvent.trace_id.label("trace_id"),
+                func.min(OrmTraceEvent.created_at)
+                .filter(
+                    OrmTraceEvent.event_type.in_(
+                        (
+                            EdiTraceEventType.RECEIVED.value,
+                            EdiTraceEventType.CREATED_FROM_MODIFICATION.value,
+                        )
+                    )
+                )
+                .label("first_ingest_at"),
+                func.max(OrmTraceEvent.created_at)
+                .filter(
+                    OrmTraceEvent.event_type.in_(
+                        (
+                            EdiTraceEventType.DELIVERY_SUCCESSFUL.value,
+                            EdiTraceEventType.DELIVERY_FAILED.value,
+                            EdiTraceEventType.TRANSFORMATION_FAILED.value,
+                        )
+                    )
+                )
+                .label("terminal_event_at"),
+            )
+            .where(OrmTraceEvent.tenant_id == tenant_id)
+            .group_by(OrmTraceEvent.trace_id)
+            .cte("trace_timing")
+        )
+
         trace_keys_cte = union(
             select(msg_cte.c.trace_id.label("trace_id")),
             select(json_agg_cte.c.trace_id.label("trace_id")),
@@ -575,6 +610,35 @@ class SqlAlchemyTransactionQueryRepository(
             json_agg_cte.c.last_updated_at,
             gw_agg_cte.c.last_updated_at,
         )
+        resolved_started_at = func.coalesce(
+            func.least(trace_timing_cte.c.first_ingest_at, resolved_created_at),
+            resolved_created_at,
+            trace_timing_cte.c.first_ingest_at,
+        )
+        resolved_terminal_at = func.coalesce(
+            trace_timing_cte.c.terminal_event_at,
+            resolved_updated_at,
+        )
+        resolved_processing_time_ms = case(
+            (
+                pipeline.overall_status.in_(
+                    (
+                        TransactionOverallStatus.DELIVERED.value,
+                        TransactionOverallStatus.FAILED.value,
+                    )
+                ),
+                func.greatest(
+                    literal(0),
+                    sa_cast(
+                        func.round(
+                            func.extract("epoch", resolved_terminal_at - resolved_started_at) * 1000
+                        ),
+                        BigInteger,
+                    ),
+                ),
+            ),
+            else_=literal(None),
+        )
         resolved_replay_count = func.greatest(
             func.coalesce(msg_cte.c.replay_count, 0),
             func.coalesce(json_agg_cte.c.max_replay_count, 0),
@@ -631,6 +695,7 @@ class SqlAlchemyTransactionQueryRepository(
                     json_first_cte.c.original_trace_id,
                     gw_latest_cte.c.original_trace_id,
                 ).label("original_trace_id"),
+                resolved_processing_time_ms.label("processing_time_ms"),
                 resolved_created_at.label("created_at"),
                 resolved_updated_at.label("updated_at"),
             )
@@ -641,6 +706,9 @@ class SqlAlchemyTransactionQueryRepository(
                 .outerjoin(json_err_cte, trace_keys_cte.c.trace_id == json_err_cte.c.trace_id)
                 .outerjoin(gw_agg_cte, trace_keys_cte.c.trace_id == gw_agg_cte.c.trace_id)
                 .outerjoin(gw_latest_cte, trace_keys_cte.c.trace_id == gw_latest_cte.c.trace_id)
+                .outerjoin(
+                    trace_timing_cte, trace_keys_cte.c.trace_id == trace_timing_cte.c.trace_id
+                )
                 .outerjoin(
                     OrmTradingPartner,
                     and_(
@@ -1158,6 +1226,11 @@ class SqlAlchemyTransactionQueryRepository(
             ),
             original_trace_id=(
                 str(row["original_trace_id"]) if row["original_trace_id"] is not None else None
+            ),
+            processing_time_ms=(
+                int(row["processing_time_ms"])
+                if row.get("processing_time_ms") is not None
+                else None
             ),
             created_at=cast(datetime, row["created_at"]),
             updated_at=cast(datetime, row["updated_at"]),

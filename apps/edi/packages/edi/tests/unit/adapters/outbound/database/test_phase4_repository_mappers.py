@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import cast
 
 from database.models.identity import Tenant as OrmTenant
+from database.types import TenantSession
 from identity.domain.constants import IdentityIdPrefix
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
@@ -28,6 +30,9 @@ from edi.adapters.outbound.database.control_plane.tenant_repository import (
 from edi.adapters.outbound.database.control_plane.trading_partner_repository import (
     SqlAlchemyTradingPartnerRepository,
 )
+from edi.adapters.outbound.database.data_plane.ack_receipt_repository import (
+    SqlAlchemyAckReceiptRepository,
+)
 from edi.adapters.outbound.database.data_plane.edi_message_repository import (
     SqlAlchemyEdiMessageRepository,
 )
@@ -47,6 +52,7 @@ from edi.adapters.outbound.database.models.control_plane import (
     TradingPartner as OrmTradingPartner,
 )
 from edi.domain.constants import EdiIdPrefix
+from edi.domain.enums import FunctionalAckMode
 from edi.domain.routing.enums import EdiConnectionType, ProcessingMode
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import RecordStatus
@@ -84,6 +90,27 @@ def test_inbound_route_mapper_maps_all_explicit_fields() -> None:
     assert domain_model.trading_partner_id == trading_partner_id
     assert domain_model.webhook_id == webhook_id
     assert domain_model.connection_type == EdiConnectionType.WEBHOOK
+    assert domain_model.functional_ack_mode is None
+
+    overridden = SqlAlchemyInboundRouteRepository._to_domain_model(
+        OrmInboundRoute(
+            id=generate_id(EdiIdPrefix.EDI_INBOUND_ROUTE.value),
+            tenant_id=tenant_id,
+            name="Inbound 204 Override",
+            isa_sender_id="PARTNER",
+            isa_receiver_id="ACME",
+            active=True,
+            created_at=now,
+            updated_at=now,
+            trading_partner_id=trading_partner_id,
+            transaction_type="204",
+            processing_mode=ProcessingMode.TRANSFORM.value,
+            webhook_id=webhook_id,
+            connection_type=EdiConnectionType.WEBHOOK.value,
+            functional_ack_mode=FunctionalAckMode.ALWAYS.value,
+        )
+    )
+    assert overridden.functional_ack_mode == FunctionalAckMode.ALWAYS
 
 
 def test_v1_partner_profile_connection_mappers() -> None:
@@ -123,6 +150,20 @@ def test_v1_partner_profile_connection_mappers() -> None:
     )
     assert tp.id == tp_id
     assert tp.name == "Walmart"
+    assert tp.functional_ack_mode == FunctionalAckMode.NONE
+
+    tp_ack = SqlAlchemyTradingPartnerRepository._to_domain_model(
+        OrmTradingPartner(
+            id=tp_id,
+            tenant_id=tenant_id,
+            name="Target",
+            status="ACTIVE",
+            functional_ack_mode=FunctionalAckMode.ON_ACCEPT.value,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    assert tp_ack.functional_ack_mode == FunctionalAckMode.ON_ACCEPT
 
     conn = SqlAlchemyAs2ConnectionRepository._to_domain_model(
         OrmAs2Connection(
@@ -211,3 +252,12 @@ def test_edi_message_mapper_preserves_as2_connection_id() -> None:
     round_tripped = SqlAlchemyEdiMessageRepository._to_domain_model(orm_msg)
     assert round_tripped.as2_connection_id == as2c_id
     assert round_tripped.status == RecordStatus.DELIVERED
+
+
+def test_ack_receipt_repository_initializes_tenant_session() -> None:
+    class _DummyTenantSession:
+        info = {"session_type": "tenant"}
+
+    dummy_session = _DummyTenantSession()
+    repo = SqlAlchemyAckReceiptRepository(cast(TenantSession, dummy_session))
+    assert repo.session is dummy_session

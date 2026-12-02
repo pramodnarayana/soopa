@@ -108,6 +108,7 @@ class EdiMessage(EdiRecordBase):
             gs_sender_id=self.gs_sender_id,
             gs_receiver_id=self.gs_receiver_id,
             trading_partner_id=self.trading_partner_id,
+            as2_connection_id=self.as2_connection_id,
             envelope_version=self.envelope_version,
             usage_indicator=self.usage_indicator,
             edi_data=modified_payload,

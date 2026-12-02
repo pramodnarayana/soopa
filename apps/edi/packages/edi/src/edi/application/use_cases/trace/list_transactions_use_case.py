@@ -65,6 +65,7 @@ class TransactionSummaryDTO:
     replay_count: int = 0
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
+    processing_time_ms: int | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -97,6 +98,7 @@ class TransactionSummaryDTO:
             replay_count=summary.replay_count,
             parent_trace_id=summary.parent_trace_id,
             original_trace_id=summary.original_trace_id,
+            processing_time_ms=summary.processing_time_ms,
             created_at=summary.created_at,
             updated_at=summary.updated_at,
         )

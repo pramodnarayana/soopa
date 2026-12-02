@@ -8,10 +8,12 @@ from typing import cast
 from seedwork.domain.types import JsonDict, JsonValue
 from strace.domain import TraceEvent
 
+from edi.domain.transaction.ack_receipt import AckReceipt
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
 from edi.domain.transaction.summary import (
+    TraceProcessingMetrics,
     TransactionOverallStatus,
     TransactionStageState,
 )
@@ -225,6 +227,54 @@ class TraceEventDTO:
 
 
 @dataclass(frozen=True, kw_only=True)
+class AckReceiptDTO:
+    """Serialized functional or transport acknowledgment receipt linked to a trace."""
+
+    id: str
+    trace_id: str
+    ack_trace_id: str | None = None
+    type: str
+    direction: str
+    control_number: str | None = None
+    status: str
+    raw_content: str | None = None
+    received_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_domain(cls, receipt: AckReceipt) -> AckReceiptDTO:
+        return cls(
+            id=str(receipt.id),
+            trace_id=str(receipt.trace_id),
+            ack_trace_id=receipt.ack_trace_id,
+            type=receipt.type.value,
+            direction=receipt.direction.value,
+            control_number=receipt.control_number,
+            status=receipt.status.value,
+            raw_content=receipt.raw_content,
+            received_at=receipt.received_at,
+            updated_at=receipt.updated_at,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TraceProcessingMetricsDTO:
+    """End-to-end and stage-level elapsed processing durations in milliseconds."""
+
+    total_duration_ms: int | None = None
+    transform_duration_ms: int | None = None
+    delivery_duration_ms: int | None = None
+
+    @classmethod
+    def from_domain(cls, metrics: TraceProcessingMetrics) -> TraceProcessingMetricsDTO:
+        return cls(
+            total_duration_ms=metrics.total_duration_ms,
+            transform_duration_ms=metrics.transform_duration_ms,
+            delivery_duration_ms=metrics.delivery_duration_ms,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class EdiTraceDTO:
     """Composed lifecycle view of a full trace: stage records, events, and canonical pipeline state."""
 
@@ -232,6 +282,7 @@ class EdiTraceDTO:
     edi_jsons: tuple[EdiJsonDTO, ...] = ()
     api_gateways: tuple[ApiGatewayDTO, ...] = ()
     trace_events: tuple[TraceEventDTO, ...] = ()
+    ack_receipts: tuple[AckReceiptDTO, ...] = ()
     trading_partner_id: str | None = None
     trading_partner_name: str | None = None
     overall_status: str = TransactionOverallStatus.IN_PROGRESS.value
@@ -241,12 +292,16 @@ class EdiTraceDTO:
     failed_stage: str | None = None
     error_code: str | None = None
     status_message: str | None = None
+    processing_time_ms: int | None = None
+    stage_timings: TraceProcessingMetricsDTO | None = None
 
 
 __all__ = [
+    "AckReceiptDTO",
     "ApiGatewayDTO",
     "EdiJsonDTO",
     "EdiMessageDTO",
     "EdiTraceDTO",
     "TraceEventDTO",
+    "TraceProcessingMetricsDTO",
 ]

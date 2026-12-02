@@ -23,6 +23,7 @@ export interface DetailPipelineStage {
   readonly subtitle: string;
   readonly state: TransactionStageState;
   readonly timestamp: string | null;
+  readonly durationMs?: number | null;
   readonly targetTab: TransactionDetailTab;
 }
 
@@ -174,6 +175,7 @@ export function deriveDetailPipelineStages(
           : 'EDI Generated',
         state: transformState,
         timestamp: msg?.created_at ?? null,
+        durationMs: detail.stage_timings?.transform_duration_ms ?? null,
         targetTab: 'raw_edi',
       },
       {
@@ -196,6 +198,7 @@ export function deriveDetailPipelineStages(
           deliverState === 'COMPLETED' || deliverState === 'FAILED'
             ? (msg?.updated_at ?? null)
             : null,
+        durationMs: detail.stage_timings?.delivery_duration_ms ?? null,
         targetTab: 'delivery',
       },
     ];
@@ -233,6 +236,7 @@ export function deriveDetailPipelineStages(
             : 'Awaiting parse',
       state: transformState,
       timestamp: jsons[0]?.created_at ?? null,
+      durationMs: detail.stage_timings?.transform_duration_ms ?? null,
       targetTab: 'json',
     },
     {
@@ -257,6 +261,7 @@ export function deriveDetailPipelineStages(
       timestamp:
         latestGw?.created_at ??
         (deliverState === 'COMPLETED' ? (jsons[0]?.updated_at ?? null) : null),
+      durationMs: detail.stage_timings?.delivery_duration_ms ?? null,
       targetTab: 'delivery',
     },
   ];
@@ -484,4 +489,36 @@ export function summarizeLineageAttempts(lineage: readonly TraceLineageItem[]): 
     isRecovered,
     isUnresolvedFailure,
   };
+}
+
+export function formatDurationMs(
+  durationMs: number | null | undefined,
+  options?: { readonly isInProgress?: boolean },
+): string | null {
+  if (durationMs === null || durationMs === undefined || !Number.isFinite(durationMs)) {
+    return options?.isInProgress ? 'In progress' : null;
+  }
+  const safeMs = Math.max(0, Math.round(durationMs));
+  if (safeMs < 1000) {
+    return `${safeMs} ms`;
+  }
+  if (safeMs < 60_000) {
+    return `${(safeMs / 1000).toFixed(2)} s`;
+  }
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainingSeconds = totalSeconds % 60;
+  return `${minutes}m ${remainingSeconds}s`;
+}
+
+export function computeAttemptElapsedMs(
+  createdAt?: string | null,
+  updatedAt?: string | null,
+  status?: TransactionOverallStatus,
+): number | null {
+  if (!createdAt || !updatedAt || status === 'IN_PROGRESS') return null;
+  const start = Date.parse(createdAt);
+  const end = Date.parse(updatedAt);
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return null;
+  return end - start;
 }

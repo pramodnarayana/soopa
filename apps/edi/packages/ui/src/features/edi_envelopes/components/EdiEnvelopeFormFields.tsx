@@ -14,9 +14,11 @@ import type { EdiEnvelopeDraft } from '../utils/envelopeDraft';
 import {
   EDI_VERSIONS_BY_STANDARD,
   EDIFACT_QUALIFIERS,
+  EDIFACT_SEGMENT_TERMINATORS,
   EDIFACT_SYNTAX_IDENTIFIERS,
   formatEdiEnvelopePreview,
   X12_QUALIFIERS,
+  X12_SEGMENT_TERMINATORS,
 } from '../utils/envelopePreview';
 
 export interface EdiEnvelopeFormFieldsProps {
@@ -69,6 +71,9 @@ export function EdiEnvelopeFormFields({
       senderQualifier: nextSenderQual,
       receiverQualifier: nextReceiverQual,
       syntaxIdentifier: draft.syntaxIdentifier || 'UNOA:3',
+      segmentTerminator: nextStd === 'EDIFACT' ? "'" : '~',
+      elementSeparator: nextStd === 'EDIFACT' ? '+' : '*',
+      subelementSeparator: nextStd === 'EDIFACT' ? ':' : '>',
     });
   };
 
@@ -92,6 +97,9 @@ export function EdiEnvelopeFormFields({
               : draft.gsReceiverId
             : null,
         transactionType,
+        segmentTerminator: draft.segmentTerminator,
+        elementSeparator: draft.elementSeparator,
+        subelementSeparator: draft.subelementSeparator,
       }),
     [draft, transactionType],
   );
@@ -341,16 +349,31 @@ export function EdiEnvelopeFormFields({
             ) : null}
 
             {showDelimiters ? (
-              <div className="grid grid-cols-3 gap-3 pt-1">
+              <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">
                 <div className="space-y-1.5">
-                  <Label htmlFor={`${idPrefix}_seg_term`}>Segment Term.</Label>
-                  <Input
-                    id={`${idPrefix}_seg_term`}
+                  <Label htmlFor={`${idPrefix}_seg_term`}>Segment Terminator</Label>
+                  <Select
                     value={draft.segmentTerminator}
-                    onChange={(e) => onChange({ ...draft, segmentTerminator: e.target.value })}
-                    className="font-mono text-xs"
+                    onValueChange={(v) => onChange({ ...draft, segmentTerminator: v })}
                     disabled={disabled}
-                  />
+                  >
+                    <SelectTrigger id={`${idPrefix}_seg_term`} className="font-mono text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {!X12_SEGMENT_TERMINATORS.some((t) => t.value === draft.segmentTerminator) &&
+                      draft.segmentTerminator ? (
+                        <SelectItem value={draft.segmentTerminator} className="font-mono text-xs">
+                          {JSON.stringify(draft.segmentTerminator)}
+                        </SelectItem>
+                      ) : null}
+                      {X12_SEGMENT_TERMINATORS.map((t) => (
+                        <SelectItem key={t.value} value={t.value} className="font-mono text-xs">
+                          {t.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor={`${idPrefix}_el_sep`}>Element Sep.</Label>
@@ -360,6 +383,7 @@ export function EdiEnvelopeFormFields({
                     onChange={(e) => onChange({ ...draft, elementSeparator: e.target.value })}
                     className="font-mono text-xs"
                     disabled={disabled}
+                    maxLength={1}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -370,6 +394,7 @@ export function EdiEnvelopeFormFields({
                     onChange={(e) => onChange({ ...draft, subelementSeparator: e.target.value })}
                     className="font-mono text-xs"
                     disabled={disabled}
+                    maxLength={1}
                   />
                 </div>
               </div>
@@ -476,6 +501,34 @@ export function EdiEnvelopeFormFields({
               />
             </div>
           </div>
+
+          {showDelimiters ? (
+            <div className="space-y-1.5 sm:max-w-xs">
+              <Label htmlFor={`${idPrefix}_edifact_seg_term`}>Segment Terminator</Label>
+              <Select
+                value={draft.segmentTerminator}
+                onValueChange={(v) => onChange({ ...draft, segmentTerminator: v })}
+                disabled={disabled}
+              >
+                <SelectTrigger id={`${idPrefix}_edifact_seg_term`} className="font-mono text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {!EDIFACT_SEGMENT_TERMINATORS.some((t) => t.value === draft.segmentTerminator) &&
+                  draft.segmentTerminator ? (
+                    <SelectItem value={draft.segmentTerminator} className="font-mono text-xs">
+                      {JSON.stringify(draft.segmentTerminator)}
+                    </SelectItem>
+                  ) : null}
+                  {EDIFACT_SEGMENT_TERMINATORS.map((t) => (
+                    <SelectItem key={t.value} value={t.value} className="font-mono text-xs">
+                      {t.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
         </div>
       )}
 

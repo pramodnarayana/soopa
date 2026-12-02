@@ -38,10 +38,10 @@ from edi.ports.outbound.trading_partner_repository import TradingPartnerReposito
 
 
 class SqlAlchemyDataPlaneTradingPartnerRepository(
-    TradingPartnerRepositoryPort, TenantSqlAlchemyRepository
+    TenantSqlAlchemyRepository, TradingPartnerRepositoryPort
 ):
     def __init__(self, session: TenantSession) -> None:
-        TenantSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def save(self, partner: TradingPartner) -> None:
         raise ReadOnlyDataPlaneRepositoryError("Data Plane configs are read-only")

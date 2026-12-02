@@ -6,9 +6,9 @@ from edi.domain.authorization.tenant import TenantFeatureFlags, TenantSummary
 from edi.ports.outbound.tenant_repository import TenantRepositoryPort
 
 
-class SqlAlchemyTenantRepository(TenantRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyTenantRepository(GlobalSqlAlchemyRepository, TenantRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _to_domain_model(tenant: Tenant) -> TenantSummary:

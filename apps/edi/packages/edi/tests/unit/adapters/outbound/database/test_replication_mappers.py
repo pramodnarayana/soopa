@@ -98,12 +98,14 @@ def test_map_trading_partner() -> None:
         status="ACTIVE",
         contact_name="Ops",
         contact_email="edi@walmart.com",
+        functional_ack_mode="ON_ACCEPT",
         created_at=t1,
         updated_at=t1,
     )
     mapped = map_trading_partner(entity)
     assert mapped["id"] == "tp_1"
     assert mapped["name"] == "Walmart"
+    assert mapped["functional_ack_mode"] == "ON_ACCEPT"
 
 
 def test_map_as2_connection() -> None:
@@ -223,6 +225,21 @@ def test_map_inbound_route() -> None:
     assert mapped_in["as2_connection_id"] == "as2c_1"
     assert mapped_in["partner_account_id"] == "edi_acct_1"
     assert mapped_in["content_match_rule"] == rule
+    assert mapped_in["functional_ack_mode"] is None
+
+    overridden = InboundRoute(
+        id="ir_2",
+        tenant_id="ten_1",
+        name="In Override",
+        trading_partner_id="tp_1",
+        as2_connection_id="as2c_1",
+        connection_type="AS2",
+        functional_ack_mode="ALWAYS",
+        active=True,
+        created_at=t1,
+        updated_at=t1,
+    )
+    assert map_inbound_route(overridden)["functional_ack_mode"] == "ALWAYS"
 
 
 def test_map_outbound_route() -> None:

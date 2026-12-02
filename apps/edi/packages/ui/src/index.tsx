@@ -8,13 +8,19 @@ export type {
   DashboardTransactionsFilter,
   EdiDashboardSummaryResponse,
 } from './features/dashboard/types';
-export { EnvelopeFormPage } from './features/edi_envelopes/components/EnvelopeFormPage';
-export { EnvelopesPanel } from './features/edi_envelopes/components/EnvelopesPanel';
+export {
+  EnvelopeSheet,
+  type EnvelopeSheetProps,
+} from './features/edi_envelopes/components/EnvelopeSheet';
 export { CreateLocalProfilePage } from './features/local_as2_profiles/components/CreateLocalProfilePage';
 export { MyAs2ProfilePage } from './features/local_as2_profiles/components/MyAs2ProfilePage';
 export { RotateLocalCertPage } from './features/local_as2_profiles/components/RotateLocalCertPage';
 export type { PartnerEnvironment } from './features/local_as2_profiles/types';
 export { AccountFormPage } from './features/partner_accounts/components/AccountFormPage';
+export {
+  AccountSheet,
+  type AccountSheetProps,
+} from './features/partner_accounts/components/AccountSheet';
 export { InboundRouteFormPage } from './features/routes/components/InboundRouteFormPage';
 export { OutboundRouteFormPage } from './features/routes/components/OutboundRouteFormPage';
 export { AddConnectionPage } from './features/trading_partners/components/AddConnectionPage';

@@ -26,6 +26,7 @@ from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
 from edi.domain.transaction.summary import (
     TransactionOverallStatus,
     TransactionStageState,
+    compute_trace_processing_metrics,
     derive_trace_diagnostics,
 )
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
@@ -78,6 +79,7 @@ class EdiTraceLineageAttemptDTO:
     http_status_code: int | None = None
     mdn_id: str | None = None
     mdn_mode: str | None = None
+    processing_time_ms: int | None = None
     replay_trigger: str = ReplayTriggerKind.ORIGINAL.value
     events: tuple[TraceEventDTO, ...] = ()
 
@@ -254,6 +256,14 @@ class GetEdiTraceLineageUseCase:
                 fallback_msg=effective_msg,
                 fallback_jsons=effective_jsons,
             )
+            metrics = compute_trace_processing_metrics(
+                direction=direction.value,
+                pipeline=diagnostics.pipeline,
+                msg=own_msg or effective_msg,
+                jsons=own_jsons or effective_jsons,
+                gateways=gateways,
+                events=raw_events,
+            )
 
             enriched.append(
                 EdiTraceLineageAttemptDTO(
@@ -286,6 +296,7 @@ class GetEdiTraceLineageUseCase:
                     http_status_code=latest_gw.http_status_code if latest_gw else None,
                     mdn_id=own_msg.mdn_id if own_msg else None,
                     mdn_mode=own_msg.mdn_mode if own_msg else None,
+                    processing_time_ms=metrics.total_duration_ms,
                     replay_trigger=_detect_replay_trigger(
                         replay_count=item.replay_count,
                         direction=direction,

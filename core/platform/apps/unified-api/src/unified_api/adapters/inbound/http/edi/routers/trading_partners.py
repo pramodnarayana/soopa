@@ -31,7 +31,7 @@ from edi.ports.outbound.uow import ControlPlaneUnitOfWorkPort
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from identity.domain.authorization import Capability
 from secret_store.ports.secret_store_port import SecretStorePort
-from seedwork.domain.types import UNSET
+from seedwork.domain.types import UNSET, UnsetType
 
 from unified_api.adapters.inbound.http.dependencies.edi.auth import get_current_tenant_id
 from unified_api.adapters.inbound.http.dependencies.edi.database import get_control_plane_uow
@@ -91,6 +91,7 @@ def _to_partner_response(
         status=partner.status.value,
         contact_name=partner.contact_name,
         contact_email=partner.contact_email,
+        functional_ack_mode=partner.functional_ack_mode.value,
         as2_connections=[
             to_as2_connection_response(c, cert_inspector=cert_inspector) for c in as2_connections
         ],
@@ -183,6 +184,7 @@ async def create_trading_partner(
                 contact_name=request.contact_name,
                 contact_email=request.contact_email,
                 status=TradingPartnerStatus(request.status),
+                functional_ack_mode=request.functional_ack_mode,
             ),
             idempotency_key=idempotency_key,
         )
@@ -234,6 +236,7 @@ async def onboard_as2_trading_partner(
                 remote_signing_cert_pem=request.remote_signing_cert_pem,
                 contact_name=request.contact_name,
                 contact_email=request.contact_email,
+                functional_ack_mode=request.functional_ack_mode,
                 connection_name=request.connection_name,
                 local_profile_id=request.local_profile_id,
                 environment=PartnerEnvironment(request.environment),
@@ -289,10 +292,10 @@ async def update_trading_partner(
     uow: ControlPlaneUnitOfWorkPort = Depends(get_control_plane_uow),
     cert_inspector: CertificateInspectorPort = Depends(get_certificate_inspector),
 ) -> TradingPartnerResponse:
-    dump = request.model_dump(exclude_unset=True)
-    status_val = (
-        TradingPartnerStatus(dump["status"])
-        if "status" in dump and dump["status"] is not None
+    fields_set = request.model_fields_set
+    status_val: TradingPartnerStatus | UnsetType = (
+        TradingPartnerStatus(request.status)
+        if "status" in fields_set and request.status is not None
         else UNSET
     )
     async with uow:
@@ -301,10 +304,13 @@ async def update_trading_partner(
             tenant_id,
             partner_id,
             UpdateTradingPartnerCmd(
-                name=dump.get("name", UNSET),
+                name=request.name if "name" in fields_set else UNSET,
                 status=status_val,
-                contact_name=dump.get("contact_name", UNSET),
-                contact_email=dump.get("contact_email", UNSET),
+                contact_name=request.contact_name if "contact_name" in fields_set else UNSET,
+                contact_email=request.contact_email if "contact_email" in fields_set else UNSET,
+                functional_ack_mode=(
+                    request.functional_ack_mode if "functional_ack_mode" in fields_set else UNSET
+                ),
             ),
             idempotency_key=idempotency_key,
         )

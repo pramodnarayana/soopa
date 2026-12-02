@@ -10,7 +10,7 @@ from edi.application.use_cases.pipeline.compute_transform_use_case import (
     ComputeTransformUseCase,
 )
 from edi.domain.exceptions import InvalidMessageError
-from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders
+from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders, normalize_segment_terminator
 from edi.domain.routing.enums import EdiDirection, EdiEnvelopeStandard
 from edi.domain.transaction.enums import EdiStandard
 from pubsub.exceptions import ConsumerTerminalError
@@ -115,8 +115,8 @@ class EdiComputeDispatcher:
                 gs_receiver_id=str(gs_receiver_id).strip() if gs_receiver_id else None,
                 syntax_identifier=str(syntax_identifier).strip() if syntax_identifier else None,
                 segment_terminator=(
-                    str(payload["segment_terminator"])
-                    if payload.get("segment_terminator")
+                    normalize_segment_terminator(str(payload["segment_terminator"]))
+                    if payload.get("segment_terminator") is not None
                     else None
                 ),
                 element_separator=(

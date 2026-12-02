@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import func, select, update
 
+from edi.adapters.outbound.database._domain_mappers import map_trading_partner_record
 from edi.adapters.outbound.database.base_repository import GlobalSession, GlobalSqlAlchemyRepository
 from edi.adapters.outbound.database.models.control_plane import (
     As2Connection as OrmAs2Connection,
@@ -29,28 +30,17 @@ from edi.adapters.outbound.database.models.control_plane import (
 from edi.adapters.outbound.database.models.control_plane import (
     TradingPartner as OrmTradingPartner,
 )
-from edi.domain.partner.enums import TradingPartnerStatus
 from edi.domain.partner.trading_partner import TradingPartner
 from edi.ports.outbound.trading_partner_repository import TradingPartnerRepositoryPort
 
 
-class SqlAlchemyTradingPartnerRepository(TradingPartnerRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyTradingPartnerRepository(GlobalSqlAlchemyRepository, TradingPartnerRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     @staticmethod
     def _to_domain_model(record: OrmTradingPartner) -> TradingPartner:
-        return TradingPartner(
-            id=record.id,
-            tenant_id=record.tenant_id,
-            name=record.name,
-            status=TradingPartnerStatus(record.status),
-            contact_name=record.contact_name,
-            contact_email=record.contact_email,
-            created_at=record.created_at,
-            updated_at=record.updated_at,
-            deleted_at=record.deleted_at,
-        )
+        return map_trading_partner_record(record, deleted_at=record.deleted_at)
 
     @staticmethod
     def _update_record_from_domain(record: OrmTradingPartner, partner: TradingPartner) -> None:
@@ -59,6 +49,7 @@ class SqlAlchemyTradingPartnerRepository(TradingPartnerRepositoryPort, GlobalSql
         record.status = partner.status.value
         record.contact_name = partner.contact_name
         record.contact_email = partner.contact_email
+        record.functional_ack_mode = partner.functional_ack_mode.value
         record.deleted_at = partner.deleted_at
 
     async def save(self, partner: TradingPartner) -> None:

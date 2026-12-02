@@ -62,9 +62,33 @@ async def test_handle_transform_successful_inbound() -> None:
     assert saved_edi["transaction_type"] == "850"
 
     assert len(uow.outbox.events) == 1
-    event = uow.outbox.events[0]
-    assert event["event_type"] == PipelineEventType.DELIVERY_REQUESTED
-    assert event["payload"]["trace_id"] == trace_id
+    delivery_event = uow.outbox.events[0]
+    assert delivery_event["event_type"] == PipelineEventType.DELIVERY_REQUESTED
+    assert delivery_event["payload"]["trace_id"] == trace_id
+
+
+async def test_handle_transform_failed_inbound_updates_status_without_ack_event() -> None:
+    uow = FakeDataPlaneUnitOfWork()
+    trace_id = "trace-inbound-fail"
+
+    uow.repository.edi_messages[trace_id] = {
+        "trace_id": trace_id,
+        "status": MessageStatus.RECEIVED,
+    }
+
+    payload = {
+        "trace_id": trace_id,
+        "direction": MessageDirection.INBOUND,
+        "failure_reason": "Invalid ST segment",
+    }
+
+    use_case = make_use_case(uow=uow)
+    await use_case.handle_transform_failed("tenant1", "key-fail", payload)
+
+    saved_edi = uow.repository.edi_messages.get(trace_id)
+    assert saved_edi is not None
+    assert saved_edi["status"] == MessageStatus.FAILED
+    assert uow.outbox.events == []
 
 
 async def test_handle_transform_successful_outbound() -> None:
@@ -99,9 +123,9 @@ async def test_handle_transform_successful_outbound() -> None:
     assert saved_json["standard"] == "X12"
 
     assert len(uow.outbox.events) == 1
-    event = uow.outbox.events[0]
-    assert event["event_type"] == PipelineEventType.DELIVERY_REQUESTED
-    assert event["payload"]["trace_id"] == trace_id
+    delivery_event = uow.outbox.events[0]
+    assert delivery_event["event_type"] == PipelineEventType.DELIVERY_REQUESTED
+    assert delivery_event["payload"]["trace_id"] == trace_id
 
 
 async def test_handle_delivery_successful_inbound() -> None:

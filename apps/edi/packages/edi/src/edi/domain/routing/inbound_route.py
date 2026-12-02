@@ -13,7 +13,7 @@ from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id, trim
 
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
-from edi.domain.enums import EdiEventType
+from edi.domain.enums import EdiEventType, coerce_functional_ack_mode
 from edi.domain.events import ProvisioningEvent
 from edi.domain.exceptions import EdiErrorCode, EdiRoutingError
 from edi.domain.routing.content_match_rule import ContentMatchRule, parse_content_match_rule
@@ -21,11 +21,33 @@ from edi.domain.routing.destination import RouteDestination
 from edi.domain.routing.enums import (
     EdiConnectionType,
     EdiDirection,
+    FunctionalAckMode,
     OutboundRouteType,
     ProcessingMode,
 )
 
 __all__ = ["InboundRoute"]
+
+
+def _parse_optional_ack_mode(
+    value: str | FunctionalAckMode | None,
+) -> Result[FunctionalAckMode, EdiRoutingError] | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    parsed = coerce_functional_ack_mode(value)
+    if parsed is not None:
+        return Result.ok(parsed)
+    return Result.fail(
+        EdiRoutingError(
+            code=EdiErrorCode.VALIDATION_FAILED,
+            message=(
+                f"Invalid functional_ack_mode '{value}'. Expected None (inherit), 'NONE', 'ON_ACCEPT', or 'ALWAYS'."
+            ),
+            details={"functional_ack_mode": value},
+        )
+    )
 
 
 def _validate_matching_criteria(
@@ -85,6 +107,7 @@ class InboundRoute(AggregateRoot):
     processing_mode: ProcessingMode | None = None
     direction: EdiDirection = EdiDirection.INBOUND
     destination: RouteDestination | None = None
+    functional_ack_mode: FunctionalAckMode | None = None
 
     def __init__(
         self,
@@ -111,6 +134,7 @@ class InboundRoute(AggregateRoot):
         sftp_connection_id: str | None = None,
         connection_type: EdiConnectionType | None = None,
         destination_name: str | None = None,
+        functional_ack_mode: FunctionalAckMode | str | None = None,
     ) -> None:
         super().__init__()
         self.id = id
@@ -129,6 +153,13 @@ class InboundRoute(AggregateRoot):
         self.content_match_rule = content_match_rule
         self.processing_mode = processing_mode
         self.direction = direction
+        if functional_ack_mode is None:
+            self.functional_ack_mode = None
+        elif isinstance(functional_ack_mode, FunctionalAckMode):
+            self.functional_ack_mode = functional_ack_mode
+        else:
+            cleaned_ack = functional_ack_mode.strip().upper()
+            self.functional_ack_mode = FunctionalAckMode(cleaned_ack) if cleaned_ack else None
 
         if destination is not None:
             self.destination = destination
@@ -189,6 +220,7 @@ class InboundRoute(AggregateRoot):
         sftp_connection_id: str | None = None,
         connection_type: EdiConnectionType | None = None,
         destination_name: str | None = None,
+        functional_ack_mode: str | FunctionalAckMode | None = None,
         active: bool = False,
         idempotency_key: str | None = None,
     ) -> Result[InboundRoute, EdiRoutingError]:
@@ -250,6 +282,13 @@ class InboundRoute(AggregateRoot):
             else:
                 resolved_dest = dest_res.unwrap()
 
+        resolved_ack_mode: FunctionalAckMode | None = None
+        ack_mode_res = _parse_optional_ack_mode(functional_ack_mode)
+        if ack_mode_res is not None:
+            if ack_mode_res.is_err:
+                return Result.fail(ack_mode_res.unwrap_err())
+            resolved_ack_mode = ack_mode_res.unwrap()
+
         route_id = id or cls.new_id()
         now = datetime.now(UTC)
 
@@ -271,6 +310,7 @@ class InboundRoute(AggregateRoot):
             processing_mode=processing_mode,
             direction=EdiDirection.INBOUND,
             destination=resolved_dest,
+            functional_ack_mode=resolved_ack_mode,
         )
 
         route.add_domain_event(
@@ -409,6 +449,7 @@ class InboundRoute(AggregateRoot):
         as2_connection_id: str | UnsetType | None = UNSET,
         sftp_connection_id: str | UnsetType | None = UNSET,
         connection_type: EdiConnectionType | UnsetType | None = UNSET,
+        functional_ack_mode: str | FunctionalAckMode | UnsetType | None = UNSET,
         active: bool | UnsetType = UNSET,
         idempotency_key: str | None = None,
     ) -> Result[InboundRoute, EdiRoutingError]:
@@ -473,6 +514,15 @@ class InboundRoute(AggregateRoot):
                 )
             )
 
+        next_ack_mode: FunctionalAckMode | None = None
+        ack_mode_res = _parse_optional_ack_mode(
+            resolve_unset(functional_ack_mode, self.functional_ack_mode)
+        )
+        if ack_mode_res is not None:
+            if ack_mode_res.is_err:
+                return Result.fail(ack_mode_res.unwrap_err())
+            next_ack_mode = ack_mode_res.unwrap()
+
         if (
             next_destination,
             next_isa_sender_id,
@@ -485,6 +535,7 @@ class InboundRoute(AggregateRoot):
             next_name,
             validated_trading_partner_id,
             updated_partner_account_id,
+            next_ack_mode,
             next_active,
         ) == (
             self.destination,
@@ -498,6 +549,7 @@ class InboundRoute(AggregateRoot):
             self.name,
             self.trading_partner_id,
             self.partner_account_id,
+            self.functional_ack_mode,
             self.active,
         ):
             return Result.ok(self)
@@ -513,6 +565,7 @@ class InboundRoute(AggregateRoot):
         self.name = next_name
         self.trading_partner_id = validated_trading_partner_id
         self.partner_account_id = updated_partner_account_id
+        self.functional_ack_mode = next_ack_mode
         self.active = next_active
 
         self.updated_at = datetime.now(UTC)

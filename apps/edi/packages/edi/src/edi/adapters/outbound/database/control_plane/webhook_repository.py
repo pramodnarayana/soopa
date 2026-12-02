@@ -11,9 +11,9 @@ from edi.domain.routing.webhook import Webhook
 from edi.ports.outbound.webhook_repository import WebhookRepositoryPort
 
 
-class SqlAlchemyWebhookRepository(WebhookRepositoryPort, GlobalSqlAlchemyRepository):
+class SqlAlchemyWebhookRepository(GlobalSqlAlchemyRepository, WebhookRepositoryPort):
     def __init__(self, session: GlobalSession) -> None:
-        GlobalSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def get_webhook(self, tenant_id: str, webhook_id: str) -> Webhook | None:
         stmt = select(OrmWebhook).where(

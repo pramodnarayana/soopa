@@ -37,10 +37,10 @@ from edi.ports.outbound.as2_connection_repository import As2ConnectionRepository
 
 
 class SqlAlchemyDataPlaneAs2ConnectionRepository(
-    As2ConnectionRepositoryPort, TenantSqlAlchemyRepository
+    TenantSqlAlchemyRepository, As2ConnectionRepositoryPort
 ):
     def __init__(self, session: TenantSession) -> None:
-        TenantSqlAlchemyRepository.__init__(self, session)
+        super().__init__(session)
 
     async def save(self, connection: As2Connection) -> None:
         raise ReadOnlyDataPlaneRepositoryError("Data Plane configs are read-only")

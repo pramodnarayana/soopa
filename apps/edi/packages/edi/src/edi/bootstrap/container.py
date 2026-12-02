@@ -51,6 +51,9 @@ from edi.adapters.outbound.database.control_plane.uow import SqlAlchemyControlPl
 from edi.adapters.outbound.database.control_plane.webhook_repository import (
     SqlAlchemyWebhookRepository,
 )
+from edi.adapters.outbound.database.data_plane.ack_receipt_repository import (
+    SqlAlchemyAckReceiptRepository,
+)
 from edi.adapters.outbound.database.data_plane.api_gateway_repository import (
     SqlAlchemyApiGatewayRepository,
 )
@@ -150,6 +153,7 @@ def create_edi_data_plane_uow(
         edi_messages=SqlAlchemyEdiMessageRepository(typed_tenant_session, storage),
         edi_jsons=SqlAlchemyEdiJsonRepository(typed_tenant_session, storage),
         api_gateway_receipts=SqlAlchemyApiGatewayRepository(typed_tenant_session),
+        ack_receipts=SqlAlchemyAckReceiptRepository(typed_tenant_session),
         transactions=SqlAlchemyTransactionQueryRepository(typed_tenant_session),
         traces=SqlAlchemyTraceRepository(
             tenant_session,
