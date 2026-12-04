@@ -50,6 +50,7 @@ class AddConnectionEntityHttpRequest(BaseModel):
     """HTTP request DTO to subscribe an entity on a connection."""
 
     stream_name: str = Field(..., min_length=1, max_length=128)
+    canonical_entity_type: str | None = Field(default=None, max_length=128)
     sync_mode: ConnectionEntitySyncModeHttp = ConnectionEntitySyncModeHttp.INCREMENTAL
     schedule: ConnectionEntityScheduleHttp = ConnectionEntityScheduleHttp.MANUAL
     sync_from: ConnectionEntitySyncFromHttp = ConnectionEntitySyncFromHttp.ALL
@@ -68,6 +69,7 @@ class UpdateConnectionEntityHttpRequest(BaseModel):
     sync_from: ConnectionEntitySyncFromHttp | None = None
     sync_from_at: datetime | None = None
     is_enabled: bool | None = None
+    canonical_entity_type: str | None = Field(default=None, max_length=128)
 
 
 class ConnectionEntityHttpResponse(BaseModel):
@@ -77,6 +79,7 @@ class ConnectionEntityHttpResponse(BaseModel):
     tenant_id: str
     connection_id: str
     stream_name: str
+    canonical_entity_type: str | None = None
     sync_mode: str
     schedule: str
     sync_from: str

@@ -53,7 +53,7 @@ from ip.solutions.domains.energy.canonical import (
     EnergyEntityType,
 )
 from ip.solutions.domains.energy.landis.meter_reading_transformer import (
-    AmiMeterReadingTransformer,
+    LandisMeterReadingNormalizer,
 )
 from ip.solutions.domains.energy.repository import SqlAlchemyEnergyDomainRepository
 from seedwork.domain.types import JsonDict
@@ -147,8 +147,8 @@ async def test_full_l1_to_l5_energy_pipeline_vertical_slice_on_postgres(
     )
     assert replica is not None
 
-    # 3. Layer 3 & 4: Transform to NormalizedRecord + CanonicalMeterReadingDTO + GlobalEntityMap
-    transformer = AmiMeterReadingTransformer()
+    # 3. Layer 3 & 4: Normalize to NormalizedRecord + CanonicalMeterReadingDTO + GlobalEntityMap
+    normalizer = LandisMeterReadingNormalizer()
     replica_snapshot = ReplicaSnapshot(
         id=replica.id,
         connection_id=conn.id,
@@ -163,9 +163,9 @@ async def test_full_l1_to_l5_energy_pipeline_vertical_slice_on_postgres(
         stream=replica.stream,
         trace_id=trace_id,
     )
-    transform_res = transformer.transform(replica_snapshot, ctx)
-    assert len(transform_res.drafts) == 1
-    draft = transform_res.drafts[0]
+    norm_res = normalizer.normalize(replica_snapshot, ctx)
+    assert len(norm_res.drafts) == 1
+    draft = norm_res.drafts[0]
 
     norm_repo = SqlAlchemyNormalizedRecordRepository(tenant_session)
     norm_record = NormalizedRecord.create(

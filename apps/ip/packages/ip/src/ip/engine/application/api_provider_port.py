@@ -28,7 +28,7 @@ from ip.engine.ports.outbound.token_refresh_lock_port import (
     OAuth2TokenRefresherPort,
     TokenRefreshLockPort,
 )
-from ip.engine.ports.outbound.transformer_port import TransformerRegistryPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerRegistryPort
 from ip.engine.ports.outbound.uow import (
     IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkProviderPort,
@@ -79,7 +79,7 @@ class IpApiProviderPort(Protocol[TSession_contra, TRouter_contra]):
 
     def create_token_refresher(self) -> OAuth2TokenRefresherPort: ...
 
-    def create_transformer_registry(self) -> TransformerRegistryPort: ...
+    def create_normalizer_registry(self) -> StreamNormalizerRegistryPort: ...
 
     def create_stitch_catalog_registry(self) -> StitchCatalogRegistryPort: ...
 

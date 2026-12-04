@@ -80,5 +80,6 @@ export function mapAppSpecFromWire(wire: AppSpecWire): AppSpec {
     category: wire.category,
     properties: wire.properties.map(mapConnectorPropertyFromWire),
     description: wire.description,
+    iconUrl: wire.icon_url,
   };
 }

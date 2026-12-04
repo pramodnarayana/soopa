@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from ip.engine.adapters.outbound.connectors.declarative_http_connector import (
     DeclarativeHttpConnector,
@@ -10,6 +11,7 @@ from ip.engine.adapters.outbound.connectors.declarative_http_connector import (
 from ip.engine.adapters.outbound.connectors.spec_mapper import schema_to_app_spec_dto
 from ip.engine.domain.connection.enums import ConnectorArchitectureType
 from ip.engine.domain.connection.http_spec import DeclarativeManifest
+from ip.engine.domain.constants import sanitize_connector_icon_url
 from ip.engine.domain.exceptions import ConnectorNotFoundError, Result
 from ip.engine.ports.outbound.auth_resolver_port import AuthStrategyResolverPort
 from ip.engine.ports.outbound.catalog_registry_port import (
@@ -48,6 +50,7 @@ class ConnectorCatalogRegistry(CatalogRegistryPort):
             auth_type=manifest.auth_type,
             description=manifest.property_schema.description,
             connector_type=ConnectorArchitectureType.DECLARATIVE_HTTP,
+            icon_url=sanitize_connector_icon_url(manifest.icon_url),
         )
 
     def register_connector(
@@ -59,7 +62,10 @@ class ConnectorCatalogRegistry(CatalogRegistryPort):
         self._manifests.pop(connector.app_id, None)
         self._cached_declarative_connectors.pop(connector.app_id, None)
         self._connectors[connector.app_id] = connector
-        self._summaries[connector.app_id] = summary
+        self._summaries[connector.app_id] = replace(
+            summary,
+            icon_url=sanitize_connector_icon_url(summary.icon_url),
+        )
 
     def unregister(self, app_id: str) -> None:
         """Removes a connector and its manifest/summary from the catalog."""
@@ -99,8 +105,11 @@ class ConnectorCatalogRegistry(CatalogRegistryPort):
     def get_app_spec(self, app_id: str) -> Result[AppSpecDTO, ConnectorNotFoundError]:
         """Returns the configuration property schema and metadata for an app as a Result."""
         if app_id in self._manifests:
-            schema = self._manifests[app_id].property_schema
-            return Result.ok(schema_to_app_spec_dto(schema))
+            manifest = self._manifests[app_id]
+            return Result.ok(
+                schema_to_app_spec_dto(manifest.property_schema, icon_url=manifest.icon_url)
+            )
         if app_id in self._connectors:
-            return Result.ok(self._connectors[app_id].spec())
+            spec = self._connectors[app_id].spec()
+            return Result.ok(replace(spec, icon_url=sanitize_connector_icon_url(spec.icon_url)))
         return Result.fail(ConnectorNotFoundError.for_app(app_id))

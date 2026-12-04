@@ -27,6 +27,7 @@ import React, { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import { z } from 'zod';
+import { useCatalogAppLookup } from '../../application/use-catalog-queries';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
 import { useMappingSpecsQuery } from '../../application/use-mapping-spec-queries';
 import { useHandlersQuery, useRegisterStitchMutation } from '../../application/use-stitch-queries';
@@ -34,6 +35,7 @@ import { IpCapability } from '../../domain/capabilities';
 import type { Stitch, StitchCondition } from '../../domain/stitch';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
+import { ConnectorIcon } from '../shared/ConnectorIcon';
 import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
 import { ConditionRuleBuilder, sanitizeConditionForWire } from './ConditionRuleBuilder';
 
@@ -69,6 +71,7 @@ export function CreateStitchPage({
 
   const handlersView = useHandlersQuery(canWriteFlows);
   const connectionsView = useConnectionsQuery(undefined, canWriteFlows);
+  const catalogAppsById = useCatalogAppLookup(canWriteFlows);
   const mappingSpecsView = useMappingSpecsQuery(undefined, canWriteFlows);
   const registerMutation = useRegisterStitchMutation();
 
@@ -84,7 +87,7 @@ export function CreateStitchPage({
       workflowId: firstHandlerId,
       name: '',
       description: '',
-      canonicalEventType: 'canonical.record.v1',
+      canonicalEventType: 'RECORD_EVENT',
       targetConnectionId: NONE_OPTION_VALUE,
       mappingSpecId: NONE_OPTION_VALUE,
       idempotencyKeyField: 'id',
@@ -288,11 +291,7 @@ export function CreateStitchPage({
                     <FormItem>
                       <FormLabel>L3 Canonical Event Type</FormLabel>
                       <FormControl>
-                        <Input
-                          {...field}
-                          placeholder="e.g. canonical.record_alpha.v1"
-                          className="font-mono"
-                        />
+                        <Input {...field} placeholder="e.g. ASSET_EVENT" className="font-mono" />
                       </FormControl>
                       <FormMessage />
                     </FormItem>
@@ -302,34 +301,76 @@ export function CreateStitchPage({
                 <FormField
                   control={form.control}
                   name="targetConnectionId"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Target Connection</FormLabel>
-                      <Select
-                        value={field.value}
-                        onValueChange={(val) => {
-                          if (val) field.onChange(val);
-                        }}
-                      >
-                        <FormControl>
-                          <SelectTrigger aria-label="Select target connection">
-                            <SelectValue placeholder="None (Resolved dynamically)" />
-                          </SelectTrigger>
-                        </FormControl>
-                        <SelectContent>
-                          <SelectItem value={NONE_OPTION_VALUE}>
-                            None (Resolved by Handler)
-                          </SelectItem>
-                          {connections.map((conn) => (
-                            <SelectItem key={conn.id} value={conn.id}>
-                              {conn.name} ({conn.appId})
+                  render={({ field }) => {
+                    const selectedTargetConn =
+                      field.value && field.value !== NONE_OPTION_VALUE
+                        ? connections.find((c) => c.id === field.value)
+                        : undefined;
+                    const selectedTargetApp = selectedTargetConn
+                      ? catalogAppsById.get(selectedTargetConn.appId)
+                      : undefined;
+                    return (
+                      <FormItem>
+                        <FormLabel>Target Connection</FormLabel>
+                        <Select
+                          value={field.value}
+                          onValueChange={(val) => {
+                            if (val) field.onChange(val);
+                          }}
+                        >
+                          <FormControl>
+                            <SelectTrigger aria-label="Select target connection">
+                              <SelectValue placeholder="None (Resolved dynamically)">
+                                {selectedTargetConn ? (
+                                  <span className="inline-flex items-center gap-2 truncate">
+                                    <ConnectorIcon
+                                      appId={selectedTargetConn.appId}
+                                      displayName={selectedTargetConn.name}
+                                      iconUrl={selectedTargetApp?.iconUrl}
+                                      category={selectedTargetApp?.category}
+                                      runtimeArchitecture={selectedTargetApp?.runtimeArchitecture}
+                                      size="xs"
+                                    />
+                                    <span className="truncate">
+                                      {selectedTargetConn.name} ({selectedTargetConn.appId})
+                                    </span>
+                                  </span>
+                                ) : field.value === NONE_OPTION_VALUE ? (
+                                  'None (Resolved by Handler)'
+                                ) : undefined}
+                              </SelectValue>
+                            </SelectTrigger>
+                          </FormControl>
+                          <SelectContent>
+                            <SelectItem value={NONE_OPTION_VALUE}>
+                              None (Resolved by Handler)
                             </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <FormMessage />
-                    </FormItem>
-                  )}
+                            {connections.map((conn) => {
+                              const catalogApp = catalogAppsById.get(conn.appId);
+                              return (
+                                <SelectItem key={conn.id} value={conn.id}>
+                                  <span className="inline-flex items-center gap-2">
+                                    <ConnectorIcon
+                                      appId={conn.appId}
+                                      displayName={conn.name}
+                                      iconUrl={catalogApp?.iconUrl}
+                                      category={catalogApp?.category}
+                                      runtimeArchitecture={catalogApp?.runtimeArchitecture}
+                                      size="xs"
+                                    />
+                                    <span>
+                                      {conn.name} ({conn.appId})
+                                    </span>
+                                  </span>
+                                </SelectItem>
+                              );
+                            })}
+                          </SelectContent>
+                        </Select>
+                        <FormMessage />
+                      </FormItem>
+                    );
+                  }}
                 />
 
                 <FormField

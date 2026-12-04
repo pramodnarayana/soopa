@@ -31,9 +31,6 @@ from ip.engine.ports.outbound.mapping_spec_repository_port import (
 )
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
-from ip.engine.ports.outbound.transformation_repository_port import (
-    TransformationRepositoryPort,
-)
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 from ip.engine.ports.outbound.webhook_endpoint_repository_port import (
     WebhookEndpointRepositoryPort,
@@ -122,14 +119,6 @@ class _FakeControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
 
     @sync_runs.setter
     def sync_runs(self, val: SyncRunRepositoryPort) -> None:
-        pass
-
-    @property
-    def transformations(self) -> TransformationRepositoryPort:
-        raise NotImplementedError
-
-    @transformations.setter
-    def transformations(self, val: TransformationRepositoryPort) -> None:
         pass
 
     @property

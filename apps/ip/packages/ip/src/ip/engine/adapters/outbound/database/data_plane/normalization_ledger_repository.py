@@ -33,8 +33,7 @@ class SqlAlchemyNormalizationLedgerRepository(
             tenant_id=record.tenant_id,
             replica_record_id=record.replica_record_id,
             replica_version=record.replica_version,
-            transformation_id=record.transformation_id,
-            transformation_version=record.transformation_version,
+            normalizer_id=record.normalizer_id,
             produced_canonical_refs=tuple(refs),
             outcome=NormalizationOutcome(record.outcome),
             trace_id=record.trace_id,
@@ -50,8 +49,7 @@ class SqlAlchemyNormalizationLedgerRepository(
             tenant_id=entry.tenant_id,
             replica_record_id=entry.replica_record_id,
             replica_version=entry.replica_version,
-            transformation_id=entry.transformation_id,
-            transformation_version=entry.transformation_version,
+            normalizer_id=entry.normalizer_id,
             produced_canonical_refs=raw_refs,
             outcome=entry.outcome.value,
             trace_id=entry.trace_id,
@@ -75,17 +73,15 @@ class SqlAlchemyNormalizationLedgerRepository(
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
     ) -> int | None:
-        """Retrieve highest processed replica version for this replica and transformer version."""
+        """Retrieve highest processed replica version for this replica and normalizer."""
         stmt = (
             select(NormalizationLedgerModel.replica_version)
             .where(
                 NormalizationLedgerModel.tenant_id == tenant_id,
                 NormalizationLedgerModel.replica_record_id == replica_record_id,
-                NormalizationLedgerModel.transformation_id == transformation_id,
-                NormalizationLedgerModel.transformation_version == transformation_version,
+                NormalizationLedgerModel.normalizer_id == normalizer_id,
             )
             .order_by(NormalizationLedgerModel.replica_version.desc())
             .limit(1)
@@ -98,8 +94,7 @@ class SqlAlchemyNormalizationLedgerRepository(
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
     ) -> tuple[tuple[str, str], ...]:
         """Retrieve canonical references produced by the most recent normalization run."""
         stmt = (
@@ -107,33 +102,7 @@ class SqlAlchemyNormalizationLedgerRepository(
             .where(
                 NormalizationLedgerModel.tenant_id == tenant_id,
                 NormalizationLedgerModel.replica_record_id == replica_record_id,
-                NormalizationLedgerModel.transformation_id == transformation_id,
-                NormalizationLedgerModel.transformation_version == transformation_version,
-            )
-            .order_by(NormalizationLedgerModel.replica_version.desc())
-            .limit(1)
-        )
-        result = await self.session.execute(stmt)
-        record = result.scalars().first()
-        if record is None:
-            return ()
-        domain = self._to_domain_model(record)
-        return domain.produced_canonical_refs
-
-    async def get_latest_produced_refs(
-        self,
-        *,
-        tenant_id: str,
-        replica_record_id: str,
-        transformation_id: str,
-    ) -> tuple[tuple[str, str], ...]:
-        """Retrieve canonical references produced by the most recent normalization run across all transformation versions."""
-        stmt = (
-            select(NormalizationLedgerModel)
-            .where(
-                NormalizationLedgerModel.tenant_id == tenant_id,
-                NormalizationLedgerModel.replica_record_id == replica_record_id,
-                NormalizationLedgerModel.transformation_id == transformation_id,
+                NormalizationLedgerModel.normalizer_id == normalizer_id,
                 NormalizationLedgerModel.outcome.in_(
                     [NormalizationOutcome.NORMALIZED.value, NormalizationOutcome.TOMBSTONED.value]
                 ),
@@ -156,8 +125,7 @@ class SqlAlchemyNormalizationLedgerRepository(
         stmt = select(NormalizationLedgerModel).where(
             NormalizationLedgerModel.tenant_id == entry.tenant_id,
             NormalizationLedgerModel.replica_record_id == entry.replica_record_id,
-            NormalizationLedgerModel.transformation_id == entry.transformation_id,
-            NormalizationLedgerModel.transformation_version == entry.transformation_version,
+            NormalizationLedgerModel.normalizer_id == entry.normalizer_id,
         )
         result = await self.session.execute(stmt)
         record = result.scalars().first()

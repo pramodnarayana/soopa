@@ -82,7 +82,7 @@ export function DispatchCanonicalEventSheet({
     resolver: zodResolver(dispatchEventSchema),
     mode: 'onChange',
     defaultValues: {
-      canonicalEventType: defaultCanonicalEventType || 'canonical.record.v1',
+      canonicalEventType: defaultCanonicalEventType || 'RECORD_EVENT',
       correlationId: 'corr_1001',
       payloadText: DEFAULT_EVENT_PAYLOAD,
     },
@@ -91,7 +91,7 @@ export function DispatchCanonicalEventSheet({
   useEffect(() => {
     if (open) {
       form.reset({
-        canonicalEventType: defaultCanonicalEventType || 'canonical.record.v1',
+        canonicalEventType: defaultCanonicalEventType || 'RECORD_EVENT',
         correlationId: 'corr_1001',
         payloadText: DEFAULT_EVENT_PAYLOAD,
       });

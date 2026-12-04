@@ -14,7 +14,7 @@ export interface TargetSchemaField {
 
 export const MappingRuleType = {
   DIRECT: 'DIRECT',
-  FUNCTION: 'FUNCTION',
+  GEM_LOOKUP: 'GEM_LOOKUP',
   CONSTANT: 'CONSTANT',
   IGNORE: 'IGNORE',
 } as const;
@@ -25,7 +25,7 @@ export interface FieldMappingRule {
   readonly targetField: string;
   readonly ruleType: MappingRuleTypeValue;
   readonly sourceField?: string;
-  readonly functionExpression?: string;
+  readonly gemEntityDomain?: string;
   readonly constantValue?: string | number | boolean;
 }
 
@@ -38,8 +38,7 @@ export interface CanonicalFieldDef {
 }
 
 export interface CanonicalModelDef {
-  readonly transformationId: string;
-  readonly version: number;
+  readonly canonicalType: string;
   readonly displayName: string;
   readonly canonicalEventType: string;
   readonly standard: string;
@@ -230,24 +229,11 @@ export function applyFieldMappings(
       continue;
     }
 
-    if (rule.ruleType === MappingRuleType.FUNCTION) {
-      const expr = (rule.functionExpression ?? '').trim();
+    if (rule.ruleType === MappingRuleType.GEM_LOOKUP) {
       const val = rule.sourceField ? sourcePayload[rule.sourceField] : undefined;
-
-      if (expr.startsWith('UPPER(') && val !== undefined) {
-        output[rule.targetField] = String(val).toUpperCase();
-      } else if (expr.startsWith('LOWER(') && val !== undefined) {
-        output[rule.targetField] = String(val).toLowerCase();
-      } else if (expr.startsWith('ROUND(') && typeof val === 'number') {
-        output[rule.targetField] = Math.round(val * 100) / 100;
-      } else if (expr.startsWith('STRING(') && val !== undefined) {
-        output[rule.targetField] = String(val);
-      } else if (expr.startsWith('NUMBER(') && val !== undefined) {
-        output[rule.targetField] = Number(val);
-      } else {
-        // Fallback pass-through if function syntax is basic or unrecognized
-        output[rule.targetField] = val ?? null;
-      }
+      const domain = (rule.gemEntityDomain ?? '').trim();
+      output[rule.targetField] =
+        val !== undefined && val !== null ? `<GEM:${domain || 'entity'}:${String(val)}>` : null;
     }
   }
 

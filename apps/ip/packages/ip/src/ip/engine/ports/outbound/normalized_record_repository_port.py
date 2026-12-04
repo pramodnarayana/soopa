@@ -45,6 +45,30 @@ class NormalizedRecordRepositoryPort(Protocol):
         """Lists normalized canonical records filtered by connection and/or canonical type."""
         return ()
 
+    async def list_latest_by_connection_chunk(
+        self,
+        tenant_id: str,
+        *,
+        connection_id: str,
+        canonical_type: str,
+        after_source_id: str | None = None,
+        limit: int = 200,
+    ) -> Sequence[NormalizedRecord]:
+        """Keyset-paginated latest normalized record per distinct source_id."""
+        return ()
+
+    async def find_dest_ids_by_natural_keys(
+        self,
+        tenant_id: str,
+        *,
+        connection_id: str,
+        canonical_type: str,
+        natural_key_field: str,
+        natural_keys: Sequence[str],
+    ) -> dict[str, str]:
+        """DB-side batched natural-key lookup returning natural_key -> dest source_id."""
+        return {}
+
     async def get_by_trace_id(
         self,
         trace_id: str,

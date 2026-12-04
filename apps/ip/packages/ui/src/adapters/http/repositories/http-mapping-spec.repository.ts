@@ -2,12 +2,23 @@ import type { ApiProblem, FrontendLoggerPort, HttpClientPort, Result } from '@so
 import type {
   ListMappingSpecsFilter,
   MappingSpec,
+  PreviewMappingSpecInput,
+  PreviewMappingSpecResult,
   SaveMappingSpecInput,
 } from '../../../domain/mapping-spec';
 import type { MappingSpecRepositoryPort } from '../../../ports/mapping-spec-repository.port';
-import { mapMappingSpecFromWire, mapSaveMappingSpecToWire } from '../mappers/mapping-spec.mapper';
+import {
+  mapMappingSpecFromWire,
+  mapPreviewMappingSpecFromWire,
+  mapPreviewMappingSpecToWire,
+  mapSaveMappingSpecToWire,
+} from '../mappers/mapping-spec.mapper';
 import { parseAndMapResult } from '../parse-wire';
-import { MappingSpecListWireSchema, MappingSpecWireSchema } from '../schemas/mapping-spec.schema';
+import {
+  MappingSpecListWireSchema,
+  MappingSpecWireSchema,
+  PreviewMappingSpecWireSchema,
+} from '../schemas/mapping-spec.schema';
 
 export class HttpMappingSpecRepository implements MappingSpecRepositoryPort {
   private readonly httpClient: HttpClientPort;
@@ -93,5 +104,24 @@ export class HttpMappingSpecRepository implements MappingSpecRepositoryPort {
       return raw;
     }
     return { ok: true, value: undefined };
+  }
+
+  public async previewMappingSpec(
+    tenantId: string,
+    input: PreviewMappingSpecInput,
+    signal?: AbortSignal,
+  ): Promise<Result<PreviewMappingSpecResult, ApiProblem>> {
+    const raw = await this.httpClient.post<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/mapping-specs/preview`,
+      mapPreviewMappingSpecToWire(input),
+      { signal },
+    );
+    return parseAndMapResult(
+      raw,
+      PreviewMappingSpecWireSchema,
+      mapPreviewMappingSpecFromWire,
+      'POST /ip/mapping-specs/preview',
+      this.logger,
+    );
   }
 }

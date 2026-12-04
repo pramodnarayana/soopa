@@ -40,8 +40,8 @@ export const StreamSchemaWireSchema = z.object({
   primary_key: z.array(z.string()).default([]),
   cursor_field: z.string().nullable().optional().default(null),
   supported_sync_modes: z.array(z.string()).default([]),
-  default_transformation_id: z.string().nullable().optional().default(null),
-  default_transformation_version: z.number().optional().default(1),
+  normalizer_id: z.string().nullable().optional().default(null),
+  canonical_entity_type: z.string().nullable().optional().default(null),
 });
 
 export const DiscoveredCatalogWireSchema = z.object({

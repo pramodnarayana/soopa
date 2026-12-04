@@ -1,4 +1,4 @@
-"""L3 Normalization execution ledger aggregate root, rejections, shadow diffs, and pending refs."""
+"""L3 Normalization execution ledger aggregate root, rejections, and pending references."""
 
 from __future__ import annotations
 
@@ -6,9 +6,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import ClassVar
 
-from seedwork.domain.types import JsonDict, JsonValue
 from seedwork.utils import generate_id
-from strace.domain import TracedAggregateRoot, TraceEvent
+from strace.domain import TracedAggregateRoot
 
 from ip.engine.domain.constants import IpIdPrefix
 from ip.engine.domain.normalization.enums import (
@@ -21,11 +20,8 @@ from ip.engine.domain.trace.enums import IpTraceEventType, PipelineStage, TraceE
 from ip.engine.domain.trace.trace_event import IpTraceEvent, TraceErrorDetails
 
 __all__ = [
-    "EntityShadowDiff",
-    "FieldShadowDiff",
     "NormalizationLedgerEntry",
     "NormalizationRejectionEntry",
-    "NormalizationShadowDiffEntry",
     "PendingReferenceEntry",
 ]
 
@@ -39,8 +35,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
     id: str
     replica_record_id: str
     replica_version: int
-    transformation_id: str
-    transformation_version: int
+    normalizer_id: str
     produced_canonical_refs: tuple[tuple[str, str], ...]
     outcome: NormalizationOutcome
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -52,8 +47,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
         tenant_id: str,
         replica_record_id: str,
         replica_version: int,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         produced_canonical_refs: tuple[tuple[str, str], ...],
         outcome: NormalizationOutcome,
         trace_id: str,
@@ -67,8 +61,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
             tenant_id=tenant_id,
             replica_record_id=replica_record_id,
             replica_version=replica_version,
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
+            normalizer_id=normalizer_id,
             produced_canonical_refs=produced_canonical_refs,
             outcome=outcome,
             trace_id=trace_id,
@@ -86,8 +79,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
         tenant_id: str,
         replica_record_id: str,
         replica_version: int,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         trace_id: str,
         correlation_id: str | None = None,
         parent_trace_id: str | None = None,
@@ -99,8 +91,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
             tenant_id=tenant_id,
             replica_record_id=replica_record_id,
             replica_version=replica_version,
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
+            normalizer_id=normalizer_id,
             produced_canonical_refs=(),
             outcome=NormalizationOutcome.NORMALIZED,
             trace_id=trace_id,
@@ -117,8 +108,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
         tenant_id: str,
         replica_record_id: str,
         replica_version: int,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         reason_code: str,
         detail: str,
         summary_message: str,
@@ -133,8 +123,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
             tenant_id=tenant_id,
             replica_record_id=replica_record_id,
             replica_version=replica_version,
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
+            normalizer_id=normalizer_id,
             produced_canonical_refs=(),
             outcome=NormalizationOutcome.REJECTED,
             trace_id=trace_id,
@@ -187,8 +176,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
                 action=CanonicalAction.UPSERT.value,
                 trace_id=self.trace_id,
                 correlation_id=self.correlation_id,
-                transformation_id=self.transformation_id,
-                transformation_version=self.transformation_version,
+                normalizer_id=self.normalizer_id,
                 replica_id=self.replica_record_id,
                 replica_version=self.replica_version,
                 changed_fields=changed_fields,
@@ -215,8 +203,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
                 action=CanonicalAction.TOMBSTONE.value,
                 trace_id=self.trace_id,
                 correlation_id=self.correlation_id,
-                transformation_id=self.transformation_id,
-                transformation_version=self.transformation_version,
+                normalizer_id=self.normalizer_id,
                 replica_id=self.replica_record_id,
                 replica_version=self.replica_version,
                 parent_trace_id=self.parent_trace_id,
@@ -293,7 +280,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
             status=TraceEventStatus.SUCCESS if is_normalized else TraceEventStatus.FAILED,
             summary_message=(
                 f"Normalized replica '{self.replica_record_id}' v{self.replica_version} via "
-                f"'{self.transformation_id}' v{self.transformation_version}: "
+                f"'{self.normalizer_id}': "
                 f"{len(self.produced_canonical_refs)} canonical record(s), {rejections_count} rejection(s)."
             ),
         )
@@ -317,10 +304,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
                 status=status,
                 summary_message=summary_message,
                 error_details=error_details,
-                extra_metadata={
-                    "transformation_id": self.transformation_id,
-                    "transformation_version": self.transformation_version,
-                },
+                extra_metadata={"normalizer_id": self.normalizer_id},
             )
         )
 
@@ -335,8 +319,7 @@ class NormalizationRejectionEntry:
     tenant_id: str
     replica_record_id: str
     stream: str
-    transformation_id: str
-    transformation_version: int
+    normalizer_id: str
     reason_code: str
     field_path: str | None
     detail: str
@@ -351,8 +334,7 @@ class NormalizationRejectionEntry:
         tenant_id: str,
         replica_record_id: str,
         stream: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         reason_code: str,
         detail: str,
         trace_id: str,
@@ -364,96 +346,12 @@ class NormalizationRejectionEntry:
             tenant_id=tenant_id,
             replica_record_id=replica_record_id,
             stream=stream,
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
+            normalizer_id=normalizer_id,
             reason_code=reason_code,
             field_path=field_path,
             detail=detail,
             trace_id=trace_id,
             correlation_id=correlation_id,
-            created_at=datetime.now(UTC),
-        )
-
-    def build_rejection_trace(self, *, summary_message: str) -> TraceEvent:
-        """Builds an L3 NORMALIZATION_REJECTED trace event for non-ledger (shadow) rejections."""
-        return IpTraceEvent.create(
-            tenant_id=self.tenant_id,
-            trace_id=self.trace_id,
-            correlation_id=self.correlation_id,
-            event_type=IpTraceEventType.NORMALIZATION_REJECTED.value,
-            stage=PipelineStage.NORMALIZE,
-            status=TraceEventStatus.FAILED,
-            summary_message=summary_message,
-            error_details=TraceErrorDetails(reason=self.reason_code, detail=self.detail),
-            extra_metadata={
-                "transformation_id": self.transformation_id,
-                "transformation_version": self.transformation_version,
-            },
-        )
-
-
-@dataclass(frozen=True)
-class FieldShadowDiff:
-    """Strongly-typed diff between active and candidate shadow values for a single field."""
-
-    field_name: str
-    active_value: JsonValue
-    shadow_value: JsonValue
-
-    def to_json_dict(self) -> JsonDict:
-        return {
-            "active": self.active_value,
-            "shadow": self.shadow_value,
-        }
-
-
-@dataclass(frozen=True)
-class EntityShadowDiff:
-    """Strongly-typed shadow diff for a canonical entity draft."""
-
-    canonical_type: str
-    source_id: str
-    field_diffs: tuple[FieldShadowDiff, ...]
-
-    @property
-    def entity_key(self) -> str:
-        return f"{self.canonical_type}:{self.source_id}"
-
-    def to_json_dict(self) -> JsonDict:
-        return {fd.field_name: fd.to_json_dict() for fd in self.field_diffs}
-
-
-@dataclass(frozen=True)
-class NormalizationShadowDiffEntry:
-    """Record of candidate mapper differences in shadow mode."""
-
-    ID_PREFIX: ClassVar[str] = IpIdPrefix.SHADOW_DIFF.value
-
-    id: str
-    tenant_id: str
-    replica_record_id: str
-    candidate_version: int
-    diff_data: JsonDict
-    trace_id: str
-    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-
-    @classmethod
-    def create(
-        cls,
-        *,
-        tenant_id: str,
-        replica_record_id: str,
-        candidate_version: int,
-        diff_data: JsonDict,
-        trace_id: str,
-    ) -> NormalizationShadowDiffEntry:
-        return cls(
-            id=generate_id(cls.ID_PREFIX),
-            tenant_id=tenant_id,
-            replica_record_id=replica_record_id,
-            candidate_version=candidate_version,
-            diff_data=diff_data,
-            trace_id=trace_id,
             created_at=datetime.now(UTC),
         )
 

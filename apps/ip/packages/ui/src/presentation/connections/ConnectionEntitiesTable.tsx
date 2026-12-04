@@ -10,7 +10,6 @@ import {
 import { flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import React, { useCallback, useMemo, useState } from 'react';
 import type { SyncRunKindValue } from '../../domain/enums';
-import type { Transformation } from '../../domain/transformation';
 import { NormalizedEntityDataTable } from '../records/NormalizedEntityDataTable';
 import {
   buildConnectionEntitiesColumns,
@@ -21,7 +20,6 @@ import type { EntityRow } from './connection-entities-types';
 export interface ConnectionEntitiesTableProps {
   readonly connectionId: string;
   readonly rows: readonly EntityRow[];
-  readonly transformations: readonly Transformation[];
   readonly isLoading: boolean;
   readonly isAuthPending: boolean;
   readonly canWriteFlows?: boolean;
@@ -50,7 +48,6 @@ export interface ConnectionEntitiesTableProps {
 export function ConnectionEntitiesTable({
   connectionId,
   rows,
-  transformations,
   isLoading,
   isAuthPending,
   canWriteFlows = false,
@@ -87,7 +84,6 @@ export function ConnectionEntitiesTable({
   const entityColumns = useMemo(
     () =>
       buildConnectionEntitiesColumns({
-        transformations,
         isAuthPending,
         canWriteFlows,
         canTriggerSync,
@@ -113,7 +109,6 @@ export function ConnectionEntitiesTable({
       allVisibleSelected,
       selectedStreams,
       expandedStreams,
-      transformations,
       isAuthPending,
       canWriteFlows,
       canTriggerSync,

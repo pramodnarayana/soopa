@@ -10,12 +10,12 @@ import {
   ConnectorDirection,
   ConnectorPropertyType,
   ConnectorRuntimeArchitecture,
+  GemMatchStatus,
   IP_PRODUCT_THEME_TOKEN,
   PipelineLayer,
   ReplayDispatchStatus,
   ReplayStage,
   StagePosture,
-  TransformationMode,
 } from '../domain/enums';
 import {
   computePipelineWaterfallSummary,
@@ -26,11 +26,7 @@ import { isPlainJsonRecord, parseJsonObject } from '../domain/replay/parse-json-
 import { clampSimulatorRecordsPerPull } from '../domain/simulator';
 import { buildRegisterStitchInput } from '../domain/stitch-registration';
 import type { IpTrace } from '../domain/trace';
-import {
-  isAuthTypeValue,
-  isReplayStageValue,
-  isTransformationModeValue,
-} from '../domain/type-guards';
+import { isAuthTypeValue, isReplayStageValue } from '../domain/type-guards';
 
 describe('IP Domain: computeDagLayout', () => {
   it('assigns topological ranks with deterministic coordinates for multi-branch Stitch DAGs', () => {
@@ -323,8 +319,7 @@ describe('IP Domain: Replay Eligibility', () => {
           correlationId: 'REC-700',
           replicaRecordId: 'rep_01',
           stream: 'records_alpha',
-          transformationId: 'acme.v1',
-          transformationVersion: 1,
+          normalizerId: 'acme.record_alpha',
           reasonCode: 'SCHEMA_INVALID',
           fieldPath: '$.value_num',
           detail: 'Negative value',
@@ -437,8 +432,9 @@ describe('IP Domain: Type Guards', () => {
     expect(isReplayStageValue(ReplayStage.RETRY_DELIVER)).toBe(true);
     expect(isReplayStageValue('INVALID_STAGE')).toBe(false);
 
-    expect(isTransformationModeValue(TransformationMode.SHADOW)).toBe(true);
-    expect(isTransformationModeValue('DRAFT')).toBe(false);
+    expect(GemMatchStatus.AUTO_MATCHED).toBe('AUTO_MATCHED');
+    expect(GemMatchStatus.CONFIRMED).toBe('CONFIRMED');
+    expect(GemMatchStatus.UNMATCHED).toBe('UNMATCHED');
   });
 
   it('parses plain JSON objects while rejecting non-object JSON values', () => {

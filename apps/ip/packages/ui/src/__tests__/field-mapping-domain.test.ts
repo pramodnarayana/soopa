@@ -120,16 +120,10 @@ describe('field-mapping domain logic', () => {
         sourceField: 'created_at',
       },
       {
-        targetField: 'metricValue',
-        ruleType: MappingRuleType.FUNCTION,
-        sourceField: 'metric_value',
-        functionExpression: 'ROUND(metric_value, 2)',
-      },
-      {
-        targetField: 'statusFlag',
-        ruleType: MappingRuleType.FUNCTION,
-        sourceField: 'status_flag',
-        functionExpression: 'UPPER(status_flag)',
+        targetField: 'resolvedRecordId',
+        ruleType: MappingRuleType.GEM_LOOKUP,
+        sourceField: 'record_id',
+        gemEntityDomain: 'device',
       },
       {
         targetField: 'originTag',
@@ -146,8 +140,7 @@ describe('field-mapping domain logic', () => {
     expect(output).toEqual({
       recordId: 'REC-7721',
       createdAt: '2026-11-15T12:00:00Z',
-      metricValue: 55.43,
-      statusFlag: 'VALIDATED',
+      resolvedRecordId: '<GEM:device:REC-7721>',
       originTag: 'PLATFORM_INGRESS',
     });
     expect(output).not.toHaveProperty('ignoredField');

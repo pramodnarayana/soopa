@@ -1,4 +1,4 @@
-"""NormalizationLedgerRepositoryPort for L3 normalization lineage and version guard."""
+"""NormalizationLedgerRepositoryPort for L3 normalization lineage and idempotency guard."""
 
 from __future__ import annotations
 
@@ -15,10 +15,9 @@ class NormalizationLedgerRepositoryPort(Protocol):
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
     ) -> int | None:
-        """Retrieve the highest processed replica version for this replica and transformer version."""
+        """Retrieve the highest processed replica version for this replica and normalizer."""
         ...
 
     async def get_produced_refs(
@@ -26,20 +25,9 @@ class NormalizationLedgerRepositoryPort(Protocol):
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
     ) -> tuple[tuple[str, str], ...]:
         """Retrieve the canonical references produced by the most recent normalization run."""
-        ...
-
-    async def get_latest_produced_refs(
-        self,
-        *,
-        tenant_id: str,
-        replica_record_id: str,
-        transformation_id: str,
-    ) -> tuple[tuple[str, str], ...]:
-        """Retrieve canonical references produced by the most recent normalization run across all transformation versions."""
         ...
 
     async def record_entry(self, entry: NormalizationLedgerEntry) -> None:

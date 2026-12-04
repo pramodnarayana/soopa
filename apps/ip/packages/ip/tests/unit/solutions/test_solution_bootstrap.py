@@ -7,11 +7,12 @@ from identity.domain.identity_context import PLATFORM_TENANT_ID
 from ip.engine.adapters.inbound.api.dependencies import (
     get_catalog_registry,
     get_connectors,
+    get_normalizer_registry,
     get_stitch_catalog_registry,
-    get_transformer_registry,
     get_workflow_definition_registry,
 )
 from ip.engine.bootstrap.container import Container
+from ip.engine.domain.constants import is_safe_connector_icon_url
 from ip.module import IpApiModule
 from ip.solutions.bootstrap import (
     configure_solution_container,
@@ -45,7 +46,7 @@ def test_solution_bootstrap_injects_vertical_plugins_into_container() -> None:
         "salesforce",
         "universal_simulator",
     }.issubset(app_ids)
-    assert len(container.transformer_registry().list_transformers()) >= 6
+    assert len(container.normalizer_registry().list_normalizers()) >= 6
     assert len(container.workflow_definition_registry().list_definitions()) >= 3
     assert len(container.stitch_catalog().list_stitches(tenant_id=PLATFORM_TENANT_ID)) >= 2
 
@@ -59,7 +60,7 @@ def test_solution_api_provider_wires_builtin_solution_registries() -> None:
         "salesforce",
         "universal_simulator",
     }.issubset(app_ids)
-    assert len(provider.create_transformer_registry().list_transformers()) >= 6
+    assert len(provider.create_normalizer_registry().list_normalizers()) >= 6
 
 
 def test_outer_ip_api_module_exposes_registered_solution_plugins() -> None:
@@ -70,6 +71,28 @@ def test_outer_ip_api_module_exposes_registered_solution_plugins() -> None:
     connectors = get_connectors(get_catalog_registry(req))
     assert len(connectors) >= 6
     assert "http" in list(connectors)
-    assert len(get_transformer_registry(req).list_transformers()) >= 6
+    assert len(get_normalizer_registry(req).list_normalizers()) >= 6
     assert len(get_workflow_definition_registry(req).list_definitions()) >= 3
     assert len(get_stitch_catalog_registry(req).list_stitches(tenant_id=PLATFORM_TENANT_ID)) >= 2
+
+
+def test_builtin_solution_connectors_expose_safe_icon_urls() -> None:
+    provider = create_solution_api_provider()
+    summaries = provider.get_catalog_registry().list_apps()
+    assert len(summaries) >= 10
+
+    for summary in summaries:
+        assert summary.icon_url is not None, f"Missing icon_url for {summary.app_id}"
+        assert is_safe_connector_icon_url(summary.icon_url) is True
+        assert summary.icon_url == f"/assets/connectors/{summary.app_id}.svg"
+
+
+def test_builtin_solution_connector_specs_match_catalog_icon_urls() -> None:
+    provider = create_solution_api_provider()
+    registry = provider.get_catalog_registry()
+
+    for summary in registry.list_apps():
+        spec_res = registry.get_app_spec(summary.app_id)
+        assert spec_res.is_ok is True
+        assert spec_res.value is not None
+        assert spec_res.value.icon_url == summary.icon_url

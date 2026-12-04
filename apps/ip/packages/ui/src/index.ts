@@ -48,6 +48,10 @@ export {
   type SubscribedEntitySchemaPanelProps,
 } from './presentation/connections/SubscribedEntitySchemaPanel';
 export {
+  IpGemCrosswalkPanel,
+  type IpGemCrosswalkPanelProps,
+} from './presentation/gem/IpGemCrosswalkPanel';
+export {
   DailyCompletenessRibbonPanel,
   type DailyCompletenessRibbonPanelProps,
 } from './presentation/intervals/DailyCompletenessRibbonPanel';
@@ -91,6 +95,26 @@ export {
   RecordsTable,
   type RecordsTableProps,
 } from './presentation/records/RecordsTable';
+export {
+  ConnectorIcon,
+  type ConnectorIconProps,
+  type ConnectorIconSize,
+  deriveConnectorMonogram,
+  resolveConnectorAssetUrl,
+  sanitizeConnectorIconUrl,
+} from './presentation/shared/ConnectorIcon';
+export {
+  buildBuiltinConnectorIconPath,
+  CONNECTOR_BRAND_MARKS,
+  CONNECTOR_ICON_BASE_PATH,
+  type ConnectorBrandMark,
+  resolveConnectorBrandMark,
+} from './presentation/shared/connector-brand-marks';
+export {
+  IpEmptyStateIllustration,
+  type IpEmptyStateIllustrationProps,
+  type IpEmptyStateIllustrationVariant,
+} from './presentation/shared/IpEmptyStateIllustration';
 export {
   DestinationSchemaMonacoEditor,
   type DestinationSchemaMonacoEditorProps,
@@ -143,10 +167,6 @@ export {
   IpTraceWaterfallPage,
   type IpTraceWaterfallPageProps,
 } from './presentation/traces/IpTraceWaterfallPage';
-export {
-  IpTransformationsPage,
-  type IpTransformationsPageProps,
-} from './presentation/transformations/IpTransformationsPage';
 export {
   type IpNavigationPort,
   type IpRepositoriesBundle,

@@ -9,13 +9,13 @@ import {
   ConnectionStatus,
   ConnectorPropertyKey,
   ConnectorPropertyType,
+  GemMatchStatus,
   PipelineLayer,
   ReplayStage,
   StagePosture,
   StitchRunStatus,
   SyncRunStatus,
   TraceStatus,
-  TransformationMode,
 } from '../domain/enums';
 import {
   buildFailedCheckProblem,
@@ -41,11 +41,11 @@ import {
   formatRelativeTimestamp,
   formatReplayStageLabel,
   mapConnectionStatusTone,
+  mapGemMatchStatusTone,
   mapStagePostureTone,
   mapStitchRunStatusTone,
   mapSyncRunStatusTone,
   mapTraceStatusTone,
-  mapTransformationModeTone,
   stringifyJsonPretty,
 } from '../presentation/shared/status-mapping';
 import { InMemoryNavigationFake } from '../testing';
@@ -389,8 +389,9 @@ describe('IP Presentation Helpers: Semantic Status Mappers', () => {
     expect(mapSyncRunStatusTone('UNKNOWN')).toBe(StatusTone.NEUTRAL);
     expect(mapStitchRunStatusTone(StitchRunStatus.RUNNING)).toBe(StatusTone.REPLAY);
     expect(mapStitchRunStatusTone('UNKNOWN')).toBe(StatusTone.NEUTRAL);
-    expect(mapTransformationModeTone(TransformationMode.SHADOW)).toBe(StatusTone.SHADOW);
-    expect(mapTransformationModeTone('UNKNOWN')).toBe(StatusTone.NEUTRAL);
+    expect(mapGemMatchStatusTone(GemMatchStatus.CONFIRMED)).toBe(StatusTone.HEALTHY);
+    expect(mapGemMatchStatusTone(GemMatchStatus.UNMATCHED)).toBe(StatusTone.WARNING);
+    expect(mapGemMatchStatusTone('UNKNOWN')).toBe(StatusTone.NEUTRAL);
     expect(mapStagePostureTone(StagePosture.CRITICAL)).toBe(StatusTone.CRITICAL);
   });
 
@@ -492,6 +493,7 @@ describe('IP Presentation Helpers: Command Palette Actions', () => {
       CommandPaletteWorkspaceId.CONNECTIONS,
       CommandPaletteWorkspaceId.STITCHES,
       CommandPaletteWorkspaceId.DATA_EXPLORER,
+      CommandPaletteWorkspaceId.GEM_CROSSWALK,
       CommandPaletteWorkspaceId.STITCH_MAPPER,
     ]);
     for (const ws of workspaces) {
@@ -506,6 +508,7 @@ describe('IP Presentation Helpers: Command Palette Actions', () => {
       '/tenant/ip/connections',
       '/tenant/ip/stitches',
       '/tenant/ip/data-explorer',
+      '/tenant/ip/data-explorer?tab=gem',
       '/tenant/ip/stitches/mapper',
     ]);
   });

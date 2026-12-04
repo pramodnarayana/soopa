@@ -281,7 +281,6 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ActiveConnectionCard
         connection={SEED_CONNECTION}
         catalogApp={SEED_CATALOG_APPS[0]}
-        appIcon={<span>S</span>}
         baseUrl="https://api.soopa.local"
         tenantSlug="acme-tenant"
         onOpenDetail={() => undefined}
@@ -332,7 +331,6 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
           iconUrl: null,
           role: ConnectorRole.INBOUND_GATEWAY,
         }}
-        appIcon={<span>W</span>}
         baseUrl="https://api.soopa.local"
         tenantSlug="acme-tenant"
         onOpenDetail={() => undefined}
@@ -684,14 +682,14 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
     );
     expect(standardDetailHtml).toContain('Connection');
     expect(standardDetailHtml).toContain('Entities');
-    expect(standardDetailHtml).toContain('Transformations');
+    expect(standardDetailHtml).not.toContain('Transformations');
     expect(standardDetailHtml).not.toContain('Simulator Entities');
 
     const simulatorDetailHtml = renderEntitiesTab(
       <IpConnectionDetailPage connectionId={freshSimConnection.id} />,
       qc,
     );
-    expect(simulatorDetailHtml.match(/role="tab"/g)?.length).toBe(3);
+    expect(simulatorDetailHtml.match(/role="tab"/g)?.length).toBe(2);
     expect(simulatorDetailHtml).toContain('Connection Details');
     expect(simulatorDetailHtml).toContain('Simulator Entities');
     expect(simulatorDetailHtml).toContain('Create Entity');

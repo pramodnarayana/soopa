@@ -53,7 +53,7 @@ from ip.solutions.domains.tms.canonical import (
     TmsEntityType,
 )
 from ip.solutions.domains.tms.repository import SqlAlchemyTmsDomainRepository
-from ip.solutions.domains.tms.transformers import MercuryGateLoadTransformer
+from ip.solutions.domains.tms.transformers import MercuryGateLoadNormalizer
 from seedwork.domain.types import JsonDict
 from sqlalchemy import select
 
@@ -137,7 +137,7 @@ async def test_full_l1_to_l5_tms_pipeline_vertical_slice_on_postgres(
     )
     assert replica is not None
 
-    transformer = MercuryGateLoadTransformer()
+    normalizer = MercuryGateLoadNormalizer()
     replica_snapshot = ReplicaSnapshot(
         id=replica.id,
         connection_id=conn.id,
@@ -152,9 +152,9 @@ async def test_full_l1_to_l5_tms_pipeline_vertical_slice_on_postgres(
         stream=replica.stream,
         trace_id=trace_id,
     )
-    transform_res = transformer.transform(replica_snapshot, ctx)
-    assert len(transform_res.drafts) == 1
-    draft = transform_res.drafts[0]
+    norm_res = normalizer.normalize(replica_snapshot, ctx)
+    assert len(norm_res.drafts) == 1
+    draft = norm_res.drafts[0]
 
     norm_repo = SqlAlchemyNormalizedRecordRepository(tenant_session)
     norm_record = NormalizedRecord.create(

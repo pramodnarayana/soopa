@@ -8,6 +8,7 @@ from typing import Protocol
 
 from seedwork.domain.types import JsonDict, JsonValue
 
+from ip.engine.domain.constants import DEFAULT_INLINE_THRESHOLD_BYTES
 from ip.engine.domain.exceptions import PayloadNotFoundError, Result
 
 
@@ -24,6 +25,10 @@ class TieredStorageResultDTO:
 
 class TieredStoragePort(Protocol):
     """Port deciding whether to store payloads inline or in object storage."""
+
+    def should_offload(self, size_bytes: int) -> bool:
+        """Returns True when a payload of `size_bytes` requires external object storage offload."""
+        return size_bytes >= DEFAULT_INLINE_THRESHOLD_BYTES
 
     @abstractmethod
     async def store(

@@ -11,6 +11,7 @@ import {
   HttpConnectionEntityRepository,
   HttpConnectionRepository,
   HttpDashboardRepository,
+  HttpGemRepository,
   HttpIntervalRepository,
   HttpMappingSpecRepository,
   HttpRecordRepository,
@@ -18,7 +19,6 @@ import {
   HttpStitchRepository,
   HttpSyncRunRepository,
   HttpTraceRepository,
-  HttpTransformationRepository,
 } from '../adapters/http';
 import { hasIpCapability, type IpCapabilityValue } from '../domain/capabilities';
 import { IP_PRODUCT_THEME_TOKEN } from '../domain/enums';
@@ -32,6 +32,8 @@ import {
 
 export interface IpUIProviderProps {
   readonly baseUrl: string;
+  /** Optional subpath prefix for static public assets (e.g. '/console') when deployed under a subpath. */
+  readonly assetBaseUrl?: string;
   readonly tenantId: string;
   readonly tenantSlug?: string;
   readonly token?: string | null;
@@ -64,7 +66,7 @@ function createHttpRepositoriesBundle(
     connections: new HttpConnectionRepository(client, logger),
     entities: new HttpConnectionEntityRepository(client, logger),
     syncRuns: new HttpSyncRunRepository(client, logger),
-    transformations: new HttpTransformationRepository(client, logger),
+    gem: new HttpGemRepository(client, logger),
     mappingSpecs: new HttpMappingSpecRepository(client, logger),
     stitches: new HttpStitchRepository(client, logger),
     traces: new HttpTraceRepository(client, logger),
@@ -78,6 +80,7 @@ const EMPTY_CAPABILITIES: readonly string[] = [];
 
 export function IpUIProvider({
   baseUrl,
+  assetBaseUrl,
   tenantId,
   tenantSlug = '',
   token,
@@ -137,6 +140,7 @@ export function IpUIProvider({
   const contextValue = useMemo<IpWorkspaceContextValue>(
     () => ({
       baseUrl,
+      assetBaseUrl,
       tenantId,
       tenantSlug,
       repositories,
@@ -149,6 +153,7 @@ export function IpUIProvider({
     }),
     [
       baseUrl,
+      assetBaseUrl,
       tenantId,
       tenantSlug,
       repositories,

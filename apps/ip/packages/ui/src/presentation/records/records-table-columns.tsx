@@ -384,12 +384,7 @@ export function buildRecordsTableColumns({
   ];
 
   if (sampleRecord && typeof sampleRecord === 'object') {
-    const excludedKeys = new Set([
-      'transformation_id',
-      'transformation_version',
-      'extensions',
-      'canonical_id',
-    ]);
+    const excludedKeys = new Set(['normalizer_id', 'extensions', 'canonical_id']);
     const keys = Object.keys(sampleRecord)
       .filter((k) => !excludedKeys.has(k))
       .slice(0, 4);

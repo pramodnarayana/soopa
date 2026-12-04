@@ -209,18 +209,18 @@ def test_pipeline_stage_payload_dtos_parse_valid_envelopes() -> None:
         EventEnvelope(
             id="evt_bf",
             source="ip.control_plane",
-            event_type=IpEventType.TRANSFORMATION_VERSION_PROMOTED.value,
+            event_type="ip.stream.backfill_requested",
             tenant_id="t_01",
             idempotency_key="k_bf",
             payload={
                 "connection_id": "conn_1",
                 "stream": "records_alpha",
-                "transformation_id": "map_1",
+                "normalizer_id": "map_1",
             },
         )
     )
     assert backfill_res.is_ok
-    assert backfill_res.unwrap().transformation_id == "map_1"
+    assert backfill_res.unwrap().normalizer_id == "map_1"
 
     sync_res = IpSyncRunRequestedPayloadDTO.from_envelope(
         EventEnvelope(

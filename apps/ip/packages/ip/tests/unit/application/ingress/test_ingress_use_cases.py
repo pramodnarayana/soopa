@@ -46,7 +46,6 @@ from ip.engine.ports.outbound.uow import (
     IpDataPlaneUnitOfWorkProviderPort,
     StitchRepositoryPort,
     SyncRunRepositoryPort,
-    TransformationRepositoryPort,
 )
 from ip.engine.ports.outbound.webhook_endpoint_repository_port import (
     WebhookEndpointRepositoryPort,
@@ -147,7 +146,6 @@ class _FakeControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
     connections: _InMemoryConnectionRepo
     entities: ConnectionEntityRepositoryPort
     sync_runs: SyncRunRepositoryPort
-    transformations: TransformationRepositoryPort
     stitches: StitchRepositoryPort
     webhook_endpoints: _InMemoryWebhookEndpointRepo
 

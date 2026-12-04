@@ -44,11 +44,11 @@ from ip.engine.adapters.inbound.api.dependencies import (
     get_inbound_ack,
     get_inbound_decoder,
     get_inbound_verifier,
+    get_normalizer_registry,
     get_stitch_catalog_registry,
     get_tiered_storage,
     get_token_refresh_lock,
     get_token_refresher,
-    get_transformer_registry,
     get_workflow_definition_registry,
     require_canonical_records_read,
     require_flows_read,
@@ -233,12 +233,6 @@ async def test_ip_api_module_registers_routes_with_rbac_guards() -> None:
     assert "/api/v1/tenants/{tenant_id}/ip/connections" in route_paths
     assert "/api/v1/webhooks/{tenant_slug}/{app_id}/{connection_id}" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/traces/{trace_id}" in route_paths
-    assert "/api/v1/tenants/{tenant_id}/ip/transformations/transformers" in route_paths
-    assert "/api/v1/tenants/{tenant_id}/ip/transformations/preview" in route_paths
-    assert (
-        "/api/v1/tenants/{tenant_id}/ip/transformations/connections/{connection_id}/streams/{stream}"
-        in route_paths
-    )
     assert "/api/v1/tenants/{tenant_id}/ip/connections/{connection_id}/sync-runs" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/connections/{connection_id}/policy" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/connections/{connection_id}/entities" in route_paths
@@ -439,9 +433,9 @@ def test_pure_engine_api_dependencies_expose_protocol_only_defaults() -> None:
     assert get_token_refresh_lock(req) is get_token_refresh_lock(req)
     assert get_token_refresher(req) is get_token_refresher(req)
 
-    transformer_reg = get_transformer_registry(req)
-    assert transformer_reg is get_transformer_registry(req)
-    assert transformer_reg.list_transformers() == ()
+    normalizer_reg = get_normalizer_registry(req)
+    assert normalizer_reg is get_normalizer_registry(req)
+    assert normalizer_reg.list_normalizers() == ()
 
     wf_reg = get_workflow_definition_registry(req)
     assert wf_reg is get_workflow_definition_registry(req)

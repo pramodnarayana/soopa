@@ -8,6 +8,7 @@ from ip.engine.domain.connection.property_schema import (
     DropdownOption,
     OAuthConfig,
 )
+from ip.engine.domain.constants import sanitize_connector_icon_url
 from ip.engine.ports.outbound.connector_port import (
     AppSpecDTO,
     ConnectorPropertyDTO,
@@ -50,7 +51,11 @@ def connector_property_to_dto(prop: ConnectorProperty) -> ConnectorPropertyDTO:
     )
 
 
-def schema_to_app_spec_dto(schema: ConnectorPropertySchema) -> AppSpecDTO:
+def schema_to_app_spec_dto(
+    schema: ConnectorPropertySchema,
+    *,
+    icon_url: str | None = None,
+) -> AppSpecDTO:
     """Maps a ConnectorPropertySchema domain entity to an AppSpecDTO."""
     return AppSpecDTO(
         app_id=schema.app_id,
@@ -59,4 +64,5 @@ def schema_to_app_spec_dto(schema: ConnectorPropertySchema) -> AppSpecDTO:
         category=schema.category,
         properties=tuple(connector_property_to_dto(prop) for prop in schema.properties),
         description=schema.description,
+        icon_url=sanitize_connector_icon_url(icon_url),
     )

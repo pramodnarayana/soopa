@@ -16,17 +16,14 @@ from ip.engine.domain.normalization.enums import (
     NormalizationRejectionReason,
     PendingReferenceStatus,
     RuleSeverity,
-    TransformationMode,
 )
 from ip.engine.domain.normalization.events import CanonicalRecordChangedEvent
 from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
-    NormalizationShadowDiffEntry,
     PendingReferenceEntry,
 )
-from ip.engine.domain.normalization.transformation import Transformation
-from ip.engine.domain.trace.enums import IpTraceEventType, TraceEventStatus
+from ip.engine.domain.trace.enums import IpTraceEventType
 from seedwork.domain.types import JsonDict
 
 
@@ -129,30 +126,8 @@ def test_quality_rule_evaluation() -> None:
     assert entity_def.canonical_type == "canonical.record_alpha"
     assert len(entity_def.quality_rules) == 2
 
-    # Fails reject rule
     assert rule_reject.evaluate({}) == "Missing required field: record_id"
-    # Passes reject rule
     assert rule_reject.evaluate({"record_id": "REC-1"}) is None
-
-
-def test_transformation_factory() -> None:
-    transformation = Transformation.create(
-        tenant_id="tenant_123",
-        connection_id="conn_456",
-        stream="records_alpha",
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
-        mode=TransformationMode.ACTIVE,
-        shadow_transformation_version=2,
-    )
-    assert transformation.id.startswith("ip_xfrm_")
-    assert transformation.tenant_id == "tenant_123"
-    assert transformation.connection_id == "conn_456"
-    assert transformation.stream == "records_alpha"
-    assert transformation.transformation_id == "synthetic.record_alpha"
-    assert transformation.transformation_version == 1
-    assert transformation.mode == TransformationMode.ACTIVE
-    assert transformation.shadow_transformation_version == 2
 
 
 def test_normalization_ledger_entry_factory() -> None:
@@ -160,8 +135,7 @@ def test_normalization_ledger_entry_factory() -> None:
         tenant_id="tenant_123",
         replica_record_id="rep_999",
         replica_version=2,
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
         produced_canonical_refs=(("canonical.record_alpha", "rec_1"),),
         outcome=NormalizationOutcome.NORMALIZED,
         trace_id="trc_abc",
@@ -170,6 +144,7 @@ def test_normalization_ledger_entry_factory() -> None:
     assert entry.id.startswith("ip_nlg_")
     assert entry.replica_record_id == "rep_999"
     assert entry.replica_version == 2
+    assert entry.normalizer_id == "synthetic.record_alpha"
     assert entry.produced_canonical_refs == (("canonical.record_alpha", "rec_1"),)
     assert entry.outcome == NormalizationOutcome.NORMALIZED
     assert entry.trace_id == "trc_abc"
@@ -180,8 +155,7 @@ def test_normalization_rejection_entry_factory() -> None:
         tenant_id="tenant_123",
         replica_record_id="rep_999",
         stream="records_alpha",
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
         reason_code=NormalizationRejectionReason.MISSING_REQUIRED_FIELD.value,
         detail="Payload missing timestamp",
         trace_id="trc_abc",
@@ -191,19 +165,6 @@ def test_normalization_rejection_entry_factory() -> None:
     assert rej.reason_code == NormalizationRejectionReason.MISSING_REQUIRED_FIELD.value
     assert rej.field_path == "recorded_at"
     assert rej.detail == "Payload missing timestamp"
-
-
-def test_normalization_shadow_diff_entry_factory() -> None:
-    diff = NormalizationShadowDiffEntry.create(
-        tenant_id="tenant_123",
-        replica_record_id="rep_999",
-        candidate_version=2,
-        diff_data={"metric_value": {"active": 10.0, "shadow": 10.5}},
-        trace_id="trc_abc",
-    )
-    assert diff.id.startswith("ip_sdiff_")
-    assert diff.candidate_version == 2
-    assert "metric_value" in diff.diff_data
 
 
 def test_pending_reference_entry_factory() -> None:
@@ -228,8 +189,7 @@ def test_normalization_ledger_entry_traced_aggregate_transitions() -> None:
         tenant_id="tenant_1",
         replica_record_id="rep_10",
         replica_version=3,
-        transformation_id="synthetic.record_alpha",
-        transformation_version=2,
+        normalizer_id="synthetic.record_alpha",
         trace_id="trc_norm",
         correlation_id="corr_norm",
     )
@@ -282,11 +242,10 @@ def test_normalization_ledger_entry_reject_execution_transition() -> None:
         tenant_id="tenant_1",
         replica_record_id="rep_10",
         replica_version=1,
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
-        reason_code=NormalizationRejectionReason.TRANSFORMER_ERROR.value,
+        normalizer_id="synthetic.record_alpha",
+        reason_code=NormalizationRejectionReason.NORMALIZER_ERROR.value,
         detail="Invalid payload",
-        summary_message="Transformer execution failed: Invalid payload",
+        summary_message="Normalizer execution failed: Invalid payload",
         trace_id="trc_rej",
     )
     assert rejected.outcome == NormalizationOutcome.REJECTED
@@ -300,8 +259,7 @@ def test_normalization_ledger_entry_tombstone_transition() -> None:
         tenant_id="tenant_1",
         replica_record_id="rep_11",
         replica_version=2,
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
         trace_id="trc_tomb",
     )
     tombstoned.record_canonical_tombstone(
@@ -314,47 +272,3 @@ def test_normalization_ledger_entry_tombstone_transition() -> None:
     assert len(tombstoned.domain_events) == 1
     assert len(tombstoned.trace_events) == 1
     assert tombstoned.trace_events[0].event_type == IpTraceEventType.TOMBSTONED.value
-
-
-def test_non_ledger_normalization_trace_builders() -> None:
-    transformation = Transformation.create(
-        tenant_id="tenant_1",
-        connection_id="conn_1",
-        stream="records_alpha",
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
-        mode=TransformationMode.SHADOW,
-        shadow_transformation_version=2,
-    )
-    stale_trace = transformation.build_skipped_stale_trace(
-        replica_version=2,
-        trace_id="trc_stale",
-        correlation_id=None,
-    )
-    assert stale_trace.event_type == IpTraceEventType.SKIPPED_STALE.value
-    assert stale_trace.metadata is not None
-    assert stale_trace.metadata["status"] == TraceEventStatus.SUCCESS.value
-
-    shadow_trace = transformation.build_shadow_evaluation_trace(
-        replica_record_id="rep_1",
-        candidate_version=2,
-        drafts_count=1,
-        shadow_diff_count=1,
-        outcome=NormalizationOutcome.NORMALIZED,
-        trace_id="trc_shd",
-        correlation_id=None,
-    )
-    assert shadow_trace.event_type == IpTraceEventType.NORMALIZED.value
-
-    rej = NormalizationRejectionEntry.create(
-        tenant_id="tenant_1",
-        replica_record_id="rep_1",
-        stream="records_alpha",
-        transformation_id="synthetic.record_alpha",
-        transformation_version=2,
-        reason_code=NormalizationRejectionReason.TRANSFORMER_ERROR.value,
-        detail="Missing shadow transformer",
-        trace_id="trc_shd_rej",
-    )
-    rej_trace = rej.build_rejection_trace(summary_message="Missing shadow transformer")
-    assert rej_trace.event_type == IpTraceEventType.NORMALIZATION_REJECTED.value

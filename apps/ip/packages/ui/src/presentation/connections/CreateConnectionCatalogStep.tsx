@@ -1,9 +1,10 @@
 import { Button, FormSection, Input, Skeleton, StatusBadge, StatusTone } from '@soopa/ui';
-import { LayoutGrid } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { useCatalogAppsQuery } from '../../application/use-catalog-queries';
 import type { CatalogAppSummary } from '../../domain/catalog';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
+import { ConnectorIcon } from '../shared/ConnectorIcon';
+import { IpEmptyStateIllustration } from '../shared/IpEmptyStateIllustration';
 
 export interface CreateConnectionCatalogStepProps {
   readonly onSelectApp: (app: CatalogAppSummary) => void;
@@ -50,8 +51,8 @@ export function CreateConnectionCatalogStep({
           ))}
         </div>
       ) : apps.length === 0 ? (
-        <div className="flex min-h-[200px] flex-col items-center justify-center rounded-xl border border-dashed border-border p-8 text-center">
-          <LayoutGrid className="h-7 w-7 text-muted-foreground" />
+        <div className="flex min-h-[220px] flex-col items-center justify-center rounded-xl border border-dashed border-border bg-muted/15 p-8 text-center">
+          <IpEmptyStateIllustration variant="connections" />
           <h3 className="mt-3 text-sm font-semibold text-foreground">No Matching Connectors</h3>
           <p className="mt-1 max-w-sm text-xs text-muted-foreground">
             {search
@@ -81,17 +82,31 @@ export function CreateConnectionCatalogStep({
               type="button"
               variant="outline"
               onClick={() => onSelectApp(app)}
-              className="h-auto flex-col items-start gap-1.5 rounded-xl p-4 text-left hover:border-primary hover:bg-accent/60"
+              className="h-auto flex-col items-start gap-2.5 rounded-xl p-4 text-left transition-all hover:border-primary hover:bg-accent/60"
             >
-              <div className="flex w-full items-center justify-between gap-2">
-                <span className="font-semibold text-foreground">{app.displayName}</span>
+              <div className="flex w-full items-start justify-between gap-2.5">
+                <div className="flex items-center gap-3 min-w-0">
+                  <ConnectorIcon
+                    appId={app.appId}
+                    displayName={app.displayName}
+                    iconUrl={app.iconUrl}
+                    category={app.category}
+                    runtimeArchitecture={app.runtimeArchitecture}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <span className="block truncate font-semibold text-foreground text-sm leading-tight">
+                      {app.displayName}
+                    </span>
+                    <span className="block truncate font-mono text-[11px] text-brand-ink mt-0.5">
+                      {app.category} · {app.runtimeArchitecture}
+                    </span>
+                  </div>
+                </div>
                 <StatusBadge label={app.authType} tone={StatusTone.NEUTRAL} />
               </div>
-              <span className="font-mono text-xs text-brand-ink">
-                {app.category} · {app.runtimeArchitecture}
-              </span>
               {app.description ? (
-                <p className="line-clamp-2 text-xs text-muted-foreground whitespace-normal">
+                <p className="line-clamp-2 text-xs text-muted-foreground whitespace-normal leading-relaxed">
                   {app.description}
                 </p>
               ) : null}

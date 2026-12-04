@@ -5,10 +5,10 @@ import {
   MappingRuleType,
   type TargetSchemaField,
 } from '../../domain/field-mapping';
-import type { Transformation } from '../../domain/transformation';
 
 export const CUSTOM_SCHEMA_SENTINEL = '__custom_schema__';
 export const UNMAPPED_FIELD_SENTINEL = '__unmapped__';
+export const BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID = 'ip.deliver_mapped_record';
 
 export type SchemaPrimitiveType = 'string' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -33,8 +33,8 @@ export function isRuleEffectivelyMapped(rule: FieldMappingRule | undefined): boo
   if (rule.ruleType === MappingRuleType.DIRECT) {
     return Boolean(rule.sourceField?.trim());
   }
-  if (rule.ruleType === MappingRuleType.FUNCTION) {
-    return Boolean(rule.functionExpression?.trim());
+  if (rule.ruleType === MappingRuleType.GEM_LOOKUP) {
+    return Boolean(rule.sourceField?.trim() && rule.gemEntityDomain?.trim());
   }
   if (rule.ruleType === MappingRuleType.CONSTANT) {
     return (
@@ -60,13 +60,15 @@ export function buildTargetFieldsFromEntityFields(
 export function buildCanonicalModelFromEntityFields(
   streamName: string,
   rawFields: readonly ConnectionEntityField[],
-  binding: Transformation | undefined,
+  canonicalEntityType?: string | null,
+  primaryKey?: readonly string[] | null,
 ): CanonicalModelDef | null {
   if (!streamName || rawFields.length === 0) {
     return null;
   }
-  const transformationId = binding?.transformationId ?? streamName;
-  const version = binding?.transformationVersion ?? 1;
+  const canonicalType = canonicalEntityType?.trim() || streamName.trim().toUpperCase();
+  const idempotencyKeyField =
+    primaryKey?.find((key) => key.trim().length > 0)?.trim() || 'source_id';
 
   const fields = rawFields.map((f) => {
     const type = normalizeSchemaFieldType(f.dataType);
@@ -91,13 +93,12 @@ export function buildCanonicalModelFromEntityFields(
   });
 
   return {
-    transformationId,
-    version,
+    canonicalType,
     displayName: `${streamName} Canonical Model`,
-    canonicalEventType: `canonical.${streamName}`,
-    standard: 'Canonical Normalization',
-    targetWorkflowId: `stitch.${streamName}`,
-    idempotencyKeyField: 'id',
+    canonicalEventType: canonicalType,
+    standard: 'Hub Canonical Model',
+    targetWorkflowId: BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID,
+    idempotencyKeyField,
     fields,
     defaultSampleRecord: Object.fromEntries(fields.map((f) => [f.name, f.sampleValue])),
   };

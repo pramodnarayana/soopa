@@ -16,6 +16,7 @@ import {
   DeviceLoadCurveLineageDrawer,
   IpConnectionDetailPage,
   IpConnectionsPage,
+  IpGemCrosswalkPanel,
   IpIntervalStreamsPage,
   IpOverviewPage,
   IpStitchDefinitionPage,
@@ -23,14 +24,12 @@ import {
   IpStitchRunPage,
   IpTracesTimelinePage,
   IpTraceWaterfallPage,
-  IpTransformationsPage,
   IpUIProvider,
 } from '../index';
 import { ConnectionEntitiesSyncTab } from '../presentation/connections/ConnectionEntitiesSyncTab';
 import { ConnectionOverviewTab } from '../presentation/connections/ConnectionOverviewTab';
 import { ApiProblemBanner } from '../presentation/shared/ApiProblemBanner';
 import { TraceWaterfallStageContent } from '../presentation/traces/TraceWaterfallStages';
-import { TransformationWorkbenchPanel } from '../presentation/transformations/TransformationWorkbenchPanel';
 import {
   createInMemoryIpWorkspaceSeed,
   SEED_CATALOG_APPS,
@@ -55,8 +54,6 @@ import {
   SEED_TRACE,
   SEED_TRACE_ID,
   SEED_TRACE_LINEAGE,
-  SEED_TRANSFORMATION,
-  SEED_TRANSFORMERS,
   SEED_WORKFLOW_ID,
 } from '../testing';
 
@@ -89,11 +86,6 @@ function createHydratedQueryClient(): QueryClient {
   qc.setQueryData(
     ipQueryKeys.syncRuns.list(SEED_TENANT_ID, SEED_CONNECTION_ID, 50),
     ok([SEED_SYNC_RUN]),
-  );
-  qc.setQueryData(ipQueryKeys.transformations.transformers(SEED_TENANT_ID), ok(SEED_TRANSFORMERS));
-  qc.setQueryData(
-    ipQueryKeys.transformations.byConnection(SEED_TENANT_ID, SEED_CONNECTION_ID),
-    ok([SEED_TRANSFORMATION]),
   );
   qc.setQueryData(ipQueryKeys.stitches.definitions(SEED_TENANT_ID), ok([SEED_STITCH_DEFINITION]));
   qc.setQueryData(
@@ -318,15 +310,12 @@ describe('IP Presentation Workspaces Narrow Integration', () => {
     }
   });
 
-  it('renders IpTransformationsPage workbench', () => {
+  it('renders IpGemCrosswalkPanel in workspace', () => {
     const qc = createHydratedQueryClient();
 
-    const transformationsHtml = renderInIpWorkspace(
-      <IpTransformationsPage initialConnectionId={SEED_CONNECTION_ID} />,
-      qc,
-    );
-    expect(transformationsHtml).toContain('acme.record_alpha.to_gem');
-    expect(transformationsHtml).toContain('records_alpha');
+    const gemHtml = renderInIpWorkspace(<IpGemCrosswalkPanel />, qc);
+    expect(gemHtml).toContain('Global Entity Map (GEM) Crosswalk');
+    expect(gemHtml).toContain('Reconcile Crosswalk');
   });
 
   it('renders IpStitchesPage with DAG topology views', () => {
@@ -431,20 +420,6 @@ describe('IP Presentation Workspaces Narrow Integration', () => {
     expect(entitiesTabHtml).toContain('Discover Entities...');
     expect(entitiesTabHtml).toContain('records_alpha');
     expect(entitiesTabHtml).toContain('Sync Selected (1)');
-  });
-
-  it('renders TransformationWorkbenchPanel dry-run controls', () => {
-    const qc = createHydratedQueryClient();
-
-    const workbenchHtml = renderInIpWorkspace(
-      <TransformationWorkbenchPanel
-        connectionId={SEED_CONNECTION_ID}
-        transformers={SEED_TRANSFORMERS}
-      />,
-      qc,
-    );
-    expect(workbenchHtml).toContain('Dry-Run &amp; Shadow Diff Workbench');
-    expect(workbenchHtml).toContain('Run Dry-Run Preview');
   });
 
   it('excludes DEACTIVATED connections from catalog Connected count badges', () => {

@@ -1,14 +1,6 @@
-"""Normalization, GEM, and canonical transformation enumerations."""
+"""Normalization, GEM, and canonical domain enumerations."""
 
 from enum import StrEnum
-
-
-class TransformationMode(StrEnum):
-    """Execution mode of a stream transformation."""
-
-    ACTIVE = "ACTIVE"
-    SHADOW = "SHADOW"
-    DISABLED = "DISABLED"
 
 
 class NormalizationOutcome(StrEnum):
@@ -18,7 +10,7 @@ class NormalizationOutcome(StrEnum):
     REJECTED = "REJECTED"
     SKIPPED_STALE = "SKIPPED_STALE"
     TOMBSTONED = "TOMBSTONED"
-    SKIPPED_NO_TRANSFORMATION = "SKIPPED_NO_TRANSFORMATION"
+    SKIPPED_NO_NORMALIZER = "SKIPPED_NO_NORMALIZER"
 
 
 class RuleSeverity(StrEnum):
@@ -29,14 +21,13 @@ class RuleSeverity(StrEnum):
 
 
 class NormalizationRejectionReason(StrEnum):
-    """Typed failure code for a canonical transformation or validation rejection."""
+    """Typed failure code for a canonical normalization or validation rejection."""
 
     MISSING_REQUIRED_FIELD = "MISSING_REQUIRED_FIELD"
     SCHEMA_VALIDATION_FAILED = "SCHEMA_VALIDATION_FAILED"
     QUALITY_RULE_REJECTED = "QUALITY_RULE_REJECTED"
-    TRANSFORMER_ERROR = "TRANSFORMER_ERROR"
+    NORMALIZER_ERROR = "NORMALIZER_ERROR"
     UNRESOLVED_REFERENCE = "UNRESOLVED_REFERENCE"
-    MISSING_TRANSFORMATION = "MISSING_TRANSFORMATION"
 
 
 class PendingReferenceStatus(StrEnum):
@@ -51,3 +42,11 @@ class CanonicalAction(StrEnum):
 
     UPSERT = "UPSERT"
     TOMBSTONE = "TOMBSTONE"
+
+
+class GemMatchStatus(StrEnum):
+    """Reconciliation state of a GlobalEntityMap (GEM) crosswalk link."""
+
+    AUTO_MATCHED = "AUTO_MATCHED"
+    CONFIRMED = "CONFIRMED"
+    UNMATCHED = "UNMATCHED"

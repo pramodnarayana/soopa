@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 
 from database.router import DatabaseRouterPort
-from orchestration.application.services import InMemoryHandlerRegistry
 from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 from security.ports.cipher_port import CipherPort
@@ -19,7 +18,7 @@ from ip.engine.bootstrap.container import (
     DomainRepositoryFactory,
     create_default_stage_replay_processors,
     create_default_stitch_catalog,
-    create_empty_transformer_registry,
+    create_empty_normalizer_registry,
     create_empty_workflow_definition_registry,
     create_engine_catalog_registry,
     create_ip_columnar_batch_processor,
@@ -28,6 +27,7 @@ from ip.engine.bootstrap.container import (
     create_ip_inbound_decoder,
     create_ip_inbound_verifier,
     create_ip_interval_rollup_repository,
+    create_ip_job_handler_registry,
     create_ip_scoped_tenant_repository,
     create_ip_stitch_dispatcher,
     create_ip_tenant_repository,
@@ -55,7 +55,7 @@ from ip.engine.ports.outbound.token_refresh_lock_port import (
     OAuth2TokenRefresherPort,
     TokenRefreshLockPort,
 )
-from ip.engine.ports.outbound.transformer_port import TransformerRegistryPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerRegistryPort
 from ip.engine.ports.outbound.uow import (
     IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkProviderPort,
@@ -71,7 +71,7 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
         self,
         *,
         catalog_registry_factory: Callable[[bool], CatalogRegistryPort] | None = None,
-        transformer_registry_factory: Callable[[], TransformerRegistryPort] | None = None,
+        normalizer_registry_factory: Callable[[], StreamNormalizerRegistryPort] | None = None,
         reader_registry_factory: Callable[[], CanonicalReaderRegistryPort] | None = None,
         stitch_catalog_factory: Callable[[], StitchCatalogRegistryPort] | None = None,
         workflow_definition_registry_factory: Callable[[], WorkflowDefinitionRegistryPort]
@@ -82,15 +82,24 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
         interval_rollup_repository: IntervalRollupRepositoryPort | None = None,
     ) -> None:
         self._catalog_registry_factory = catalog_registry_factory
-        self._transformer_registry_factory = (
-            transformer_registry_factory or create_empty_transformer_registry
+        self._normalizer_registry_factory = (
+            normalizer_registry_factory or create_empty_normalizer_registry
         )
         self._reader_registry_factory = reader_registry_factory
         self._stitch_catalog_factory = stitch_catalog_factory or create_default_stitch_catalog
-        self._workflow_definition_registry_factory = (
-            workflow_definition_registry_factory or create_empty_workflow_definition_registry
+        default_wf_defs = (
+            workflow_definition_registry_factory()
+            if workflow_definition_registry_factory is not None
+            else create_empty_workflow_definition_registry()
         )
-        self._handler_registry_factory = handler_registry_factory or InMemoryHandlerRegistry
+        self._workflow_definition_registry_factory = workflow_definition_registry_factory or (
+            lambda: default_wf_defs
+        )
+        self._handler_registry_factory = handler_registry_factory or (
+            lambda: create_ip_job_handler_registry(
+                definition_registry=default_wf_defs,
+            )
+        )
         self._domain_repository_factories = domain_repository_factories
         self._columnar_batch_processor = (
             columnar_batch_processor or create_ip_columnar_batch_processor()
@@ -164,8 +173,8 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
         settings = get_ip_engine_settings()
         return create_ip_token_refresher(allow_private_ips=settings.allow_private_ips)
 
-    def create_transformer_registry(self) -> TransformerRegistryPort:
-        return self._transformer_registry_factory()
+    def create_normalizer_registry(self) -> StreamNormalizerRegistryPort:
+        return self._normalizer_registry_factory()
 
     def create_stitch_catalog_registry(self) -> StitchCatalogRegistryPort:
         return self._stitch_catalog_factory()

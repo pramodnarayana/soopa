@@ -136,7 +136,7 @@ export function MapperWorkspaceTabs({
                 <TableHeader className="bg-muted/50">
                   <TableRow>
                     <TableHead className="py-2.5 px-3 font-semibold w-2/5">
-                      Source (CIM Field / Expression / Value)
+                      Source (Field / GEM Crosswalk / Value)
                     </TableHead>
                     <TableHead className="py-2.5 px-3 font-semibold w-1/5">Mapping Rule</TableHead>
                     <TableHead className="py-2.5 px-3 font-semibold w-1/4">
@@ -156,19 +156,55 @@ export function MapperWorkspaceTabs({
                     return (
                       <TableRow key={target.name} className="hover:bg-muted/30">
                         <TableCell className="py-2 px-3 align-middle">
-                          {rule.ruleType === MappingRuleType.FUNCTION ? (
-                            <Input
-                              aria-label={`Transform expression for ${target.name}`}
-                              value={rule.functionExpression ?? ''}
-                              onChange={(e) =>
-                                onUpdateMappingRule(target.name, {
-                                  ruleType: MappingRuleType.FUNCTION,
-                                  functionExpression: e.target.value,
-                                })
-                              }
-                              placeholder="e.g. UPPER(field) or ROUND(field, 2)"
-                              className="h-7 text-xs font-mono"
-                            />
+                          {rule.ruleType === MappingRuleType.GEM_LOOKUP ? (
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <Select
+                                value={rule.sourceField ?? UNMAPPED_FIELD_SENTINEL}
+                                onValueChange={(val) =>
+                                  onUpdateMappingRule(target.name, {
+                                    ruleType: MappingRuleType.GEM_LOOKUP,
+                                    sourceField: val === UNMAPPED_FIELD_SENTINEL ? undefined : val,
+                                  })
+                                }
+                              >
+                                <SelectTrigger
+                                  aria-label={`GEM source field for ${target.name}`}
+                                  className="h-7 text-xs font-mono"
+                                >
+                                  <SelectValue placeholder="Source key field">
+                                    {rule.sourceField || (
+                                      <span className="text-muted-foreground font-sans italic">
+                                        Source key
+                                      </span>
+                                    )}
+                                  </SelectValue>
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value={UNMAPPED_FIELD_SENTINEL}>
+                                    <span className="text-muted-foreground font-sans italic">
+                                      -- Select key --
+                                    </span>
+                                  </SelectItem>
+                                  {activeCanonicalModel.fields.map((f) => (
+                                    <SelectItem key={f.name} value={f.name}>
+                                      {f.name}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              <Input
+                                aria-label={`GEM entity domain for ${target.name}`}
+                                value={rule.gemEntityDomain ?? ''}
+                                onChange={(e) =>
+                                  onUpdateMappingRule(target.name, {
+                                    ruleType: MappingRuleType.GEM_LOOKUP,
+                                    gemEntityDomain: e.target.value,
+                                  })
+                                }
+                                placeholder="e.g. canonical.account"
+                                className="h-7 text-xs font-mono"
+                              />
+                            </div>
                           ) : rule.ruleType === MappingRuleType.CONSTANT ? (
                             <Input
                               aria-label={`Constant value for ${target.name}`}
@@ -203,7 +239,7 @@ export function MapperWorkspaceTabs({
                                 aria-label={`Source field for ${target.name}`}
                                 className="h-7 text-xs font-mono"
                               >
-                                <SelectValue placeholder="Select source CIM field">
+                                <SelectValue placeholder="Select source canonical field">
                                   {rule.sourceField ? (
                                     rule.sourceField
                                   ) : (
@@ -238,10 +274,25 @@ export function MapperWorkspaceTabs({
                                 onUpdateMappingRule(target.name, {
                                   ruleType: newType,
                                   sourceField: undefined,
+                                  constantValue: undefined,
+                                  gemEntityDomain: undefined,
+                                });
+                              } else if (newType === MappingRuleType.CONSTANT) {
+                                onUpdateMappingRule(target.name, {
+                                  ruleType: newType,
+                                  sourceField: undefined,
+                                  gemEntityDomain: undefined,
+                                });
+                              } else if (newType === MappingRuleType.DIRECT) {
+                                onUpdateMappingRule(target.name, {
+                                  ruleType: newType,
+                                  constantValue: undefined,
+                                  gemEntityDomain: undefined,
                                 });
                               } else {
                                 onUpdateMappingRule(target.name, {
                                   ruleType: newType,
+                                  constantValue: undefined,
                                 });
                               }
                             }}
@@ -253,8 +304,8 @@ export function MapperWorkspaceTabs({
                               <SelectValue>
                                 {rule.ruleType === MappingRuleType.DIRECT
                                   ? 'Direct Map'
-                                  : rule.ruleType === MappingRuleType.FUNCTION
-                                    ? 'Function / Transform'
+                                  : rule.ruleType === MappingRuleType.GEM_LOOKUP
+                                    ? 'GEM Crosswalk Lookup'
                                     : rule.ruleType === MappingRuleType.CONSTANT
                                       ? 'Constant'
                                       : 'Ignore / Exclude'}
@@ -262,8 +313,8 @@ export function MapperWorkspaceTabs({
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value={MappingRuleType.DIRECT}>Direct Map</SelectItem>
-                              <SelectItem value={MappingRuleType.FUNCTION}>
-                                Function / Transform
+                              <SelectItem value={MappingRuleType.GEM_LOOKUP}>
+                                GEM Crosswalk Lookup
                               </SelectItem>
                               <SelectItem value={MappingRuleType.CONSTANT}>Constant</SelectItem>
                               <SelectItem value={MappingRuleType.IGNORE}>

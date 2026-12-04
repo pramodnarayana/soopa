@@ -30,7 +30,22 @@ class NormalizationEventPolicyPort(Protocol):
         ...
 
 
+class NormalizationIdempotencyPolicyPort(Protocol):
+    """Polymorphic strategy deciding whether an L3 normalization execution should be skipped as stale."""
+
+    def should_skip(
+        self,
+        *,
+        latest_version: int | None,
+        replica_version: int,
+        replay_count: int,
+    ) -> bool:
+        """Returns True if this replica version was already processed and should be skipped."""
+        ...
+
+
 __all__ = [
     "NormalizationEventPolicyPort",
+    "NormalizationIdempotencyPolicyPort",
     "ReplicationEventPolicyPort",
 ]

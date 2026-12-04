@@ -15,8 +15,6 @@ from ip.engine.domain.enums import IpEventType
 from ip.engine.domain.normalization.events import (
     CanonicalRecordChangedEvent,
     NormalizedRecordCreatedEvent,
-    TransformationChangedEvent,
-    TransformationVersionPromotedEvent,
 )
 from ip.engine.domain.replication.events import (
     ConnectionEntityCheckpointedEvent,
@@ -214,32 +212,6 @@ def test_normalization_dispatch_control_plane_events_expose_routing_headers() ->
     assert canon.get_trace_id() == "tr_c"
     assert canon.get_correlation_id() == "corr_c"
     assert canon.get_processing_lane() is EventProcessingLane.BULK
-
-    tx_changed = TransformationChangedEvent(
-        id="tx_1",
-        tenant_id="t_1",
-        connection_id="c_1",
-        stream="records",
-        transformation_id="map_1",
-        transformation_version=1,
-        mode="ACTIVE",
-    )
-    assert tx_changed.event_name == IpEventType.TRANSFORMATION_CHANGED
-    assert tx_changed.get_routing_tenant_id() == "t_1"
-    assert tx_changed.get_processing_lane() is EventProcessingLane.BULK
-
-    tx_promoted = TransformationVersionPromotedEvent(
-        id="tx_1",
-        tenant_id="t_1",
-        connection_id="c_1",
-        stream="records",
-        transformation_id="map_1",
-        promoted_version=2,
-        previous_version=1,
-    )
-    assert tx_promoted.event_name == IpEventType.TRANSFORMATION_VERSION_PROMOTED
-    assert tx_promoted.get_routing_tenant_id() == "t_1"
-    assert tx_promoted.get_processing_lane() is EventProcessingLane.BULK
 
     out = OutboundRecordCreatedEvent(
         record_ids=("out_1", "out_2"),

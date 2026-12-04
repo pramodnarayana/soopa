@@ -95,8 +95,7 @@ export interface NormalizationRejection {
   readonly tenantId: string;
   readonly replicaRecordId: string;
   readonly stream: string;
-  readonly transformationId: string;
-  readonly transformationVersion: number;
+  readonly normalizerId: string;
   readonly reasonCode: string;
   readonly fieldPath: string | null;
   readonly detail: string;
@@ -119,7 +118,10 @@ export interface GlobalEntityMapEntry {
   readonly sourceEntityId: string;
   readonly destConnectionId: string | null;
   readonly destEntityId: string | null;
+  readonly naturalKey?: string | null;
+  readonly matchStatus?: string;
   readonly createdAt: string;
+  readonly updatedAt?: string | null;
 }
 
 export interface OutboundRecord {

@@ -21,6 +21,7 @@ export interface ConnectionEntity {
   readonly fields: readonly ConnectionEntityField[];
   readonly cursorField: string | null;
   readonly cursorValue: string | null;
+  readonly canonicalEntityType?: string | null;
   readonly recordsSyncedCount: number;
   readonly lastSyncedAt: string | null;
   readonly createdAt: string;
@@ -37,6 +38,7 @@ export interface AddConnectionEntityInput {
   readonly primaryKey?: readonly string[];
   readonly fields?: readonly ConnectionEntityField[];
   readonly cursorField?: string | null;
+  readonly canonicalEntityType?: string | null;
 }
 
 export interface UpdateConnectionEntityInput {
@@ -45,4 +47,5 @@ export interface UpdateConnectionEntityInput {
   readonly syncFrom?: EntitySyncFromValue;
   readonly syncFromAt?: string | null;
   readonly isEnabled?: boolean;
+  readonly canonicalEntityType?: string | null;
 }

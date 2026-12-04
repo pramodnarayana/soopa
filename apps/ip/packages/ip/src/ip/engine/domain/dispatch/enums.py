@@ -15,12 +15,27 @@ class OutboundDispatchStatus(StrEnum):
 
 
 class HttpWriteOperation(StrEnum):
-    """Supported outbound write operations for generic HTTP streams."""
+    """Supported outbound operations for generic HTTP streams."""
 
+    READ = "READ"
     CREATE = "CREATE"
     UPDATE = "UPDATE"
     UPSERT = "UPSERT"
     DELETE = "DELETE"
+
+
+class OutboundTransportMethod(StrEnum):
+    """Logical dispatch verb recorded on non-HTTP Layer-5 outbound ledger entries."""
+
+    PUBLISH = "PUBLISH"
+    UPLOAD = "UPLOAD"
+
+
+class OutboundRejectionCode(StrEnum):
+    """Default structured rejection codes for non-HTTP Layer-5 outbound deliveries."""
+
+    KAFKA_REJECTED = "KAFKA_REJECTED"
+    SFTP_REJECTED = "SFTP_REJECTED"
 
 
 class OutboundFailureCategory(StrEnum):

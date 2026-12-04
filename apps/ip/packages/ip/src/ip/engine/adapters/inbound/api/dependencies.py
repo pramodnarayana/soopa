@@ -66,7 +66,7 @@ from ip.engine.ports.outbound.token_refresh_lock_port import (
     OAuth2TokenRefresherPort,
     TokenRefreshLockPort,
 )
-from ip.engine.ports.outbound.transformer_port import TransformerRegistryPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerRegistryPort
 from ip.engine.ports.outbound.uow import (
     IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkPort,
@@ -532,6 +532,7 @@ def get_discover_catalog_use_case(
     cipher: Annotated[CipherPort, Depends(get_cipher)],
     connectors: Annotated[Mapping[str, ConnectorPort], Depends(get_connectors)],
     token_manager: Annotated[TokenManagerService, Depends(get_token_manager)],
+    normalizer_registry: Annotated[StreamNormalizerRegistryPort, Depends(get_normalizer_registry)],
 ) -> DiscoverCatalogUseCase:
     """Resolves DiscoverCatalogUseCase bound to request-scoped Control Plane dependencies."""
     return DiscoverCatalogUseCase(
@@ -539,6 +540,7 @@ def get_discover_catalog_use_case(
         cipher=cipher,
         connectors=connectors,
         token_manager=token_manager,
+        normalizer_registry=normalizer_registry,
     )
 
 
@@ -600,16 +602,16 @@ def get_ingest_connection_webhook_use_case(
     )
 
 
-def get_transformer_registry(request: Request) -> TransformerRegistryPort:
-    """Provides the app-scoped TransformerRegistryPort from application state."""
+def get_normalizer_registry(request: Request) -> StreamNormalizerRegistryPort:
+    """Provides the app-scoped StreamNormalizerRegistryPort from application state."""
     state = request.app.state
     try:
-        registry: TransformerRegistryPort | None = state.ip_transformer_registry
+        registry: StreamNormalizerRegistryPort | None = state.ip_normalizer_registry
     except AttributeError:
         registry = None
     if registry is None:
-        registry = _get_api_provider(request).create_transformer_registry()
-        state.ip_transformer_registry = registry
+        registry = _get_api_provider(request).create_normalizer_registry()
+        state.ip_normalizer_registry = registry
     return registry
 
 
@@ -747,6 +749,7 @@ __all__ = [
     "get_ip_stage_replay_processors",
     "get_list_connection_entities_use_case",
     "get_list_sync_runs_use_case",
+    "get_normalizer_registry",
     "get_olap_client",
     "get_payload_storage",
     "get_receive_push_executor_factory",
@@ -759,7 +762,6 @@ __all__ = [
     "get_token_manager",
     "get_token_refresh_lock",
     "get_token_refresher",
-    "get_transformer_registry",
     "get_trigger_sync_run_use_case",
     "get_update_connection_entity_use_case",
     "get_workflow_definition_registry",

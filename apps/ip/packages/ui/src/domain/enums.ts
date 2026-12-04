@@ -138,12 +138,14 @@ export const SyncRunStatus = {
 } as const;
 export type SyncRunStatusValue = (typeof SyncRunStatus)[keyof typeof SyncRunStatus] | (string & {});
 
-export const TransformationMode = {
-  ACTIVE: 'ACTIVE',
-  SHADOW: 'SHADOW',
-  DISABLED: 'DISABLED',
+export const GemMatchStatus = {
+  AUTO_MATCHED: 'AUTO_MATCHED',
+  CONFIRMED: 'CONFIRMED',
+  UNMATCHED: 'UNMATCHED',
 } as const;
-export type TransformationModeValue = (typeof TransformationMode)[keyof typeof TransformationMode];
+export type GemMatchStatusValue =
+  | (typeof GemMatchStatus)[keyof typeof GemMatchStatus]
+  | (string & {});
 
 export const PipelineLayer = {
   L1_INGEST: 'L1_INGEST',
@@ -264,6 +266,7 @@ export const CatalogAppCategory = {
   API: 'API',
   CRM: 'CRM',
   BILLING: 'BILLING',
+  MESSAGING: 'MESSAGING',
   STORAGE: 'STORAGE',
   SANDBOX: 'SANDBOX',
   ITSM: 'ITSM',

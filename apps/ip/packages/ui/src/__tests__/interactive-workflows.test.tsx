@@ -16,7 +16,6 @@ import { CreateStitchPage } from '../presentation/stitches/CreateStitchPage';
 import { EditStitchPage } from '../presentation/stitches/EditStitchPage';
 import { IpStitchDefinitionPage } from '../presentation/stitches/IpStitchDefinitionPage';
 import { IpTraceWaterfallPage } from '../presentation/traces/IpTraceWaterfallPage';
-import { ConfigureTransformationSheet } from '../presentation/transformations/ConfigureTransformationSheet';
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
@@ -26,7 +25,6 @@ import {
   SEED_TENANT_ID,
   SEED_TRACE,
   SEED_TRACE_ID,
-  SEED_TRANSFORMERS,
 } from '../testing';
 
 beforeAll(() => {
@@ -391,45 +389,6 @@ describe('ConfirmActionDialog PDP capability gating', () => {
       false,
       expect.anything(),
     );
-  });
-
-  it('selects v2 of a duplicate-ID transformer in ConfigureTransformationSheet to bind version 2', async () => {
-    const user = userEvent.setup();
-    const harness = createInMemoryIpWorkspaceSeed();
-    const bindSpy = vi.spyOn(harness.repositories.transformations, 'bindStreamTransformation');
-    const onOpenChange = vi.fn();
-
-    renderInteractive(
-      <ConfigureTransformationSheet
-        open
-        onOpenChange={onOpenChange}
-        connectionId={SEED_CONNECTION_ID}
-        transformers={SEED_TRANSFORMERS}
-      />,
-      { harness },
-    );
-
-    const transformerTrigger = await screen.findByRole('combobox', {
-      name: /Select code transformer/i,
-    });
-    await user.click(transformerTrigger);
-    const v2Option = await screen.findByRole('option', {
-      name: /acme\.record_alpha\.to_gem \(v2\)/i,
-    });
-    await user.click(v2Option);
-
-    await user.click(screen.getByRole('button', { name: /Save Transformation/i }));
-    await waitFor(() => {
-      expect(bindSpy).toHaveBeenCalledWith(
-        SEED_TENANT_ID,
-        SEED_CONNECTION_ID,
-        'events',
-        expect.objectContaining({
-          transformationId: 'acme.record_alpha.to_gem',
-          transformationVersion: 2,
-        }),
-      );
-    });
   });
 
   it('stays in Blueprint mode after clicking Reset to Blueprint on IpStitchDefinitionPage with initialTraceId', async () => {

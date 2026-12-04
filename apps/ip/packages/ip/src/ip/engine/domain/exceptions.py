@@ -60,8 +60,10 @@ class IpErrorCode(StrEnum):
     INBOUND_PAYLOAD_DECODE_FAILED = "INBOUND_PAYLOAD_DECODE_FAILED"
     DUPLICATE_EXTERNAL_EVENT = "DUPLICATE_EXTERNAL_EVENT"
     RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
-    TRANSFORMER_NOT_FOUND = "TRANSFORMER_NOT_FOUND"
-    TRANSFORMATION_NOT_FOUND = "TRANSFORMATION_NOT_FOUND"
+    NORMALIZER_NOT_REGISTERED = "NORMALIZER_NOT_REGISTERED"
+    MAPPING_PROJECTION_FAILED = "MAPPING_PROJECTION_FAILED"
+    GEM_CROSSWALK_CONFLICT = "GEM_CROSSWALK_CONFLICT"
+    GEM_ENTRY_NOT_FOUND = "GEM_ENTRY_NOT_FOUND"
     REPLICA_RECORD_NOT_FOUND = "REPLICA_RECORD_NOT_FOUND"
     NORMALIZATION_FAILED = "NORMALIZATION_FAILED"
     STITCH_DEFINITION_NOT_FOUND = "STITCH_DEFINITION_NOT_FOUND"
@@ -69,6 +71,7 @@ class IpErrorCode(StrEnum):
     STITCH_NOT_FOUND = "STITCH_NOT_FOUND"
     MAPPING_SPEC_NOT_FOUND = "MAPPING_SPEC_NOT_FOUND"
     MAPPING_SPEC_IN_USE = "MAPPING_SPEC_IN_USE"
+    MAPPING_SPEC_CONFLICT = "MAPPING_SPEC_CONFLICT"
     CONNECTION_POLICY_NOT_FOUND = "CONNECTION_POLICY_NOT_FOUND"
     STITCH_RUN_NOT_FOUND = "STITCH_RUN_NOT_FOUND"
     TRACE_NOT_FOUND = "TRACE_NOT_FOUND"
@@ -555,24 +558,39 @@ class InboundPayloadDecodeError(IpError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class TransformationNotFoundError(IpError):
-    """Returned when a stream transformation configuration does not exist."""
+class MappingProjectionError(IpError):
+    """Returned when a MappingSpec fails to project a canonical payload to target wire format."""
 
-    connection_id: str = ""
-    stream: str = ""
-    code: IpErrorCode = IpErrorCode.TRANSFORMATION_NOT_FOUND
+    mapping_spec_id: str = ""
+    field_name: str = ""
+    code: IpErrorCode = IpErrorCode.MAPPING_PROJECTION_FAILED
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 422
+    remediation: str | None = (
+        "Inspect the Stitch field mapping and GEM crosswalk entries for the missing target field."
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class GemCrosswalkConflictError(IpError):
+    """Returned when confirming a GEM link conflicts with an existing destination binding."""
+
+    entity_domain: str = ""
+    code: IpErrorCode = IpErrorCode.GEM_CROSSWALK_CONFLICT
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 409
+    remediation: str | None = "Resolve the conflicting external ID mapping before confirming."
+
+
+@dataclass(frozen=True, kw_only=True)
+class GemEntryNotFoundError(IpError):
+    """Returned when a requested GlobalEntityMap entry does not exist for the tenant."""
+
+    gem_id: str = ""
+    code: IpErrorCode = IpErrorCode.GEM_ENTRY_NOT_FOUND
     disposition: FailureDisposition = FailureDisposition.FAIL
     http_status: int = 404
-    remediation: str | None = "Configure a transformation for this stream before normalizing."
-
-    @classmethod
-    def for_stream(cls, connection_id: str, stream: str) -> TransformationNotFoundError:
-        return cls(
-            connection_id=connection_id,
-            stream=stream,
-            message=f"No transformation configured for connection '{connection_id}', stream '{stream}'.",
-            details={"connection_id": connection_id, "stream": stream},
-        )
+    remediation: str | None = "Verify the GEM entry ID and tenant scope."
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -690,30 +708,23 @@ class InvalidSyncRunStateError(IpError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class TransformerNotFoundError(IpError):
-    """Returned when a requested transformer_id and version is not registered in TransformerRegistryPort."""
+class NormalizerNotRegisteredError(IpError):
+    """Returned when an explicit internal normalizer_id is not registered in StreamNormalizerRegistryPort."""
 
-    transformation_id: str = ""
-    transformation_version: int = 1
-    code: IpErrorCode = IpErrorCode.TRANSFORMER_NOT_FOUND
+    normalizer_id: str = ""
+    code: IpErrorCode = IpErrorCode.NORMALIZER_NOT_REGISTERED
     disposition: FailureDisposition = FailureDisposition.FAIL
-    http_status: int = 404
+    http_status: int = 422
     remediation: str | None = (
-        "Verify the transformation_id and transformation_version against /api/v1/tenants/{tenant_id}/ip/transformations/transformers."
+        "Ensure the connector's internal normalizer is registered in the IP solution bootstrap."
     )
 
     @classmethod
-    def for_version(
-        cls, transformation_id: str, transformation_version: int
-    ) -> TransformerNotFoundError:
+    def for_id(cls, normalizer_id: str) -> NormalizerNotRegisteredError:
         return cls(
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
-            message=f"Transformer '{transformation_id}' version {transformation_version} is not registered.",
-            details={
-                "transformation_id": transformation_id,
-                "transformation_version": transformation_version,
-            },
+            normalizer_id=normalizer_id,
+            message=f"Stream normalizer '{normalizer_id}' is not registered.",
+            details={"normalizer_id": normalizer_id},
         )
 
 
@@ -824,6 +835,19 @@ class MappingSpecInUseError(IpError):
             ),
             details={"mapping_spec_id": mapping_spec_id, "stitch_ids": list(stitch_ids)},
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class MappingSpecConflictError(IpError):
+    """Returned when saving a MappingSpec conflicts with an existing spec for the same target."""
+
+    mapping_spec_id: str = ""
+    code: IpErrorCode = IpErrorCode.MAPPING_SPEC_CONFLICT
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 409
+    remediation: str | None = (
+        "Update the existing MappingSpec or choose a distinct source_type / target_entity_name."
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -978,6 +1002,8 @@ __all__ = [
     "DuplicateConnectionFingerprintError",
     "EndpointSecurityViolationError",
     "FailureDisposition",
+    "GemCrosswalkConflictError",
+    "GemEntryNotFoundError",
     "HandlerNotFoundError",
     "InboundPayloadDecodeError",
     "InboundVerificationFailedError",
@@ -995,9 +1021,12 @@ __all__ = [
     "IpErrorCode",
     "KafkaConnectionError",
     "ManifestParseFailureError",
+    "MappingProjectionError",
+    "MappingSpecConflictError",
     "MappingSpecInUseError",
     "MappingSpecNotFoundError",
     "NormalizationFailedError",
+    "NormalizerNotRegisteredError",
     "PayloadNotFoundError",
     "ReplayStageNotAvailableError",
     "ReplicaRecordNotFoundError",
@@ -1010,8 +1039,6 @@ __all__ = [
     "SyncRunNotFoundError",
     "TenantShardNotFoundError",
     "TraceNotFoundError",
-    "TransformationNotFoundError",
-    "TransformerNotFoundError",
     "UnsupportedWriteOperationError",
     "UpstreamHttpError",
     "UpstreamNetworkError",

@@ -27,11 +27,6 @@ from ip.engine.adapters.inbound.workers.ip_stitch_tick_loop import (
     IpMultiShardStitchTickLoop,
 )
 from ip.engine.adapters.outbound.config_sync.ip_stitch_catalog_sink import IpStitchCatalogSink
-from ip.engine.application.use_cases.normalization.auto_bind_default_transformation_use_case import (
-    AutoBindDefaultTransformationCommand,
-    AutoBindDefaultTransformationOnEntitySubscribedUseCase,
-    AutoBindDefaultTransformationResultDTO,
-)
 from ip.engine.application.use_cases.normalization.backfill_stream_normalization_use_case import (
     BackfillStreamNormalizationCommand,
     BackfillStreamNormalizationResultDTO,
@@ -47,15 +42,14 @@ from ip.engine.application.use_cases.normalization.process_inbound_range_use_cas
     ProcessInboundRangeUseCase,
 )
 from ip.engine.application.worker_ports import (
-    IpAutoBindDefaultTransformationExecutorPort,
     IpBackfillStreamNormalizationExecutorPort,
     IpNormalizeReplicaExecutorPort,
     IpProcessInboundRangeExecutorPort,
 )
 from ip.engine.bootstrap.container import (
     Container,
-    create_ip_control_plane_uow,
     create_ip_dp_filtered_outbox_drain_repo,
+    create_ip_gem_wakeup_executor,
     create_ip_stitch_dispatcher,
     create_ip_stitch_worker_tick,
     create_ip_tenant_resolver,
@@ -69,94 +63,53 @@ from ip.engine.settings import IpEngineSettings, get_ip_engine_settings
 logger = structlog.get_logger(__name__)
 
 
-class _SessionScopedIpRangeExecutor(IpProcessInboundRangeExecutorPort):
-    """Opens an isolated Control Plane GlobalSession per fused L2->L3 range execution."""
+class _ContainerIpRangeExecutor(IpProcessInboundRangeExecutorPort):
+    """Executes pure Data Plane fused L2->L3 range processing using locally synced config."""
 
-    def __init__(self, db_router: DatabaseRouterPort, container: Container) -> None:
-        self._db_router = db_router
+    def __init__(self, container: Container) -> None:
         self._container = container
 
     async def execute(
         self, command: ProcessInboundRangeCommand
     ) -> Result[ProcessInboundRangeResultDTO, IpError]:
-        async with self._db_router.global_session_scope() as global_session:
-            cp_uow = create_ip_control_plane_uow(global_session)
-            norm_uc = self._container.normalize_replica_record_use_case(
-                control_plane_uow=cp_uow,
-            )
-            range_uc = ProcessInboundRangeUseCase(
-                control_plane_uow=cp_uow,
-                data_plane_uow_provider=self._container.dp_uow_provider(),
-                normalize_use_case=norm_uc,
-                extractor_registry=self._container.extractor_registry(),
-                tiered_storage=self._container.tiered_storage(),
-            )
-            return await range_uc.execute(command)
+        range_uc = ProcessInboundRangeUseCase(
+            data_plane_uow_provider=self._container.dp_uow_provider(),
+            normalize_use_case=self._container.normalize_replica_record_use_case(),
+            runtime_config_registry=self._container.runtime_config_registry(),
+            extractor_registry=self._container.extractor_registry(),
+            tiered_storage=self._container.tiered_storage(),
+        )
+        return await range_uc.execute(command)
 
 
-class _SessionScopedIpNormalizeExecutor(IpNormalizeReplicaExecutorPort):
-    """Opens an isolated Control Plane GlobalSession per normalization execution."""
+class _ContainerIpNormalizeExecutor(IpNormalizeReplicaExecutorPort):
+    """Executes pure Data Plane Layer 3 normalization via container-managed use case."""
 
-    def __init__(self, db_router: DatabaseRouterPort, container: Container) -> None:
-        self._db_router = db_router
+    def __init__(self, container: Container) -> None:
         self._container = container
 
     async def execute(
         self, command: NormalizeReplicaRecordCommand
     ) -> Result[NormalizeReplicaRecordResultDTO, IpError]:
-        async with self._db_router.global_session_scope() as global_session:
-            cp_uow = create_ip_control_plane_uow(global_session)
-            use_case = self._container.normalize_replica_record_use_case(
-                control_plane_uow=cp_uow,
-            )
-            return await use_case.execute(command)
+        use_case = self._container.normalize_replica_record_use_case()
+        return await use_case.execute(command)
 
 
-class _SessionScopedIpBackfillExecutor(IpBackfillStreamNormalizationExecutorPort):
-    """Opens an isolated Control Plane GlobalSession per stream normalization backfill."""
+class _ContainerIpBackfillExecutor(IpBackfillStreamNormalizationExecutorPort):
+    """Executes pure Data Plane stream normalization backfill via container-managed use case."""
 
-    def __init__(self, db_router: DatabaseRouterPort, container: Container) -> None:
-        self._db_router = db_router
+    def __init__(self, container: Container) -> None:
         self._container = container
 
     async def execute(
         self, command: BackfillStreamNormalizationCommand
     ) -> Result[BackfillStreamNormalizationResultDTO, IpError]:
-        async with self._db_router.global_session_scope() as global_session:
-            cp_uow = create_ip_control_plane_uow(global_session)
-            norm_uc = self._container.normalize_replica_record_use_case(
-                control_plane_uow=cp_uow,
-            )
-            backfill_uc = BackfillStreamNormalizationUseCase(
-                data_plane_uow_provider=self._container.dp_uow_provider(),
-                normalize_use_case=norm_uc,
-            )
-            return await backfill_uc.execute(command)
-
-
-class _SessionScopedIpAutoBindTransformationExecutor(IpAutoBindDefaultTransformationExecutorPort):
-    """Opens an isolated Control Plane GlobalSession per subscribed entity default transformation check."""
-
-    def __init__(self, db_router: DatabaseRouterPort, container: Container) -> None:
-        self._db_router = db_router
-        self._container = container
-
-    async def execute(
-        self, command: AutoBindDefaultTransformationCommand
-    ) -> Result[AutoBindDefaultTransformationResultDTO, IpError]:
-        async with self._db_router.global_session_scope() as global_session:
-            cp_uow = create_ip_control_plane_uow(global_session)
-            token_mgr = self._container.token_manager(control_plane_uow=cp_uow)
-            discover_uc = self._container.discover_catalog_use_case(
-                uow=cp_uow,
-                token_manager=token_mgr,
-            )
-            auto_bind_uc = AutoBindDefaultTransformationOnEntitySubscribedUseCase(
-                control_plane_uow=cp_uow,
-                discover_catalog_use_case=discover_uc,
-                transformer_registry=self._container.transformer_registry(),
-            )
-            return await auto_bind_uc.execute(command)
+        norm_uc = self._container.normalize_replica_record_use_case()
+        backfill_uc = BackfillStreamNormalizationUseCase(
+            data_plane_uow_provider=self._container.dp_uow_provider(),
+            normalize_use_case=norm_uc,
+        )
+        return await backfill_uc.execute(command)
 
 
 class IpOrchestratorWorkerModule(LaunchableWorker):
@@ -241,18 +194,22 @@ class IpOrchestratorWorkerModule(LaunchableWorker):
             interval_seconds=self.settings.stitch_tick_interval_sec,
         )
 
+        gem_wakeup_executor = create_ip_gem_wakeup_executor(
+            db_router=self.db_router,
+            dp_uow_provider=dp_uow_provider,
+            definition_registry=container.workflow_definition_registry(),
+        )
+
         self.route_registry = IpOrchestratorRouteRegistry(
             dp_uow_provider=dp_uow_provider,
-            normalize_use_case=_SessionScopedIpNormalizeExecutor(self.db_router, container),
-            backfill_use_case=_SessionScopedIpBackfillExecutor(self.db_router, container),
-            auto_bind_transformation_use_case=_SessionScopedIpAutoBindTransformationExecutor(
-                self.db_router, container
-            ),
-            process_inbound_range_use_case=_SessionScopedIpRangeExecutor(self.db_router, container),
+            normalize_use_case=_ContainerIpNormalizeExecutor(container),
+            backfill_use_case=_ContainerIpBackfillExecutor(container),
+            process_inbound_range_use_case=_ContainerIpRangeExecutor(container),
             process_interval_batch_use_case=container.process_interval_batch_use_case(),
             extractor_registry=container.extractor_registry(),
             tiered_storage=container.tiered_storage(),
             stitch_dispatcher=stitch_dispatcher,
+            gem_wakeup_executor=gem_wakeup_executor,
             wake_stitch_tick=self.stitch_tick_loop.wake,
             max_chunk_concurrency=self.settings.orchestrator_chunk_concurrency,
             max_causation_depth=self.settings.max_causation_depth,
@@ -430,6 +387,8 @@ class IpOrchestratorWorkerModule(LaunchableWorker):
             await self.realtime_manager.stop()
         if self.bulk_manager is not None:
             await self.bulk_manager.stop()
+        if self.container is not None:
+            await self.container.runtime_handler_ports_factory().aclose()
         if self.db_router is not None and self._owns_db_router:
             await self.db_router.close_all()
         logger.info("ip_orchestrator_worker_stopped")

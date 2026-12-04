@@ -16,10 +16,6 @@ import {
   useSyncRunsQuery,
   useTriggerSyncRunMutation,
 } from '../../application/use-sync-run-queries';
-import {
-  useBindStreamTransformationMutation,
-  useConnectionTransformationsQuery,
-} from '../../application/use-transformation-queries';
 import { IpCapability } from '../../domain/capabilities';
 import type { Connection } from '../../domain/connection';
 import {
@@ -29,7 +25,6 @@ import {
   SyncRunKind,
   type SyncRunKindValue,
   SyncRunStatus,
-  TransformationMode,
 } from '../../domain/enums';
 import type { SyncRun } from '../../domain/sync-run';
 import { IpWorkspaceContext } from '../../provider/IpRepositoriesContext';
@@ -98,21 +93,15 @@ export function useConnectionEntitiesSyncController({
   const entitiesView = useConnectionEntitiesQuery(connectionId);
   const discoveredView = useDiscoveredStreamsQuery(canWriteFlows ? connectionId : '');
   const runsView = useSyncRunsQuery(connectionId, 40);
-  const transformationsView = useConnectionTransformationsQuery(connectionId);
 
   const discoverMutation = useDiscoverCatalogMutation(connectionId);
   const addEntityMutation = useAddConnectionEntityMutation(connectionId);
-  const bindStreamTransformationMutation = useBindStreamTransformationMutation();
   const updateEntityMutation = useUpdateConnectionEntityMutation(connectionId);
   const removeEntityMutation = useRemoveConnectionEntityMutation(connectionId);
   const resetCheckpointMutation = useResetConnectionEntityCheckpointMutation(connectionId);
   const triggerMutation = useTriggerSyncRunMutation(connectionId);
 
-  const combinedQueryProblem =
-    entitiesView.problem ??
-    runsView.problem ??
-    transformationsView.problem ??
-    discoveredView.problem;
+  const combinedQueryProblem = entitiesView.problem ?? runsView.problem ?? discoveredView.problem;
 
   useEffect(() => {
     if (combinedQueryProblem) {
@@ -227,44 +216,17 @@ export function useConnectionEntitiesSyncController({
         primaryKey: discoveredStream?.primaryKey ?? [],
         fields: discoveredStream?.fields ?? [],
         cursorField: discoveredStream?.cursorField ?? null,
+        canonicalEntityType: discoveredStream?.canonicalEntityType ?? null,
       });
       if (!res.ok) {
         onProblem(res.error);
         return;
       }
 
-      if (discoveredStream?.defaultTransformationId) {
-        const alreadyBound = (transformationsView.data ?? []).some(
-          (binding) => binding.stream === res.value.streamName,
-        );
-        if (!alreadyBound) {
-          const bindRes = await bindStreamTransformationMutation.mutateAsync({
-            connectionId,
-            stream: res.value.streamName,
-            input: {
-              transformationId: discoveredStream.defaultTransformationId,
-              transformationVersion: discoveredStream.defaultTransformationVersion ?? 1,
-              mode: TransformationMode.ACTIVE,
-            },
-          });
-          if (!bindRes.ok) {
-            onProblem(bindRes.error);
-          }
-        }
-      }
-
       setSelectedStreams((prev) => new Set([...prev, res.value.streamName]));
       toast.success(`Subscribed to "${res.value.streamName}".`);
     },
-    [
-      activeStreamNames,
-      discoveredView.data?.streams,
-      addEntityMutation,
-      bindStreamTransformationMutation,
-      connectionId,
-      transformationsView.data,
-      onProblem,
-    ],
+    [activeStreamNames, discoveredView.data?.streams, addEntityMutation, onProblem],
   );
 
   const filteredEntityRows = useMemo(() => {
@@ -493,8 +455,6 @@ export function useConnectionEntitiesSyncController({
           sourceConnectionId: connectionId,
           streamName,
         });
-      } else if (workspace?.navigation?.toTransformations) {
-        workspace.navigation.toTransformations(connectionId);
       }
     },
     [workspace?.navigation, connectionId],
@@ -516,10 +476,8 @@ export function useConnectionEntitiesSyncController({
     entitiesView,
     discoveredView,
     runsView,
-    transformationsView,
     discoverMutation,
     addEntityMutation,
-    bindStreamTransformationMutation,
     removeEntityMutation,
     resetCheckpointMutation,
     triggerMutation,

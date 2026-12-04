@@ -14,7 +14,9 @@ import {
 } from '@soopa/ui';
 import { KeyRound, Receipt } from 'lucide-react';
 import React from 'react';
+import { GemMatchStatus } from '../../domain/enums';
 import type { GlobalEntityMapEntry, NormalizedRecord } from '../../domain/trace';
+import { mapGemMatchStatusTone } from '../shared/status-mapping';
 import {
   firstFiniteNumber,
   firstNonEmptyString,
@@ -314,7 +316,9 @@ function GemMappingSection({
               .replace(/^domain[._]/i, '')
               .replace(/[._]/g, ' ')
               .toUpperCase();
-            const isResolved = Boolean(gem.destEntityId);
+            const matchStatus =
+              gem.matchStatus ??
+              (gem.destEntityId ? GemMatchStatus.AUTO_MATCHED : GemMatchStatus.UNMATCHED);
 
             return (
               <div key={gem.id} className="rounded-xl border border-border bg-card overflow-hidden">
@@ -342,6 +346,14 @@ function GemMappingSection({
                           <CopyableIdPill value={gem.sourceEntityId} />
                         </div>
                       </div>
+                      {gem.naturalKey ? (
+                        <div className="grid grid-cols-[130px_1fr] items-center gap-2">
+                          <span className="text-muted-foreground font-medium">Natural Key</span>
+                          <span className="font-mono text-foreground font-semibold truncate">
+                            {gem.naturalKey}
+                          </span>
+                        </div>
+                      ) : null}
                     </div>
                   </div>
 
@@ -350,10 +362,7 @@ function GemMappingSection({
                       <span className="text-xs font-bold text-foreground uppercase tracking-wide">
                         Destination Entity Details
                       </span>
-                      <StatusBadge
-                        label={isResolved ? 'RESOLVED' : 'PENDING'}
-                        tone={isResolved ? StatusTone.HEALTHY : StatusTone.WARNING}
-                      />
+                      <StatusBadge label={matchStatus} tone={mapGemMatchStatusTone(matchStatus)} />
                     </div>
                     <div className="space-y-2.5 text-xs">
                       <div className="grid grid-cols-[130px_1fr] items-center gap-2">

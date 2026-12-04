@@ -98,11 +98,7 @@ export function ConnectionEntitiesSyncTab({
                 portaled={true}
                 placeholder="Discover Entities..."
                 searchPlaceholder="Search entities..."
-                loading={
-                  ctrl.discoverMutation.isPending ||
-                  ctrl.addEntityMutation.isPending ||
-                  ctrl.bindStreamTransformationMutation.isPending
-                }
+                loading={ctrl.discoverMutation.isPending || ctrl.addEntityMutation.isPending}
                 loadingText="Discovering entities..."
                 disabled={ctrl.isAuthPending}
                 emptyText={
@@ -130,14 +126,15 @@ export function ConnectionEntitiesSyncTab({
         </div>
 
         <span className="text-xs text-muted-foreground tabular-nums">
-          {ctrl.selectedStreams.size} of {ctrl.entityRows.length} selected
+          {ctrl.canTriggerSync
+            ? `${ctrl.selectedStreams.size} of ${ctrl.entityRows.length} selected`
+            : `${ctrl.entityRows.length} subscribed ${ctrl.entityRows.length === 1 ? 'entity' : 'entities'}`}
         </span>
       </div>
 
       <ConnectionEntitiesTable
         connectionId={connectionId}
         rows={ctrl.filteredEntityRows}
-        transformations={ctrl.transformationsView.data ?? []}
         isLoading={ctrl.entitiesView.isLoading}
         isAuthPending={ctrl.isAuthPending}
         canWriteFlows={ctrl.canWriteFlows}

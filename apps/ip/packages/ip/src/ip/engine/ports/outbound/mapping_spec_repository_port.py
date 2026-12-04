@@ -23,14 +23,15 @@ class MappingSpecRepositoryPort(Protocol):
         """Retrieves a MappingSpec by ID for a tenant."""
         ...
 
-    async def get_latest_by_target(
+    async def get_by_target(
         self,
         *,
         tenant_id: str,
+        source_type: str,
         target_connection_id: str,
         target_entity_name: str,
     ) -> MappingSpec | None:
-        """Retrieves the latest version of a MappingSpec for a target connection and entity."""
+        """Retrieves the MappingSpec for a source type, target connection, and target entity."""
         ...
 
     async def list_by_tenant(
@@ -43,11 +44,6 @@ class MappingSpecRepositoryPort(Protocol):
         """Lists MappingSpecs for a tenant with optional filtering."""
         ...
 
-    async def delete(
-        self,
-        *,
-        tenant_id: str,
-        mapping_spec_id: str,
-    ) -> None:
-        """Deletes a MappingSpec record for a tenant."""
+    async def delete(self, spec: MappingSpec) -> None:
+        """Deletes a MappingSpec aggregate, draining domain events and changelog deltas."""
         ...

@@ -10,8 +10,8 @@ from ip.solutions.domains.tms.canonical import CanonicalCarrierDTO, CanonicalLoa
 from ip.solutions.domains.tms.models import TmsCarrierRecord, TmsLoadRecord
 from ip.solutions.domains.tms.repository import SqlAlchemyTmsDomainRepository
 from ip.solutions.domains.tms.transformers import (
-    MercuryGateCarrierTransformer,
-    MercuryGateLoadTransformer,
+    MercuryGateCarrierNormalizer,
+    MercuryGateLoadNormalizer,
 )
 
 
@@ -113,9 +113,9 @@ def test_tms_load_transformer_rejects_non_finite_weight() -> None:
         stream="loads",
         trace_id="ip_trc_02",
     )
-    transformer = MercuryGateLoadTransformer()
+    normalizer = MercuryGateLoadNormalizer()
     for bad_val in ("nan", float("inf"), 10**400):
-        res = transformer.transform(
+        res = normalizer.normalize(
             ReplicaSnapshot(
                 id="rep_tms_nan",
                 connection_id="conn_01",
@@ -138,9 +138,9 @@ def test_tms_load_transformer_rejects_non_finite_freight_charge() -> None:
         stream="loads",
         trace_id="ip_trc_02",
     )
-    transformer = MercuryGateLoadTransformer()
+    normalizer = MercuryGateLoadNormalizer()
     for bad_val in ("-inf", float("nan"), -(10**400)):
-        res = transformer.transform(
+        res = normalizer.normalize(
             ReplicaSnapshot(
                 id="rep_tms_nan",
                 connection_id="conn_01",
@@ -163,11 +163,10 @@ def test_mercury_gate_load_transformer_maps_valid_load() -> None:
         stream="loads",
         trace_id="ip_trc_02",
     )
-    transformer = MercuryGateLoadTransformer()
-    assert transformer.transformation_id == "tms.mercury_gate_load"
-    assert transformer.transformation_version == 2
+    normalizer = MercuryGateLoadNormalizer()
+    assert normalizer.normalizer_id == "tms.mercury_gate_load"
 
-    res = transformer.transform(
+    res = normalizer.normalize(
         ReplicaSnapshot(
             id="rep_tms_01",
             connection_id="conn_01",
@@ -203,11 +202,10 @@ def test_mercury_gate_carrier_transformer_maps_valid_carrier() -> None:
         stream="carriers",
         trace_id="ip_trc_03",
     )
-    transformer = MercuryGateCarrierTransformer()
-    assert transformer.transformation_id == "tms.mercury_gate_carrier"
-    assert transformer.transformation_version == 1
+    normalizer = MercuryGateCarrierNormalizer()
+    assert normalizer.normalizer_id == "tms.mercury_gate_carrier"
 
-    res = transformer.transform(
+    res = normalizer.normalize(
         ReplicaSnapshot(
             id="rep_tms_02",
             connection_id="conn_01",

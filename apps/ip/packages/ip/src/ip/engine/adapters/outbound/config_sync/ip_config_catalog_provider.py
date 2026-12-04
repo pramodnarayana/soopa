@@ -11,6 +11,7 @@ from database.config_changelog import (
     get_latest_config_changelog_cursor_in_session,
 )
 from ip.engine.domain.config_payloads import (
+    connection_entity_to_config_payload,
     connection_policy_to_config_payload,
     connection_to_config_payload,
     mapping_spec_to_config_payload,
@@ -94,6 +95,18 @@ class IpConfigCatalogProvider(ConfigCatalogProviderPort):
                     payload=connection_to_config_payload(c),
                 )
                 for c in sorted(conns, key=lambda x: x.id)
+            ]
+
+        if entity_type == IpConfigEntityType.CONNECTION_ENTITY:
+            entities = await uow.entities.list_by_tenant(tenant_id)
+            return [
+                self._wrap_entity(
+                    entity_type,
+                    entity_id=e.id,
+                    tenant_id=e.tenant_id,
+                    payload=connection_entity_to_config_payload(e),
+                )
+                for e in sorted(entities, key=lambda x: x.id)
             ]
 
         if entity_type == IpConfigEntityType.MAPPING_SPEC:

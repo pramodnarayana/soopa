@@ -69,6 +69,7 @@ class DeclarativeManifest:
     check_action: HttpActionSpec | None
     streams: Mapping[str, HttpActionSpec]
     write_actions: Mapping[str, HttpActionSpec] = field(default_factory=dict)
+    icon_url: str | None = None
 
 
 BLOCKED_HEADERS: frozenset[str] = frozenset(

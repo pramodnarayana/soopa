@@ -19,15 +19,17 @@ from ip.engine.adapters.inbound.api.dtos.trace_dtos import (
     NormalizedRecordHttpResponse,
     OutboundRecordHttpResponse,
     ReplicaRecordHttpResponse,
-    map_entity_mapping_to_http,
+    map_gem_dto_to_http,
     map_inbound_record_to_http,
     map_normalized_record_to_http,
     map_outbound_record_to_http,
     map_replica_record_to_http,
 )
+from ip.engine.application.use_cases.gem.gem_crosswalk_use_cases import (
+    ListGemEntriesQuery,
+    ListGemEntriesUseCase,
+)
 from ip.engine.application.use_cases.records import (
-    ListGlobalEntityMapQuery,
-    ListGlobalEntityMapUseCase,
     ListInboundRecordsQuery,
     ListInboundRecordsUseCase,
     ListNormalizedRecordsQuery,
@@ -143,9 +145,9 @@ async def list_gem_records(
     )
     log.info("ip_list_gem_records_http.received")
 
-    use_case = ListGlobalEntityMapUseCase(uow_provider=uow_provider)
+    use_case = ListGemEntriesUseCase(uow_provider=uow_provider)
     result = await use_case.execute(
-        ListGlobalEntityMapQuery(
+        ListGemEntriesQuery(
             tenant_id=ucp_tenant_id,
             entity_domain=entity_domain,
             source_connection_id=source_connection_id,
@@ -160,7 +162,7 @@ async def list_gem_records(
 
     entries = result.unwrap()
     log.info("ip_list_gem_records_http.completed", count=len(entries))
-    return [map_entity_mapping_to_http(e) for e in entries]
+    return [map_gem_dto_to_http(e) for e in entries]
 
 
 @router.get(

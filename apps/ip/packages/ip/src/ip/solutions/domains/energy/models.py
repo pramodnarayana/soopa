@@ -36,6 +36,7 @@ class MdmMeterReadingRecord(IpTenantBase):
         ),
         Index("idx_mdm_readings_sp", "tenant_id", "service_point_id"),
         Index("idx_mdm_readings_trace", "tenant_id", "trace_id"),
+        Index("idx_mdm_readings_source", "tenant_id", "source_connection_id", "source_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -47,10 +48,10 @@ class MdmMeterReadingRecord(IpTenantBase):
     replay_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_replica_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    transformation_id: Mapped[str] = mapped_column(
+    normalizer_id: Mapped[str] = mapped_column(
         String(128), nullable=False, default="energy.ami_meter_reading"
     )
-    transformation_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    source_id: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     meter_serial_number: Mapped[str] = mapped_column(String(128), nullable=False)
     service_point_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     reading_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -89,10 +90,9 @@ class MdmServicePointRecord(IpTenantBase):
     replay_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_replica_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    transformation_id: Mapped[str] = mapped_column(
+    normalizer_id: Mapped[str] = mapped_column(
         String(128), nullable=False, default="energy.ami_service_point"
     )
-    transformation_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     service_point_external_id: Mapped[str] = mapped_column(String(128), nullable=False)
     meter_serial_number: Mapped[str | None] = mapped_column(String(128), nullable=True)
     customer_external_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -132,10 +132,9 @@ class MdmBillingReadingRecord(IpTenantBase):
     replay_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_replica_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    transformation_id: Mapped[str] = mapped_column(
+    normalizer_id: Mapped[str] = mapped_column(
         String(128), nullable=False, default="energy.sap_billing_reading"
     )
-    transformation_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     reading_id: Mapped[str] = mapped_column(String(128), nullable=False)
     meter_serial_number: Mapped[str] = mapped_column(String(128), nullable=False)
     service_point_id: Mapped[str | None] = mapped_column(String(128), nullable=True)

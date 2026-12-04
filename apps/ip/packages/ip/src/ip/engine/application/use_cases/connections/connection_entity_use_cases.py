@@ -40,6 +40,7 @@ class ConnectionEntitySummaryDTO:
     tenant_id: str
     connection_id: str
     stream_name: str
+    canonical_entity_type: str | None
     sync_mode: SyncMode
     schedule: EntitySyncSchedule
     sync_from: EntitySyncFrom
@@ -75,6 +76,7 @@ class AddConnectionEntityCommand:
     sync_from: EntitySyncFrom = EntitySyncFrom.ALL
     sync_from_at: datetime | None = None
     is_enabled: bool = True
+    canonical_entity_type: str | None = None
     primary_key: tuple[str, ...] = ()
     fields: tuple[ConnectionEntityFieldDTO, ...] = ()
     cursor_field: str | None = None
@@ -92,6 +94,7 @@ class UpdateConnectionEntityCommand:
     sync_from: EntitySyncFrom | None = None
     sync_from_at: datetime | None = None
     is_enabled: bool | None = None
+    canonical_entity_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,7 @@ def _to_entity_dto(entity: ConnectionEntity) -> ConnectionEntitySummaryDTO:
         tenant_id=entity.tenant_id,
         connection_id=entity.connection_id,
         stream_name=entity.stream_name,
+        canonical_entity_type=entity.canonical_entity_type,
         sync_mode=entity.sync_mode,
         schedule=entity.schedule,
         sync_from=entity.sync_from,
@@ -210,6 +214,7 @@ class AddConnectionEntityUseCase:
                     fields=domain_fields if domain_fields else None,
                     cursor_field=command.cursor_field,
                     sync_mode=command.sync_mode,
+                    canonical_entity_type=command.canonical_entity_type,
                 )
                 entity = existing
             else:
@@ -222,6 +227,7 @@ class AddConnectionEntityUseCase:
                     sync_from=command.sync_from,
                     sync_from_at=command.sync_from_at,
                     is_enabled=command.is_enabled,
+                    canonical_entity_type=command.canonical_entity_type,
                     primary_key=command.primary_key,
                     fields=domain_fields,
                     cursor_field=command.cursor_field,
@@ -278,6 +284,7 @@ class UpdateConnectionEntityUseCase:
                 sync_from=command.sync_from,
                 sync_from_at=command.sync_from_at,
                 is_enabled=command.is_enabled,
+                canonical_entity_type=command.canonical_entity_type,
             )
             if upd_res.is_err:
                 err = upd_res.unwrap_err()

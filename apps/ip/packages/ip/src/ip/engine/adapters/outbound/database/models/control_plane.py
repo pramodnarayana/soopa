@@ -108,6 +108,7 @@ class ConnectionEntityRecord(IpGlobalBase):
     sync_from: Mapped[str] = mapped_column(String(32), nullable=False, default="all")
     sync_from_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    canonical_entity_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     primary_key: Mapped[list[str]] = mapped_column(
         JSONB,
         nullable=False,
@@ -172,34 +173,6 @@ class SyncRunRecord(IpGlobalBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
-class TransformationRecord(IpGlobalBase):
-    """Database record representation of the ip.transformations table."""
-
-    __tablename__ = "transformations"
-    __table_args__ = (
-        UniqueConstraint(
-            "tenant_id", "connection_id", "stream", name="uq_ip_transformation_stream"
-        ),
-        Index("ix_ip_transformations_conn", "connection_id"),
-        {"schema": "ip"},
-    )
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    connection_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("ip.connections.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    stream: Mapped[str] = mapped_column(String(128), nullable=False)
-    transformation_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    transformation_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    shadow_transformation_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    mode: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
 class StitchRecord(IpGlobalBase):
     """Database record representation of the ip.stitches table."""
 
@@ -261,10 +234,10 @@ class MappingSpecRecord(IpGlobalBase):
     __table_args__ = (
         UniqueConstraint(
             "tenant_id",
+            "source_type",
             "target_connection_id",
             "target_entity_name",
-            "version",
-            name="uq_ip_mapping_specs_tenant_target_version",
+            name="uq_ip_mapping_specs_tenant_target",
         ),
         Index("idx_ip_mapping_specs_lookup", "tenant_id", "source_type", "target_connection_id"),
         {"schema": "ip"},
@@ -283,7 +256,6 @@ class MappingSpecRecord(IpGlobalBase):
         nullable=False,
     )
     target_entity_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rules: Mapped[list[JsonDict]] = mapped_column(
         JSONB,
         nullable=False,
@@ -460,7 +432,6 @@ __all__ = [
     "MappingSpecRecord",
     "StitchRecord",
     "SyncRunRecord",
-    "TransformationRecord",
     "WebhookEndpointRecord",
     "WebhookEventRouteRecord",
 ]

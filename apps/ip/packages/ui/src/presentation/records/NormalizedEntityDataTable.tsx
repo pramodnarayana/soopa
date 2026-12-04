@@ -34,8 +34,11 @@ import {
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { useNormalizedRecordsQuery } from '../../application/use-record-queries';
+import { IpCapability } from '../../domain/capabilities';
 import type { ConnectionEntityField } from '../../domain/connection-entity';
 import type { NormalizedRecord } from '../../domain/trace';
+import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
+import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
 import { formatRelativeTimestamp, stringifyJsonPretty } from '../shared/status-mapping';
 
 export interface NormalizedEntityDataTableProps {
@@ -67,12 +70,7 @@ function formatDateCompact(isoString: string): string {
   }
 }
 
-const INTERNAL_METADATA_KEYS = new Set([
-  'transformation_id',
-  'transformation_version',
-  'extensions',
-  'canonical_id',
-]);
+const INTERNAL_METADATA_KEYS = new Set(['normalizer_id', 'extensions', 'canonical_id']);
 
 export function isRecordMatchingStream(record: NormalizedRecord, streamName: string): boolean {
   if (!streamName) return true;
@@ -99,15 +97,13 @@ export function isRecordMatchingStream(record: NormalizedRecord, streamName: str
     return true;
   }
 
-  // 3. Transformation ID match (e.g. "domain.entity_transform" contains "entity_transform")
-  const rawTransformId =
+  // 3. Normalizer ID match (e.g. "acme.record_alpha" contains "recordalpha")
+  const rawNormalizerId =
     record.canonicalData && typeof record.canonicalData === 'object'
-      ? String(
-          (record.canonicalData as Record<string, unknown>).transformation_id ?? '',
-        ).toLowerCase()
+      ? String((record.canonicalData as Record<string, unknown>).normalizer_id ?? '').toLowerCase()
       : '';
-  const transformId = rawTransformId.replace(/[^a-z0-9]/g, '');
-  if (transformId && (transformId.includes(sNorm) || (sStem && transformId.includes(sStem)))) {
+  const normalizerId = rawNormalizerId.replace(/[^a-z0-9]/g, '');
+  if (normalizerId && (normalizerId.includes(sNorm) || (sStem && normalizerId.includes(sStem)))) {
     return true;
   }
 
@@ -130,11 +126,13 @@ export function NormalizedEntityDataTable({
   primaryKey = [],
   onOpenTrace,
 }: NormalizedEntityDataTableProps) {
+  const { hasCapability } = useIpWorkspace();
+  const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
   const [search, setSearch] = useState('');
   const [selectedRecordJson, setSelectedRecordJson] = useState<string | null>(null);
   const [selectedRecordTitle, setSelectedRecordTitle] = useState<string>('');
 
-  const normalizedQuery = useNormalizedRecordsQuery({ connectionId, limit: 100 });
+  const normalizedQuery = useNormalizedRecordsQuery({ connectionId, limit: 100 }, canReadCanonical);
 
   // Filter records belonging to this specific stream
   const matchingRecords = useMemo<readonly NormalizedRecord[]>(() => {
@@ -390,6 +388,16 @@ export function NormalizedEntityDataTable({
       },
     },
   });
+
+  if (!canReadCanonical) {
+    return (
+      <IpAccessRestrictedCard
+        title="Normalized Records Restricted"
+        description="Inspecting synced canonical records requires canonical record read permissions in this tenant."
+        requiredCapability={IpCapability.RECORDS_CANONICAL_READ}
+      />
+    );
+  }
 
   return (
     <div className="space-y-3">

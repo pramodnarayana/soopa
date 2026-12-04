@@ -40,7 +40,7 @@ export function parseIpCreateConnectionSearchParams(
 }
 
 export interface IpConnectionDetailSearchParams {
-  readonly tab?: 'connection' | 'entities' | 'transformations';
+  readonly tab?: 'connection' | 'entities';
 }
 
 export function parseIpConnectionDetailSearchParams(
@@ -48,10 +48,7 @@ export function parseIpConnectionDetailSearchParams(
 ): IpConnectionDetailSearchParams {
   const rawTab = readNonEmptyString(search.tab);
   return {
-    tab:
-      rawTab === 'connection' || rawTab === 'entities' || rawTab === 'transformations'
-        ? rawTab
-        : undefined,
+    tab: rawTab === 'connection' || rawTab === 'entities' ? rawTab : undefined,
   };
 }
 
@@ -91,26 +88,17 @@ export function parseIpTracesSearchParams(search: Record<string, unknown>): IpTr
 export interface IpDataExplorerSearchParams {
   readonly connectionId?: string;
   readonly entity?: string;
+  readonly tab?: 'records' | 'gem';
 }
 
 export function parseIpDataExplorerSearchParams(
   search: Record<string, unknown>,
 ): IpDataExplorerSearchParams {
+  const rawTab = readNonEmptyString(search.tab);
   return {
     connectionId: readNonEmptyString(search.connectionId),
     entity: readNonEmptyString(search.entity),
-  };
-}
-
-export interface IpTransformationsSearchParams {
-  readonly connectionId?: string;
-}
-
-export function parseIpTransformationsSearchParams(
-  search: Record<string, unknown>,
-): IpTransformationsSearchParams {
-  return {
-    connectionId: readNonEmptyString(search.connectionId),
+    tab: rawTab === 'records' || rawTab === 'gem' ? rawTab : undefined,
   };
 }
 

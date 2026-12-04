@@ -226,7 +226,7 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
                 shopify_conn,
                 "orders",
                 "INCREMENTAL",
-                "every_15m",
+                "15m",
                 148200,
                 ["order_id"],
                 "updated_at",
@@ -236,7 +236,7 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
                 shopify_conn,
                 "invoices",
                 "INCREMENTAL",
-                "every_1h",
+                "1h",
                 84350,
                 ["invoice_id"],
                 "created_at",
@@ -246,7 +246,7 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
                 shopify_conn,
                 "customers",
                 "INCREMENTAL",
-                "every_1h",
+                "1h",
                 52100,
                 ["customer_id"],
                 "updated_at",
@@ -256,7 +256,7 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
                 oracle_conn,
                 "interval_readings",
                 "INCREMENTAL",
-                "every_15m",
+                "15m",
                 2450000,
                 ["reading_id", "interval_end_utc"],
                 "interval_end_utc",
@@ -266,7 +266,7 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
                 acme_conn,
                 "shipment_loads",
                 "INCREMENTAL",
-                "every_30m",
+                "1h",
                 18400,
                 ["load_id"],
                 "updated_at",
@@ -283,7 +283,7 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
                     created_at, updated_at
                 )
                 VALUES (
-                    $1, $2, $3, $4, $5, $6, 'ALL', true, $7::jsonb, '{}'::jsonb,
+                    $1, $2, $3, $4, $5, $6, 'all', true, $7::jsonb, '[]'::jsonb,
                     $8, '2026-11-23T11:00:00Z', $9, $10, $10, $10
                 )
                 ON CONFLICT (tenant_id, connection_id, stream_name) DO UPDATE SET
@@ -377,25 +377,49 @@ async def _seed_mapping_specs(conn: asyncpg.Connection, now: datetime) -> None:
         )
         map_id = f"map_shopify_sap_inv_{t_id[:8]}"
         rules = [
-            {"sourceField": "invoiceNumber", "targetField": "refDoc", "transform": "DIRECT"},
-            {"sourceField": "total", "targetField": "grossAmount", "transform": "NUMERIC"},
-            {"sourceField": "currency", "targetField": "currencyCode", "transform": "UPPERCASE"},
-            {"sourceField": "customerRef", "targetField": "customerId", "transform": "DIRECT"},
+            {
+                "target_field": "refDoc",
+                "rule_type": "DIRECT",
+                "source_field": "invoiceNumber",
+                "constant_value": None,
+                "gem_entity_domain": None,
+            },
+            {
+                "target_field": "grossAmount",
+                "rule_type": "DIRECT",
+                "source_field": "total",
+                "constant_value": None,
+                "gem_entity_domain": None,
+            },
+            {
+                "target_field": "currencyCode",
+                "rule_type": "DIRECT",
+                "source_field": "currency",
+                "constant_value": None,
+                "gem_entity_domain": None,
+            },
+            {
+                "target_field": "customerId",
+                "rule_type": "GEM_LOOKUP",
+                "source_field": "customerRef",
+                "constant_value": None,
+                "gem_entity_domain": "customer",
+            },
         ]
         await conn.execute(
             """
             INSERT INTO ip.mapping_specs (
                 id, tenant_id, name, description, source_type,
-                target_connection_id, target_entity_name, version,
+                target_connection_id, target_entity_name,
                 rules, is_active, created_at, updated_at
             )
             VALUES (
                 $1, $2, 'Shopify Invoices to SAP BAPI',
-                'Transforms canonical invoice events into SAP S/4HANA BAPI invoice structures',
-                'canonical.invoice.v1', $3, 'invoices', 1,
+                'Maps canonical invoice events into SAP S/4HANA BAPI invoice structures',
+                'canonical.invoice', $3, 'invoices',
                 $4::jsonb, true, $5, $5
             )
-            ON CONFLICT (tenant_id, target_connection_id, target_entity_name, version)
+            ON CONFLICT (tenant_id, source_type, target_connection_id, target_entity_name)
             DO UPDATE SET rules = EXCLUDED.rules, updated_at = EXCLUDED.updated_at;
             """,
             map_id,
@@ -441,11 +465,11 @@ async def _seed_stitches_and_configs(conn: asyncpg.Connection, now: datetime) ->
                 """
                 INSERT INTO ip.stitches (
                     id, tenant_id, canonical_event_type, target_workflow_id,
-                    name, description, mapping_spec_id, filter_conditions,
+                    name, description, mapping_spec_id, condition,
                     is_active, created_at, updated_at
                 )
                 VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, true, $8, $8
+                    $1, $2, $3, $4, $5, $6, $7, NULL, true, $8, $8
                 )
                 ON CONFLICT (id, tenant_id) DO UPDATE SET
                     name = EXCLUDED.name,
@@ -467,61 +491,6 @@ async def _seed_stitches_and_configs(conn: asyncpg.Connection, now: datetime) ->
         logger.info("control_plane_stitches_seeded", tenant_id=t_id, count=len(stitches))
 
 
-async def _seed_transformations(conn: asyncpg.Connection, now: datetime) -> None:
-    for t_id in TARGET_TENANTS:
-        shopify_conn = (
-            "conn_shopify_source_01"
-            if t_id == ACTIVE_TENANT_ID
-            else f"conn_shopify_source_01_{t_id[:8]}"
-        )
-        oracle_conn = (
-            "conn_oracle_mdm_01" if t_id == ACTIVE_TENANT_ID else f"conn_oracle_mdm_01_{t_id[:8]}"
-        )
-        transforms = [
-            (f"trn_orders_{t_id[:8]}", shopify_conn, "orders", "shopify.orders.to_gem", 1, 2),
-            (
-                f"trn_invoices_{t_id[:8]}",
-                shopify_conn,
-                "invoices",
-                "shopify.invoices.to_gem",
-                1,
-                None,
-            ),
-            (
-                f"trn_intervals_{t_id[:8]}",
-                oracle_conn,
-                "interval_readings",
-                "hes.interval.to_cim",
-                1,
-                None,
-            ),
-        ]
-        for trn_id, c_id, stream, trans_id, v, shadow_v in transforms:
-            await conn.execute(
-                """
-                INSERT INTO ip.transformations (
-                    id, tenant_id, connection_id, stream, transformation_id,
-                    transformation_version, mode, shadow_transformation_version,
-                    created_at, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, $8)
-                ON CONFLICT (id) DO UPDATE SET
-                    mode = 'ACTIVE',
-                    shadow_transformation_version = EXCLUDED.shadow_transformation_version,
-                    updated_at = EXCLUDED.updated_at;
-                """,
-                trn_id,
-                t_id,
-                c_id,
-                stream,
-                trans_id,
-                v,
-                shadow_v,
-                now,
-            )
-        logger.info("control_plane_transformations_seeded", tenant_id=t_id, count=len(transforms))
-
-
 async def pump_global_control_plane(conn: asyncpg.Connection) -> None:
     logger.info("control_plane_seeding_started")
     naive_now = datetime.now()
@@ -533,7 +502,6 @@ async def pump_global_control_plane(conn: asyncpg.Connection) -> None:
     await _seed_sync_runs(conn, now)
     await _seed_mapping_specs(conn, now)
     await _seed_stitches_and_configs(conn, now)
-    await _seed_transformations(conn, now)
     logger.info("control_plane_seeding_completed")
 
 
@@ -1442,18 +1410,21 @@ async def _seed_gem_records(conn: asyncpg.Connection, now: datetime) -> None:
                 """
                 INSERT INTO public.global_entity_map (
                     id, tenant_id, entity_domain, canonical_id, source_connection_id,
-                    source_entity_id, dest_connection_id, dest_entity_id, created_at,
+                    source_entity_id, dest_connection_id, dest_entity_id, match_status,
+                    created_at, updated_at,
                     trace_id, correlation_id, parent_trace_id, original_trace_id, replay_count
                 )
                 VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9,
+                    $1, $2, $3, $4, $5, $6, $7, $8, 'CONFIRMED',
+                    $9, $9,
                     $10, $11, NULL, $10, 0
                 )
-                ON CONFLICT (tenant_id, entity_domain, source_connection_id, source_entity_id)
+                ON CONFLICT (tenant_id, entity_domain, source_connection_id, source_entity_id, COALESCE(dest_connection_id, ''))
                 DO UPDATE SET
                     canonical_id = EXCLUDED.canonical_id,
                     dest_connection_id = EXCLUDED.dest_connection_id,
-                    dest_entity_id = EXCLUDED.dest_entity_id;
+                    dest_entity_id = EXCLUDED.dest_entity_id,
+                    updated_at = EXCLUDED.updated_at;
                 """,
                 gem_id,
                 t_id,

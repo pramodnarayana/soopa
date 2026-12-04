@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import structlog
 from config_sync.domain.checksum import compute_payload_checksum
 from config_sync.domain.enums import ConfigChangeAction
 from ip.engine.adapters.outbound.database.base_repository import GlobalSqlAlchemyRepository
@@ -16,10 +17,12 @@ from ip.engine.ports.outbound.mapping_spec_repository_port import MappingSpecRep
 from seedwork.domain.types import JsonDict
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
-from sqlalchemy import delete, desc, select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.config_changelog import record_config_changelog_entry
+
+logger = structlog.get_logger(__name__)
 
 
 class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRepositoryPort):
@@ -32,29 +35,33 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
     def _rules_to_domain(raw_rules: list[JsonDict]) -> tuple[MappingRule, ...]:
         result: list[MappingRule] = []
         for r in raw_rules:
-            rule_type_str = str(r.get("rule_type") or r.get("ruleType") or "DIRECT").upper()
+            raw_rule_type = r.get("rule_type")
+            rule_type_str = (
+                raw_rule_type.strip().upper()
+                if isinstance(raw_rule_type, str) and raw_rule_type.strip()
+                else ""
+            )
             try:
                 rule_type = MappingRuleType(rule_type_str)
-            except ValueError:
-                rule_type = MappingRuleType.DIRECT
+            except ValueError as exc:
+                logger.error(
+                    "mapping_spec_invalid_persisted_rule_type",
+                    rule_type=raw_rule_type,
+                    target_field=r.get("target_field"),
+                )
+                raise ValueError(
+                    f"Unsupported persisted MappingRuleType '{raw_rule_type}'."
+                ) from exc
 
+            raw_source = r.get("source_field")
+            raw_gem_domain = r.get("gem_entity_domain")
             result.append(
                 MappingRule(
-                    target_field=str(r.get("target_field") or r.get("targetField") or ""),
+                    target_field=str(r.get("target_field") or ""),
                     rule_type=rule_type,
-                    source_field=(
-                        str(r["source_field"])
-                        if "source_field" in r and r["source_field"] is not None
-                        else str(r["sourceField"])
-                        if "sourceField" in r and r["sourceField"] is not None
-                        else None
-                    ),
-                    constant_value=r.get("constant_value", r.get("constantValue")),
-                    expression=(
-                        str(r["expression"])
-                        if "expression" in r and r["expression"] is not None
-                        else None
-                    ),
+                    source_field=str(raw_source) if raw_source is not None else None,
+                    constant_value=r.get("constant_value"),
+                    gem_entity_domain=(str(raw_gem_domain) if raw_gem_domain is not None else None),
                 )
             )
         return tuple(result)
@@ -67,7 +74,7 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
                 "rule_type": r.rule_type.value,
                 "source_field": r.source_field,
                 "constant_value": r.constant_value,
-                "expression": r.expression,
+                "gem_entity_domain": r.gem_entity_domain,
             }
             for r in rules
         ]
@@ -82,7 +89,6 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
             source_type=record.source_type,
             target_connection_id=record.target_connection_id,
             target_entity_name=record.target_entity_name,
-            version=record.version,
             rules=SqlAlchemyMappingSpecRepository._rules_to_domain(record.rules),
             is_active=record.is_active,
         )
@@ -97,7 +103,6 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
             source_type=spec.source_type,
             target_connection_id=spec.target_connection_id,
             target_entity_name=spec.target_entity_name,
-            version=spec.version,
             rules=SqlAlchemyMappingSpecRepository._rules_to_orm(spec.rules),
             is_active=spec.is_active,
             created_at=now,
@@ -115,7 +120,6 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
         record.source_type = spec.source_type
         record.target_connection_id = spec.target_connection_id
         record.target_entity_name = spec.target_entity_name
-        record.version = spec.version
         record.rules = SqlAlchemyMappingSpecRepository._rules_to_orm(spec.rules)
         record.is_active = spec.is_active
         record.updated_at = now
@@ -147,6 +151,7 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
             checksum=compute_payload_checksum(payload),
             payload=dict(payload),
         )
+        await self.session.flush()
 
     async def get_by_id(
         self,
@@ -162,10 +167,11 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
         record = result.scalars().first()
         return self._to_domain_model(record) if record is not None else None
 
-    async def get_latest_by_target(
+    async def get_by_target(
         self,
         *,
         tenant_id: str,
+        source_type: str,
         target_connection_id: str,
         target_entity_name: str,
     ) -> MappingSpec | None:
@@ -173,11 +179,10 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
             select(MappingSpecRecord)
             .where(
                 MappingSpecRecord.tenant_id == tenant_id,
+                MappingSpecRecord.source_type == source_type,
                 MappingSpecRecord.target_connection_id == target_connection_id,
                 MappingSpecRecord.target_entity_name == target_entity_name,
-                MappingSpecRecord.is_active.is_(True),
             )
-            .order_by(desc(MappingSpecRecord.version))
             .limit(1)
         )
         result = await self.session.execute(stmt)
@@ -197,32 +202,35 @@ class SqlAlchemyMappingSpecRepository(GlobalSqlAlchemyRepository, MappingSpecRep
         if target_connection_id:
             stmt = stmt.where(MappingSpecRecord.target_connection_id == target_connection_id)
 
-        stmt = stmt.order_by(MappingSpecRecord.name.asc(), desc(MappingSpecRecord.version))
+        stmt = stmt.order_by(MappingSpecRecord.name.asc(), MappingSpecRecord.updated_at.desc())
         result = await self.session.execute(stmt)
         records = result.scalars().all()
         return [self._to_domain_model(r) for r in records]
 
-    async def delete(
-        self,
-        *,
-        tenant_id: str,
-        mapping_spec_id: str,
-    ) -> None:
-        """Deletes a MappingSpec record for a tenant and appends a DELETE changelog delta."""
-        stmt = delete(MappingSpecRecord).where(
-            MappingSpecRecord.id == mapping_spec_id,
-            MappingSpecRecord.tenant_id == tenant_id,
+    async def delete(self, spec: MappingSpec) -> None:
+        """Deletes a MappingSpec aggregate, draining domain events and changelog deltas."""
+        stmt = (
+            delete(MappingSpecRecord)
+            .where(
+                MappingSpecRecord.id == spec.id,
+                MappingSpecRecord.tenant_id == spec.tenant_id,
+            )
+            .returning(MappingSpecRecord.id)
         )
-        await self.session.execute(stmt)
-        tombstone: JsonDict = {"id": mapping_spec_id, "tenant_id": tenant_id}
+        deleted_res = await self.session.execute(stmt)
+        deleted_id = deleted_res.scalar_one_or_none()
+        self._drain_events(spec, default_tenant_id=spec.tenant_id)
+        if deleted_id is None:
+            return
         await record_config_changelog_entry(
             self.session,
             event_id=generate_id(SystemIdPrefix.GENERIC),
             app_id=IP_CONFIG_APP_ID,
-            tenant_id=tenant_id,
+            tenant_id=spec.tenant_id,
             entity_type=IpConfigEntityType.MAPPING_SPEC.value,
-            entity_id=mapping_spec_id,
+            entity_id=spec.id,
             action=ConfigChangeAction.DELETE.value,
-            checksum=compute_payload_checksum(tombstone),
-            payload=dict(tombstone),
+            checksum=compute_payload_checksum({}),
+            payload={},
         )
+        await self.session.flush()

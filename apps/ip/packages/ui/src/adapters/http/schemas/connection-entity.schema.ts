@@ -21,6 +21,7 @@ export const ConnectionEntityWireSchema = z.object({
   fields: z.array(ConnectionEntityFieldWireSchema).default([]),
   cursor_field: z.string().nullable().optional().default(null),
   cursor_value: z.string().nullable().optional().default(null),
+  canonical_entity_type: z.string().nullable().optional().default(null),
   records_synced_count: z.number().default(0),
   last_synced_at: z.string().nullable().optional().default(null),
   created_at: z.string(),

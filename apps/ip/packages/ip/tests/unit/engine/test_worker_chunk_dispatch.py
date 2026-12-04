@@ -29,10 +29,6 @@ from ip.engine.adapters.inbound.workers import (
     IpMultiShardStitchTickLoop,
     IpOrchestratorRouteRegistry,
 )
-from ip.engine.application.use_cases.normalization.auto_bind_default_transformation_use_case import (
-    AutoBindDefaultTransformationCommand,
-    AutoBindDefaultTransformationResultDTO,
-)
 from ip.engine.application.use_cases.normalization.process_inbound_range_use_case import (
     CanonicalChangeItemDTO,
 )
@@ -49,7 +45,6 @@ from ip.engine.bootstrap.workers import (
 )
 from ip.engine.domain.dispatch.enums import OutboundDispatchStatus
 from ip.engine.domain.enums import IpEventType, IpJobName, IpOutboxSource
-from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.domain.normalization.enums import NormalizationOutcome
 from ip.engine.domain.normalization.normalized_record import NormalizedRecord
 from ip.engine.domain.replication.enums import IngestionMode, SyncRunStatus
@@ -276,39 +271,6 @@ async def test_orchestrator_route_registry_handles_generation_completed_sweep() 
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_route_registry_handles_transformation_promoted_backfill() -> None:
-    uow = FakeDataPlaneUoW()
-    backfill_exec = FakeBackfillExecutor()
-    registry = IpOrchestratorRouteRegistry(
-        dp_uow_provider=FakeDataPlaneUoWProvider(uow),
-        normalize_use_case=FakeNormalizeExecutor(),
-        backfill_use_case=backfill_exec,
-        tiered_storage=FakeTieredStorage(),
-        stitch_dispatcher=FakeStitchDispatcher(),
-        stitch_worker_tick=FakeStitchTickExecutor(),
-    )
-    dispatcher = EventEnvelopeDispatcher()
-    registry.register_routes(dispatcher)
-
-    bf_env = EventEnvelope(
-        id="evt_bf_1",
-        source="ip.control_plane",
-        event_type=IpEventType.TRANSFORMATION_VERSION_PROMOTED.value,
-        tenant_id="t_01",
-        idempotency_key="idem_bf_1",
-        trace_id="tr_bf_1",
-        lane=EventProcessingLane.BULK,
-        payload={
-            "connection_id": "conn_01",
-            "stream": "records_alpha",
-            "transformation_id": "map_01",
-        },
-    )
-    assert await dispatcher.dispatch_envelope(bf_env) == ConsumerAction.ACK
-    assert len(backfill_exec.commands) == 1
-
-
-@pytest.mark.asyncio
 async def test_orchestrator_route_registry_handles_secondary_events_with_dlq_for_missing_shard() -> (
     None
 ):
@@ -354,23 +316,6 @@ async def test_orchestrator_route_registry_handles_secondary_events_with_dlq_for
         },
     )
     assert await dispatcher.dispatch_envelope(norm_env) == ConsumerAction.ACK
-
-    mb_env = EventEnvelope(
-        id="evt_mb_1",
-        source="ip.control_plane",
-        event_type=IpEventType.TRANSFORMATION_CHANGED.value,
-        tenant_id="t_01",
-        idempotency_key="idem_mb_1",
-        trace_id="tr_mb_1",
-        lane=EventProcessingLane.BULK,
-        payload={
-            "connection_id": "conn_01",
-            "stream": "records_alpha",
-            "transformation_id": "map_02",
-        },
-    )
-    assert await dispatcher.dispatch_envelope(mb_env) == ConsumerAction.ACK
-    assert len(backfill_exec.commands) == 1
 
     missing_env = EventEnvelope(
         id="evt_missing_shard",
@@ -684,58 +629,8 @@ async def test_ip_outbox_routers_route_processing_lanes_to_matching_publishers()
         lane=EventProcessingLane.REALTIME,
     )
     await cp_router.publish(entity_sub_evt)
-    assert [e.id for e in orch_rt.published] == ["e1", "e6"]
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_route_registry_dispatches_connection_entity_subscribed() -> None:
-    uow = FakeDataPlaneUoW()
-    uow_provider = FakeDataPlaneUoWProvider(uow)
-    recorded_commands: list[AutoBindDefaultTransformationCommand] = []
-
-    class _StubAutoBindExecutor:
-        async def execute(
-            self, command: AutoBindDefaultTransformationCommand
-        ) -> Result[AutoBindDefaultTransformationResultDTO, IpError]:
-            recorded_commands.append(command)
-            return Result.ok(
-                AutoBindDefaultTransformationResultDTO(
-                    bound=True,
-                    transformation_id="canonical.orders",
-                    transformation_version=1,
-                )
-            )
-
-    registry = IpOrchestratorRouteRegistry(
-        dp_uow_provider=uow_provider,
-        normalize_use_case=FakeNormalizeExecutor(),
-        backfill_use_case=FakeBackfillExecutor(),
-        auto_bind_transformation_use_case=_StubAutoBindExecutor(),
-    )
-    dispatcher = EventEnvelopeDispatcher()
-    registry.register_routes(dispatcher)
-
-    envelope = EventEnvelope(
-        id="evt_cent_sub_1",
-        source="ip.control_plane",
-        event_type=IpEventType.CONNECTION_ENTITY_SUBSCRIBED.value,
-        tenant_id="t_01",
-        idempotency_key="idem_cent_sub_1",
-        trace_id="tr_cent_01",
-        lane=EventProcessingLane.REALTIME,
-        payload={
-            "entity_id": "ip_cent_01",
-            "tenant_id": "t_01",
-            "connection_id": "conn_01",
-            "stream_name": "orders",
-        },
-    )
-    action = await dispatcher.dispatch_envelope(envelope)
-    assert action == ConsumerAction.ACK
-    assert len(recorded_commands) == 1
-    assert recorded_commands[0].tenant_id == "t_01"
-    assert recorded_commands[0].connection_id == "conn_01"
-    assert recorded_commands[0].stream_name == "orders"
+    assert [e.id for e in orch_rt.published] == ["e1"]
+    assert [e.id for e in events_pub.published] == ["e6"]
 
 
 def test_unified_worker_registry_resolves_all_four_ip_workers() -> None:
@@ -896,8 +791,7 @@ async def test_orchestrator_route_registry_executes_fused_range_with_in_memory_s
                 canonical_payload={"record_id": "REC-501", "amount": 75.0},
                 replica_id="rep_501",
                 replica_version=1,
-                transformation_id="map_alpha",
-                transformation_version=1,
+                normalizer_id="map_alpha",
                 trace_id="tr_range_501",
                 correlation_id="REC-501",
             ),
@@ -962,8 +856,7 @@ async def test_orchestrator_route_registry_suppresses_stitch_dispatch_at_max_cau
                 canonical_payload={"record_id": "REC-502", "amount": 50.0},
                 replica_id="rep_502",
                 replica_version=1,
-                transformation_id="map_alpha",
-                transformation_version=1,
+                normalizer_id="map_alpha",
                 trace_id="tr_range_502",
                 correlation_id="REC-502",
             ),
@@ -1199,8 +1092,7 @@ async def test_orchestrator_route_registry_wakes_tick_loop_without_inline_blocki
                 canonical_payload={"record_id": "REC-701", "amount": 10.0},
                 replica_id="rep_701",
                 replica_version=1,
-                transformation_id="map_alpha",
-                transformation_version=1,
+                normalizer_id="map_alpha",
                 trace_id="tr_range_701",
                 correlation_id="REC-701",
             ),

@@ -21,11 +21,16 @@ from ip.engine.application.use_cases.normalization.normalize_replica_record_use_
 from ip.engine.domain.constants import IpIdPrefix
 from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.domain.normalization.enums import NormalizationOutcome
+from ip.engine.domain.normalization.event_policies import (
+    REPROCESS_IDEMPOTENCY_POLICY,
+    STANDALONE_OUTBOX_EVENT_POLICY,
+)
 from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkProviderPort
 
 logger = structlog.get_logger(__name__)
 
 DEFAULT_BACKFILL_CHUNK_SIZE = 100
+MAX_BACKFILL_CHUNK_SIZE = 500
 BACKFILL_CHUNK_YIELD_SECONDS = 0.1
 
 
@@ -69,13 +74,14 @@ class BackfillStreamNormalizationUseCase:
         command: BackfillStreamNormalizationCommand,
     ) -> Result[BackfillStreamNormalizationResultDTO, IpError]:
         """Iterate over stream replica records in bounded chunks and normalize each record."""
+        chunk_size = max(1, min(command.chunk_size, MAX_BACKFILL_CHUNK_SIZE))
         trace_id = command.trace_id or generate_id(IpIdPrefix.TRACE.value)
         bound_logger: FilteringBoundLogger = logger.bind(
             tenant_id=command.tenant_id,
             connection_id=command.connection_id,
             stream=command.stream,
             trace_id=trace_id,
-            chunk_size=command.chunk_size,
+            chunk_size=chunk_size,
         )
         bound_logger.info("l3_stream_backfill_started")
 
@@ -108,46 +114,53 @@ class BackfillStreamNormalizationUseCase:
                     connection_id=command.connection_id,
                     stream=command.stream,
                     after_id=after_id,
-                    limit=command.chunk_size,
+                    limit=chunk_size,
                 )
+                if not chunk:
+                    break
 
-            if not chunk:
-                break
-
-            chunks_processed += 1
-            for replica in chunk:
-                norm_result = await self._normalize_use_case.execute(
-                    NormalizeReplicaRecordCommand(
-                        tenant_id=command.tenant_id,
-                        connection_id=command.connection_id,
-                        stream=command.stream,
-                        replica_record_id=replica.id,
-                        replica_version=replica.version,
-                        trace_id=trace_id,
-                        correlation_id=command.correlation_id or replica.correlation_id,
-                        original_trace_id=replica.trace_id,
+                chunks_processed += 1
+                for replica in chunk:
+                    norm_result = await self._normalize_use_case.normalize_replica_in_uow(
+                        uow=uow,
+                        command=NormalizeReplicaRecordCommand(
+                            tenant_id=command.tenant_id,
+                            connection_id=command.connection_id,
+                            stream=command.stream,
+                            replica_record_id=replica.id,
+                            replica_version=replica.version,
+                            trace_id=trace_id,
+                            correlation_id=command.correlation_id or replica.correlation_id,
+                            original_trace_id=replica.trace_id,
+                        ),
+                        replica=replica,
+                        event_policy=STANDALONE_OUTBOX_EVENT_POLICY,
+                        idempotency_policy=REPROCESS_IDEMPOTENCY_POLICY,
                     )
-                )
-                if norm_result.is_err:
-                    bound_logger.error(
-                        "l3_stream_backfill_record_failed",
-                        replica_record_id=replica.id,
-                        error=norm_result.unwrap_err().message,
-                    )
-                    return Result.err(norm_result.unwrap_err())
+                    if norm_result.is_err:
+                        bound_logger.error(
+                            "l3_stream_backfill_record_failed",
+                            replica_record_id=replica.id,
+                            error=norm_result.unwrap_err().message,
+                        )
+                        return Result.err(norm_result.unwrap_err())
 
-                dto = norm_result.unwrap()
-                processed_count += 1
-                if dto.outcome == NormalizationOutcome.NORMALIZED:
-                    normalized_count += 1
-                elif dto.outcome == NormalizationOutcome.REJECTED:
-                    rejected_count += 1
-                elif dto.outcome == NormalizationOutcome.TOMBSTONED:
-                    tombstoned_count += 1
-                else:
-                    skipped_count += 1
+                    dto = norm_result.unwrap()
+                    processed_count += 1
+                    if dto.outcome == NormalizationOutcome.NORMALIZED:
+                        normalized_count += 1
+                    elif dto.outcome == NormalizationOutcome.REJECTED:
+                        rejected_count += 1
+                    elif dto.outcome == NormalizationOutcome.TOMBSTONED:
+                        tombstoned_count += 1
+                    else:
+                        skipped_count += 1
+
+                await uow.commit()
 
             after_id = chunk[-1].id
+            if len(chunk) < chunk_size:
+                break
             await asyncio.sleep(BACKFILL_CHUNK_YIELD_SECONDS)
 
         bound_logger.info(

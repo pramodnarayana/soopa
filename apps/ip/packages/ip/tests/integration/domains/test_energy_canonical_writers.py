@@ -11,19 +11,13 @@ from database.types import GlobalSession, TenantSession
 from dependency_injector import providers
 from ip.engine.adapters.outbound.database.models.data_plane import IpDataPlaneOutboxRecord
 from ip.engine.adapters.outbound.database.tenant_resolver import SqlAlchemyIpTenantResolver
-from ip.engine.application.use_cases.normalization.bind_stream_transformation_use_case import (
-    BindStreamTransformationCommand,
-)
 from ip.engine.application.use_cases.normalization.normalize_replica_record_use_case import (
     NormalizeReplicaRecordCommand,
 )
 from ip.engine.bootstrap.container import Container, create_ip_control_plane_uow
 from ip.engine.domain.connection.connection import Connection
 from ip.engine.domain.connection.enums import AuthType
-from ip.engine.domain.normalization.enums import (
-    NormalizationOutcome,
-    TransformationMode,
-)
+from ip.engine.domain.normalization.enums import NormalizationOutcome
 from ip.engine.domain.replication.replica_record import ReplicaRecord
 from ip.solutions.bootstrap import (
     configure_solution_container,
@@ -66,10 +60,10 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
     conn = Connection(
         id=conn_id,
         tenant_id=seeded_ip_tenant,
-        app_id="itron_mdm",
-        name="Itron Smart Grid MDM",
+        app_id="landis_gyr",
+        name="Landis+Gyr Smart Grid MDM",
         auth_type=AuthType.BEARER_TOKEN,
-        public_config={"base_url": "https://api.itron.example.com"},
+        public_config={"base_url": "https://api.landis.example.com"},
         encrypted_credentials=b"enc",
         connection_fingerprint="fp_energy_001",
         created_at=now.isoformat(),
@@ -77,31 +71,6 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
     )
     await cp_uow.connections.save(conn)
     await cp_uow.commit()
-
-    bind_uc = container.bind_stream_transformation_use_case(control_plane_uow=cp_uow)
-    res_bind_reading = await bind_uc.execute(
-        BindStreamTransformationCommand(
-            tenant_id=seeded_ip_tenant,
-            connection_id=conn_id,
-            stream="meter_readings",
-            transformation_id="energy.ami_meter_reading",
-            transformation_version=2,
-            mode=TransformationMode.ACTIVE,
-        )
-    )
-    assert res_bind_reading.is_ok
-
-    res_bind_sp = await bind_uc.execute(
-        BindStreamTransformationCommand(
-            tenant_id=seeded_ip_tenant,
-            connection_id=conn_id,
-            stream="service_points",
-            transformation_id="energy.ami_service_point",
-            transformation_version=1,
-            mode=TransformationMode.ACTIVE,
-        )
-    )
-    assert res_bind_sp.is_ok
 
     reading_rep = ReplicaRecord.create(
         tenant_id=seeded_ip_tenant,
@@ -126,7 +95,7 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
     await dp_uow.replica_records.save(reading_rep)
     await dp_uow.commit()
 
-    norm_uc = container.normalize_replica_record_use_case(control_plane_uow=cp_uow)
+    norm_uc = container.normalize_replica_record_use_case()
     norm_reading_res = await norm_uc.execute(
         NormalizeReplicaRecordCommand(
             tenant_id=seeded_ip_tenant,
@@ -136,6 +105,7 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
             replica_version=reading_rep.version,
             trace_id="ip_trc_energy_700",
             correlation_id="MTR-700",
+            app_id="landis_gyr",
         )
     )
     assert norm_reading_res.is_ok
@@ -147,8 +117,7 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
     assert readings[0].kwh_delivered == 32.5
     assert readings[0].voltage_avg == 240.8
     assert readings[0].service_point_id == "SP-ERCOT-700"
-    assert readings[0].transformation_id == "energy.ami_meter_reading"
-    assert readings[0].transformation_version == 2
+    assert readings[0].normalizer_id == "energy.ami_meter_reading"
 
     sp_rep = ReplicaRecord.create(
         tenant_id=seeded_ip_tenant,
@@ -179,6 +148,7 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
             replica_version=sp_rep.version,
             trace_id="ip_trc_sp_700",
             correlation_id="SP-ERCOT-700",
+            app_id="landis_gyr",
         )
     )
     assert norm_sp_res.is_ok
@@ -189,8 +159,7 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
     saved_sp = await energy_repo.get_service_point_by_external_id(seeded_ip_tenant, "SP-ERCOT-700")
     assert saved_sp is not None
     assert saved_sp.meter_serial_number == "MTR-700"
-    assert saved_sp.transformation_id == "energy.ami_service_point"
-    assert saved_sp.transformation_version == 1
+    assert saved_sp.normalizer_id == "energy.ami_service_point"
 
     updated_readings = await energy_repo.list_readings_by_meter(seeded_ip_tenant, "MTR-700")
     assert len(updated_readings) == 1

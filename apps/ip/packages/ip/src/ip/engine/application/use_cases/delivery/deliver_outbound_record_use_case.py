@@ -1,7 +1,11 @@
-import contextlib
+"""Layer-5 Outbound Delivery Coordinator converged onto OutboundDeliveryLedgerService."""
+
+from __future__ import annotations
+
 import hashlib
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import structlog
@@ -12,6 +16,13 @@ from ip.engine.application.use_cases.connections.token_manager_service import (
     GetValidCredentialsCommand,
     ResolvedConnectionCredentialsDTO,
     TokenManagerService,
+)
+from ip.engine.application.use_cases.delivery.outbound_delivery_ledger_service import (
+    DELIVERED_OR_FAILED_SHORT_CIRCUIT_POLICY,
+    OutboundDeliveryLedgerService,
+    RecordDeliveryTransportFailureCommand,
+    StageOutboundIntentCommand,
+    StageOutboundIntentResult,
 )
 from ip.engine.domain.connection.enums import AuthType
 from ip.engine.domain.constants import (
@@ -43,8 +54,8 @@ from ip.engine.domain.exceptions import (
     ConnectorNotFoundError,
     IpError,
     Result,
-    TenantShardNotFoundError,
 )
+from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.inbound_record import (
     InboundBatchItemSpec,
@@ -55,11 +66,7 @@ from ip.engine.ports.outbound.connector_port import (
     WriteRecordCommand,
     WriteResultDTO,
 )
-from ip.engine.ports.outbound.tiered_storage_port import TieredStoragePort
-from ip.engine.ports.outbound.uow import (
-    IpDataPlaneUnitOfWorkPort,
-    IpDataPlaneUnitOfWorkProviderPort,
-)
+from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
 
@@ -149,56 +156,31 @@ def compute_deterministic_idempotency_key(command: DeliverOutboundRecordCommand)
 
 
 class DeliverOutboundRecordUseCase:
-    """Layer-5 Outbound Delivery Coordinator.
+    """Layer-5 Outbound Delivery Coordinator delegating ledger persistence to OutboundDeliveryLedgerService.
 
     Guarantees:
-    1. 2-Phase Idempotency Ledger: Short-circuits already-DELIVERED idempotency keys with zero
-       network calls, and stages `OutboundRecord(PENDING)` prior to external HTTP dispatch.
+    1. Converged Two-Phase Outbound Ledger: Shares `OutboundDeliveryLedgerService` with L5 HTTP/Kafka/SFTP
+       adapters for idempotency short-circuiting, IN_FLIGHT staging, and tiered S3 payload offloading.
     2. Coordinated OAuth2 Token Refresh + Reactive 401 Replay: Proactively refreshes expiring tokens
        under `TokenManagerService` lock and executes at most one reactive refresh + replay on HTTP 401.
-    3. Dual S3 Tiered Offloading: Offloads both request and response bodies >= 64 KB to S3.
-    4. First-Class Error Taxonomy: Classifies 429 (`Retry-After`), 5xx (`TRANSIENT`), 409 (`CONFLICT_IDEMPOTENT`),
-       and 4xx (`VALIDATION_ERROR` / `TERMINAL`) without raising exceptions.
+    3. Return-Leg Callback & Quarantine Atomicity: Commits return-leg `InboundRecord`, GEM destination
+       bindings, or `QuarantineRecord` atomically with the final ledger state transition.
     """
 
     def __init__(
         self,
         *,
-        tiered_storage: TieredStoragePort,
+        ledger: OutboundDeliveryLedgerService,
         token_manager: TokenManagerService,
         connectors: Mapping[str, DestinationConnectorPort],
-        data_plane_uow: IpDataPlaneUnitOfWorkPort | None = None,
-        data_plane_uow_provider: IpDataPlaneUnitOfWorkProviderPort | None = None,
         max_delivery_attempts: int = DEFAULT_MAX_DELIVERY_ATTEMPTS,
         max_causation_depth: int = DEFAULT_MAX_CAUSATION_DEPTH,
     ) -> None:
-        if data_plane_uow is None and data_plane_uow_provider is None:
-            raise ValueError("Either data_plane_uow or data_plane_uow_provider must be provided.")
-        self._tiered_storage = tiered_storage
+        self._ledger = ledger
         self._token_manager = token_manager
         self._connectors = connectors
-        self._data_plane_uow = data_plane_uow
-        self._data_plane_uow_provider = data_plane_uow_provider
         self._max_delivery_attempts = max(1, max_delivery_attempts)
         self._max_causation_depth = max(1, max_causation_depth)
-
-    @contextlib.asynccontextmanager
-    async def _open_uow(
-        self,
-        tenant_id: str,
-        shard_info: tuple[str, str] | None = None,
-    ) -> AsyncIterator[IpDataPlaneUnitOfWorkPort]:
-        if self._data_plane_uow is not None:
-            async with self._data_plane_uow as uow:
-                yield uow
-            return
-        assert self._data_plane_uow_provider is not None
-        assert shard_info is not None
-        shard_id, shard_dsn = shard_info
-        async with self._data_plane_uow_provider.get_data_plane_uow(
-            tenant_id, shard_id, shard_dsn
-        ) as uow:
-            yield uow
 
     async def _store_response_tier(
         self,
@@ -217,31 +199,15 @@ class DeliverOutboundRecordUseCase:
         if not raw_bytes:
             return write_result.response_body, None
 
-        stored = await self._tiered_storage.store(
+        is_inlined, inline_body, s3_key = await self._ledger.store_audit_payload(
             tenant_id=tenant_id,
             trace_id=trace_id,
             payload_bytes=raw_bytes,
             parsed_payload=write_result.response_body,
         )
-        if stored.is_inlined:
-            return stored.raw_payload, None
-        return None, stored.s3_key
-
-    async def _resolve_tenant_shard_info(
-        self, tenant_id: str
-    ) -> Result[tuple[str, str] | None, IpError]:
-        if self._data_plane_uow is not None or self._data_plane_uow_provider is None:
-            return Result.ok(None)
-        shard_info_res = await self._data_plane_uow_provider.resolve_shard_info(tenant_id)
-        if shard_info_res.is_err:
-            return Result.fail(
-                TenantShardNotFoundError(
-                    tenant_id=tenant_id,
-                    message=f"Tenant shard resolution failed for tenant {tenant_id}: {shard_info_res.unwrap_err().message}",
-                    details={"tenant_id": tenant_id},
-                )
-            )
-        return Result.ok(shard_info_res.unwrap())
+        if is_inlined:
+            return inline_body, None
+        return None, s3_key
 
     async def _build_return_leg_records(
         self,
@@ -294,7 +260,7 @@ class DeliverOutboundRecordUseCase:
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
-        return_leg_storage = await self._tiered_storage.store(
+        ret_inlined, ret_inline_body, ret_s3_key = await self._ledger.store_audit_payload(
             tenant_id=command.tenant_id,
             trace_id=return_leg_trace_id,
             payload_bytes=envelope_bytes,
@@ -319,9 +285,9 @@ class DeliverOutboundRecordUseCase:
             items=(
                 InboundBatchItemSpec(
                     payload_bytes=envelope_bytes,
-                    is_inlined=return_leg_storage.is_inlined,
-                    request_body=return_leg_storage.raw_payload,
-                    request_s3_key=return_leg_storage.s3_key,
+                    is_inlined=ret_inlined,
+                    request_body=ret_inline_body,
+                    request_s3_key=ret_s3_key,
                     external_event_id=f"retleg:{outbound_record.id}",
                 ),
             ),
@@ -334,121 +300,43 @@ class DeliverOutboundRecordUseCase:
             ingestion_mode=IngestionMode.RETURN_LEG_CALLBACK,
         )
 
-    async def _check_idempotency_short_circuit(
-        self,
-        command: DeliverOutboundRecordCommand,
-        shard_info: tuple[str, str] | None,
-        idempotency_key: str,
-    ) -> tuple[DeliverOutboundRecordResponse | None, OutboundRecord | None]:
-        async with self._open_uow(command.tenant_id, shard_info=shard_info) as uow:
-            existing = await uow.outbound_records.get_by_idempotency_key(
-                tenant_id=command.tenant_id,
-                connection_id=command.connection_id,
-                idempotency_key=idempotency_key,
-            )
-            if existing is None:
-                return None, None
-            if existing.status is OutboundDispatchStatus.DELIVERED:
-                logger.info(
-                    "outbound_delivery_deduplicated",
-                    tenant_id=command.tenant_id,
-                    connection_id=command.connection_id,
-                    outbound_record_id=existing.id,
-                    idempotency_key=idempotency_key,
-                    trace_id=existing.trace_id,
-                )
-                return (
-                    DeliverOutboundRecordResponse(
-                        outbound_record_id=existing.id,
-                        status=OutboundDispatchStatus.DELIVERED,
-                        trace_id=existing.trace_id,
-                        idempotency_key=idempotency_key,
-                        record_id=existing.external_record_id or command.record_id or "",
-                        destination_id=existing.external_record_id,
-                        response_status_code=existing.response_status_code,
-                        response_body=existing.response_body,
-                        response_s3_key=existing.response_s3_key,
-                        duration_ms=existing.duration_ms,
-                        was_deduplicated=True,
-                    ),
-                    existing,
-                )
-            if existing.status is OutboundDispatchStatus.FAILED:
-                logger.info(
-                    "outbound_delivery_quarantined_terminal_skipped",
-                    tenant_id=command.tenant_id,
-                    connection_id=command.connection_id,
-                    outbound_record_id=existing.id,
-                    idempotency_key=idempotency_key,
-                    trace_id=existing.trace_id,
-                )
-                return (
-                    DeliverOutboundRecordResponse(
-                        outbound_record_id=existing.id,
-                        status=OutboundDispatchStatus.FAILED,
-                        trace_id=existing.trace_id,
-                        idempotency_key=idempotency_key,
-                        record_id=existing.external_record_id or command.record_id or "",
-                        destination_id=existing.external_record_id,
-                        response_status_code=existing.response_status_code,
-                        response_body=existing.response_body,
-                        response_s3_key=existing.response_s3_key,
-                        duration_ms=existing.duration_ms,
-                        was_deduplicated=True,
-                        was_quarantined=True,
-                        error_message=existing.error_message,
-                    ),
-                    existing,
-                )
-            return None, existing
-
-    async def _stage_in_flight_record(
-        self,
+    @staticmethod
+    def _build_short_circuited_response(
         *,
+        staged: StageOutboundIntentResult,
         command: DeliverOutboundRecordCommand,
-        existing: OutboundRecord | None,
-        resolved_creds: ResolvedConnectionCredentialsDTO,
-        shard_info: tuple[str, str] | None,
         idempotency_key: str,
-        initial_target_url: str,
-        initial_headers: JsonDict,
-        payload_bytes: bytes,
-        req_storage_inlined: bool,
-        req_storage_body: JsonDict | None,
-        req_storage_s3_key: str | None,
-        trace_id: str,
-    ) -> OutboundRecord:
-        async with self._open_uow(command.tenant_id, shard_info=shard_info) as uow:
-            if existing is not None:
-                outbound_record = existing
-                outbound_record.mark_in_flight_attempt(attempt_number=command.attempt_number)
-            else:
-                outbound_record = OutboundRecord.create_pending(
-                    tenant_id=command.tenant_id,
-                    connection_id=command.connection_id,
-                    app_id=resolved_creds.app_id,
-                    stream_name=command.stream_name,
-                    operation=command.operation,
-                    idempotency_key=idempotency_key,
-                    external_record_id=command.record_id,
-                    target_url=initial_target_url,
-                    http_method="POST",
-                    payload_bytes=payload_bytes,
-                    is_inlined=req_storage_inlined,
-                    trace_id=trace_id,
-                    correlation_id=command.correlation_id,
-                    parent_trace_id=command.parent_trace_id,
-                    original_trace_id=command.original_trace_id,
-                    replay_count=command.replay_count,
-                    request_headers=initial_headers,
-                    request_body=req_storage_body,
-                    request_s3_key=req_storage_s3_key,
-                    attempt_number=command.attempt_number,
-                    causation_depth=command.causation_depth,
-                )
-            await uow.outbound_records.save(outbound_record)
-            await uow.commit()
-            return outbound_record
+    ) -> DeliverOutboundRecordResponse:
+        existing = staged.record
+        if staged.was_terminal_failure:
+            return DeliverOutboundRecordResponse(
+                outbound_record_id=existing.id,
+                status=OutboundDispatchStatus.FAILED,
+                trace_id=existing.trace_id,
+                idempotency_key=idempotency_key,
+                record_id=existing.external_record_id or command.record_id or "",
+                destination_id=existing.external_record_id,
+                response_status_code=existing.response_status_code,
+                response_body=existing.response_body,
+                response_s3_key=existing.response_s3_key,
+                duration_ms=existing.duration_ms,
+                was_deduplicated=True,
+                was_quarantined=True,
+                error_message=existing.error_message,
+            )
+        return DeliverOutboundRecordResponse(
+            outbound_record_id=existing.id,
+            status=OutboundDispatchStatus.DELIVERED,
+            trace_id=existing.trace_id,
+            idempotency_key=idempotency_key,
+            record_id=existing.external_record_id or command.record_id or "",
+            destination_id=existing.external_record_id,
+            response_status_code=existing.response_status_code,
+            response_body=existing.response_body,
+            response_s3_key=existing.response_s3_key,
+            duration_ms=existing.duration_ms,
+            was_deduplicated=True,
+        )
 
     async def _execute_connector_write(
         self,
@@ -457,11 +345,12 @@ class DeliverOutboundRecordUseCase:
         connector: DestinationConnectorPort,
         resolved_creds: ResolvedConnectionCredentialsDTO,
         idempotency_key: str,
+        trace_id: str,
     ) -> tuple[WriteResultDTO, bool]:
         merged_headers = dict(command.headers)
-        if command.trace_id:
-            merged_headers.setdefault("x-trace-id", command.trace_id)
-            merged_headers.setdefault("trace_id", command.trace_id)
+        if trace_id:
+            merged_headers.setdefault("x-trace-id", trace_id)
+            merged_headers.setdefault("trace_id", trace_id)
         if command.correlation_id:
             merged_headers.setdefault("x-correlation-id", command.correlation_id)
             merged_headers.setdefault("correlation_id", command.correlation_id)
@@ -476,7 +365,7 @@ class DeliverOutboundRecordUseCase:
             headers=merged_headers,
             correlation_id=command.correlation_id,
             attempt_number=command.attempt_number,
-            trace_id=command.trace_id,
+            trace_id=trace_id,
         )
         write_result = await connector.write_record(
             stream_name=command.stream_name,
@@ -518,6 +407,8 @@ class DeliverOutboundRecordUseCase:
         uow: IpDataPlaneUnitOfWorkPort,
         command: DeliverOutboundRecordCommand,
         external_id: str,
+        *,
+        trace_id: str,
     ) -> None:
         if not command.record_id:
             return
@@ -525,26 +416,48 @@ class DeliverOutboundRecordUseCase:
             tenant_id=command.tenant_id,
             canonical_id=command.record_id,
         )
-        if entity_maps:
-            for em in entity_maps:
-                em.bind_destination(
-                    dest_connection_id=command.connection_id,
-                    dest_entity_id=external_id,
-                )
-                await uow.entity_maps.save(em)
+        if not entity_maps:
             return
-        gem = await uow.entity_maps.get_by_source(
-            tenant_id=command.tenant_id,
-            entity_domain=command.stream_name,
-            source_connection_id=command.connection_id,
-            source_entity_id=command.record_id,
-        )
-        if gem is not None:
-            gem.bind_destination(
+        target = next(
+            (em for em in entity_maps if em.dest_connection_id == command.connection_id),
+            None,
+        ) or next((em for em in entity_maps if em.dest_connection_id is None), None)
+        if target is not None:
+            if target.source_connection_id == command.connection_id:
+                return
+            target.bind_destination(
                 dest_connection_id=command.connection_id,
                 dest_entity_id=external_id,
             )
-            await uow.entity_maps.save(gem)
+            await uow.entity_maps.save(target)
+            return
+        template = entity_maps[0]
+        if template.source_connection_id == command.connection_id:
+            return
+        new_entry = GlobalEntityMap.create(
+            tenant_id=command.tenant_id,
+            trace_id=trace_id or template.trace_id,
+            correlation_id=command.correlation_id or template.correlation_id,
+            entity_domain=template.entity_domain,
+            canonical_id=template.canonical_id,
+            source_connection_id=template.source_connection_id,
+            source_entity_id=template.source_entity_id,
+            dest_connection_id=command.connection_id,
+            dest_entity_id=external_id,
+            natural_key=template.natural_key,
+        )
+        await uow.entity_maps.save(new_entry)
+
+    @staticmethod
+    def _initial_http_method_for_operation(operation: str) -> str:
+        normalized = operation.strip().upper()
+        if normalized == HttpWriteOperation.DELETE.value:
+            return "DELETE"
+        if normalized == HttpWriteOperation.UPDATE.value:
+            return "PUT"
+        if normalized == "PATCH":
+            return "PATCH"
+        return "POST"
 
     async def _persist_delivered_outcome(
         self,
@@ -561,7 +474,7 @@ class DeliverOutboundRecordUseCase:
         resp_inline_body: JsonDict | None,
         resp_s3_key: str | None,
         was_token_refreshed: bool,
-    ) -> DeliverOutboundRecordResponse:
+    ) -> Result[DeliverOutboundRecordResponse, IpError]:
         status_code = write_result.response_status_code or 200
         outbound_record.mark_delivered(
             response_status_code=status_code,
@@ -586,13 +499,25 @@ class DeliverOutboundRecordUseCase:
             else ()
         )
         return_leg_id = return_leg_records[0].id if return_leg_records else None
-        async with self._open_uow(command.tenant_id, shard_info=shard_info) as uow:
-            await uow.outbound_records.save(outbound_record)
+
+        async def _extra_writes(uow: IpDataPlaneUnitOfWorkPort) -> None:
             if return_leg_records:
                 await uow.inbound_records.save_batch(return_leg_records)
             if external_id:
-                await self._bind_destination_entity_maps(uow, command, external_id)
-            await uow.commit()
+                await self._bind_destination_entity_maps(
+                    uow,
+                    command,
+                    external_id,
+                    trace_id=trace_id,
+                )
+
+        save_res = await self._ledger.save_and_commit(
+            outbound_record,
+            shard_info=shard_info,
+            extra_writes=_extra_writes,
+        )
+        if save_res.is_err:
+            return Result.fail(save_res.unwrap_err())
 
         logger.info(
             "outbound_delivery_succeeded",
@@ -605,21 +530,23 @@ class DeliverOutboundRecordUseCase:
             return_leg_inbound_record_id=return_leg_id,
             trace_id=trace_id,
         )
-        return DeliverOutboundRecordResponse(
-            outbound_record_id=outbound_record.id,
-            status=OutboundDispatchStatus.DELIVERED,
-            trace_id=trace_id,
-            idempotency_key=idempotency_key,
-            record_id=write_result.record_id or (command.record_id or ""),
-            destination_id=external_id,
-            response_status_code=status_code,
-            response_body=resp_inline_body,
-            response_s3_key=resp_s3_key,
-            duration_ms=write_result.duration_ms,
-            was_deduplicated=False,
-            was_token_refreshed=was_token_refreshed,
-            return_leg_inbound_record_id=return_leg_id,
-            failure_category=classification.failure_category,
+        return Result.ok(
+            DeliverOutboundRecordResponse(
+                outbound_record_id=outbound_record.id,
+                status=OutboundDispatchStatus.DELIVERED,
+                trace_id=trace_id,
+                idempotency_key=idempotency_key,
+                record_id=write_result.record_id or (command.record_id or ""),
+                destination_id=external_id,
+                response_status_code=status_code,
+                response_body=resp_inline_body,
+                response_s3_key=resp_s3_key,
+                duration_ms=write_result.duration_ms,
+                was_deduplicated=False,
+                was_token_refreshed=was_token_refreshed,
+                return_leg_inbound_record_id=return_leg_id,
+                failure_category=classification.failure_category,
+            )
         )
 
     async def execute(
@@ -629,19 +556,12 @@ class DeliverOutboundRecordUseCase:
         trace_id = command.trace_id or generate_id(IpIdPrefix.TRACE.value)
         idempotency_key = compute_deterministic_idempotency_key(command)
 
-        shard_res = await self._resolve_tenant_shard_info(command.tenant_id)
+        shard_res = await self._ledger.resolve_shard(command.tenant_id)
         if shard_res.is_err:
             return Result.fail(shard_res.unwrap_err())
-        shard_info = shard_res.value
+        shard_info = shard_res.unwrap()
 
-        # ── Phase 1A: Idempotency Short-Circuit Check ────────────────────────
-        short_circuit_resp, existing = await self._check_idempotency_short_circuit(
-            command, shard_info, idempotency_key
-        )
-        if short_circuit_resp is not None:
-            return Result.ok(short_circuit_resp)
-
-        # ── Phase 1B: Resolve & Proactively Refresh Credentials ──────────────
+        # ── Phase 1A: Resolve & Proactively Refresh Credentials ──────────────
         creds_res = await self._token_manager.get_valid_credentials(
             GetValidCredentialsCommand(
                 tenant_id=command.tenant_id,
@@ -665,18 +585,12 @@ class DeliverOutboundRecordUseCase:
             )
             return Result.fail(ConnectorNotFoundError.for_app(resolved_creds.app_id))
 
-        # ── Phase 1C: Stage PENDING OutboundRecord with Request Tiered Storage ─
+        # ── Phase 1B: Atomic Advisory-Locked Short-Circuit or IN_FLIGHT Stage ─
         payload_bytes = json.dumps(
             command.payload,
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
-        req_storage = await self._tiered_storage.store(
-            tenant_id=command.tenant_id,
-            trace_id=trace_id,
-            payload_bytes=payload_bytes,
-            parsed_payload=command.payload,
-        )
         base_url = str(
             resolved_creds.public_config.get("base_url")
             or resolved_creds.public_config.get("endpoint_url")
@@ -687,36 +601,85 @@ class DeliverOutboundRecordUseCase:
         extra_sensitive = [
             k for k in command.headers if k.lower() != command.idempotency_header_name.lower()
         ]
-        initial_headers: JsonDict = redact_sensitive_headers(
+        redacted_headers = redact_sensitive_headers(
             {
                 **command.headers,
                 command.idempotency_header_name: idempotency_key,
             },
             extra_sensitive_names=extra_sensitive,
         )
+        initial_headers_str = {str(k): str(v) for k, v in redacted_headers.items()}
 
-        outbound_record = await self._stage_in_flight_record(
-            command=command,
-            existing=existing,
-            resolved_creds=resolved_creds,
+        initial_http_method = self._initial_http_method_for_operation(command.operation)
+        staged_res = await self._ledger.stage_in_flight(
+            StageOutboundIntentCommand(
+                tenant_id=command.tenant_id,
+                connection_id=command.connection_id,
+                app_id=resolved_creds.app_id,
+                stream_name=command.stream_name,
+                target_url=initial_target_url,
+                http_method=initial_http_method,
+                operation=command.operation,
+                trace_id=trace_id,
+                correlation_id=command.correlation_id,
+                idempotency_key=idempotency_key,
+                attempt_number=command.attempt_number,
+                request_headers=initial_headers_str,
+                request_bytes=payload_bytes,
+                parsed_request_body=command.payload,
+                external_record_id=command.record_id,
+                parent_trace_id=command.parent_trace_id,
+                original_trace_id=command.original_trace_id,
+                replay_count=command.replay_count,
+                causation_depth=command.causation_depth,
+            ),
             shard_info=shard_info,
-            idempotency_key=idempotency_key,
-            initial_target_url=initial_target_url,
-            initial_headers=initial_headers,
-            payload_bytes=payload_bytes,
-            req_storage_inlined=req_storage.is_inlined,
-            req_storage_body=req_storage.raw_payload,
-            req_storage_s3_key=req_storage.s3_key,
-            trace_id=trace_id,
+            short_circuit_policy=DELIVERED_OR_FAILED_SHORT_CIRCUIT_POLICY,
         )
+        if staged_res.is_err:
+            return Result.fail(staged_res.unwrap_err())
+        staged = staged_res.unwrap()
+        if staged.was_deduplicated:
+            return Result.ok(
+                self._build_short_circuited_response(
+                    staged=staged,
+                    command=command,
+                    idempotency_key=idempotency_key,
+                )
+            )
+        outbound_record = staged.record
 
         # ── Phase 2A: Execute Outbound Write & Reactive 401 Single-Replay ────
-        write_result, was_token_refreshed = await self._execute_connector_write(
-            command=command,
-            connector=connector,
-            resolved_creds=resolved_creds,
-            idempotency_key=idempotency_key,
-        )
+        started_at = time.monotonic()
+        try:
+            write_result, was_token_refreshed = await self._execute_connector_write(
+                command=command,
+                connector=connector,
+                resolved_creds=resolved_creds,
+                idempotency_key=idempotency_key,
+                trace_id=trace_id,
+            )
+        except Exception as exc:
+            duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
+            logger.exception(
+                "outbound_delivery_connector_write_crashed",
+                tenant_id=command.tenant_id,
+                connection_id=command.connection_id,
+                outbound_record_id=outbound_record.id,
+                trace_id=trace_id,
+                duration_ms=duration_ms,
+            )
+            await self._ledger.record_transport_failure_safe(
+                RecordDeliveryTransportFailureCommand(
+                    record=outbound_record,
+                    error_message=str(exc),
+                    duration_ms=duration_ms,
+                    failure_category=OutboundFailureCategory.TRANSIENT,
+                    max_delivery_attempts=self._max_delivery_attempts,
+                    shard_info=staged.resolved_shard,
+                )
+            )
+            raise
 
         # ── Phase 2B: Offload Response (>= 64 KB) & Commit Final Audit State ─
         resp_inline_body, resp_s3_key = await self._store_response_tier(
@@ -732,18 +695,25 @@ class DeliverOutboundRecordUseCase:
 
         outbound_record.update_wire_target(
             target_url=write_result.target_url or initial_target_url,
-            http_method=write_result.http_method or "POST",
+            http_method=write_result.http_method or initial_http_method,
             request_headers=(
                 dict(write_result.request_headers)
                 if write_result.request_headers
-                else initial_headers
+                else dict(redacted_headers)
             ),
         )
 
         external_id = write_result.destination_id or write_result.record_id or command.record_id
 
-        if write_result.success or classification.is_success:
-            delivered_resp = await self._persist_delivered_outcome(
+        is_idempotent_conflict = (
+            classification.failure_category is OutboundFailureCategory.CONFLICT_IDEMPOTENT
+        )
+        is_delivered = (
+            write_result.success
+            and (classification.is_success or write_result.response_status_code is None)
+        ) or is_idempotent_conflict
+        if is_delivered:
+            return await self._persist_delivered_outcome(
                 command=command,
                 outbound_record=outbound_record,
                 resolved_creds=resolved_creds,
@@ -757,7 +727,6 @@ class DeliverOutboundRecordUseCase:
                 resp_s3_key=resp_s3_key,
                 was_token_refreshed=was_token_refreshed,
             )
-            return Result.ok(delivered_resp)
 
         return await self._persist_failed_outcome(
             command=command,
@@ -804,9 +773,11 @@ class DeliverOutboundRecordUseCase:
                     response_s3_key=resp_s3_key,
                     duration_ms=write_result.duration_ms,
                 )
-                async with self._open_uow(command.tenant_id, shard_info=shard_info) as uow:
-                    await uow.outbound_records.save(outbound_record)
-                    await uow.commit()
+                save_res = await self._ledger.save_and_commit(
+                    outbound_record, shard_info=shard_info
+                )
+                if save_res.is_err:
+                    return Result.fail(save_res.unwrap_err())
 
                 logger.warning(
                     "outbound_delivery_rate_limited",
@@ -857,9 +828,11 @@ class DeliverOutboundRecordUseCase:
                     failure_category=failure_cat.value,
                     retry_after_seconds=backoff_seconds,
                 )
-                async with self._open_uow(command.tenant_id, shard_info=shard_info) as uow:
-                    await uow.outbound_records.save(outbound_record)
-                    await uow.commit()
+                save_res = await self._ledger.save_and_commit(
+                    outbound_record, shard_info=shard_info
+                )
+                if save_res.is_err:
+                    return Result.fail(save_res.unwrap_err())
 
                 logger.warning(
                     "outbound_delivery_retry_scheduled",
@@ -920,10 +893,17 @@ class DeliverOutboundRecordUseCase:
             response_body=resp_inline_body,
             response_s3_key=resp_s3_key,
         )
-        async with self._open_uow(command.tenant_id, shard_info=shard_info) as uow:
-            await uow.outbound_records.save(outbound_record)
+
+        async def _save_quarantine(uow: IpDataPlaneUnitOfWorkPort) -> None:
             await uow.quarantine_records.save(quarantine_record)
-            await uow.commit()
+
+        save_res = await self._ledger.save_and_commit(
+            outbound_record,
+            shard_info=shard_info,
+            extra_writes=_save_quarantine,
+        )
+        if save_res.is_err:
+            return Result.fail(save_res.unwrap_err())
 
         logger.error(
             "outbound_delivery_quarantined",
@@ -963,12 +943,7 @@ class DeliverOutboundRecordUseCase:
         self,
         batch_command: DeliverOutboundBatchCommand,
     ) -> Result[DeliverOutboundBatchResponse, IpError]:
-        """Executes a batch of outbound mutations with per-item idempotency isolation.
-
-        Unlike n8n's `HttpRequestV3` (which re-executes all items from index 0 on retry),
-        each item in the batch is assigned an isolated idempotency key and `OutboundRecord`.
-        Retrying a partially-completed batch automatically skips already-DELIVERED items.
-        """
+        """Executes a batch of outbound mutations with per-item idempotency isolation."""
         results: list[DeliverOutboundRecordResponse] = []
         delivered_count = 0
         deduplicated_count = 0
@@ -1002,9 +977,29 @@ class DeliverOutboundRecordUseCase:
             )
             res = await self.execute(scoped_item)
             if res.is_err or res.value is None:
-                return Result.fail(
-                    res.error or ConnectionNotFoundError.for_id(batch_command.connection_id)
-                )
+                err = res.error or ConnectionNotFoundError.for_id(batch_command.connection_id)
+                if batch_command.failure_policy is BatchFailurePolicy.CONTINUE_ALL:
+                    failed_count += 1
+                    results.append(
+                        DeliverOutboundRecordResponse(
+                            outbound_record_id="",
+                            status=OutboundDispatchStatus.FAILED,
+                            trace_id=scoped_item.trace_id or "",
+                            idempotency_key=compute_deterministic_idempotency_key(scoped_item),
+                            record_id=scoped_item.record_id or "",
+                            destination_id=None,
+                            response_status_code=err.http_status,
+                            response_body=None,
+                            response_s3_key=None,
+                            duration_ms=0,
+                            was_deduplicated=False,
+                            failure_category=OutboundFailureCategory.TERMINAL,
+                            error_code=err.code.value,
+                            error_message=err.message,
+                        )
+                    )
+                    continue
+                return Result.fail(err)
 
             outcome = res.value
             results.append(outcome)

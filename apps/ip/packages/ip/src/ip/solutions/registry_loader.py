@@ -13,6 +13,9 @@ from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegi
 from seedwork.domain.types import JsonDict
 
 from ip.engine.adapters.outbound.stitches.ip_handler_registry import IpHandlerRegistry
+from ip.engine.adapters.outbound.stitches.mapped_delivery_handler import (
+    register_engine_built_in_handlers,
+)
 from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.handler_ports import (
     DeliveryResult,
@@ -104,7 +107,8 @@ def build_transactional_stitches() -> tuple[Stitch, ...]:
 
 
 def register_solution_handlers(registry: IpHandlerRegistrarPort) -> None:
-    """Register all vertical solution plain sync handlers into IpHandlerRegistrarPort."""
+    """Register all engine built-in and vertical solution plain sync handlers into IpHandlerRegistrarPort."""
+    register_engine_built_in_handlers(registry)
     register_transactional_handlers(registry)
     register_energy_handlers(registry)
     register_tms_handlers(registry)

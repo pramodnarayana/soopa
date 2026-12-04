@@ -502,7 +502,6 @@ async def test_ip_control_plane_to_data_plane_dynamic_watch_end_to_end(
                 source_type="shopify",
                 target_connection_id=conn_id,
                 target_entity_name="Order",
-                version=1,
                 rules=(
                     MappingRule(
                         target_field="external_id",

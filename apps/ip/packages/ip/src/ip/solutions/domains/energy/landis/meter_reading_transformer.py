@@ -1,4 +1,4 @@
-"""Pure L3 canonical transformers for AMI interval meter readings (`energy.ami_meter_reading`)."""
+"""Pure internal L3 canonical normalizer for Landis+Gyr AMI meter readings (`energy.ami_meter_reading`)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from ip.engine.domain.normalization.dtos import (
     TransformationResult,
 )
 from ip.engine.domain.normalization.enums import NormalizationRejectionReason
-from ip.engine.ports.outbound.transformer_port import TransformerPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerPort
 from ip.solutions.domains.energy.building_blocks.common import is_valid_iso_timestamp
 from ip.solutions.domains.energy.canonical import (
     EnergyEntityType,
@@ -25,24 +25,21 @@ from ip.solutions.domains.numeric import (
 )
 
 
-class AmiMeterReadingTransformerV1(TransformerPort):
-    """Version 1 pure transformer for AMI Smart Grid interval meter readings."""
+class LandisMeterReadingNormalizer(StreamNormalizerPort):
+    """Unversioned pure normalizer for Landis+Gyr AMI interval & billing meter readings."""
 
     @property
-    def transformation_id(self) -> str:
+    def normalizer_id(self) -> str:
         return "energy.ami_meter_reading"
-
-    @property
-    def transformation_version(self) -> int:
-        return 1
 
     @property
     def target_types(self) -> tuple[str, ...]:
         return (EnergyEntityType.MDM_METER_READING.value,)
 
-    def transform(
+    def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
+        _ = context
         payload = replica.data
         meter_serial = str(
             payload.get("meter_serial")
@@ -98,6 +95,8 @@ class AmiMeterReadingTransformerV1(TransformerPort):
 
         kwh_delivered = to_finite_float(payload.get("kwh_delivered"), 0.0)
         kwh_received = to_finite_float(payload.get("kwh_received"), 0.0)
+        voltage_avg = to_optional_finite_float(payload.get("voltage_avg"))
+        net_kwh = to_optional_finite_float(round(kwh_delivered - kwh_received, 4))
         interval_minutes = to_finite_int(payload.get("interval_minutes"), 15)
         quality_flag = str(payload.get("quality") or MeterReadingQualityFlag.VALIDATED.value)
         sp_id_raw = payload.get("service_point_id") or payload.get("spid")
@@ -125,6 +124,8 @@ class AmiMeterReadingTransformerV1(TransformerPort):
                         "interval_minutes": interval_minutes,
                         "kwh_delivered": kwh_delivered,
                         "kwh_received": kwh_received,
+                        "voltage_avg": voltage_avg,
+                        "net_kwh": net_kwh,
                         "quality_flag": quality_flag,
                     },
                     references=references,
@@ -133,57 +134,4 @@ class AmiMeterReadingTransformerV1(TransformerPort):
         )
 
 
-class AmiMeterReadingTransformerV2(TransformerPort):
-    """Version 2 pure transformer for AMI Smart Grid interval meter readings (adds voltage_avg and net_kwh)."""
-
-    @property
-    def transformation_id(self) -> str:
-        return "energy.ami_meter_reading"
-
-    @property
-    def transformation_version(self) -> int:
-        return 2
-
-    @property
-    def target_types(self) -> tuple[str, ...]:
-        return (EnergyEntityType.MDM_METER_READING.value,)
-
-    def transform(
-        self, replica: ReplicaSnapshot, context: TransformationContext
-    ) -> TransformationResult:
-        v1_res = AmiMeterReadingTransformerV1().transform(replica, context)
-        if v1_res.rejections or not v1_res.drafts:
-            return v1_res
-
-        base_draft = v1_res.drafts[0]
-        payload = replica.data
-        voltage_avg = to_optional_finite_float(payload.get("voltage_avg"))
-        kwh_delivered = to_finite_float(base_draft.fields.get("kwh_delivered"), 0.0)
-        kwh_received = to_finite_float(base_draft.fields.get("kwh_received"), 0.0)
-        net_kwh = to_optional_finite_float(round(kwh_delivered - kwh_received, 4))
-
-        updated_fields = dict(base_draft.fields)
-        updated_fields["voltage_avg"] = voltage_avg
-        updated_fields["net_kwh"] = net_kwh
-
-        return TransformationResult(
-            drafts=(
-                CanonicalDraft(
-                    canonical_type=base_draft.canonical_type,
-                    source_id=base_draft.source_id,
-                    fields=updated_fields,
-                    references=base_draft.references,
-                    extensions={"schema_revision": "v2"},
-                ),
-            )
-        )
-
-
-AmiMeterReadingTransformer = AmiMeterReadingTransformerV2
-
-
-__all__ = [
-    "AmiMeterReadingTransformer",
-    "AmiMeterReadingTransformerV1",
-    "AmiMeterReadingTransformerV2",
-]
+__all__ = ["LandisMeterReadingNormalizer"]

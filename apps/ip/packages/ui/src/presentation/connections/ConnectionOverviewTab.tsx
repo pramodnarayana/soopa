@@ -21,6 +21,7 @@ import { IpCapability } from '../../domain/capabilities';
 import type { Connection } from '../../domain/connection';
 import { ConnectionStatus, ConnectorPropertyKey } from '../../domain/enums';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
+import { ConnectorIcon } from '../shared/ConnectorIcon';
 import { formatRelativeTimestamp, mapConnectionStatusTone } from '../shared/status-mapping';
 import {
   isPropertyVisible,
@@ -218,9 +219,23 @@ export function ConnectionOverviewTab({
     <div className="p-6 bg-muted/20 rounded-xl border border-border">
       <form onSubmit={(e) => void handleSave(e)} className="space-y-6">
         <div className="flex justify-between items-center pb-4 border-b border-border">
-          <h3 className="text-xs font-semibold text-foreground uppercase tracking-wider">
-            Connection Details
-          </h3>
+          <div className="flex items-center gap-3 min-w-0">
+            <ConnectorIcon
+              appId={connection.appId}
+              displayName={specView.data?.displayName ?? connection.name}
+              iconUrl={specView.data?.iconUrl}
+              category={specView.data?.category}
+              size="sm"
+            />
+            <div className="min-w-0">
+              <h3 className="text-xs font-semibold text-foreground uppercase tracking-wider">
+                Connection Details
+              </h3>
+              <span className="block truncate font-mono text-[11px] text-muted-foreground">
+                {specView.data?.displayName ?? connection.appId} · {connection.appId}
+              </span>
+            </div>
+          </div>
           {canWriteFlows ? (
             <div className="flex items-center gap-2">
               <Button type="submit" size="sm" disabled={isSaving || !isDirty} className="text-xs">

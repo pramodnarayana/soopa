@@ -39,17 +39,12 @@ def upgrade() -> None:
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
         sa.Column(
-            "transformation_id",
+            "normalizer_id",
             sa.String(length=128),
             server_default="energy.ami_meter_reading",
             nullable=False,
         ),
-        sa.Column(
-            "transformation_version",
-            sa.Integer(),
-            server_default=sa.text("1"),
-            nullable=False,
-        ),
+        sa.Column("source_id", sa.String(length=255), server_default="", nullable=False),
         sa.Column("meter_serial_number", sa.String(length=128), nullable=False),
         sa.Column("service_point_id", sa.String(length=128), nullable=True),
         sa.Column("reading_timestamp", sa.DateTime(timezone=True), nullable=False),
@@ -68,6 +63,11 @@ def upgrade() -> None:
     )
     op.create_index("idx_mdm_readings_sp", "mdm_meter_readings", ["tenant_id", "service_point_id"])
     op.create_index("idx_mdm_readings_trace", "mdm_meter_readings", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_mdm_readings_source",
+        "mdm_meter_readings",
+        ["tenant_id", "source_connection_id", "source_id"],
+    )
 
     op.create_table(
         "mdm_service_points",
@@ -81,15 +81,9 @@ def upgrade() -> None:
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
         sa.Column(
-            "transformation_id",
+            "normalizer_id",
             sa.String(length=128),
             server_default="energy.ami_service_point",
-            nullable=False,
-        ),
-        sa.Column(
-            "transformation_version",
-            sa.Integer(),
-            server_default=sa.text("1"),
             nullable=False,
         ),
         sa.Column("service_point_external_id", sa.String(length=128), nullable=False),
@@ -121,15 +115,9 @@ def upgrade() -> None:
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
         sa.Column(
-            "transformation_id",
+            "normalizer_id",
             sa.String(length=128),
             server_default="energy.sap_billing_reading",
-            nullable=False,
-        ),
-        sa.Column(
-            "transformation_version",
-            sa.Integer(),
-            server_default=sa.text("1"),
             nullable=False,
         ),
         sa.Column("reading_id", sa.String(length=128), nullable=False),

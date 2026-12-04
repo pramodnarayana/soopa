@@ -3,7 +3,7 @@
 Verifies:
 - L1 Ingest (SAP S/4HANA / SAP Billing payload)
 - L2 Declarative Replication into replica_records
-- L3 Normalization via SapBillingReadingTransformer into NormalizedRecord
+- L3 Normalization via SapBillingReadingNormalizer into NormalizedRecord
 - L4 Canonical MDM Persistence into mdm_billing_readings via SqlAlchemyBillingReadingCanonicalWriter & SqlAlchemyEnergyDomainRepository
 - L4 -> L3 Projection via SqlAlchemyBillingReadingCanonicalReader (the exact query contract used by UI NormalizedEntityDataTable)
 - Unified trace lineage across ip_trace_events
@@ -56,7 +56,7 @@ from ip.solutions.domains.energy.canonical import (
 from ip.solutions.domains.energy.readers import SqlAlchemyBillingReadingCanonicalReader
 from ip.solutions.domains.energy.repository import SqlAlchemyEnergyDomainRepository
 from ip.solutions.domains.energy.sap.billing_reading_transformer import (
-    SapBillingReadingTransformer,
+    SapBillingReadingNormalizer,
 )
 from ip.solutions.domains.energy.writers import SqlAlchemyBillingReadingCanonicalWriter
 from seedwork.domain.types import JsonDict
@@ -151,8 +151,8 @@ async def test_sap_billing_readings_pipeline_e2e_on_postgres(
     assert replica.data["reading_id"] == "BILL-SAP-99901"
     assert replica.data["meter_serial"] == "MTR-SAP-999"
 
-    # 3. Layer 3: Transform replica to NormalizedRecord using SapBillingReadingTransformer
-    transformer = SapBillingReadingTransformer()
+    # 3. Layer 3: Normalize replica to NormalizedRecord using SapBillingReadingNormalizer
+    normalizer = SapBillingReadingNormalizer()
     replica_snapshot = ReplicaSnapshot(
         id=replica.id,
         connection_id=conn.id,
@@ -168,11 +168,11 @@ async def test_sap_billing_readings_pipeline_e2e_on_postgres(
         trace_id=trace_id,
         correlation_id="CORR-SAP-BILLING-99901",
     )
-    transform_res = transformer.transform(replica_snapshot, ctx)
-    assert len(transform_res.drafts) == 1
-    assert len(transform_res.rejections) == 0
+    norm_res = normalizer.normalize(replica_snapshot, ctx)
+    assert len(norm_res.drafts) == 1
+    assert len(norm_res.rejections) == 0
 
-    draft = transform_res.drafts[0]
+    draft = norm_res.drafts[0]
     assert draft.canonical_type == EnergyEntityType.MDM_BILLING_READING.value
     assert draft.fields["reading_id"] == "BILL-SAP-99901"
     assert draft.fields["meter_serial_number"] == "MTR-SAP-999"
@@ -206,8 +206,7 @@ async def test_sap_billing_readings_pipeline_e2e_on_postgres(
         fields=draft.fields,
         extensions={},
         trace_id=trace_id,
-        transformation_id="energy.sap_billing_reading",
-        transformation_version=1,
+        normalizer_id="energy.sap_billing_reading",
         replica_id=replica.id,
         replica_version=replica.version,
         correlation_id="CORR-SAP-BILLING-99901",

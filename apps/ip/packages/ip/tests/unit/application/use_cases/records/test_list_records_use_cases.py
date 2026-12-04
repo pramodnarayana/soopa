@@ -1,4 +1,4 @@
-"""Zero-mock unit tests for ListNormalizedRecordsUseCase, ListGlobalEntityMapUseCase, ListReplicaRecordsUseCase, and ListInboundRecordsUseCase."""
+"""Zero-mock unit tests for ListNormalizedRecordsUseCase, ListGemEntriesUseCase, ListReplicaRecordsUseCase, and ListInboundRecordsUseCase."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
+from ip.engine.application.use_cases.gem.gem_crosswalk_use_cases import (
+    ListGemEntriesQuery,
+    ListGemEntriesUseCase,
+)
 from ip.engine.application.use_cases.records.list_records_use_cases import (
-    ListGlobalEntityMapQuery,
-    ListGlobalEntityMapUseCase,
     ListInboundRecordsQuery,
     ListInboundRecordsUseCase,
     ListNormalizedRecordsQuery,
@@ -63,9 +65,12 @@ class FakeGemRepo:
         *,
         entity_domain: str | None = None,
         source_connection_id: str | None = None,
+        dest_connection_id: str | None = None,
+        match_status: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> Sequence[GlobalEntityMap]:
+        _ = (dest_connection_id, match_status)
         self.last_query = {
             "tenant_id": tenant_id,
             "entity_domain": entity_domain,
@@ -256,10 +261,10 @@ async def test_list_gem_entries_use_case_success() -> None:
     )
     uow = FakeDataPlaneUoW(gem_entries=[gem])
     provider = FakeUoWProvider(uow)
-    use_case = ListGlobalEntityMapUseCase(uow_provider=provider)
+    use_case = ListGemEntriesUseCase(uow_provider=provider)
 
     res = await use_case.execute(
-        ListGlobalEntityMapQuery(
+        ListGemEntriesQuery(
             tenant_id="ten_01",
             entity_domain="RECORD_ALPHA",
             source_connection_id="conn_source",

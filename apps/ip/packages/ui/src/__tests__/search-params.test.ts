@@ -9,7 +9,6 @@ import {
   parseIpStitchesSearchParams,
   parseIpStitchMapperSearchParams,
   parseIpTracesSearchParams,
-  parseIpTransformationsSearchParams,
 } from '../domain/search-params';
 
 describe('IP route search param parsers', () => {
@@ -79,12 +78,16 @@ describe('IP route search param parsers', () => {
     });
   });
 
-  it('parses data-explorer, transformations, intervals connectionId params', () => {
-    expect(parseIpDataExplorerSearchParams({ connectionId: 'conn_1' })).toEqual({
+  it('parses data-explorer plus intervals connectionId params', () => {
+    expect(parseIpDataExplorerSearchParams({ connectionId: 'conn_1', tab: 'gem' })).toEqual({
       connectionId: 'conn_1',
+      entity: undefined,
+      tab: 'gem',
     });
-    expect(parseIpTransformationsSearchParams({ connectionId: 'conn_2' })).toEqual({
-      connectionId: 'conn_2',
+    expect(parseIpDataExplorerSearchParams({ connectionId: 'conn_1', tab: 'invalid' })).toEqual({
+      connectionId: 'conn_1',
+      entity: undefined,
+      tab: undefined,
     });
     expect(parseIpIntervalsSearchParams({ connectionId: 'conn_3' })).toEqual({
       connectionId: 'conn_3',

@@ -16,6 +16,7 @@ from ip.engine.domain.connection.enums import (
     ApiKeyPlacement,
     AuthType,
     ConnectorPropertyKey,
+    EngineConnectorId,
     PaginationType,
     PropertyType,
 )
@@ -25,6 +26,7 @@ from ip.engine.domain.connection.http_spec import (
     HttpSourceSpec,
     HttpStreamDefinition,
 )
+from ip.engine.domain.constants import build_connector_icon_url
 from ip.engine.domain.dispatch.enums import HttpWriteOperation
 from ip.engine.domain.exceptions import (
     AuthenticationFailedError,
@@ -202,6 +204,11 @@ class GenericHttpConnector(BaseConnector):
             display_name="HTTP / REST API",
             category="API",
             description="Universal HTTP / REST API connector for SaaS and custom web endpoints.",
+            icon_url=(
+                build_connector_icon_url(EngineConnectorId.HTTP.value)
+                if self._app_id == EngineConnectorId.HTTP.value
+                else None
+            ),
             properties=[
                 ConnectorPropertyDTO(
                     name=ConnectorPropertyKey.BASE_URL.value,

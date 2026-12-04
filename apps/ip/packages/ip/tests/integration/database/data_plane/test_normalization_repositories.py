@@ -24,7 +24,6 @@ from ip.engine.domain.normalization.enums import (
 from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
-    NormalizationShadowDiffEntry,
     PendingReferenceEntry,
 )
 from ip.engine.domain.replication.replica_record import ReplicaRecord
@@ -43,8 +42,7 @@ async def test_normalization_ledger_repository_operations(
     v0 = await repo.get_latest_version(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
     )
     assert v0 is None
 
@@ -53,8 +51,7 @@ async def test_normalization_ledger_repository_operations(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
         replica_version=1,
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
         produced_canonical_refs=(
             ("canonical.record_alpha", "rec_1"),
             ("canonical.record_alpha", "rec_2"),
@@ -69,8 +66,7 @@ async def test_normalization_ledger_repository_operations(
     v1 = await repo.get_latest_version(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
     )
     assert v1 == 1
 
@@ -78,8 +74,7 @@ async def test_normalization_ledger_repository_operations(
     refs = await repo.get_produced_refs(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
     )
     assert len(refs) == 2
     assert ("canonical.record_alpha", "rec_1") in refs
@@ -90,8 +85,7 @@ async def test_normalization_ledger_repository_operations(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
         replica_version=2,
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
         produced_canonical_refs=(("canonical.record_alpha", "rec_1"),),
         outcome=NormalizationOutcome.NORMALIZED,
         trace_id="trc_ledg_2",
@@ -101,40 +95,17 @@ async def test_normalization_ledger_repository_operations(
     v2 = await repo.get_latest_version(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
     )
     assert v2 == 2
 
     refs_v2 = await repo.get_produced_refs(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
     )
     assert len(refs_v2) == 1
     assert refs_v2[0] == ("canonical.record_alpha", "rec_1")
-
-    # 6. Query latest produced refs across transformation versions
-    entry_m2 = NormalizationLedgerEntry.create(
-        tenant_id=seeded_ip_tenant,
-        replica_record_id="rep_test_1",
-        replica_version=3,
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=2,
-        produced_canonical_refs=(("canonical.record_alpha", "rec_cross_version"),),
-        outcome=NormalizationOutcome.NORMALIZED,
-        trace_id="trc_ledg_3",
-    )
-    await repo.record_entry(entry_m2)
-
-    latest_refs = await repo.get_latest_produced_refs(
-        tenant_id=seeded_ip_tenant,
-        replica_record_id="rep_test_1",
-        transformation_id="synthetic.record_alpha_v1",
-    )
-    assert len(latest_refs) == 1
-    assert latest_refs[0] == ("canonical.record_alpha", "rec_cross_version")
 
 
 @pytest.mark.asyncio
@@ -148,31 +119,13 @@ async def test_normalization_rejection_repository_records_rejection(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_rej_1",
         stream="records_alpha",
-        transformation_id="synthetic.record_alpha_v1",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
         reason_code=NormalizationRejectionReason.SCHEMA_VALIDATION_FAILED.value,
         field_path="quantity",
         detail="Value cannot be negative",
         trace_id="trc_rej_1",
     )
     await repo.record_rejection(rej)
-
-
-@pytest.mark.asyncio
-async def test_normalization_rejection_repository_records_shadow_diff(
-    tenant_session: TenantSession,
-    seeded_ip_tenant: str,
-) -> None:
-    repo = SqlAlchemyNormalizationRejectionRepository(tenant_session)
-
-    diff = NormalizationShadowDiffEntry.create(
-        tenant_id=seeded_ip_tenant,
-        replica_record_id="rep_diff_1",
-        candidate_version=2,
-        diff_data={"quantity": {"active": 10.0, "candidate": 10.5}},
-        trace_id="trc_diff_1",
-    )
-    await repo.record_shadow_diff(diff)
 
 
 @pytest.mark.asyncio

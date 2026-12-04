@@ -54,9 +54,6 @@ from ip.engine.ports.outbound.stitch_routing_decision_repository_port import (
 )
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
 from ip.engine.ports.outbound.trace_dashboard_query_port import TraceDashboardQueryPort
-from ip.engine.ports.outbound.transformation_repository_port import (
-    TransformationRepositoryPort,
-)
 from ip.engine.ports.outbound.webhook_endpoint_repository_port import (
     WebhookEndpointRepositoryPort,
 )
@@ -82,7 +79,6 @@ class IpControlPlaneUnitOfWorkPort(UnitOfWorkPort, Protocol):
     connection_policies: ConnectionPolicyRepositoryPort
     entities: ConnectionEntityRepositoryPort
     sync_runs: SyncRunRepositoryPort
-    transformations: TransformationRepositoryPort
     mapping_specs: MappingSpecRepositoryPort
     stitches: StitchRepositoryPort
     webhook_endpoints: WebhookEndpointRepositoryPort
@@ -124,6 +120,10 @@ class IpDataPlaneUnitOfWorkPort(UnitOfWorkPort, Protocol):
     async def stage_outbox_envelope(self, envelope: EventEnvelope) -> None:
         """Stages an EventEnvelope into the tenant shard transactional outbox (`public.ip_outbox`)."""
         ...
+
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        """Acquires a transaction-scoped advisory lock serializing concurrent writers on `lock_key`."""
+        return None
 
     def resolve_domain_repository(
         self, key: DomainRepositoryKey[TDomainRepo]

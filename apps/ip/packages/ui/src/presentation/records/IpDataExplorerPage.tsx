@@ -6,6 +6,10 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
 } from '@soopa/ui';
 import { useQueryClient } from '@tanstack/react-query';
 import { Filter, RefreshCw } from 'lucide-react';
@@ -14,6 +18,7 @@ import { ipQueryKeys } from '../../application/query-keys';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
 import { IpCapability } from '../../domain/capabilities';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
+import { IpGemCrosswalkPanel } from '../gem/IpGemCrosswalkPanel';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
 import { DataExplorer } from './DataExplorer';
@@ -21,15 +26,19 @@ import { DataExplorer } from './DataExplorer';
 export interface IpDataExplorerPageProps {
   readonly initialConnectionId?: string;
   readonly initialEntityKey?: string;
+  readonly initialTab?: 'records' | 'gem';
   readonly onConnectionChange?: (connectionId: string | undefined) => void;
   readonly onEntityChange?: (entityKey: string | undefined) => void;
+  readonly onTabChange?: (tab: 'records' | 'gem') => void;
 }
 
 export function IpDataExplorerPage({
   initialConnectionId,
   initialEntityKey,
+  initialTab,
   onConnectionChange,
   onEntityChange,
+  onTabChange,
 }: IpDataExplorerPageProps = {}) {
   const { tenantId, navigation, hasCapability } = useIpWorkspace();
   const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
@@ -40,10 +49,16 @@ export function IpDataExplorerPage({
     initialConnectionId || 'all',
   );
   const [prevInitialConnectionId, setPrevInitialConnectionId] = useState(initialConnectionId);
+  const [activeTab, setActiveTab] = useState<'records' | 'gem'>(initialTab ?? 'records');
+  const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
 
   if (initialConnectionId !== prevInitialConnectionId) {
     setPrevInitialConnectionId(initialConnectionId);
     setSelectedConnectionId(initialConnectionId || 'all');
+  }
+  if (initialTab !== prevInitialTab) {
+    setPrevInitialTab(initialTab);
+    setActiveTab(initialTab ?? 'records');
   }
 
   if (!canReadCanonical) {
@@ -66,6 +81,7 @@ export function IpDataExplorerPage({
       void connectionsQuery.refetch();
     }
     void queryClient.invalidateQueries({ queryKey: ipQueryKeys.records.all(tenantId) });
+    void queryClient.invalidateQueries({ queryKey: ipQueryKeys.gem.all(tenantId) });
     void queryClient.invalidateQueries({ queryKey: ipQueryKeys.intervals.all(tenantId) });
     void queryClient.invalidateQueries({ queryKey: ipQueryKeys.traces.all(tenantId) });
   };
@@ -121,16 +137,40 @@ export function IpDataExplorerPage({
         />
       ) : null}
 
-      <DataExplorer
-        connectionId={selectedConnectionId === 'all' ? undefined : selectedConnectionId}
-        initialEntityKey={initialEntityKey}
-        onEntityChange={onEntityChange}
-        onOpenTraceStitches={
-          canReadFlows && navigation.toTraceStitches
-            ? (traceId) => navigation.toTraceStitches?.(traceId)
-            : undefined
-        }
-      />
+      <Tabs
+        value={activeTab}
+        onValueChange={(next) => {
+          if (next === 'records' || next === 'gem') {
+            setActiveTab(next);
+            onTabChange?.(next);
+          }
+        }}
+        className="space-y-4"
+      >
+        <TabsList>
+          <TabsTrigger value="records">Synced Records</TabsTrigger>
+          <TabsTrigger value="gem">Identity Crosswalk (GEM)</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="records" className="pt-1">
+          <DataExplorer
+            connectionId={selectedConnectionId === 'all' ? undefined : selectedConnectionId}
+            initialEntityKey={initialEntityKey}
+            onEntityChange={onEntityChange}
+            onOpenTraceStitches={
+              canReadFlows && navigation.toTraceStitches
+                ? (traceId) => navigation.toTraceStitches?.(traceId)
+                : undefined
+            }
+          />
+        </TabsContent>
+
+        <TabsContent value="gem" className="pt-1">
+          <IpGemCrosswalkPanel
+            connectionId={selectedConnectionId === 'all' ? undefined : selectedConnectionId}
+          />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

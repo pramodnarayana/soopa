@@ -123,6 +123,7 @@ export function CreateConnectionPage({
         <CreateConnectionSpecStep
           key={specView.data.appId}
           spec={specView.data}
+          iconUrl={selectedApp?.iconUrl}
           defaultName={`${specView.data.displayName} Primary`}
           onChangeConnector={() => {
             setSelectedApp(null);

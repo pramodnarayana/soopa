@@ -9,6 +9,9 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 
 import pytest
+from ip.engine.adapters.outbound.config_sync.runtime_config_registry import (
+    InMemoryIpRuntimeConfigRegistry,
+)
 from ip.engine.application.use_cases.normalization.normalize_replica_record_use_case import (
     NormalizeReplicaRecordUseCase,
 )
@@ -24,11 +27,10 @@ from ip.engine.domain.normalization.dtos import (
     TransformationContext,
     TransformationResult,
 )
-from ip.engine.domain.normalization.enums import NormalizationOutcome, TransformationMode
+from ip.engine.domain.normalization.enums import NormalizationOutcome
 from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
-    NormalizationShadowDiffEntry,
     PendingReferenceEntry,
 )
 from ip.engine.domain.normalization.normalized_record import NormalizedRecord
@@ -36,9 +38,8 @@ from ip.engine.domain.normalization.policies import DefaultNormalizationErrorPol
 from ip.engine.domain.normalization.registries import (
     CanonicalEntityRegistry,
     CanonicalWriterRegistry,
-    TransformerRegistry,
+    StreamNormalizerRegistry,
 )
-from ip.engine.domain.normalization.transformation import Transformation
 from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.replication.enums import CursorKind, MergeOutcome, SyncMode
 from ip.engine.domain.replication.inbound_record import InboundBatchItemSpec, InboundRecord
@@ -80,10 +81,10 @@ from ip.engine.ports.outbound.replica_record_repository_port import (
 from ip.engine.ports.outbound.replica_rejection_repository_port import (
     ReplicaRejectionRepositoryPort,
 )
+from ip.engine.ports.outbound.runtime_config_registry_port import SyncedConnectionEntityDTO
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
-from ip.engine.ports.outbound.transformation_repository_port import TransformationRepositoryPort
-from ip.engine.ports.outbound.transformer_port import TransformerPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerPort
 from ip.engine.ports.outbound.uow import (
     DomainRepositoryKey,
     IpControlPlaneUnitOfWorkPort,
@@ -483,8 +484,8 @@ class _FakeTraceRepo(TraceRepositoryPort):
 
 class _TransactionalLedgerRepo(NormalizationLedgerRepositoryPort):
     def __init__(self, outbox: list[DomainEvent], traces: list[TraceEvent]) -> None:
-        self.committed: dict[tuple[str, str, str, int], NormalizationLedgerEntry] = {}
-        self.staged: dict[tuple[str, str, str, int], NormalizationLedgerEntry] = {}
+        self.committed: dict[tuple[str, str, str], NormalizationLedgerEntry] = {}
+        self.staged: dict[tuple[str, str, str], NormalizationLedgerEntry] = {}
         self._outbox = outbox
         self._traces = traces
 
@@ -493,13 +494,10 @@ class _TransactionalLedgerRepo(NormalizationLedgerRepositoryPort):
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
     ) -> int | None:
         merged = {**self.committed, **self.staged}
-        entry = merged.get(
-            (tenant_id, replica_record_id, transformation_id, transformation_version)
-        )
+        entry = merged.get((tenant_id, replica_record_id, normalizer_id))
         return entry.replica_version if entry else None
 
     async def get_produced_refs(
@@ -507,34 +505,17 @@ class _TransactionalLedgerRepo(NormalizationLedgerRepositoryPort):
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
     ) -> tuple[tuple[str, str], ...]:
         merged = {**self.committed, **self.staged}
-        entry = merged.get(
-            (tenant_id, replica_record_id, transformation_id, transformation_version)
-        )
+        entry = merged.get((tenant_id, replica_record_id, normalizer_id))
         return entry.produced_canonical_refs if entry else ()
-
-    async def get_latest_produced_refs(
-        self, *, tenant_id: str, replica_record_id: str, transformation_id: str
-    ) -> tuple[tuple[str, str], ...]:
-        merged = {**self.committed, **self.staged}
-        matches = [
-            e
-            for e in merged.values()
-            if e.tenant_id == tenant_id
-            and e.replica_record_id == replica_record_id
-            and e.transformation_id == transformation_id
-        ]
-        return matches[-1].produced_canonical_refs if matches else ()
 
     async def record_entry(self, entry: NormalizationLedgerEntry) -> None:
         key = (
             entry.tenant_id,
             entry.replica_record_id,
-            entry.transformation_id,
-            entry.transformation_version,
+            entry.normalizer_id,
         )
         self.staged[key] = entry
         self._outbox.extend(entry.domain_events)
@@ -553,13 +534,9 @@ class _TransactionalLedgerRepo(NormalizationLedgerRepositoryPort):
 class _FakeNormRejectionRepo(NormalizationRejectionRepositoryPort):
     def __init__(self) -> None:
         self.rejections: list[NormalizationRejectionEntry] = []
-        self.shadow_diffs: list[NormalizationShadowDiffEntry] = []
 
     async def record_rejection(self, rejection: NormalizationRejectionEntry) -> None:
         self.rejections.append(rejection)
-
-    async def record_shadow_diff(self, diff: NormalizationShadowDiffEntry) -> None:
-        self.shadow_diffs.append(diff)
 
 
 class _FakePendingRefRepo(PendingReferenceRepositoryPort):
@@ -653,30 +630,6 @@ class _FakeDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
             yield uow
 
 
-class _FakeTransformationRepo(TransformationRepositoryPort):
-    def __init__(self, mapping: dict[tuple[str, str, str], Transformation]) -> None:
-        self._mapping = mapping
-
-    async def get_by_stream(
-        self, *, tenant_id: str, connection_id: str, stream: str
-    ) -> Transformation | None:
-        return self._mapping.get((tenant_id, connection_id, stream))
-
-    async def save(self, transformation: Transformation) -> None:
-        self._mapping[
-            (transformation.tenant_id, transformation.connection_id, transformation.stream)
-        ] = transformation
-
-    async def list_by_connection(
-        self, *, tenant_id: str, connection_id: str
-    ) -> Sequence[Transformation]:
-        return [
-            t
-            for (tid, cid, _), t in self._mapping.items()
-            if tid == tenant_id and cid == connection_id
-        ]
-
-
 class _FakeEntityRepo(ConnectionEntityRepositoryPort):
     def __init__(
         self, entities: dict[tuple[str, str, str], ConnectionEntity] | None = None
@@ -697,6 +650,9 @@ class _FakeEntityRepo(ConnectionEntityRepositoryPort):
             if tid == tenant_id and cid == connection_id
         ]
 
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[ConnectionEntity]:
+        return [e for (tid, _, _), e in self.entities.items() if tid == tenant_id]
+
     async def save(self, entity: ConnectionEntity) -> None:
         self.entities[(entity.tenant_id, entity.connection_id, entity.stream_name)] = entity
 
@@ -712,10 +668,8 @@ class _FakeControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
 
     def __init__(
         self,
-        transformations: dict[tuple[str, str, str], Transformation],
         entities: ConnectionEntityRepositoryPort | None = None,
     ) -> None:
-        self.transformations = _FakeTransformationRepo(transformations)
         self.entities = entities if entities is not None else _FakeEntityRepo()
 
     async def __aenter__(self) -> _FakeControlPlaneUoW:
@@ -731,25 +685,21 @@ class _FakeControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
         pass
 
 
-class _OrderTransformer(TransformerPort):
+class _OrderNormalizer(StreamNormalizerPort):
     def __init__(self, *, fail_transient: bool = False, fail_on_call: int | None = None) -> None:
         self.call_count = 0
         self._fail_transient = fail_transient
         self._fail_on_call = fail_on_call
 
     @property
-    def transformation_id(self) -> str:
-        return "crm_order_to_canonical_v1"
-
-    @property
-    def transformation_version(self) -> int:
-        return 1
+    def normalizer_id(self) -> str:
+        return "crm.order"
 
     @property
     def target_types(self) -> tuple[str, ...]:
         return ("canonical.order.v1",)
 
-    def transform(
+    def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
         _ = context
@@ -788,8 +738,7 @@ class _OrderCanonicalWriter(CanonicalWriterPort):
         fields: JsonDict,
         extensions: JsonDict,
         trace_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         replica_id: str,
         replica_version: int,
         correlation_id: str | None = None,
@@ -799,8 +748,7 @@ class _OrderCanonicalWriter(CanonicalWriterPort):
     ) -> None:
         _ = (
             extensions,
-            transformation_id,
-            transformation_version,
+            normalizer_id,
             replica_id,
             replica_version,
             parent_trace_id,
@@ -873,25 +821,16 @@ def _build_fused_harness(
     *, fail_transient: bool = False, fail_on_call: int | None = None
 ) -> tuple[
     _TransactionalDataPlaneUoW,
-    _OrderTransformer,
+    _OrderNormalizer,
     _OrderCanonicalWriter,
     ProcessInboundRangeUseCase,
 ]:
     dp_uow = _TransactionalDataPlaneUoW()
     dp_provider = _FakeDataPlaneUoWProvider(dp_uow)
-    transformation = Transformation.create(
-        tenant_id="ten_01",
-        connection_id="conn_01",
-        stream="orders",
-        transformation_id="crm_order_to_canonical_v1",
-        transformation_version=1,
-        mode=TransformationMode.ACTIVE,
-    )
-    cp_uow = _FakeControlPlaneUoW({("ten_01", "conn_01", "orders"): transformation})
 
-    transformer = _OrderTransformer(fail_transient=fail_transient, fail_on_call=fail_on_call)
-    transformer_reg = TransformerRegistry()
-    transformer_reg.register(transformer)
+    normalizer = _OrderNormalizer(fail_transient=fail_transient, fail_on_call=fail_on_call)
+    normalizer_reg = StreamNormalizerRegistry()
+    normalizer_reg.register(normalizer, app_streams=(("crm_source", "orders"),))
 
     writer = _OrderCanonicalWriter()
     writer_reg: CanonicalWriterRegistry[CanonicalWriterPort] = CanonicalWriterRegistry()
@@ -902,20 +841,21 @@ def _build_fused_harness(
         CanonicalEntityDefinition(canonical_type="canonical.order.v1", schema_version=1)
     )
 
+    runtime_config = InMemoryIpRuntimeConfigRegistry()
     normalize_uc = NormalizeReplicaRecordUseCase(
-        control_plane_uow=cp_uow,
         data_plane_uow_provider=dp_provider,
-        transformer_registry=transformer_reg,
+        normalizer_registry=normalizer_reg,
         writer_registry=writer_reg,
         entity_registry=entity_reg,
         error_policy=DefaultNormalizationErrorPolicy(),
+        runtime_config_registry=runtime_config,
     )
     fused_uc = ProcessInboundRangeUseCase(
-        control_plane_uow=cp_uow,
         data_plane_uow_provider=dp_provider,
         normalize_use_case=normalize_uc,
+        runtime_config_registry=runtime_config,
     )
-    return dp_uow, transformer, writer, fused_uc
+    return dp_uow, normalizer, writer, fused_uc
 
 
 @pytest.mark.asyncio
@@ -1333,7 +1273,20 @@ async def test_process_inbound_range_resolves_subscribed_entity_stream_definitio
         primary_key=["order_number"],
         cursor_field="updated_at",
     ).unwrap()
-    await fused_uc._control_plane_uow.entities.save(entity)
+    assert fused_uc._runtime_config_registry is not None
+    fused_uc._runtime_config_registry.upsert_connection_entity(
+        SyncedConnectionEntityDTO(
+            id=entity.id,
+            tenant_id=entity.tenant_id,
+            connection_id=entity.connection_id,
+            stream_name=entity.stream_name,
+            sync_mode=entity.sync_mode.value,
+            is_enabled=entity.is_enabled,
+            primary_key=entity.primary_key,
+            cursor_field=entity.cursor_field,
+            canonical_entity_type=entity.canonical_entity_type,
+        )
+    )
 
     payload: JsonDict = {
         "id": "FALLBACK-ID-01",

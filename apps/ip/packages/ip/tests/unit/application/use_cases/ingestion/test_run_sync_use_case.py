@@ -116,6 +116,9 @@ class FakeConnectionEntityRepository(ConnectionEntityRepositoryPort):
             if e.tenant_id == tenant_id and e.connection_id == connection_id
         ]
 
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[ConnectionEntity]:
+        return [e for e in self.entities.values() if e.tenant_id == tenant_id]
+
     async def delete(self, entity: ConnectionEntity) -> None:
         self.entities.pop((entity.tenant_id, entity.connection_id, entity.stream_name), None)
 

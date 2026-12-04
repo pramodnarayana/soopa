@@ -28,6 +28,13 @@ class ConnectionEntityRepositoryPort(Protocol):
         """Lists all subscribed entities configured for a connection ordered by stream name."""
         ...
 
+    async def list_by_tenant(
+        self,
+        tenant_id: str,
+    ) -> Sequence[ConnectionEntity]:
+        """Lists all subscribed entities across all connections for a tenant."""
+        ...
+
     async def save(self, entity: ConnectionEntity) -> None:
         """Inserts or updates a ConnectionEntity aggregate and drains domain events."""
         ...

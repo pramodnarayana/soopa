@@ -61,6 +61,7 @@ class ConnectionEntity(AggregateRoot):
     sync_from: EntitySyncFrom = EntitySyncFrom.ALL
     sync_from_at: datetime | None = None
     is_enabled: bool = True
+    canonical_entity_type: str | None = None
     primary_key: tuple[str, ...] = ()
     fields: tuple[StreamField, ...] = ()
     cursor_field: str | None = None
@@ -82,6 +83,7 @@ class ConnectionEntity(AggregateRoot):
         sync_from: EntitySyncFrom = EntitySyncFrom.ALL,
         sync_from_at: datetime | None = None,
         is_enabled: bool = True,
+        canonical_entity_type: str | None = None,
         primary_key: Sequence[str] = (),
         fields: Sequence[StreamField] = (),
         cursor_field: str | None = None,
@@ -126,6 +128,11 @@ class ConnectionEntity(AggregateRoot):
             cursor_field.strip() if cursor_field and cursor_field.strip() else None
         )
         normalized_pk = tuple(pk.strip() for pk in primary_key if pk.strip())
+        normalized_canonical_type = (
+            canonical_entity_type.strip()
+            if canonical_entity_type and canonical_entity_type.strip()
+            else None
+        )
 
         entity = cls(
             id=generate_id(cls.ID_PREFIX),
@@ -137,6 +144,7 @@ class ConnectionEntity(AggregateRoot):
             sync_from=sync_from,
             sync_from_at=resolved_sync_from_at,
             is_enabled=is_enabled,
+            canonical_entity_type=normalized_canonical_type,
             primary_key=normalized_pk,
             fields=tuple(fields),
             cursor_field=normalized_cursor_field,
@@ -255,6 +263,7 @@ class ConnectionEntity(AggregateRoot):
         sync_from: EntitySyncFrom | None = None,
         sync_from_at: datetime | None = None,
         is_enabled: bool | None = None,
+        canonical_entity_type: str | None = None,
     ) -> Result[None, InvalidConnectionConfigError]:
         """Updates subscription policy fields while preserving runtime watermark state."""
         next_sync_from = sync_from if sync_from is not None else self.sync_from
@@ -281,6 +290,9 @@ class ConnectionEntity(AggregateRoot):
         self.sync_from_at = next_sync_from_at
         if is_enabled is not None:
             self.is_enabled = is_enabled
+        if canonical_entity_type is not None:
+            cleaned_type = canonical_entity_type.strip()
+            self.canonical_entity_type = cleaned_type if cleaned_type else None
         self.updated_at = datetime.now(UTC)
         self.add_domain_event(
             ConnectionEntityConfigurationUpdatedEvent(
@@ -303,6 +315,7 @@ class ConnectionEntity(AggregateRoot):
         fields: Sequence[StreamField] | None = None,
         cursor_field: str | None = None,
         sync_mode: SyncMode | None = None,
+        canonical_entity_type: str | None = None,
     ) -> None:
         """Refreshes cached field/key metadata from live connector discovery without resetting watermarks."""
         if primary_key is not None:
@@ -313,6 +326,9 @@ class ConnectionEntity(AggregateRoot):
             self.cursor_field = cursor_field.strip() if cursor_field.strip() else None
         if sync_mode is not None:
             self.sync_mode = sync_mode
+        if canonical_entity_type is not None:
+            cleaned_type = canonical_entity_type.strip()
+            self.canonical_entity_type = cleaned_type if cleaned_type else None
         self.updated_at = datetime.now(UTC)
 
     def advance_checkpoint(

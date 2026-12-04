@@ -37,6 +37,7 @@ from ip.engine.ports.outbound.connector_port import (
     StreamFieldDTO,
     StreamSchemaDTO,
 )
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerRegistryPort
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -62,6 +63,7 @@ class DiscoverCatalogUseCase(DiscoverCatalogExecutorPort):
         connectors: Mapping[str, ConnectorMetadataPort],
         *,
         token_manager: TokenManagerService | None = None,
+        normalizer_registry: StreamNormalizerRegistryPort | None = None,
     ) -> None:
         self._uow = uow
         self._cipher = cipher
@@ -70,6 +72,7 @@ class DiscoverCatalogUseCase(DiscoverCatalogExecutorPort):
             control_plane_uow=uow,
             cipher=cipher,
         )
+        self._normalizer_registry = normalizer_registry
 
     async def _resolve_credentials(
         self,
@@ -110,6 +113,53 @@ class DiscoverCatalogUseCase(DiscoverCatalogExecutorPort):
                 connection_id=connection_id,
             )
         return parsed_sync_modes
+
+    def _build_response_streams(
+        self,
+        *,
+        app_id: str,
+        domain_streams: list[StreamSchema],
+        dto_stream_lookup: Mapping[str, StreamSchemaDTO],
+    ) -> list[StreamSchemaDTO]:
+        response_streams: list[StreamSchemaDTO] = []
+        for ds in domain_streams:
+            source_stream = dto_stream_lookup.get(ds.name)
+            resolved_normalizer_id = (
+                source_stream.normalizer_id if source_stream is not None else None
+            )
+            resolved_canonical_type = (
+                source_stream.canonical_entity_type if source_stream is not None else None
+            )
+            if self._normalizer_registry is not None:
+                normalizer = self._normalizer_registry.resolve_for_stream(
+                    app_id=app_id,
+                    stream_name=ds.name,
+                    canonical_entity_type=resolved_canonical_type,
+                )
+                if not resolved_normalizer_id:
+                    resolved_normalizer_id = normalizer.normalizer_id
+                if not resolved_canonical_type and normalizer.target_types:
+                    resolved_canonical_type = normalizer.target_types[0]
+            response_streams.append(
+                StreamSchemaDTO(
+                    name=ds.name,
+                    fields=[
+                        StreamFieldDTO(
+                            name=f.name,
+                            data_type=f.data_type,
+                            nullable=f.nullable,
+                            description=f.description,
+                        )
+                        for f in ds.fields
+                    ],
+                    primary_key=list(ds.primary_key),
+                    cursor_field=ds.cursor_field,
+                    supported_sync_modes=[m.value for m in ds.supported_sync_modes],
+                    normalizer_id=resolved_normalizer_id,
+                    canonical_entity_type=resolved_canonical_type,
+                )
+            )
+        return response_streams
 
     @staticmethod
     def _parse_error_code(raw_code: str | None) -> IpErrorCode:
@@ -211,34 +261,11 @@ class DiscoverCatalogUseCase(DiscoverCatalogExecutorPort):
             )
 
         dto_stream_lookup = {s.name: s for s in catalog_dto.streams}
-        response_streams = [
-            StreamSchemaDTO(
-                name=ds.name,
-                fields=[
-                    StreamFieldDTO(
-                        name=f.name,
-                        data_type=f.data_type,
-                        nullable=f.nullable,
-                        description=f.description,
-                    )
-                    for f in ds.fields
-                ],
-                primary_key=list(ds.primary_key),
-                cursor_field=ds.cursor_field,
-                supported_sync_modes=[m.value for m in ds.supported_sync_modes],
-                default_transformation_id=(
-                    dto_stream_lookup[ds.name].default_transformation_id
-                    if ds.name in dto_stream_lookup
-                    else None
-                ),
-                default_transformation_version=(
-                    dto_stream_lookup[ds.name].default_transformation_version
-                    if ds.name in dto_stream_lookup
-                    else 1
-                ),
-            )
-            for ds in domain_streams
-        ]
+        response_streams = self._build_response_streams(
+            app_id=resolved.app_id,
+            domain_streams=domain_streams,
+            dto_stream_lookup=dto_stream_lookup,
+        )
 
         catalog_hash = compute_discovered_streams_hash(domain_streams)
         discovered_at = catalog_dto.discovered_at or datetime.now(UTC).isoformat()

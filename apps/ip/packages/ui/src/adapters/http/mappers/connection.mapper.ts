@@ -52,8 +52,8 @@ export function mapDiscoveredCatalogFromWire(wire: DiscoveredCatalogWire): Disco
       primaryKey: stream.primary_key,
       cursorField: stream.cursor_field,
       supportedSyncModes: stream.supported_sync_modes,
-      defaultTransformationId: stream.default_transformation_id,
-      defaultTransformationVersion: stream.default_transformation_version,
+      normalizerId: stream.normalizer_id,
+      canonicalEntityType: stream.canonical_entity_type,
       fields: stream.fields.map((field) => ({
         name: field.name,
         dataType: field.data_type,

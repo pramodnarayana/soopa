@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import structlog
 from seedwork.domain.types import JsonDict
 
+from ip.engine.domain.constants import IP_MAPPING_SPEC_ID_PAYLOAD_KEY
 from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.domain.stitch.routing_decision import (
     StitchRoutingDecision,
@@ -116,13 +117,18 @@ class DispatchCanonicalEventToStitchesUseCase:
             concurrency_key = (
                 stitch.extract_concurrency_key(command.payload) or command.correlation_id
             )
+            run_input_payload: JsonDict = (
+                {**command.payload, IP_MAPPING_SPEC_ID_PAYLOAD_KEY: stitch.mapping_spec_id}
+                if stitch.mapping_spec_id
+                else command.payload
+            )
             start_res = await self._orchestrator.start_run(
                 StartWorkflowRunCommand(
                     tenant_id=command.tenant_id,
                     workflow_id=stitch.target_workflow_id,
                     idempotency_key=idempotency_key,
                     concurrency_key=concurrency_key,
-                    input_payload=command.payload,
+                    input_payload=run_input_payload,
                     trace_id=command.trace_id,
                     correlation_id=command.correlation_id,
                     stitch_id=stitch.id,

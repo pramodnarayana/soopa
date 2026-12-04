@@ -49,7 +49,6 @@ from ip.engine.ports.outbound.connector_port import (
 )
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
-from ip.engine.ports.outbound.transformation_repository_port import TransformationRepositoryPort
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 from security.adapters.ciphers.aes_gcm_cipher import AesGcmCipher
 from seedwork.domain.types import JsonDict
@@ -85,7 +84,6 @@ class _FakeControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
     connections: ConnectionRepositoryPort
     entities: ConnectionEntityRepositoryPort
     sync_runs: SyncRunRepositoryPort
-    transformations: TransformationRepositoryPort
     stitches: StitchRepositoryPort
 
     def __init__(self) -> None:

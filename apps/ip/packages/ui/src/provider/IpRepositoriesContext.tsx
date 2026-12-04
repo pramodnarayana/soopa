@@ -1,11 +1,12 @@
 import type { FrontendLoggerPort } from '@soopa/ui';
 import { createContext, useContext } from 'react';
 import type { IpCapabilityValue } from '../domain/capabilities';
-import type { IpTracesSearchParams } from '../domain/search-params';
+import type { IpDataExplorerSearchParams, IpTracesSearchParams } from '../domain/search-params';
 import type { CatalogRepositoryPort } from '../ports/catalog-repository.port';
 import type { ConnectionEntityRepositoryPort } from '../ports/connection-entity-repository.port';
 import type { ConnectionRepositoryPort } from '../ports/connection-repository.port';
 import type { DashboardRepositoryPort } from '../ports/dashboard-repository.port';
+import type { GemRepositoryPort } from '../ports/gem-repository.port';
 import type { IntervalRepositoryPort } from '../ports/interval-repository.port';
 import type { MappingSpecRepositoryPort } from '../ports/mapping-spec-repository.port';
 import type { RecordRepositoryPort } from '../ports/record-repository.port';
@@ -13,7 +14,6 @@ import type { SimulatorRepositoryPort } from '../ports/simulator-repository.port
 import type { StitchRepositoryPort } from '../ports/stitch-repository.port';
 import type { SyncRunRepositoryPort } from '../ports/sync-run-repository.port';
 import type { TraceRepositoryPort } from '../ports/trace-repository.port';
-import type { TransformationRepositoryPort } from '../ports/transformation-repository.port';
 
 export interface IpRepositoriesBundle {
   readonly dashboard: DashboardRepositoryPort;
@@ -21,7 +21,7 @@ export interface IpRepositoriesBundle {
   readonly connections: ConnectionRepositoryPort;
   readonly entities: ConnectionEntityRepositoryPort;
   readonly syncRuns: SyncRunRepositoryPort;
-  readonly transformations: TransformationRepositoryPort;
+  readonly gem: GemRepositoryPort;
   readonly mappingSpecs: MappingSpecRepositoryPort;
   readonly stitches: StitchRepositoryPort;
   readonly traces: TraceRepositoryPort;
@@ -50,14 +50,13 @@ export interface IpNavigationPort {
   readonly toConnections: () => void;
   readonly toCreateConnection: (appId?: string) => void;
   readonly toConnectionDetail: (connectionId: string) => void;
-  readonly toTransformations: (connectionId?: string) => void;
   readonly toStitches: () => void;
   readonly toCreateStitch: () => void;
   readonly toEditStitch: (stitchId: string) => void;
   readonly toStitchDefinition: (workflowId: string, search?: StitchDefinitionNavParams) => void;
   readonly toStitchRun: (runId: string) => void;
   readonly toTraceStitches?: (traceId: string) => void;
-  readonly toDataExplorer?: (connectionId?: string) => void;
+  readonly toDataExplorer?: (connectionIdOrParams?: string | IpDataExplorerSearchParams) => void;
   readonly toIntervals?: (connectionId?: string) => void;
   readonly toStitchMapper?: (params?: StitchMapperParams) => void;
   readonly getTraceHref?: (traceId: string) => string;
@@ -67,6 +66,7 @@ export interface IpNavigationPort {
 
 export interface IpWorkspaceContextValue {
   readonly baseUrl?: string;
+  readonly assetBaseUrl?: string;
   readonly tenantId: string;
   readonly tenantSlug: string;
   readonly repositories: IpRepositoriesBundle;

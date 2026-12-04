@@ -17,6 +17,7 @@ from ip.engine.domain.connection.property_schema import (
     DropdownOption,
     OAuthConfig,
 )
+from ip.engine.domain.constants import build_connector_icon_url
 
 SALESFORCE_PROPERTY_SCHEMA = ConnectorPropertySchema(
     app_id="salesforce",
@@ -93,4 +94,5 @@ SALESFORCE_MANIFEST = DeclarativeManifest(
         "contacts": HttpActionSpec(path="/sobjects/Contact", method="POST"),
         "accounts": HttpActionSpec(path="/sobjects/Account", method="POST"),
     },
+    icon_url=build_connector_icon_url("salesforce"),
 )

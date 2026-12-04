@@ -30,7 +30,7 @@ def test_entity_map_mapper_updates_record_from_domain() -> None:
     )
     gem = SqlAlchemyGlobalEntityMapRepository._to_domain_model(gem_orm)
     gem.bind_destination("conn_sink", "SINK-01")
-    SqlAlchemyGlobalEntityMapRepository._update_record_from_domain(gem_orm, gem)
+    rebuilt_orm = SqlAlchemyGlobalEntityMapRepository._to_orm_model(gem)
 
-    assert gem_orm.dest_connection_id == "conn_sink"
-    assert gem_orm.dest_entity_id == "SINK-01"
+    assert rebuilt_orm.dest_connection_id == "conn_sink"
+    assert rebuilt_orm.dest_entity_id == "SINK-01"

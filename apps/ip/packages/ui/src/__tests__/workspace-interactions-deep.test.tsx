@@ -12,12 +12,12 @@ import {
 } from '../presentation/connections/ActiveConnectionCard';
 import { ConnectionEntitiesSyncTab } from '../presentation/connections/ConnectionEntitiesSyncTab';
 import { SimulatorEntitiesSection } from '../presentation/connections/SimulatorEntitiesSection';
+import { IpGemCrosswalkPanel } from '../presentation/gem/IpGemCrosswalkPanel';
 import { IpIntervalStreamsPage } from '../presentation/intervals/IpIntervalStreamsPage';
 import { DestinationSchemaMonacoEditor } from '../presentation/stitch-mapper/DestinationSchemaMonacoEditor';
 import { IpStitchFieldMapperPage } from '../presentation/stitch-mapper/IpStitchFieldMapperPage';
 import { IpStitchDefinitionPage } from '../presentation/stitches/IpStitchDefinitionPage';
 import { IpStitchesPage } from '../presentation/stitches/IpStitchesPage';
-import { IpTransformationsPage } from '../presentation/transformations/IpTransformationsPage';
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
@@ -38,8 +38,19 @@ beforeAll(() => {
       disconnect(): void {}
     };
   }
-  if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
-    Element.prototype.scrollIntoView = () => {};
+  if (typeof Element !== 'undefined') {
+    if (!Element.prototype.scrollIntoView) {
+      Element.prototype.scrollIntoView = () => {};
+    }
+    if (!Element.prototype.hasPointerCapture) {
+      Element.prototype.hasPointerCapture = () => false;
+    }
+    if (!Element.prototype.setPointerCapture) {
+      Element.prototype.setPointerCapture = () => {};
+    }
+    if (!Element.prototype.releasePointerCapture) {
+      Element.prototype.releasePointerCapture = () => {};
+    }
   }
 });
 
@@ -89,18 +100,31 @@ function renderDeep(
 }
 
 describe('IpStitchesPage with IpStitchDefinitionPage workflows', () => {
-  it('filters stitches by state while navigating to creation or mapper routes on IpStitchesPage', async () => {
+  it('filters stitches by lifecycle state on IpStitchesPage', async () => {
     const user = userEvent.setup();
-    const { harness } = renderDeep(<IpStitchesPage />);
+    renderDeep(<IpStitchesPage />);
 
     await screen.findByRole('heading', { name: /^Stitches$/i });
     await user.click(screen.getByRole('button', { name: /^Active \(/i }));
     await user.click(screen.getByRole('button', { name: /^Paused \(/i }));
     await user.click(screen.getByRole('button', { name: /^All \(/i }));
+    expect(screen.getByText(SEED_STITCH.canonicalEventType)).toBeTruthy();
+  });
 
+  it('navigates to stitch registration route from IpStitchesPage', async () => {
+    const user = userEvent.setup();
+    const { harness } = renderDeep(<IpStitchesPage />);
+
+    await screen.findByRole('heading', { name: /^Stitches$/i });
     await user.click(screen.getByRole('button', { name: /Register Stitch/i }));
     expect(harness.navigation.visited).toContain('/tenant/ip/stitches/new');
+  });
 
+  it('navigates to field mapper route from IpStitchesPage', async () => {
+    const user = userEvent.setup();
+    const { harness } = renderDeep(<IpStitchesPage />);
+
+    await screen.findByRole('heading', { name: /^Stitches$/i });
     await user.click(screen.getByRole('button', { name: /Stitch & Field Mapper/i }));
     expect(harness.navigation.visited).toContain('/tenant/ip/stitches/mapper');
   });
@@ -196,11 +220,28 @@ describe('SimulatorEntitiesSection with ActiveConnectionCard workflows', () => {
     });
   });
 
-  it('activates ActiveConnectionCard via link click, keyboard Enter, copy webhook, delete callback', async () => {
+  it('activates ActiveConnectionCard detail view on link click', async () => {
     const user = userEvent.setup();
     const onOpenDetail = vi.fn();
-    const onRequestDelete = vi.fn();
 
+    renderDeep(
+      <ActiveConnectionCard
+        connection={SEED_CONNECTION}
+        catalogApp={SEED_CATALOG_APPS[0]}
+        baseUrl="https://api.soopa.local"
+        tenantSlug="acme"
+        detailHref={`/tenant/ip/connections/${SEED_CONNECTION.id}`}
+        onOpenDetail={onOpenDetail}
+        onRequestDelete={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('link', { name: SEED_CONNECTION.name }));
+    expect(onOpenDetail).toHaveBeenCalledWith(SEED_CONNECTION.id);
+  });
+
+  it('activates ActiveConnectionCard detail view on keyboard Enter', () => {
+    const onOpenDetail = vi.fn();
     expect(shouldActivateCardOnKeyDown({ key: 'Enter', target: 'a', currentTarget: 'a' })).toBe(
       true,
     );
@@ -212,20 +253,33 @@ describe('SimulatorEntitiesSection with ActiveConnectionCard workflows', () => {
       <ActiveConnectionCard
         connection={SEED_CONNECTION}
         catalogApp={SEED_CATALOG_APPS[0]}
-        appIcon={<span>A</span>}
         baseUrl="https://api.soopa.local"
         tenantSlug="acme"
         detailHref={`/tenant/ip/connections/${SEED_CONNECTION.id}`}
         onOpenDetail={onOpenDetail}
-        onRequestDelete={onRequestDelete}
+        onRequestDelete={vi.fn()}
       />,
     );
 
-    await user.click(screen.getByRole('link', { name: SEED_CONNECTION.name }));
-    expect(onOpenDetail).toHaveBeenCalledWith(SEED_CONNECTION.id);
-
     fireEvent.keyDown(screen.getByRole('article'), { key: 'Enter' });
-    expect(onOpenDetail).toHaveBeenCalledTimes(2);
+    expect(onOpenDetail).toHaveBeenCalledWith(SEED_CONNECTION.id);
+  });
+
+  it('invokes delete callback on ActiveConnectionCard action button', async () => {
+    const user = userEvent.setup();
+    const onRequestDelete = vi.fn();
+
+    renderDeep(
+      <ActiveConnectionCard
+        connection={SEED_CONNECTION}
+        catalogApp={SEED_CATALOG_APPS[0]}
+        baseUrl="https://api.soopa.local"
+        tenantSlug="acme"
+        detailHref={`/tenant/ip/connections/${SEED_CONNECTION.id}`}
+        onOpenDetail={vi.fn()}
+        onRequestDelete={onRequestDelete}
+      />,
+    );
 
     await user.click(screen.getByRole('button', { name: /Copy Webhook/i }));
     await user.click(screen.getByRole('button', { name: `Delete ${SEED_CONNECTION.name}` }));
@@ -233,37 +287,94 @@ describe('SimulatorEntitiesSection with ActiveConnectionCard workflows', () => {
   });
 });
 
-describe('IpTransformationsPage workflows', () => {
-  it('promotes a shadow transformer candidate after explicit confirmation', async () => {
+describe('IpGemCrosswalkPanel workflows', () => {
+  it('confirms an unmatched destination mapping inline inside IpGemCrosswalkPanel', async () => {
     const user = userEvent.setup();
     const harness = createInMemoryIpWorkspaceSeed();
-    const promoteSpy = vi.spyOn(harness.repositories.transformations, 'promoteShadowVersion');
+    const confirmSpy = vi.spyOn(harness.repositories.gem, 'confirmGemMatch');
 
-    renderDeep(<IpTransformationsPage initialConnectionId={SEED_CONNECTION_ID} />, { harness });
+    renderDeep(<IpGemCrosswalkPanel />, { harness });
 
-    const promoteBtn = await screen.findByRole('button', { name: /Promote v2/i });
-    await user.click(promoteBtn);
+    await screen.findByText(/Global Entity Map \(GEM\) Crosswalk/i);
+    const editBtn = await screen.findByRole('button', { name: /Confirm|Edit/i });
+    await user.click(editBtn);
 
-    const confirmBtn = await screen.findByRole('button', { name: /Promote Version/i });
-    await user.click(confirmBtn);
+    const destInput = await screen.findByLabelText(/Destination entity ID for/i);
+    await user.clear(destInput);
+    await user.type(destInput, 'SAP-EQ-9001');
+
+    const saveBtn = await screen.findByRole('button', { name: /^Save$/i });
+    await user.click(saveBtn);
+
     await waitFor(() => {
-      expect(promoteSpy).toHaveBeenCalledWith(SEED_TENANT_ID, SEED_CONNECTION_ID, 'records_alpha');
+      expect(confirmSpy).toHaveBeenCalledWith(
+        SEED_TENANT_ID,
+        expect.any(String),
+        expect.objectContaining({ destEntityId: 'SAP-EQ-9001' }),
+      );
     });
   });
 
-  it('executes a dry-run preview in TransformationWorkbenchPanel', async () => {
+  it('triggers crosswalk reconciliation when clicking Reconcile Crosswalk', async () => {
     const user = userEvent.setup();
     const harness = createInMemoryIpWorkspaceSeed();
-    const previewSpy = vi.spyOn(harness.repositories.transformations, 'previewTransformation');
-
-    renderDeep(<IpTransformationsPage initialConnectionId={SEED_CONNECTION_ID} />, { harness });
-
-    await screen.findByRole('button', { name: /Configure Stream Transformation/i });
-    const previewBtn = await screen.findByRole('button', { name: /Run Dry-Run Preview/i });
-    await user.click(previewBtn);
-    await waitFor(() => {
-      expect(previewSpy).toHaveBeenCalledTimes(1);
+    const destConnectionId = 'ip_conn_target_02';
+    harness.connections.items.push({
+      ...SEED_CONNECTION,
+      id: destConnectionId,
+      name: 'Target ERP Connection',
     });
+    const reconcileSpy = vi.spyOn(harness.repositories.gem, 'reconcileGemCrosswalk');
+
+    renderDeep(<IpGemCrosswalkPanel connectionId={SEED_CONNECTION_ID} />, { harness });
+
+    const toggleBtn = await screen.findByRole('button', { name: /Reconcile Crosswalk/i });
+    await user.click(toggleBtn);
+
+    const domainInput = await screen.findByLabelText(/^Entity Domain$/i);
+    await user.type(domainInput, 'device');
+
+    const destTrigger = screen.getByLabelText(/^Target Connection$/i);
+    await user.click(destTrigger);
+    const destOption = await screen.findByRole('option', { name: /Target ERP Connection/i });
+    await user.click(destOption);
+
+    const keyInput = screen.getByLabelText(/^Natural Key Field$/i);
+    await user.type(keyInput, 'serial_number');
+
+    const runBtn = await screen.findByRole('button', { name: /Run Reconciliation/i });
+    await user.click(runBtn);
+
+    await waitFor(() => {
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        SEED_TENANT_ID,
+        expect.objectContaining({
+          entityDomain: 'device',
+          sourceConnectionId: SEED_CONNECTION_ID,
+          destConnectionId,
+          naturalKeyField: 'serial_number',
+        }),
+      );
+    });
+  });
+
+  it('rejects crosswalk reconciliation when source equals target connection', async () => {
+    const user = userEvent.setup();
+    const harness = createInMemoryIpWorkspaceSeed();
+    const reconcileSpy = vi.spyOn(harness.repositories.gem, 'reconcileGemCrosswalk');
+
+    renderDeep(<IpGemCrosswalkPanel connectionId={SEED_CONNECTION_ID} />, { harness });
+
+    const toggleBtn = await screen.findByRole('button', { name: /Reconcile Crosswalk/i });
+    await user.click(toggleBtn);
+
+    await user.type(await screen.findByLabelText(/^Entity Domain$/i), 'device');
+    await user.click(screen.getByLabelText(/^Target Connection$/i));
+    await user.click(await screen.findByRole('option', { name: new RegExp(SEED_CONNECTION.name) }));
+    await user.type(screen.getByLabelText(/^Natural Key Field$/i), 'serial_number');
+
+    await user.click(await screen.findByRole('button', { name: /Run Reconciliation/i }));
+    expect(reconcileSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -316,9 +427,72 @@ describe('Stitch Field Mapper, Sync Batch Trigger, Settlement Receipt workflows'
     await user.click(deployBtn);
 
     await waitFor(() => {
-      expect(saveSpecSpy).toHaveBeenCalledTimes(1);
-      expect(registerStitchSpy).toHaveBeenCalledTimes(1);
+      expect(saveSpecSpy).toHaveBeenCalledWith(
+        SEED_TENANT_ID,
+        expect.objectContaining({
+          targetConnectionId: SEED_CONNECTION_ID,
+          targetEntityName: 'records_alpha',
+          isActive: true,
+        }),
+      );
+      expect(registerStitchSpy).toHaveBeenCalledWith(
+        SEED_TENANT_ID,
+        expect.objectContaining({
+          targetConnectionId: SEED_CONNECTION_ID,
+          mappingSpecId: expect.any(String),
+          isActive: true,
+        }),
+      );
     });
+    expect(await screen.findByText(/View in Stitches Canvas/i)).toBeTruthy();
+  });
+
+  it('shows unresolved GEM banner after server preview in IpStitchFieldMapperPage', async () => {
+    const user = userEvent.setup();
+    const harness = createInMemoryIpWorkspaceSeed();
+    const previewSpy = vi
+      .spyOn(harness.repositories.mappingSpecs, 'previewMappingSpec')
+      .mockResolvedValue({
+        ok: true,
+        value: {
+          projectedPayload: { status: 'ACTIVE' },
+          unresolvedGemFields: [
+            {
+              targetField: 'asset_ref',
+              entityDomain: 'ASSET',
+              sourceValue: 'SRC-01',
+            },
+          ],
+        },
+      });
+
+    renderDeep(
+      <IpStitchFieldMapperPage
+        initialSourceConnectionId={SEED_CONNECTION_ID}
+        initialStreamName="records_alpha"
+        initialTargetConnectionId={SEED_CONNECTION_ID}
+        initialTargetTopic="records_alpha"
+      />,
+      { harness },
+    );
+
+    const previewBtn = await screen.findByRole('button', { name: /Test Preview/i });
+    await waitFor(() => {
+      expect(previewBtn.hasAttribute('disabled')).toBe(false);
+    });
+    await user.click(previewBtn);
+
+    await waitFor(() => {
+      expect(previewSpy).toHaveBeenCalledWith(
+        SEED_TENANT_ID,
+        expect.objectContaining({
+          sourceConnectionId: SEED_CONNECTION_ID,
+          targetConnectionId: SEED_CONNECTION_ID,
+        }),
+      );
+    });
+    expect(await screen.findByText(/1 GEM lookup field\(s\) unresolved/i)).toBeTruthy();
+    expect(screen.getByPlaceholderText(/Sample destination ID/i)).toBeTruthy();
   });
 
   it('triggers batch sync for selected entities in ConnectionEntitiesSyncTab', async () => {
@@ -340,7 +514,13 @@ describe('Stitch Field Mapper, Sync Batch Trigger, Settlement Receipt workflows'
     const syncBtn = await screen.findByRole('button', { name: /Sync Selected \(1\)/i });
     await user.click(syncBtn);
     await waitFor(() => {
-      expect(syncSpy).toHaveBeenCalledTimes(1);
+      expect(syncSpy).toHaveBeenCalledWith(
+        SEED_TENANT_ID,
+        SEED_CONNECTION_ID,
+        expect.objectContaining({
+          streamName: 'records_alpha',
+        }),
+      );
     });
   });
 

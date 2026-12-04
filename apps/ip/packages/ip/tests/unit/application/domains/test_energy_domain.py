@@ -12,16 +12,16 @@ from ip.solutions.domains.energy.canonical import (
     CanonicalServicePointDTO,
 )
 from ip.solutions.domains.energy.itron.meter_reading_transformer import (
-    ItronMeterReadingTransformer,
+    ItronMeterReadingNormalizer,
 )
 from ip.solutions.domains.energy.itron.service_point_transformer import (
-    ItronServicePointTransformer,
+    ItronServicePointNormalizer,
 )
 from ip.solutions.domains.energy.landis.meter_reading_transformer import (
-    AmiMeterReadingTransformer,
+    LandisMeterReadingNormalizer,
 )
 from ip.solutions.domains.energy.landis.service_point_transformer import (
-    AmiServicePointTransformer,
+    AmiServicePointNormalizer,
 )
 from ip.solutions.domains.energy.models import (
     MdmMeterReadingRecord,
@@ -137,9 +137,9 @@ def test_energy_meter_reading_transformer_rejects_invalid_iso_timestamp() -> Non
         stream="meter_reads",
         trace_id="ip_trc_01",
     )
-    transformer = AmiMeterReadingTransformer()
+    normalizer = LandisMeterReadingNormalizer()
 
-    bad_ts_res = transformer.transform(
+    bad_ts_res = normalizer.normalize(
         ReplicaSnapshot(
             id="rep_bad_ts",
             connection_id="conn_01",
@@ -165,7 +165,7 @@ def test_energy_meter_reading_transformer_rejects_non_finite_required_metrics() 
         stream="meter_reads",
         trace_id="ip_trc_01",
     )
-    transformer = AmiMeterReadingTransformer()
+    normalizer = LandisMeterReadingNormalizer()
 
     for field_name, bad_val in (
         ("kwh_delivered", "nan"),
@@ -175,7 +175,7 @@ def test_energy_meter_reading_transformer_rejects_non_finite_required_metrics() 
         ("kwh_received", float("nan")),
         ("kwh_received", -(10**400)),
     ):
-        non_finite_res = transformer.transform(
+        non_finite_res = normalizer.normalize(
             ReplicaSnapshot(
                 id="rep_nan",
                 connection_id="conn_01",
@@ -205,9 +205,9 @@ def test_energy_meter_reading_transformer_coerces_non_finite_optional_metrics() 
         stream="meter_reads",
         trace_id="ip_trc_01",
     )
-    transformer = AmiMeterReadingTransformer()
+    normalizer = LandisMeterReadingNormalizer()
 
-    valid_with_non_finite_optional = transformer.transform(
+    valid_with_non_finite_optional = normalizer.normalize(
         ReplicaSnapshot(
             id="rep_opt_nan",
             connection_id="conn_01",
@@ -231,7 +231,7 @@ def test_energy_meter_reading_transformer_coerces_non_finite_optional_metrics() 
     assert draft_fields["interval_minutes"] == 15
     assert draft_fields["net_kwh"] == 10.0
 
-    overflow_diff_res = transformer.transform(
+    overflow_diff_res = normalizer.normalize(
         ReplicaSnapshot(
             id="rep_overflow_diff",
             connection_id="conn_01",
@@ -265,9 +265,9 @@ def test_ami_meter_reading_transformer_supports_meter_id_alias() -> None:
         stream="meter_readings",
         trace_id="trc_ami_02",
     )
-    transformer = AmiMeterReadingTransformer()
+    normalizer = LandisMeterReadingNormalizer()
 
-    res = transformer.transform(
+    res = normalizer.normalize(
         ReplicaSnapshot(
             id="rep_ami_alt",
             connection_id="conn_ami_01",
@@ -295,11 +295,10 @@ def test_itron_meter_reading_transformer_maps_vendor_contract() -> None:
         stream="meter_readings",
         trace_id="trc_itron_01",
     )
-    itron_xfrm = ItronMeterReadingTransformer()
-    assert itron_xfrm.transformation_id == "energy.itron_meter_reading"
-    assert itron_xfrm.transformation_version == 1
+    itron_norm = ItronMeterReadingNormalizer()
+    assert itron_norm.normalizer_id == "energy.itron_meter_reading"
 
-    res = itron_xfrm.transform(
+    res = itron_norm.normalize(
         ReplicaSnapshot(
             id="rep_itron_01",
             connection_id="conn_itron_01",
@@ -336,9 +335,9 @@ def test_itron_meter_reading_transformer_rejects_missing_serial() -> None:
         stream="meter_readings",
         trace_id="trc_itron_01",
     )
-    itron_xfrm = ItronMeterReadingTransformer()
+    itron_norm = ItronMeterReadingNormalizer()
 
-    res = itron_xfrm.transform(
+    res = itron_norm.normalize(
         ReplicaSnapshot(
             id="rep_itron_bad",
             connection_id="conn_itron_01",
@@ -362,10 +361,10 @@ def test_itron_service_point_transformer_maps_vendor_contract() -> None:
         stream="service_points",
         trace_id="trc_itron_sp_01",
     )
-    itron_sp_xfrm = ItronServicePointTransformer()
-    assert itron_sp_xfrm.transformation_id == "energy.itron_service_point"
+    itron_sp_norm = ItronServicePointNormalizer()
+    assert itron_sp_norm.normalizer_id == "energy.itron_service_point"
 
-    res = itron_sp_xfrm.transform(
+    res = itron_sp_norm.normalize(
         ReplicaSnapshot(
             id="rep_itron_sp_01",
             connection_id="conn_itron_01",
@@ -400,10 +399,10 @@ def test_ami_service_point_transformer_maps_vendor_contract() -> None:
         stream="service_points",
         trace_id="trc_ami_sp_01",
     )
-    ami_sp_xfrm = AmiServicePointTransformer()
-    assert ami_sp_xfrm.transformation_id == "energy.ami_service_point"
+    ami_sp_norm = AmiServicePointNormalizer()
+    assert ami_sp_norm.normalizer_id == "energy.ami_service_point"
 
-    res = ami_sp_xfrm.transform(
+    res = ami_sp_norm.normalize(
         ReplicaSnapshot(
             id="rep_ami_sp_01",
             connection_id="conn_ami_01",
@@ -438,9 +437,9 @@ def test_ami_service_point_transformer_rejects_missing_service_point_id() -> Non
         stream="service_points",
         trace_id="trc_ami_sp_01",
     )
-    ami_sp_xfrm = AmiServicePointTransformer()
+    ami_sp_norm = AmiServicePointNormalizer()
 
-    res = ami_sp_xfrm.transform(
+    res = ami_sp_norm.normalize(
         ReplicaSnapshot(
             id="rep_ami_sp_bad",
             connection_id="conn_ami_01",
@@ -466,9 +465,9 @@ def test_ami_service_point_transformer_supports_meter_id_alias() -> None:
         stream="service_points",
         trace_id="trc_ami_sp_01",
     )
-    ami_sp_xfrm = AmiServicePointTransformer()
+    ami_sp_norm = AmiServicePointNormalizer()
 
-    res = ami_sp_xfrm.transform(
+    res = ami_sp_norm.normalize(
         ReplicaSnapshot(
             id="rep_ami_sp_02",
             connection_id="conn_ami_01",

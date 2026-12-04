@@ -14,6 +14,7 @@ import {
 import { Plus, Search, Send, Sparkles } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
+import { useCatalogAppLookup } from '../../application/use-catalog-queries';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
 import {
   useStitchesQuery,
@@ -21,6 +22,7 @@ import {
   useToggleStitchStateMutation,
 } from '../../application/use-stitch-queries';
 import { IpCapability } from '../../domain/capabilities';
+import type { Connection } from '../../domain/connection';
 import type { IpStitchesSearchParams } from '../../domain/search-params';
 import type { Stitch } from '../../domain/stitch';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
@@ -98,8 +100,17 @@ export function IpStitchesPage({
 
   const stitchesView = useStitchesQuery();
   const connectionsView = useConnectionsQuery();
+  const catalogAppsById = useCatalogAppLookup();
   const runsView = useStitchRunsQuery();
   const toggleMutation = useToggleStitchStateMutation();
+
+  const connectionsById = useMemo(() => {
+    const map = new Map<string, Connection>();
+    for (const conn of connectionsView.data ?? []) {
+      map.set(conn.id, conn);
+    }
+    return map;
+  }, [connectionsView.data]);
 
   const connectionNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -315,6 +326,8 @@ export function IpStitchesPage({
           isLoading={stitchesView.isLoading}
           canWriteFlows={canWriteFlows}
           connectionNameById={connectionNameById}
+          connectionsById={connectionsById}
+          catalogAppsById={catalogAppsById}
           togglingStitchId={
             toggleMutation.isPending ? (toggleMutation.variables?.stitchId ?? null) : null
           }

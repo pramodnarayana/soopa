@@ -48,6 +48,41 @@ class CanonicalReaderPort(Protocol):
         """List normalized records for UI inspection and querying."""
         ...
 
+    async def list_by_source(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        source_id: str,
+        connection_id: str | None = None,
+    ) -> Sequence[NormalizedRecord]:
+        """Fetch normalized records for a specific source_id (and optional connection_id)."""
+        ...
+
+    async def list_latest_by_connection_chunk(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        connection_id: str,
+        after_source_id: str | None = None,
+        limit: int = 200,
+    ) -> Sequence[NormalizedRecord]:
+        """Keyset-paginated latest canonical record per distinct source_id for a connection."""
+        ...
+
+    async def find_dest_ids_by_natural_keys(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        connection_id: str,
+        natural_key_field: str,
+        natural_keys: Sequence[str],
+    ) -> dict[str, str]:
+        """Maps natural_key -> destination source_id for a batch of natural keys."""
+        ...
+
 
 class CanonicalReaderRegistryPort(Protocol):
     """Registry maintaining domain canonical readers by canonical_type."""

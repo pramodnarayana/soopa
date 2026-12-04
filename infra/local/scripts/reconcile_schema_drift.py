@@ -682,7 +682,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
             )
             await shard_session.execute(
                 text(
-                    "CREATE INDEX IF NOT EXISTS ix_inbound_records_batch_range ON public.inbound_records (tenant_id, batch_id, id);"
+                    "CREATE INDEX IF NOT EXISTS idx_inbound_batch_range ON public.inbound_records (tenant_id, batch_id, batch_seq, id);"
                 )
             )
             await shard_session.execute(
@@ -702,6 +702,49 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
             )
             await shard_session.execute(
                 text(
+                    "CREATE INDEX IF NOT EXISTS idx_norm_tenant_conn_type_ts ON public.normalized_records (tenant_id, connection_id, canonical_type, normalized_at DESC, id);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "ALTER TABLE public.normalized_records ALTER COLUMN canonical_type TYPE VARCHAR(128);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    ALTER TABLE public.global_entity_map
+                        ALTER COLUMN entity_domain TYPE VARCHAR(128),
+                        ADD COLUMN IF NOT EXISTS natural_key VARCHAR(255),
+                        ADD COLUMN IF NOT EXISTS match_status VARCHAR(24) NOT NULL DEFAULT 'AUTO_MATCHED',
+                        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+                    """
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_entity_map_natural_key ON public.global_entity_map (tenant_id, entity_domain, natural_key);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_ip_entity_map_source_dest ON public.global_entity_map (tenant_id, entity_domain, source_connection_id, source_entity_id, COALESCE(dest_connection_id, ''));"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    ALTER TABLE public.pending_references
+                        ALTER COLUMN target_canonical_type TYPE VARCHAR(128),
+                        ALTER COLUMN referencing_canonical_type TYPE VARCHAR(128);
+                    """
+                )
+            )
+            await shard_session.execute(
+                text("DROP TABLE IF EXISTS public.normalization_shadow_diffs CASCADE;")
+            )
+            await shard_session.execute(
+                text(
                     "CREATE INDEX IF NOT EXISTS idx_outbound_tenant_sent_at ON public.outbound_records (tenant_id, sent_at DESC);"
                 )
             )
@@ -713,6 +756,86 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
             await shard_session.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS idx_norm_rej_tenant_created_at ON public.normalization_rejections (tenant_id, created_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    DO $$
+                    BEGIN
+                        IF to_regclass('public.normalization_ledger') IS NOT NULL THEN
+                            ALTER TABLE public.normalization_ledger
+                                ADD COLUMN IF NOT EXISTS normalizer_id VARCHAR(128);
+                            IF EXISTS (
+                                SELECT 1 FROM information_schema.columns
+                                WHERE table_schema = 'public'
+                                  AND table_name = 'normalization_ledger'
+                                  AND column_name = 'transformation_id'
+                            ) THEN
+                                UPDATE public.normalization_ledger
+                                SET normalizer_id = COALESCE(normalizer_id, transformation_id, 'default')
+                                WHERE normalizer_id IS NULL;
+                            ELSE
+                                UPDATE public.normalization_ledger
+                                SET normalizer_id = 'default'
+                                WHERE normalizer_id IS NULL;
+                            END IF;
+                            ALTER TABLE public.normalization_ledger
+                                ALTER COLUMN normalizer_id SET NOT NULL,
+                                DROP CONSTRAINT IF EXISTS uq_ip_norm_ledger_replica_transformation,
+                                DROP COLUMN IF EXISTS transformation_id,
+                                DROP COLUMN IF EXISTS transformation_version;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_class rel ON rel.oid = c.conrelid
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'public'
+                                  AND rel.relname = 'normalization_ledger'
+                                  AND c.conname = 'uq_ip_norm_ledger_replica_normalizer'
+                            ) THEN
+                                ALTER TABLE public.normalization_ledger
+                                ADD CONSTRAINT uq_ip_norm_ledger_replica_normalizer
+                                UNIQUE (tenant_id, replica_record_id, normalizer_id);
+                            END IF;
+                        END IF;
+
+                        IF to_regclass('public.normalization_rejections') IS NOT NULL THEN
+                            ALTER TABLE public.normalization_rejections
+                                ADD COLUMN IF NOT EXISTS normalizer_id VARCHAR(128);
+                            IF EXISTS (
+                                SELECT 1 FROM information_schema.columns
+                                WHERE table_schema = 'public'
+                                  AND table_name = 'normalization_rejections'
+                                  AND column_name = 'transformation_id'
+                            ) THEN
+                                UPDATE public.normalization_rejections
+                                SET normalizer_id = COALESCE(normalizer_id, transformation_id, 'default')
+                                WHERE normalizer_id IS NULL;
+                            ELSE
+                                UPDATE public.normalization_rejections
+                                SET normalizer_id = 'default'
+                                WHERE normalizer_id IS NULL;
+                            END IF;
+                            ALTER TABLE public.normalization_rejections
+                                ALTER COLUMN normalizer_id SET NOT NULL,
+                                DROP COLUMN IF EXISTS transformation_id,
+                                DROP COLUMN IF EXISTS transformation_version;
+                        END IF;
+
+                        IF to_regclass('public.mdm_meter_readings') IS NOT NULL THEN
+                            ALTER TABLE public.mdm_meter_readings
+                                ADD COLUMN IF NOT EXISTS source_id VARCHAR(255);
+                            UPDATE public.mdm_meter_readings
+                            SET source_id = meter_serial_number
+                            WHERE source_id IS NULL OR source_id = '';
+                            ALTER TABLE public.mdm_meter_readings
+                                ALTER COLUMN source_id SET DEFAULT '',
+                                ALTER COLUMN source_id SET NOT NULL;
+                            CREATE INDEX IF NOT EXISTS idx_mdm_readings_source
+                                ON public.mdm_meter_readings (tenant_id, source_connection_id, source_id);
+                        END IF;
+                    END $$;
+                    """
                 )
             )
             await shard_session.execute(
@@ -926,20 +1049,37 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 CREATE TABLE IF NOT EXISTS public.ip_replay_ledger (
                     id VARCHAR(64) NOT NULL PRIMARY KEY,
                     tenant_id VARCHAR(128) NOT NULL,
-                    actor VARCHAR(128) NOT NULL,
+                    actor VARCHAR(255) NOT NULL,
                     target_type VARCHAR(64) NOT NULL,
-                    target_id VARCHAR(128) NOT NULL,
+                    target_id VARCHAR(255) NOT NULL,
                     target_stage VARCHAR(64) NOT NULL,
                     trace_id VARCHAR(64) NOT NULL,
-                    idempotency_key VARCHAR(128) NOT NULL,
+                    parent_trace_id VARCHAR(64),
+                    original_trace_id VARCHAR(64),
+                    correlation_id VARCHAR(255),
+                    idempotency_key VARCHAR(255) NOT NULL,
                     reason TEXT NOT NULL,
                     payload_override JSONB,
+                    affected_records INTEGER NOT NULL DEFAULT 0,
                     status VARCHAR(32) NOT NULL,
+                    error_message TEXT,
                     created_at TIMESTAMPTZ NOT NULL,
                     completed_at TIMESTAMPTZ,
                     CONSTRAINT uq_ip_replay_idempotency UNIQUE (tenant_id, idempotency_key)
                 );
                 """)
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    ALTER TABLE public.ip_replay_ledger
+                        ADD COLUMN IF NOT EXISTS parent_trace_id VARCHAR(64),
+                        ADD COLUMN IF NOT EXISTS original_trace_id VARCHAR(64),
+                        ADD COLUMN IF NOT EXISTS correlation_id VARCHAR(255),
+                        ADD COLUMN IF NOT EXISTS affected_records INTEGER NOT NULL DEFAULT 0,
+                        ADD COLUMN IF NOT EXISTS error_message TEXT;
+                    """
+                )
             )
             await shard_session.execute(
                 text(
@@ -991,8 +1131,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     replay_count INTEGER NOT NULL DEFAULT 0,
                     source_connection_id VARCHAR(64) NOT NULL,
                     source_replica_id VARCHAR(64) NOT NULL,
-                    transformation_id VARCHAR(128) NOT NULL DEFAULT 'energy.sap_billing_reading',
-                    transformation_version INTEGER NOT NULL DEFAULT 1,
+                    normalizer_id VARCHAR(128) NOT NULL DEFAULT 'energy.sap_billing_reading',
                     reading_id VARCHAR(128) NOT NULL,
                     meter_serial_number VARCHAR(128) NOT NULL,
                     service_point_id VARCHAR(128),
@@ -1003,6 +1142,16 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     PRIMARY KEY (id, reading_timestamp)
                 );
                 """)
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    ALTER TABLE public.mdm_billing_readings
+                        ADD COLUMN IF NOT EXISTS normalizer_id VARCHAR(128) NOT NULL DEFAULT 'energy.sap_billing_reading',
+                        DROP COLUMN IF EXISTS transformation_id,
+                        DROP COLUMN IF EXISTS transformation_version;
+                    """
+                )
             )
             await shard_session.execute(
                 text(
@@ -1602,6 +1751,7 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                         sync_from VARCHAR(32) NOT NULL DEFAULT 'all',
                         sync_from_at TIMESTAMPTZ,
                         is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                        canonical_entity_type VARCHAR(128),
                         primary_key JSONB NOT NULL DEFAULT '[]'::jsonb,
                         fields_schema JSONB NOT NULL DEFAULT '[]'::jsonb,
                         cursor_field VARCHAR(128),
@@ -1709,10 +1859,68 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
 
                 await session.execute(
                     text(
+                        "ALTER TABLE ip.connection_entities ADD COLUMN IF NOT EXISTS canonical_entity_type VARCHAR(128);"
+                    )
+                )
+                await session.execute(text("DROP TABLE IF EXISTS ip.transformations CASCADE;"))
+                await session.execute(
+                    text(
+                        """
+                        CREATE TABLE IF NOT EXISTS ip.mapping_specs (
+                            id VARCHAR(64) NOT NULL PRIMARY KEY,
+                            tenant_id VARCHAR(64) NOT NULL,
+                            name VARCHAR(255) NOT NULL,
+                            description TEXT NOT NULL DEFAULT '',
+                            source_type VARCHAR(128) NOT NULL,
+                            target_connection_id VARCHAR(64) NOT NULL REFERENCES ip.connections(id) ON DELETE RESTRICT,
+                            target_entity_name VARCHAR(128) NOT NULL,
+                            rules JSONB NOT NULL DEFAULT '[]'::jsonb,
+                            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            CONSTRAINT uq_ip_mapping_specs_tenant_target
+                                UNIQUE (tenant_id, source_type, target_connection_id, target_entity_name)
+                        );
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS idx_ip_mapping_specs_lookup ON ip.mapping_specs (tenant_id, source_type, target_connection_id);"
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        DO $$
+                        BEGIN
+                            ALTER TABLE ip.mapping_specs
+                                DROP CONSTRAINT IF EXISTS uq_ip_mapping_specs_tenant_target_version,
+                                DROP COLUMN IF EXISTS version;
+                            IF NOT EXISTS (
+                                SELECT 1
+                                FROM pg_constraint c
+                                JOIN pg_class rel ON rel.oid = c.conrelid
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip'
+                                  AND rel.relname = 'mapping_specs'
+                                  AND c.conname = 'uq_ip_mapping_specs_tenant_target'
+                            ) THEN
+                                ALTER TABLE ip.mapping_specs
+                                ADD CONSTRAINT uq_ip_mapping_specs_tenant_target
+                                UNIQUE (tenant_id, source_type, target_connection_id, target_entity_name);
+                            END IF;
+                        END $$;
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
                         """
                         ALTER TABLE ip.stitches
                             DROP COLUMN IF EXISTS filter_conditions,
                             ADD COLUMN IF NOT EXISTS target_connection_id VARCHAR(64) REFERENCES ip.connections(id) ON DELETE RESTRICT,
+                            ADD COLUMN IF NOT EXISTS mapping_spec_id VARCHAR(64) REFERENCES ip.mapping_specs(id) ON DELETE SET NULL,
                             ADD COLUMN IF NOT EXISTS condition JSONB NULL,
                             ADD COLUMN IF NOT EXISTS idempotency_key_field VARCHAR(128) NOT NULL DEFAULT '',
                             ADD COLUMN IF NOT EXISTS concurrency_key_field VARCHAR(128) NOT NULL DEFAULT '',

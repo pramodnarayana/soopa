@@ -10,19 +10,7 @@ import {
   TabsList,
   TabsTrigger,
 } from '@soopa/ui';
-import {
-  Cable,
-  Cloud,
-  CreditCard,
-  Globe,
-  Layers,
-  LayoutGrid,
-  Plus,
-  Search,
-  Server,
-  Webhook,
-  Zap,
-} from 'lucide-react';
+import { Cable, LayoutGrid, Plus, Search } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { useCatalogAppsQuery } from '../../application/use-catalog-queries';
@@ -33,14 +21,11 @@ import {
 import { IpCapability } from '../../domain/capabilities';
 import type { CatalogAppSummary } from '../../domain/catalog';
 import { type Connection, groupActiveConnectionsByApp } from '../../domain/connection';
-import {
-  CatalogAppCategory,
-  ConnectorRuntimeArchitecture,
-  EngineConnectorId,
-} from '../../domain/enums';
 import type { IpConnectionsSearchParams } from '../../domain/search-params';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
+import { ConnectorIcon } from '../shared/ConnectorIcon';
+import { IpEmptyStateIllustration } from '../shared/IpEmptyStateIllustration';
 import { ActiveConnectionCard } from './ActiveConnectionCard';
 
 const MAIN_TAB_DIRECTORY = 'directory';
@@ -52,6 +37,7 @@ const CATEGORY_LABELS: Readonly<Record<string, string>> = {
   CRM: 'CRM',
   ERP: 'ERP',
   ITSM: 'ITSM',
+  MESSAGING: 'Messaging',
   SANDBOX: 'Sandbox',
   STORAGE: 'Storage',
 };
@@ -84,29 +70,6 @@ function deriveCategoryPills(
   }
   dynamicPills.sort((a, b) => a.label.localeCompare(b.label));
   return [{ label: 'All', value: '' }, ...dynamicPills];
-}
-
-function getAppIcon(
-  category?: string | null,
-  runtimeArchitecture?: string | null,
-  appId?: string | null,
-) {
-  const normalizedAppId = appId?.toLowerCase();
-  if (normalizedAppId === EngineConnectorId.WEBHOOK || normalizedAppId?.includes('webhook')) {
-    return <Webhook className="h-5 w-5 text-[var(--status-replay-fg)]" />;
-  }
-  const cat = category?.toUpperCase();
-  const arch = runtimeArchitecture?.toUpperCase();
-  if (cat === CatalogAppCategory.API || arch === ConnectorRuntimeArchitecture.GENERIC_HTTP)
-    return <Globe className="h-5 w-5 text-brand-ink" />;
-  if (cat === CatalogAppCategory.BILLING)
-    return <CreditCard className="h-5 w-5 text-status-healthy-fg" />;
-  if (cat === CatalogAppCategory.CRM) return <Cloud className="h-5 w-5 text-brand-ink" />;
-  if (cat === CatalogAppCategory.STORAGE || arch === ConnectorRuntimeArchitecture.NATIVE_PROTOCOL)
-    return <Server className="h-5 w-5 text-status-warning-fg" />;
-  if (cat === CatalogAppCategory.SANDBOX || arch === ConnectorRuntimeArchitecture.NATIVE_SIMULATOR)
-    return <Zap className="h-5 w-5 text-brand-ink" />;
-  return <Layers className="h-5 w-5 text-brand-ink" />;
 }
 
 export interface IpConnectionsPageProps {
@@ -325,8 +288,8 @@ export function IpConnectionsPage({
               ))}
             </div>
           ) : apps.length === 0 ? (
-            <div className="flex min-h-[240px] flex-col items-center justify-center rounded-2xl border border-dashed border-border p-8 text-center">
-              <LayoutGrid className="h-8 w-8 text-muted-foreground" />
+            <div className="flex min-h-[260px] flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-muted/15 p-8 text-center">
+              <IpEmptyStateIllustration variant="connections" />
               <h3 className="mt-3 font-semibold text-foreground">No Apps Found</h3>
               <p className="mt-1 max-w-sm text-xs text-muted-foreground">
                 No catalog connectors matched your search or category filter. Try clearing your
@@ -357,25 +320,38 @@ export function IpConnectionsPage({
                     key={app.appId}
                     className="flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-xs transition-all hover:border-primary/50 hover:shadow-md"
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60">
-                          {getAppIcon(app.category, app.runtimeArchitecture, app.appId)}
+                    <div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <ConnectorIcon
+                            appId={app.appId}
+                            displayName={app.displayName}
+                            iconUrl={app.iconUrl}
+                            category={app.category}
+                            runtimeArchitecture={app.runtimeArchitecture}
+                            size="md"
+                          />
+                          <div className="min-w-0">
+                            <h3 className="truncate font-semibold text-foreground text-sm leading-tight">
+                              {app.displayName}
+                            </h3>
+                            <span className="block truncate font-mono text-xs text-muted-foreground">
+                              {formatCategoryLabel(app.category)} · {app.appId}
+                            </span>
+                          </div>
                         </div>
-                        <div>
-                          <h3 className="font-semibold text-foreground text-sm leading-tight">
-                            {app.displayName}
-                          </h3>
-                          <span className="font-mono text-xs text-muted-foreground">
-                            {app.category} · {app.appId}
-                          </span>
-                        </div>
+                        {isInstalled ? (
+                          <StatusBadge
+                            label={`${installedList.length} Connected`}
+                            tone={StatusTone.HEALTHY}
+                          />
+                        ) : null}
                       </div>
-                      {isInstalled ? (
-                        <StatusBadge
-                          label={`${installedList.length} Connected`}
-                          tone={StatusTone.HEALTHY}
-                        />
+
+                      {app.description ? (
+                        <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                          {app.description}
+                        </p>
                       ) : null}
                     </div>
 
@@ -431,8 +407,8 @@ export function IpConnectionsPage({
               ))}
             </div>
           ) : filteredConnections.length === 0 ? (
-            <div className="flex min-h-[240px] flex-col items-center justify-center rounded-2xl border border-dashed border-border p-8 text-center">
-              <Cable className="h-8 w-8 text-muted-foreground" />
+            <div className="flex min-h-[260px] flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-muted/15 p-8 text-center">
+              <IpEmptyStateIllustration variant="connections" />
               <h3 className="mt-3 font-semibold text-foreground">No Active Apps</h3>
               <p className="mt-1 max-w-sm text-xs text-muted-foreground">
                 No active connections matched your search. Explore the Catalog to connect your first
@@ -457,11 +433,6 @@ export function IpConnectionsPage({
                     key={conn.id}
                     connection={conn}
                     catalogApp={catalogApp}
-                    appIcon={getAppIcon(
-                      catalogApp?.category,
-                      catalogApp?.runtimeArchitecture,
-                      conn.appId,
-                    )}
                     baseUrl={baseUrl}
                     tenantSlug={tenantSlug}
                     detailHref={navigation.getConnectionHref?.(conn.id)}

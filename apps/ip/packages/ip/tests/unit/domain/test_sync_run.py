@@ -9,12 +9,7 @@ from ip.engine.domain.connection.http_spec import (
     HttpStreamDefinition,
 )
 from ip.engine.domain.exceptions import InvalidSyncRunStateError, IpErrorCode
-from ip.engine.domain.normalization.enums import NormalizationOutcome, TransformationMode
-from ip.engine.domain.normalization.events import (
-    TransformationChangedEvent,
-    TransformationVersionPromotedEvent,
-)
-from ip.engine.domain.normalization.transformation import Transformation
+from ip.engine.domain.normalization.enums import NormalizationOutcome
 from ip.engine.domain.replication.enums import (
     IngestionMode,
     MergeOutcome,
@@ -241,33 +236,6 @@ def test_inbound_record_request_thin_record_fetch_emits_fetch_event() -> None:
     assert len(fetch_events) == 1
     assert fetch_events[0].record_id == "ord_1"
     assert fetch_events[0].notice_inbound_record_id == inbound.id
-
-
-def test_transformation_promote_shadow_version_activates_candidate() -> None:
-    transformation = Transformation.bind(
-        tenant_id="tenant_1",
-        connection_id="conn_1",
-        stream="orders",
-        transformation_id="shopify_orders",
-        transformation_version=1,
-        mode=TransformationMode.ACTIVE,
-        shadow_transformation_version=2,
-    )
-    assert any(isinstance(e, TransformationChangedEvent) for e in transformation.domain_events)
-    transformation.clear_domain_events()
-
-    promo_res = transformation.promote_shadow_version()
-    assert promo_res.is_ok
-    prev_ver, promoted_ver = promo_res.unwrap()
-    assert prev_ver == 1
-    assert promoted_ver == 2
-    assert transformation.transformation_version == 2
-    assert transformation.shadow_transformation_version is None
-    assert any(
-        isinstance(e, TransformationVersionPromotedEvent) for e in transformation.domain_events
-    )
-
-    assert transformation.promote_shadow_version().is_err
 
 
 def test_replica_record_batch_upsert_chunk_emits_batch_event() -> None:

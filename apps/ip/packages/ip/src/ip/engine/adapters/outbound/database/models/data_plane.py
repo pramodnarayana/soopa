@@ -149,12 +149,20 @@ class NormalizedRecordModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_norm_trace", "tenant_id", "trace_id"),
         Index("idx_norm_corr", "tenant_id", "correlation_id"),
         Index("idx_norm_tenant_normalized_at", "tenant_id", text("normalized_at DESC")),
+        Index(
+            "idx_norm_tenant_conn_type_ts",
+            "tenant_id",
+            "connection_id",
+            "canonical_type",
+            text("normalized_at DESC"),
+            "id",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    canonical_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    canonical_type: Mapped[str] = mapped_column(String(128), nullable=False)
     source_id: Mapped[str] = mapped_column(String(255), nullable=False)
     canonical_data: Mapped[JsonDict] = mapped_column(JSONB, nullable=False, default=dict)
     normalized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -182,18 +190,24 @@ class GlobalEntityMapModel(IpTenantBase, TenantTraceableOrmModel):
             "dest_connection_id",
         ),
         Index("idx_entity_map_canonical", "tenant_id", "canonical_id"),
+        Index("idx_entity_map_natural_key", "tenant_id", "entity_domain", "natural_key"),
         Index("idx_entity_map_trace", "tenant_id", "trace_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    entity_domain: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_domain: Mapped[str] = mapped_column(String(128), nullable=False)
     canonical_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_entity_id: Mapped[str] = mapped_column(String(255), nullable=False)
     dest_connection_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     dest_entity_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    natural_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    match_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="AUTO_MATCHED", server_default="AUTO_MATCHED"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class OutboundRecordModel(IpTenantBase, TenantTraceableOrmModel):
@@ -267,9 +281,8 @@ class NormalizationLedgerModel(IpTenantBase):
         UniqueConstraint(
             "tenant_id",
             "replica_record_id",
-            "transformation_id",
-            "transformation_version",
-            name="uq_ip_norm_ledger_replica_transformation",
+            "normalizer_id",
+            name="uq_ip_norm_ledger_replica_normalizer",
         ),
         Index("idx_norm_ledger_replica", "tenant_id", "replica_record_id"),
         Index("idx_norm_ledger_trace", "tenant_id", "trace_id"),
@@ -279,8 +292,7 @@ class NormalizationLedgerModel(IpTenantBase):
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     replica_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
     replica_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    transformation_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    transformation_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    normalizer_id: Mapped[str] = mapped_column(String(128), nullable=False)
     produced_canonical_refs: Mapped[list[list[str]]] = mapped_column(
         JSONB, nullable=False, default=list
     )
@@ -304,31 +316,12 @@ class NormalizationRejectionModel(IpTenantBase):
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     replica_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
     stream: Mapped[str] = mapped_column(String(128), nullable=False)
-    transformation_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    transformation_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    normalizer_id: Mapped[str] = mapped_column(String(128), nullable=False)
     reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
     field_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
     detail: Mapped[str] = mapped_column(Text, nullable=False)
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
-class NormalizationShadowDiffModel(IpTenantBase):
-    """Database record representation of candidate mapper differences in shadow mode."""
-
-    __tablename__ = "normalization_shadow_diffs"
-    __table_args__ = (
-        Index("idx_norm_diff_replica", "tenant_id", "replica_record_id"),
-        Index("idx_norm_diff_trace", "tenant_id", "trace_id"),
-    )
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    replica_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    candidate_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    diff_data: Mapped[JsonDict] = mapped_column(JSONB, nullable=False, default=dict)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -350,9 +343,9 @@ class PendingReferenceModel(IpTenantBase):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    target_canonical_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_canonical_type: Mapped[str] = mapped_column(String(128), nullable=False)
     target_source_id: Mapped[str] = mapped_column(String(255), nullable=False)
-    referencing_canonical_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    referencing_canonical_type: Mapped[str] = mapped_column(String(128), nullable=False)
     referencing_source_id: Mapped[str] = mapped_column(String(255), nullable=False)
     referencing_field: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
@@ -548,7 +541,6 @@ __all__ = [
     "IpTraceEventModel",
     "NormalizationLedgerModel",
     "NormalizationRejectionModel",
-    "NormalizationShadowDiffModel",
     "NormalizedRecordModel",
     "OutboundRecordModel",
     "PendingReferenceModel",

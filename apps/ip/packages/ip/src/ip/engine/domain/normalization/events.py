@@ -1,4 +1,4 @@
-"""Domain events for canonical transformation and normalization aggregates."""
+"""Domain events for Layer 3 canonical normalization aggregates."""
 
 from dataclasses import dataclass
 
@@ -64,8 +64,7 @@ class CanonicalRecordChangedEvent(DomainEvent):
     source_id: str = ""
     action: str = "UPSERT"
     trace_id: str = ""
-    transformation_id: str = ""
-    transformation_version: int = 1
+    normalizer_id: str = ""
     replica_id: str = ""
     replica_version: int = 1
     correlation_id: str | None = None
@@ -107,47 +106,33 @@ class CanonicalRecordChangedEvent(DomainEvent):
 
 
 @dataclass(frozen=True)
-class TransformationChangedEvent(DomainEvent):
-    """Domain event emitted when a stream transformation is created or updated."""
+class GemMappingResolvedEvent(DomainEvent):
+    """Domain event emitted whenever a GEM crosswalk destination binding is populated or confirmed."""
 
-    id: str
-    tenant_id: str
-    connection_id: str
-    stream: str
-    transformation_id: str
-    transformation_version: int
-    mode: str
-    shadow_transformation_version: int | None = None
+    gem_id: str = ""
+    tenant_id: str = ""
+    entity_domain: str = ""
+    source_connection_id: str = ""
+    source_entity_id: str = ""
+    dest_connection_id: str = ""
+    dest_entity_id: str = ""
+    match_status: str = ""
+    actor: str = ""
+    trace_id: str = ""
+    correlation_id: str | None = None
 
     @property
     def event_name(self) -> str:
-        return IpEventType.TRANSFORMATION_CHANGED
+        return IpEventType.GEM_MAPPING_RESOLVED
 
     def get_routing_tenant_id(self) -> str | None:
         return self.tenant_id
 
-    def get_processing_lane(self) -> EventProcessingLane:
-        return EventProcessingLane.BULK
+    def get_trace_id(self) -> str | None:
+        return self.trace_id or None
 
-
-@dataclass(frozen=True)
-class TransformationVersionPromotedEvent(DomainEvent):
-    """Domain event emitted when a candidate shadow transformation version is promoted to active."""
-
-    id: str
-    tenant_id: str
-    connection_id: str
-    stream: str
-    transformation_id: str
-    promoted_version: int
-    previous_version: int
-
-    @property
-    def event_name(self) -> str:
-        return IpEventType.TRANSFORMATION_VERSION_PROMOTED
-
-    def get_routing_tenant_id(self) -> str | None:
-        return self.tenant_id
+    def get_correlation_id(self) -> str | None:
+        return self.correlation_id
 
     def get_processing_lane(self) -> EventProcessingLane:
-        return EventProcessingLane.BULK
+        return EventProcessingLane.REALTIME

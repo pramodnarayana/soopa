@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from types import TracebackType
+from typing import cast
 
 import pytest
+from identity.domain.identity_context import PLATFORM_TENANT_ID
 from ip.engine.application.use_cases.mapping.mapping_spec_use_cases import (
     GetMappingSpecQuery,
     GetMappingSpecUseCase,
@@ -21,8 +23,12 @@ from ip.engine.domain.enums import IpEventType
 from ip.engine.domain.exceptions import DuplicateConnectionFingerprintError, Result
 from ip.engine.domain.mapping import MappingRule, MappingRuleType, MappingSpec
 from ip.engine.domain.mapping.events import MappingSpecSavedEvent
+from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
+)
+from ip.engine.ports.outbound.connection_policy_repository_port import (
+    ConnectionPolicyRepositoryPort,
 )
 from ip.engine.ports.outbound.connection_repository_port import ConnectionRepositoryPort
 from ip.engine.ports.outbound.mapping_spec_repository_port import (
@@ -30,10 +36,11 @@ from ip.engine.ports.outbound.mapping_spec_repository_port import (
 )
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
-from ip.engine.ports.outbound.transformation_repository_port import (
-    TransformationRepositoryPort,
-)
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
+from ip.engine.ports.outbound.webhook_endpoint_repository_port import (
+    WebhookEndpointRepositoryPort,
+)
+from seedwork.domain.types import JsonDict
 
 
 class _InMemoryConnectionRepo(ConnectionRepositoryPort):
@@ -62,16 +69,29 @@ class _InMemoryConnectionRepo(ConnectionRepositoryPort):
     async def get_by_id(self, connection_id: str) -> Connection | None:
         return self.items.get(connection_id)
 
+    async def get_by_id_for_update(self, connection_id: str) -> Connection | None:
+        return self.items.get(connection_id)
+
     async def get_by_fingerprint(self, tenant_id: str, fingerprint: str) -> Connection | None:
         return None
 
     async def list_by_tenant(
         self, tenant_id: str, status: ConnectionStatus | None = None
     ) -> Sequence[Connection]:
-        return [c for c in self.items.values() if c.tenant_id == tenant_id]
+        return [
+            c
+            for c in self.items.values()
+            if c.tenant_id == tenant_id and (status is None or c.status == status)
+        ]
 
     async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
         return [conn.status for conn in await self.list_by_tenant(tenant_id)]
+
+    async def delete(self, connection: Connection) -> None:
+        self.items.pop(connection.id, None)
+
+    async def delete_by_id(self, connection_id: str) -> None:
+        self.items.pop(connection_id, None)
 
 
 class _InMemoryMappingSpecRepository(MappingSpecRepositoryPort):
@@ -92,23 +112,28 @@ class _InMemoryMappingSpecRepository(MappingSpecRepositoryPort):
             return spec
         return None
 
-    async def get_latest_by_target(
+    async def get_by_target(
         self,
         *,
         tenant_id: str,
+        source_type: str,
         target_connection_id: str,
         target_entity_name: str,
     ) -> MappingSpec | None:
-        matching = [
-            s
-            for s in self.specs.values()
-            if s.tenant_id == tenant_id
-            and s.target_connection_id == target_connection_id
-            and s.target_entity_name == target_entity_name
-        ]
-        if not matching:
-            return None
-        return max(matching, key=lambda s: s.version)
+        for s in self.specs.values():
+            if (
+                s.tenant_id == tenant_id
+                and s.source_type == source_type
+                and s.target_connection_id == target_connection_id
+                and s.target_entity_name == target_entity_name
+            ):
+                return s
+        return None
+
+    async def delete(self, spec: MappingSpec) -> None:
+        existing = self.specs.get(spec.id)
+        if existing is not None and existing.tenant_id == spec.tenant_id:
+            del self.specs[spec.id]
 
     async def list_by_tenant(
         self,
@@ -126,31 +151,68 @@ class _InMemoryMappingSpecRepository(MappingSpecRepositoryPort):
         ]
 
 
+class _InMemoryStitchRepo(StitchRepositoryPort):
+    def __init__(self) -> None:
+        self.items: dict[str, Stitch] = {}
+
+    async def save(self, stitch: Stitch) -> None:
+        self.items[stitch.id] = stitch
+
+    async def get_by_id(self, *, tenant_id: str, stitch_id: str) -> Stitch | None:
+        s = self.items.get(stitch_id)
+        if s and s.tenant_id in (tenant_id, PLATFORM_TENANT_ID):
+            return s
+        return None
+
+    async def get_by_id_global(self, *, stitch_id: str) -> Stitch | None:
+        return self.items.get(stitch_id)
+
+    async def list_owned_by_tenant(self, *, tenant_id: str) -> list[Stitch]:
+        return [s for s in self.items.values() if s.tenant_id == tenant_id]
+
+    async def list_by_tenant(self, *, tenant_id: str) -> list[Stitch]:
+        return [s for s in self.items.values() if s.tenant_id in (tenant_id, PLATFORM_TENANT_ID)]
+
+    async def count_active_by_tenant(self, *, tenant_id: str) -> int:
+        return sum(1 for s in await self.list_by_tenant(tenant_id=tenant_id) if s.is_active)
+
+    async def list_for_event(self, *, tenant_id: str, canonical_event_type: str) -> list[Stitch]:
+        return [
+            s
+            for s in self.items.values()
+            if s.canonical_event_type == canonical_event_type and s.is_active
+        ]
+
+    async def list_by_mapping_spec_id(
+        self, *, tenant_id: str, mapping_spec_id: str
+    ) -> list[Stitch]:
+        return [
+            s
+            for s in self.items.values()
+            if s.tenant_id in (tenant_id, PLATFORM_TENANT_ID)
+            and s.mapping_spec_id == mapping_spec_id
+        ]
+
+    async def delete(self, *, tenant_id: str, stitch_id: str) -> None:
+        _ = tenant_id
+        self.items.pop(stitch_id, None)
+
+
 class _StubControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
     connections: _InMemoryConnectionRepo
     mapping_specs: _InMemoryMappingSpecRepository
+    stitches: _InMemoryStitchRepo
 
     def __init__(self) -> None:
         self.connections = _InMemoryConnectionRepo()
         self.mapping_specs = _InMemoryMappingSpecRepository()
+        self.stitches = _InMemoryStitchRepo()
+        self.connection_policies = cast(ConnectionPolicyRepositoryPort, None)
+        self.entities = cast(ConnectionEntityRepositoryPort, None)
+        self.sync_runs = cast(SyncRunRepositoryPort, None)
+        self.webhook_endpoints = cast(WebhookEndpointRepositoryPort, None)
         self.committed = False
         self.rolled_back = False
-
-    @property
-    def entities(self) -> ConnectionEntityRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def sync_runs(self) -> SyncRunRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def transformations(self) -> TransformationRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def stitches(self) -> StitchRepositoryPort:
-        raise NotImplementedError
 
     async def commit(self) -> None:
         self.committed = True
@@ -186,9 +248,10 @@ def test_mapping_spec_domain_creation_emits_saved_event() -> None:
             constant_value="2.0",
         ),
         MappingRule(
-            target_field="reading_scaled",
-            rule_type=MappingRuleType.EXPRESSION,
-            expression="reading_raw",
+            target_field="destination_account_id",
+            rule_type=MappingRuleType.GEM_LOOKUP,
+            source_field="account_id",
+            gem_entity_domain="canonical.account",
         ),
         MappingRule(
             target_field="internal_notes",
@@ -201,11 +264,10 @@ def test_mapping_spec_domain_creation_emits_saved_event() -> None:
         tenant_id="tenant_gamma",
         name="Device Telemetry Translation",
         description="Maps canonical device reading to destination schema",
-        source_type="canonical.device_reading.v1",
+        source_type="canonical.device_reading",
         target_connection_id="conn_dest_kafka",
         target_entity_name="devices.telemetry.inbound",
         rules=rules,
-        version=1,
     )
     spec.record_saved()
 
@@ -213,7 +275,6 @@ def test_mapping_spec_domain_creation_emits_saved_event() -> None:
     assert spec.tenant_id == "tenant_gamma"
     assert spec.name == "Device Telemetry Translation"
     assert len(spec.rules) == 4
-    assert spec.version == 1
 
     events = spec.pull_domain_events()
     assert len(events) == 1
@@ -246,14 +307,13 @@ def test_mapping_spec_projection_transforms_payload() -> None:
         tenant_id="tenant_gamma",
         name="Device Telemetry Translation",
         description="Maps canonical device reading to destination schema",
-        source_type="canonical.device_reading.v1",
+        source_type="canonical.device_reading",
         target_connection_id="conn_dest_kafka",
         target_entity_name="devices.telemetry.inbound",
         rules=rules,
-        version=1,
     )
 
-    source_payload = {
+    source_payload: JsonDict = {
         "device_id": "DEV-9942",
         "raw_reading": 42.5,
         "internal_metadata": "confidential",
@@ -299,7 +359,7 @@ async def test_save_mapping_spec_use_case_persists_new_spec() -> None:
     result = await use_case.execute(cmd)
 
     assert result.is_ok
-    dto = result.value
+    dto = result.unwrap()
     assert dto.id.startswith("ip_fmap_")
     assert dto.tenant_id == "tenant_alpha"
     assert dto.name == "Sensor Data Mapper"
@@ -334,7 +394,7 @@ async def test_save_mapping_spec_updates_existing_spec() -> None:
     )
     first_res = await use_case.execute(first_cmd)
     assert first_res.is_ok
-    spec_id = first_res.value.id
+    spec_id = first_res.unwrap().id
 
     update_cmd = SaveMappingSpecCommand(
         mapping_spec_id=spec_id,
@@ -359,7 +419,7 @@ async def test_save_mapping_spec_updates_existing_spec() -> None:
     )
     update_res = await use_case.execute(update_cmd)
     assert update_res.is_ok
-    updated_dto = update_res.value
+    updated_dto = update_res.unwrap()
     assert updated_dto.id == spec_id
     assert updated_dto.name == "Updated Mapper"
     assert len(updated_dto.rules) == 2
@@ -374,7 +434,7 @@ async def test_get_mapping_spec_returns_error_when_missing() -> None:
         GetMappingSpecQuery(tenant_id="tenant_delta", mapping_spec_id="nonexistent_id")
     )
     assert result.is_err
-    assert result.error.code.value == "MAPPING_SPEC_NOT_FOUND"
+    assert result.unwrap_err().code.value == "MAPPING_SPEC_NOT_FOUND"
 
 
 @pytest.mark.asyncio
@@ -416,3 +476,75 @@ async def test_list_mapping_specs_filters_by_connection() -> None:
     )
     assert len(filtered) == 1
     assert filtered[0].target_connection_id == "conn_kafka_a"
+
+
+@pytest.mark.asyncio
+async def test_save_mapping_spec_rejects_duplicate_target_field() -> None:
+    uow = _StubControlPlaneUoW()
+    uow.connections.add_stub("conn_kafka_dup", "tenant_dup")
+    save_uc = SaveMappingSpecUseCase(uow=uow)
+
+    res = await save_uc.execute(
+        SaveMappingSpecCommand(
+            tenant_id="tenant_dup",
+            name="Duplicate Rule Spec",
+            description="",
+            source_type="CANONICAL_ASSET",
+            target_connection_id="conn_kafka_dup",
+            target_entity_name="assets",
+            rules=(
+                MappingRuleDTO(target_field="code", rule_type="DIRECT", source_field="a"),
+                MappingRuleDTO(target_field="code", rule_type="CONSTANT", constant_value="X"),
+            ),
+        )
+    )
+    assert res.is_err
+    assert res.unwrap_err().code.value == "INVALID_CONFIG"
+
+
+@pytest.mark.asyncio
+async def test_save_mapping_spec_rejects_target_collision_with_conflict() -> None:
+    uow = _StubControlPlaneUoW()
+    uow.connections.add_stub("conn_kafka_col", "tenant_col")
+    save_uc = SaveMappingSpecUseCase(uow=uow)
+
+    first = await save_uc.execute(
+        SaveMappingSpecCommand(
+            tenant_id="tenant_col",
+            name="Spec 1",
+            description="",
+            source_type="CANONICAL_ASSET",
+            target_connection_id="conn_kafka_col",
+            target_entity_name="assets",
+            rules=(),
+        )
+    )
+    assert first.is_ok
+
+    second = await save_uc.execute(
+        SaveMappingSpecCommand(
+            tenant_id="tenant_col",
+            name="Spec 2",
+            description="",
+            source_type="CANONICAL_ASSET",
+            target_connection_id="conn_kafka_col",
+            target_entity_name="assets_other",
+            rules=(),
+        )
+    )
+    assert second.is_ok
+
+    collision = await save_uc.execute(
+        SaveMappingSpecCommand(
+            mapping_spec_id=second.unwrap().id,
+            tenant_id="tenant_col",
+            name="Spec 2 Colliding",
+            description="",
+            source_type="CANONICAL_ASSET",
+            target_connection_id="conn_kafka_col",
+            target_entity_name="assets",
+            rules=(),
+        )
+    )
+    assert collision.is_err
+    assert collision.unwrap_err().code.value == "MAPPING_SPEC_CONFLICT"

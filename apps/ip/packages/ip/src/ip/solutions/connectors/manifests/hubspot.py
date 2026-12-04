@@ -12,6 +12,7 @@ from ip.engine.domain.connection.http_spec import (
     PaginationConfig,
 )
 from ip.engine.domain.connection.property_schema import ConnectorProperty, ConnectorPropertySchema
+from ip.engine.domain.constants import build_connector_icon_url
 
 HUBSPOT_PROPERTY_SCHEMA = ConnectorPropertySchema(
     app_id="hubspot",
@@ -66,4 +67,5 @@ HUBSPOT_MANIFEST = DeclarativeManifest(
         "contacts": HttpActionSpec(path="/crm/v3/objects/contacts", method="POST"),
         "companies": HttpActionSpec(path="/crm/v3/objects/companies", method="POST"),
     },
+    icon_url=build_connector_icon_url("hubspot"),
 )

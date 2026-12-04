@@ -464,15 +464,12 @@ describe('Phase 4 Stitch UI Alignment', () => {
     expect(screen.queryByRole('heading', { name: /^Interval Streams$/i })).toBeNull();
   });
 
-  it('renders embedded Transformations tab inside IpConnectionDetailPage', async () => {
-    const user = userEvent.setup();
+  it('omits internal Transformations tab from IpConnectionDetailPage', async () => {
     renderWithProvider(<IpConnectionDetailPage connectionId={SEED_CONNECTION_ID} />);
 
-    const transformTab = await screen.findByRole('tab', { name: /^Transformations$/i });
-    await user.click(transformTab);
-
-    expect(await screen.findByText(/^Stream Transformations$/i)).toBeTruthy();
-    expect(screen.queryByRole('heading', { name: /^Transformations$/i })).toBeNull();
+    expect(await screen.findByRole('tab', { name: /^Connection$/i })).toBeTruthy();
+    expect(await screen.findByRole('tab', { name: /^Entities$/i })).toBeTruthy();
+    expect(screen.queryByRole('tab', { name: /^Transformations$/i })).toBeNull();
   });
 
   it('treats READY with WAITING_ON_DEPENDENCY as non-terminal polling statuses', () => {

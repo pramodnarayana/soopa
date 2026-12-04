@@ -29,7 +29,6 @@ _ENGINE_TABLES: tuple[str, ...] = (
     "global_entity_map",
     "normalization_ledger",
     "normalization_rejections",
-    "normalization_shadow_diffs",
     "pending_references",
     "ip_trace_events",
     "ip_outbox",
@@ -314,7 +313,7 @@ def upgrade() -> None:
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("connection_id", sa.String(length=64), nullable=False),
-        sa.Column("canonical_type", sa.String(length=64), nullable=False),
+        sa.Column("canonical_type", sa.String(length=128), nullable=False),
         sa.Column("source_id", sa.String(length=255), nullable=False),
         sa.Column("canonical_data", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         sa.Column("trace_id", sa.String(length=64), nullable=False),
@@ -342,6 +341,11 @@ def upgrade() -> None:
         "normalized_records",
         ["tenant_id", sa.text("normalized_at DESC")],
     )
+    op.create_index(
+        "idx_norm_tenant_conn_type_ts",
+        "normalized_records",
+        ["tenant_id", "connection_id", "canonical_type", sa.text("normalized_at DESC"), "id"],
+    )
 
     op.create_table(
         "global_entity_map",
@@ -352,13 +356,21 @@ def upgrade() -> None:
         sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
         sa.Column("original_trace_id", sa.String(length=64), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
-        sa.Column("entity_domain", sa.String(length=64), nullable=False),
+        sa.Column("entity_domain", sa.String(length=128), nullable=False),
         sa.Column("canonical_id", sa.String(length=64), nullable=False),
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_entity_id", sa.String(length=255), nullable=False),
         sa.Column("dest_connection_id", sa.String(length=64), nullable=True),
         sa.Column("dest_entity_id", sa.String(length=255), nullable=True),
+        sa.Column("natural_key", sa.String(length=255), nullable=True),
+        sa.Column(
+            "match_status",
+            sa.String(length=24),
+            server_default="AUTO_MATCHED",
+            nullable=False,
+        ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
@@ -384,6 +396,11 @@ def upgrade() -> None:
         ["tenant_id", "canonical_id"],
     )
     op.create_index(
+        "idx_entity_map_natural_key",
+        "global_entity_map",
+        ["tenant_id", "entity_domain", "natural_key"],
+    )
+    op.create_index(
         "idx_entity_map_trace",
         "global_entity_map",
         ["tenant_id", "trace_id"],
@@ -396,8 +413,7 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("replica_record_id", sa.String(length=64), nullable=False),
         sa.Column("replica_version", sa.BigInteger(), nullable=False),
-        sa.Column("transformation_id", sa.String(length=128), nullable=False),
-        sa.Column("transformation_version", sa.Integer(), nullable=False),
+        sa.Column("normalizer_id", sa.String(length=128), nullable=False),
         sa.Column(
             "produced_canonical_refs",
             postgresql.JSONB(astext_type=sa.Text()),
@@ -412,9 +428,8 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "tenant_id",
             "replica_record_id",
-            "transformation_id",
-            "transformation_version",
-            name="uq_ip_norm_ledger_replica_transformation",
+            "normalizer_id",
+            name="uq_ip_norm_ledger_replica_normalizer",
         ),
     )
     op.create_index(
@@ -429,8 +444,7 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("replica_record_id", sa.String(length=64), nullable=False),
         sa.Column("stream", sa.String(length=128), nullable=False),
-        sa.Column("transformation_id", sa.String(length=128), nullable=False),
-        sa.Column("transformation_version", sa.Integer(), nullable=False),
+        sa.Column("normalizer_id", sa.String(length=128), nullable=False),
         sa.Column("reason_code", sa.String(length=64), nullable=False),
         sa.Column("field_path", sa.String(length=255), nullable=True),
         sa.Column("detail", sa.Text(), nullable=False),
@@ -451,37 +465,15 @@ def upgrade() -> None:
         ["tenant_id", sa.text("created_at DESC")],
     )
 
-    # Layer 3: normalization_shadow_diffs
-    op.create_table(
-        "normalization_shadow_diffs",
-        sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("replica_record_id", sa.String(length=64), nullable=False),
-        sa.Column("candidate_version", sa.Integer(), nullable=False),
-        sa.Column(
-            "diff_data",
-            postgresql.JSONB(astext_type=sa.Text()),
-            server_default=sa.text("'{}'::jsonb"),
-            nullable=False,
-        ),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index(
-        "idx_norm_diff_replica", "normalization_shadow_diffs", ["tenant_id", "replica_record_id"]
-    )
-    op.create_index("idx_norm_diff_trace", "normalization_shadow_diffs", ["tenant_id", "trace_id"])
-
     # Layer 3: pending_references
     op.create_table(
         "pending_references",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
-        sa.Column("target_canonical_type", sa.String(length=64), nullable=False),
+        sa.Column("target_canonical_type", sa.String(length=128), nullable=False),
         sa.Column("target_source_id", sa.String(length=255), nullable=False),
-        sa.Column("referencing_canonical_type", sa.String(length=64), nullable=False),
+        sa.Column("referencing_canonical_type", sa.String(length=128), nullable=False),
         sa.Column("referencing_source_id", sa.String(length=255), nullable=False),
         sa.Column("referencing_field", sa.String(length=128), nullable=False),
         sa.Column("status", sa.String(length=32), server_default="PENDING", nullable=False),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import TracebackType
+from typing import cast
 
 import pytest
 from identity.domain.identity_context import PLATFORM_TENANT_ID
@@ -31,15 +32,15 @@ from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
 )
+from ip.engine.ports.outbound.connection_policy_repository_port import (
+    ConnectionPolicyRepositoryPort,
+)
 from ip.engine.ports.outbound.connection_repository_port import ConnectionRepositoryPort
 from ip.engine.ports.outbound.mapping_spec_repository_port import (
     MappingSpecRepositoryPort,
 )
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
-from ip.engine.ports.outbound.transformation_repository_port import (
-    TransformationRepositoryPort,
-)
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 from ip.engine.ports.outbound.webhook_endpoint_repository_port import (
     WebhookEndpointRepositoryPort,
@@ -61,6 +62,9 @@ class _StubStitchRepo(StitchRepositoryPort):
 
     async def get_by_id_global(self, *, stitch_id: str) -> Stitch | None:
         return self.items.get(stitch_id)
+
+    async def list_owned_by_tenant(self, *, tenant_id: str) -> list[Stitch]:
+        return [s for s in self.items.values() if s.tenant_id == tenant_id]
 
     async def list_by_tenant(self, *, tenant_id: str) -> list[Stitch]:
         return [s for s in self.items.values() if s.tenant_id in (tenant_id, PLATFORM_TENANT_ID)]
@@ -102,10 +106,15 @@ class _StubMappingSpecRepo(MappingSpecRepositoryPort):
     async def get_by_id(self, *, tenant_id: str, mapping_spec_id: str) -> MappingSpec | None:
         return self._specs.get((tenant_id, mapping_spec_id))
 
-    async def get_latest_by_target(
-        self, *, tenant_id: str, target_connection_id: str, target_entity_name: str
+    async def get_by_target(
+        self,
+        *,
+        tenant_id: str,
+        source_type: str,
+        target_connection_id: str,
+        target_entity_name: str,
     ) -> MappingSpec | None:
-        _ = (tenant_id, target_connection_id, target_entity_name)
+        _ = (tenant_id, source_type, target_connection_id, target_entity_name)
         return None
 
     async def list_by_tenant(
@@ -118,35 +127,23 @@ class _StubMappingSpecRepo(MappingSpecRepositoryPort):
         _ = (source_type, target_connection_id)
         return [s for (tid, _), s in self._specs.items() if tid == tenant_id]
 
-    async def delete(self, *, tenant_id: str, mapping_spec_id: str) -> None:
-        self._specs.pop((tenant_id, mapping_spec_id), None)
+    async def delete(self, spec: MappingSpec) -> None:
+        self._specs.pop((spec.tenant_id, spec.id), None)
 
 
 class _StubControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
+    stitches: _StubStitchRepo
+    mapping_specs: MappingSpecRepositoryPort
+
     def __init__(self) -> None:
         self.stitches = _StubStitchRepo()
-        self.mapping_specs: MappingSpecRepositoryPort = _StubMappingSpecRepo()
+        self.mapping_specs = _StubMappingSpecRepo()
+        self.connections = cast(ConnectionRepositoryPort, None)
+        self.connection_policies = cast(ConnectionPolicyRepositoryPort, None)
+        self.entities = cast(ConnectionEntityRepositoryPort, None)
+        self.sync_runs = cast(SyncRunRepositoryPort, None)
+        self.webhook_endpoints = cast(WebhookEndpointRepositoryPort, None)
         self.committed = False
-
-    @property
-    def connections(self) -> ConnectionRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def entities(self) -> ConnectionEntityRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def sync_runs(self) -> SyncRunRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def transformations(self) -> TransformationRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def webhook_endpoints(self) -> WebhookEndpointRepositoryPort:
-        raise NotImplementedError
 
     async def commit(self) -> None:
         self.committed = True
@@ -260,6 +257,18 @@ async def test_update_stitch_modifies_configuration() -> None:
 async def test_toggle_stitch_state() -> None:
     catalog = InMemoryStitchCatalogRegistry()
     uow = _StubControlPlaneUoW()
+    await uow.mapping_specs.save(
+        MappingSpec(
+            id="fmap_spec_1",
+            tenant_id="tenant_test",
+            name="Telemetry Spec",
+            source_type="canonical.telemetry",
+            target_connection_id="conn_target",
+            target_entity_name="telemetry_wire",
+            rules=(),
+            is_active=True,
+        )
+    )
     stitch = _create_sample_stitch("stch_toggle", is_active=True)
     await uow.stitches.save(stitch)
 
@@ -298,3 +307,32 @@ async def test_delete_stitch_removes_from_all_stores() -> None:
     )
     assert res_missing.is_err
     assert res_missing.unwrap_err().code == IpErrorCode.STITCH_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_update_stitch_rejects_mapped_delivery_without_mapping_spec() -> None:
+    catalog = InMemoryStitchCatalogRegistry()
+    uow = _StubControlPlaneUoW()
+    stitch = Stitch(
+        id="stch_mapped_1",
+        tenant_id="tenant_test",
+        name="Mapped Delivery Pipeline",
+        description="Mapped delivery",
+        target_workflow_id="ip.deliver_mapped_record",
+        canonical_event_type="CANONICAL_TELEMETRY",
+        target_connection_id="conn_1",
+        mapping_spec_id="fmap_spec_1",
+        is_active=True,
+    )
+    await uow.stitches.save(stitch)
+
+    use_case = UpdateStitchUseCase(stitch_catalog=catalog, uow=uow)
+    res = await use_case.execute(
+        UpdateStitchCommand(
+            tenant_id="tenant_test",
+            stitch_id="stch_mapped_1",
+            mapping_spec_id="",
+        )
+    )
+    assert res.is_err
+    assert res.unwrap_err().code == IpErrorCode.VALIDATION_FAILED

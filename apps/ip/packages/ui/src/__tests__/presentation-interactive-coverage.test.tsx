@@ -30,7 +30,6 @@ import { DeleteStitchDialog } from '../presentation/stitches/DeleteStitchDialog'
 import { DispatchCanonicalEventSheet } from '../presentation/stitches/DispatchCanonicalEventSheet';
 import { StitchExecutionsTable } from '../presentation/stitches/StitchExecutionsTable';
 import { IpTracesTimelinePage } from '../presentation/traces/IpTracesTimelinePage';
-import { ConfigureTransformationSheet } from '../presentation/transformations/ConfigureTransformationSheet';
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
@@ -39,7 +38,6 @@ import {
   SEED_STITCH_RUN,
   SEED_TENANT_ID,
   SEED_TRACE,
-  SEED_TRANSFORMERS,
 } from '../testing';
 
 beforeAll(() => {
@@ -427,7 +425,7 @@ describe('Data Explorer, RecordsTable, RecordWireStageView', () => {
   });
 });
 
-describe('Stitch dialogs, executions table, transformation sheet', () => {
+describe('Stitch dialogs, executions table, mapping panels', () => {
   it('filters then triggers callbacks in StitchExecutionsTable', async () => {
     const user = userEvent.setup();
     const onInspectOnDag = vi.fn();
@@ -515,26 +513,6 @@ describe('Stitch dialogs, executions table, transformation sheet', () => {
     const openRunBtn = await screen.findByRole('button', { name: /Open Run/i });
     await user.click(openRunBtn);
     expect(onOpenRun).toHaveBeenCalledTimes(1);
-  });
-
-  it('binds a stream transformation via ConfigureTransformationSheet', async () => {
-    const user = userEvent.setup();
-    const onOpenChange = vi.fn();
-
-    renderWorkspace(
-      <ConfigureTransformationSheet
-        open
-        onOpenChange={onOpenChange}
-        connectionId={SEED_CONNECTION_ID}
-        transformers={SEED_TRANSFORMERS}
-      />,
-    );
-
-    const saveBtn = await screen.findByRole('button', { name: /Save Transformation/i });
-    await user.click(saveBtn);
-    await waitFor(() => {
-      expect(onOpenChange).toHaveBeenCalledWith(false);
-    });
   });
 
   it('renders IpAccessRestrictedCard with back action', async () => {
