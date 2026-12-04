@@ -1,14 +1,19 @@
-import { ApiErrorCode, err, LogLevel, ok } from '@soopa/ui';
+import {
+  ApiErrorCode,
+  err,
+  LogLevel,
+  ok,
+  type PlatformResultQueryView,
+  projectPlatformResultQuery,
+  recordPlatformMutationOutcome,
+} from '@soopa/ui';
 import { RecordingLoggerFake } from '@soopa/ui/testing';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
-  type IpQueryView,
   ipQueryKeys,
-  logResultOutcome,
-  projectResultQuery,
   useAddConnectionEntityMutation,
   useBindStreamTransformationMutation,
   useBulkReplayMutation,
@@ -182,16 +187,18 @@ describe('Application Layer Query Keys', () => {
 });
 
 describe('Application Layer Result Projection', () => {
-  it('projects Result query states into IpQueryView', () => {
+  it('projects Result query states into PlatformResultQueryView', () => {
     const refetchStub = async () => undefined;
-    const okView = projectResultQuery({
+    const okView = projectPlatformResultQuery({
       data: ok(['item_1']),
       isLoading: false,
       isFetching: false,
+      isError: false,
       refetch: refetchStub,
     });
     expect(okView.data).toEqual(['item_1']);
     expect(okView.problem).toBeNull();
+    expect(okView.isError).toBe(false);
 
     const problem = {
       code: ApiErrorCode.RATE_LIMITED,
@@ -199,17 +206,19 @@ describe('Application Layer Result Projection', () => {
       message: 'Slow down',
       correlationId: 'corr_429',
     };
-    const errView = projectResultQuery({
+    const errView = projectPlatformResultQuery({
       data: err(problem),
       isLoading: false,
       isFetching: false,
+      isError: false,
       refetch: refetchStub,
     });
     expect(errView.data).toBeUndefined();
     expect(errView.problem).toEqual(problem);
+    expect(errView.isError).toBe(true);
   });
 
-  it('logs structured telemetry outcomes for Result values', () => {
+  it('logs structured telemetry outcomes for Result values via platform helper', () => {
     const problem = {
       code: ApiErrorCode.RATE_LIMITED,
       status: 429,
@@ -217,16 +226,20 @@ describe('Application Layer Result Projection', () => {
       correlationId: 'corr_429',
     };
     const logger = new RecordingLoggerFake().bind({ product: 'ip', tenant_id: SEED_TENANT_ID });
-    logResultOutcome(logger, 'ip_trace.replay', ok({ newTraceId: 'trc_new' }), {
-      trace_id: SEED_TRACE_ID,
-    });
-    logResultOutcome(logger, 'ip_trace.replay', err(problem), {
-      trace_id: SEED_TRACE_ID,
-    });
+    expect(
+      recordPlatformMutationOutcome(logger, 'ip_trace.replay', ok({ newTraceId: 'trc_new' }), {
+        trace_id: SEED_TRACE_ID,
+      }),
+    ).toBe(true);
+    expect(
+      recordPlatformMutationOutcome(logger, 'ip_trace.replay', err(problem), {
+        trace_id: SEED_TRACE_ID,
+      }),
+    ).toBe(false);
 
     expect(logger.entries).toHaveLength(2);
     expect(logger.entries[0]?.level).toBe(LogLevel.INFO);
-    expect(logger.entries[0]?.event).toBe('ip_trace.replay.completed');
+    expect(logger.entries[0]?.event).toBe('ip_trace.replay.succeeded');
     expect(logger.entries[1]?.level).toBe(LogLevel.ERROR);
     expect(logger.entries[1]?.event).toBe('ip_trace.replay.failed');
     expect(logger.entries[1]?.attributes.correlation_id).toBe('corr_429');
@@ -525,9 +538,7 @@ describe('Application Layer TanStack Hooks', () => {
     });
     await api.registerStitch.mutateAsync({
       workflowId: SEED_WORKFLOW_ID,
-      workflowVersion: 1,
       canonicalEventType: 'canonical.record_alpha.v1',
-      isTrigger: true,
       idempotencyKeyField: 'source_id',
       isActive: true,
     });
@@ -575,11 +586,11 @@ describe('Application Layer TanStack Hooks', () => {
     expect(defaultProviderHtml).toContain('default-bundle');
   });
 
-  it('hydrates IpQueryView across all 17 TanStack query hooks', async () => {
+  it('hydrates PlatformResultQueryView across all 17 TanStack query hooks', async () => {
     const harness = createInMemoryIpWorkspaceSeed();
     const logger = new RecordingLoggerFake();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    let capturedViews: readonly IpQueryView<unknown>[] = [];
+    let capturedViews: readonly PlatformResultQueryView<unknown>[] = [];
 
     function AllQueriesProbe(): React.ReactElement {
       capturedViews = [

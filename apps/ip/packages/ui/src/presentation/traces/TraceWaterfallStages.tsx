@@ -9,12 +9,11 @@ import {
   MonacoCodeViewer,
   StatusBadge,
   StatusTone,
-  type StatusToneValue,
   TraceEventTimeline,
-  type TraceEventTimelineItem,
 } from '@soopa/ui';
 import { CloudDownload, Lock } from 'lucide-react';
 import React from 'react';
+import { IpCapability } from '../../domain/capabilities';
 import { PipelineLayer, type PipelineLayerValue } from '../../domain/enums';
 import type {
   InboundRecord,
@@ -24,6 +23,7 @@ import type {
   OutboundRecord,
   ReplicaRecord,
   ReplicaRejection,
+  StitchRoutingDecision,
   TraceEventEntry,
 } from '../../domain/trace';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
@@ -31,6 +31,8 @@ import { GemRosettaStrip } from '../shared/GemRosettaStrip';
 import {
   formatBytesCompact,
   formatRelativeTimestamp,
+  mapStitchRoutingOutcomeTone,
+  projectTraceAuditTimelineItems,
   stringifyJsonPretty,
 } from '../shared/status-mapping';
 
@@ -125,7 +127,7 @@ function ReplicaStagePanel({
   return (
     <div className="space-y-4">
       {rejections.map((rej) => (
-        <Card key={rej.id} className="border-status-critical-border bg-status-critical-bg/40">
+        <Card key={rej.id} className="border-status-critical-border bg-status-critical-bg">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-status-critical-fg">
               <StatusBadge label={rej.reason} tone={StatusTone.CRITICAL} />
@@ -194,7 +196,7 @@ function BusinessRecordsStagePanel({
       </Card>
 
       {rejections.map((rej) => (
-        <Card key={rej.id} className="border-status-critical-border bg-status-critical-bg/40">
+        <Card key={rej.id} className="border-status-critical-border bg-status-critical-bg">
           <CardHeader>
             <CardTitle className="flex flex-wrap items-center gap-2 text-status-critical-fg">
               <StatusBadge label={rej.reasonCode} tone={StatusTone.CRITICAL} />
@@ -207,6 +209,14 @@ function BusinessRecordsStagePanel({
           </CardHeader>
         </Card>
       ))}
+
+      {records.length === 0 && rejections.length === 0 ? (
+        <Card>
+          <CardContent className="py-8 text-center text-sm text-muted-foreground">
+            No Canonical Business Records materialized on this trace yet.
+          </CardContent>
+        </Card>
+      ) : null}
 
       {records.map((norm) => (
         <Card key={norm.id}>
@@ -229,56 +239,111 @@ function BusinessRecordsStagePanel({
   );
 }
 
-function mapIpTraceEventTone(eventType: string): StatusToneValue {
-  const upper = eventType.toUpperCase();
-  if (upper.includes('FAIL') || upper.includes('ERROR') || upper.includes('REJECT')) {
-    return StatusTone.CRITICAL;
-  }
-  if (upper.includes('COMPLETE') || upper.includes('DELIVER') || upper.includes('SUCCESS')) {
-    return StatusTone.HEALTHY;
-  }
-  return StatusTone.NEUTRAL;
-}
-
 function StitchEventsStagePanel({
+  routingDecisions,
   events,
+  canReadFlows,
   onOpenStitches,
+  onOpenRun,
 }: {
+  readonly routingDecisions: readonly StitchRoutingDecision[];
   readonly events: readonly TraceEventEntry[];
+  readonly canReadFlows: boolean;
   readonly onOpenStitches: () => void;
+  readonly onOpenRun?: (runId: string) => void;
 }) {
-  const timelineItems: readonly TraceEventTimelineItem[] = events.map((evt) => ({
-    id: evt.id,
-    label: '',
-    badgeText: evt.eventType,
-    actor: `Actor: ${evt.actor}`,
-    timestamp: formatRelativeTimestamp(evt.createdAt),
-    timestampTitle: evt.createdAt ?? undefined,
-    tone: mapIpTraceEventTone(evt.eventType),
-    rawMetadataJson: evt.metadata ? stringifyJsonPretty(evt.metadata) : undefined,
-  }));
+  const timelineItems = projectTraceAuditTimelineItems(events);
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between">
-        <div>
+    <div className="space-y-4">
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-2">
+          <div>
+            <CardTitle>Stitch Routing Decisions ({routingDecisions.length})</CardTitle>
+            <CardDescription>
+              Audit record of every Stitch evaluated for this canonical event — including exact
+              predicate mismatch reasons for filtered routes.
+            </CardDescription>
+          </div>
+          {canReadFlows ? (
+            <Button type="button" variant="outline" size="sm" onClick={onOpenStitches}>
+              Inspect Durable Stitch Runs
+            </Button>
+          ) : null}
+        </CardHeader>
+        <CardContent>
+          {routingDecisions.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border py-6 text-center text-sm text-muted-foreground">
+              No Stitch routing decisions recorded on this trace yet.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {routingDecisions.map((decision) => (
+                <div
+                  key={decision.id}
+                  className="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusBadge
+                        label={decision.outcome}
+                        tone={mapStitchRoutingOutcomeTone(decision.outcome)}
+                      />
+                      <CopyableIdPill value={decision.stitchId} prefixLabel="Stitch" />
+                      <span className="font-mono text-xs text-muted-foreground">
+                        {decision.canonicalEventType}
+                      </span>
+                    </div>
+                    {decision.reason ? (
+                      <p className="text-xs text-muted-foreground">{decision.reason}</p>
+                    ) : null}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {formatRelativeTimestamp(decision.createdAt)}
+                    </span>
+                    {(() => {
+                      const runId = decision.workflowRunId;
+                      if (!runId) return null;
+                      if (canReadFlows && onOpenRun) {
+                        return (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => onOpenRun(runId)}
+                            className="h-7 px-2.5 text-xs"
+                          >
+                            Open Run
+                          </Button>
+                        );
+                      }
+                      return <CopyableIdPill value={runId} prefixLabel="Run" truncateLength={16} />;
+                    })()}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
           <CardTitle>Stitch / Workflow Timeline Events ({events.length})</CardTitle>
           <CardDescription>
             Immutable trace transition log across ingestion, canonical fan-out, Stitch step
             execution, and replay actors.
           </CardDescription>
-        </div>
-        <Button type="button" variant="outline" size="sm" onClick={onOpenStitches}>
-          Inspect Durable Stitch Runs
-        </Button>
-      </CardHeader>
-      <CardContent>
-        <TraceEventTimeline
-          events={timelineItems}
-          emptyMessage="No orchestration timeline events recorded on this trace yet."
-        />
-      </CardContent>
-    </Card>
+        </CardHeader>
+        <CardContent>
+          <TraceEventTimeline
+            events={timelineItems}
+            emptyMessage="No orchestration timeline events recorded on this trace yet."
+          />
+        </CardContent>
+      </Card>
+    </div>
   );
 }
 
@@ -360,25 +425,25 @@ function OutboundDeliveryCard({ record }: { readonly record: OutboundRecord }) {
 
 function RestrictedDiagnosticStageCard({ layerLabel }: { readonly layerLabel: string }) {
   return (
-    <Card className="border-dashed border-status-attention-border bg-status-attention-bg/20">
+    <Card className="border-dashed border-status-warning-border bg-status-warning-bg">
       <CardContent className="flex flex-col items-center justify-center gap-3 py-12 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-status-attention-bg text-status-attention-fg">
-          <Lock className="h-6 w-6" />
+        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-status-warning-bg text-status-warning-fg">
+          <Lock aria-hidden="true" className="h-6 w-6" />
         </div>
         <div className="space-y-1">
           <h3 className="text-base font-semibold text-foreground">{layerLabel} is Restricted</h3>
           <p className="max-w-md text-sm text-muted-foreground">
             Internal diagnostic payloads (inbound wire captures and replica staging) are restricted
-            to Customer Support engineers with the{' '}
+            to roles granted the{' '}
             <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
-              ip:records:raw:read
+              {IpCapability.RECORDS_RAW_READ}
             </code>{' '}
-            capability.
+            capability by the workspace policy engine.
           </p>
         </div>
         <div className="text-xs text-muted-foreground">
-          Switch to <span className="font-semibold text-foreground">Customer Support</span> role in
-          the workspace to inspect wire payloads.
+          Request temporary Support Engineer elevation from a Tenant Administrator to inspect raw
+          wire payloads.
         </div>
       </CardContent>
     </Card>
@@ -391,6 +456,7 @@ export interface TraceWaterfallStageContentProps {
   readonly hasUnhydratedS3: boolean;
   readonly onHydrateS3: () => void;
   readonly onOpenStitches: () => void;
+  readonly onOpenRun?: (runId: string) => void;
 }
 
 export function TraceWaterfallStageContent({
@@ -399,12 +465,14 @@ export function TraceWaterfallStageContent({
   hasUnhydratedS3,
   onHydrateS3,
   onOpenStitches,
+  onOpenRun,
 }: TraceWaterfallStageContentProps) {
-  const { userRole } = useIpWorkspace();
-  const isCustomer = userRole === 'customer';
+  const { hasCapability } = useIpWorkspace();
+  const canInspectRawDiagnostics = hasCapability(IpCapability.RECORDS_RAW_READ);
+  const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
 
   if (activeLayer === PipelineLayer.L1_INGEST) {
-    if (isCustomer) {
+    if (!canInspectRawDiagnostics) {
       return <RestrictedDiagnosticStageCard layerLabel="Layer 1: Raw Inbound Wire Capture" />;
     }
     return (
@@ -416,7 +484,7 @@ export function TraceWaterfallStageContent({
     );
   }
   if (activeLayer === PipelineLayer.L2_REPLICA) {
-    if (isCustomer) {
+    if (!canInspectRawDiagnostics) {
       return <RestrictedDiagnosticStageCard layerLabel="Layer 2: Universal Replica Staging" />;
     }
     return (
@@ -433,7 +501,15 @@ export function TraceWaterfallStageContent({
     );
   }
   if (activeLayer === PipelineLayer.L4_STITCH) {
-    return <StitchEventsStagePanel events={trace.traceEvents} onOpenStitches={onOpenStitches} />;
+    return (
+      <StitchEventsStagePanel
+        routingDecisions={trace.stitchRoutingDecisions ?? []}
+        events={trace.traceEvents}
+        canReadFlows={canReadFlows}
+        onOpenStitches={onOpenStitches}
+        onOpenRun={onOpenRun}
+      />
+    );
   }
   if (trace.outboundRecords.length === 0) {
     return (

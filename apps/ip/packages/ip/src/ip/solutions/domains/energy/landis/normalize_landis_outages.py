@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from seedwork.domain.types import JsonDict
 
 from ip.sdk import (
-    TransformerSpec,
     parse_iso_datetime,
     safe_int,
 )
@@ -45,19 +44,4 @@ def normalize_landis_outage(raw: JsonDict) -> CanonicalOutageEventDTO:
     )
 
 
-# Standard canonical normalizer name
-normalize_landis_outage_event = normalize_landis_outage
-
-
-LANDIS_OUTAGE_EVENTS_TRANSFORMER = TransformerSpec(
-    app="landis_gyr_ami",
-    entity="outage_events",
-    fn=normalize_landis_outage,
-    description="Transforms raw Landis+Gyr outage event JSON into CanonicalOutageEventDTO",
-)
-
-__all__ = [
-    "LANDIS_OUTAGE_EVENTS_TRANSFORMER",
-    "normalize_landis_outage",
-    "normalize_landis_outage_event",
-]
+__all__ = ["normalize_landis_outage"]

@@ -26,6 +26,7 @@ from ip.engine.application.use_cases.stitch.update_stitch_use_case import (
     UpdateStitchUseCase,
 )
 from ip.engine.domain.exceptions import IpErrorCode
+from ip.engine.domain.mapping.mapping_spec import MappingSpec
 from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
@@ -85,18 +86,50 @@ class _StubStitchRepo(StitchRepositoryPort):
         if stitch_id in self.items:
             del self.items[stitch_id]
 
+    async def count_active_by_tenant(self, *, tenant_id: str) -> int:
+        return sum(
+            1 for stitch in await self.list_by_tenant(tenant_id=tenant_id) if stitch.is_active
+        )
+
+
+class _StubMappingSpecRepo(MappingSpecRepositoryPort):
+    def __init__(self) -> None:
+        self._specs: dict[tuple[str, str], MappingSpec] = {}
+
+    async def save(self, spec: MappingSpec) -> None:
+        self._specs[(spec.tenant_id, spec.id)] = spec
+
+    async def get_by_id(self, *, tenant_id: str, mapping_spec_id: str) -> MappingSpec | None:
+        return self._specs.get((tenant_id, mapping_spec_id))
+
+    async def get_latest_by_target(
+        self, *, tenant_id: str, target_connection_id: str, target_entity_name: str
+    ) -> MappingSpec | None:
+        _ = (tenant_id, target_connection_id, target_entity_name)
+        return None
+
+    async def list_by_tenant(
+        self,
+        *,
+        tenant_id: str,
+        source_type: str | None = None,
+        target_connection_id: str | None = None,
+    ) -> list[MappingSpec]:
+        _ = (source_type, target_connection_id)
+        return [s for (tid, _), s in self._specs.items() if tid == tenant_id]
+
+    async def delete(self, *, tenant_id: str, mapping_spec_id: str) -> None:
+        self._specs.pop((tenant_id, mapping_spec_id), None)
+
 
 class _StubControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
     def __init__(self) -> None:
         self.stitches = _StubStitchRepo()
+        self.mapping_specs: MappingSpecRepositoryPort = _StubMappingSpecRepo()
         self.committed = False
 
     @property
     def connections(self) -> ConnectionRepositoryPort:
-        raise NotImplementedError
-
-    @property
-    def mapping_specs(self) -> MappingSpecRepositoryPort:
         raise NotImplementedError
 
     @property
@@ -185,6 +218,17 @@ async def test_update_stitch_modifies_configuration() -> None:
     uow = _StubControlPlaneUoW()
     stitch = _create_sample_stitch("stch_upd")
     await uow.stitches.save(stitch)
+    await uow.mapping_specs.save(
+        MappingSpec(
+            id="fmap_new_spec",
+            tenant_id="tenant_test",
+            name="New Spec",
+            source_type="canonical.telemetry",
+            target_connection_id="conn_1",
+            target_entity_name="target_entity",
+            rules=(),
+        )
+    )
 
     use_case = UpdateStitchUseCase(stitch_catalog=catalog, uow=uow)
     res = await use_case.execute(

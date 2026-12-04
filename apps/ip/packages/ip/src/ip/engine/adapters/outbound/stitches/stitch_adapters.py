@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from types import TracebackType
 
 import structlog
 from database.router import DatabaseRouterPort
@@ -15,46 +20,65 @@ from ip.engine.application.use_cases.stitch.dispatch_canonical_event_to_stitches
     DispatchCanonicalEventToStitchesCommand,
     DispatchCanonicalEventToStitchesUseCase,
 )
-from ip.engine.application.use_cases.stitch.execute_stitch_worker_tick_use_case import (
-    ExecuteStitchWorkerTickCommand,
-    ExecuteStitchWorkerTickUseCase,
-    StitchWorkerTickResultDTO,
+from ip.engine.application.use_cases.stitch.gem_dependency_coordinator import (
+    EntityMapRepoFromUowFactory,
+    GemDependencyCoordinator,
+    GemWorkflowTransactionScope,
 )
 from ip.engine.application.worker_ports import (
+    ExecuteStitchWorkerTickCommand,
     IpStitchCanonicalDispatcherPort,
     IpStitchWorkerTickExecutorPort,
+    StitchWorkerTickResultDTO,
 )
+from ip.engine.domain.enums import IP_CONFIG_APP_ID
 from ip.engine.domain.exceptions import (
     IpError,
     IpErrorCode,
     StitchRunNotFoundError,
     TenantShardNotFoundError,
 )
+from ip.engine.domain.stitch.routing_decision import StitchRoutingDecision
+from ip.engine.ports.outbound.entity_map_repository_port import GlobalEntityMapRepositoryPort
 from ip.engine.ports.outbound.stitch_catalog_registry_port import (
     StitchCatalogRegistryPort,
     StitchShardGatewayPort,
 )
+from ip.engine.ports.outbound.stitch_routing_decision_repository_port import (
+    StitchRoutingDecisionRepositoryPort,
+)
 from ip.engine.ports.outbound.uow import (
-    IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkProviderPort,
 )
 from orchestration.application.default_error_policy import DefaultStepErrorPolicy
 from orchestration.application.services import WorkflowStepSchedulerService
 from orchestration.application.use_cases import (
+    ClaimStepsCommand,
     ClaimStepsUseCase,
     CompleteStepUseCase,
     FailStepUseCase,
+    JobHandlerExecutor,
+    ReapExpiredLeasesCommand,
+    ReapExpiredLeasesUseCase,
     ResolveMatchConditionsUseCase,
     StartRunUseCase,
 )
 from orchestration.domain.constants import RunStatus, WorkflowErrorCode
 from orchestration.domain.exceptions import Result, WorkflowError
 from orchestration.domain.run import WorkflowRun
-from orchestration.ports.inbound.step_handler_port import (
-    StepHandlerRegistryPort,
-    WorkflowDefinitionRegistryPort,
-)
+from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
+from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 from orchestration.ports.outbound import WorkflowUnitOfWorkPort
+from orchestration.ports.outbound.repository_ports import (
+    PayloadBlobStorePort,
+    WorkflowConcurrencyPort,
+    WorkflowIdempotencyPort,
+    WorkflowMatchRepositoryPort,
+    WorkflowPayloadStorePort,
+    WorkflowQueuePort,
+    WorkflowRateLimitPort,
+    WorkflowRunRepositoryPort,
+)
 from seedwork.domain.types import JsonDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -74,6 +98,149 @@ def _to_dispatch_workflow_result(
     return Result.ok(res.unwrap())
 
 
+class PerPhaseTenantWorkflowUow(WorkflowUnitOfWorkPort):
+    """Opens a fresh RLS-scoped tenant session per `async with` so transaction-local
+    `set_config('platform.current_tenant_id', ..., true)` is never lost across commits."""
+
+    runs: WorkflowRunRepositoryPort
+    matches: WorkflowMatchRepositoryPort
+    queue: WorkflowQueuePort
+    concurrency: WorkflowConcurrencyPort
+    rate_limits: WorkflowRateLimitPort
+    payloads: WorkflowPayloadStorePort
+    idempotency: WorkflowIdempotencyPort
+
+    def __init__(
+        self,
+        *,
+        db_router: DatabaseRouterPort,
+        tenant_id: str,
+        shard_id: str,
+        shard_dsn: str,
+        workflow_uow_factory: Callable[[AsyncSession], WorkflowUnitOfWorkPort],
+    ) -> None:
+        self._db_router = db_router
+        self._tenant_id = tenant_id
+        self._shard_id = shard_id
+        self._shard_dsn = shard_dsn
+        self._workflow_uow_factory = workflow_uow_factory
+        self._gen: AsyncGenerator[AsyncSession, None] | None = None
+        self._inner: WorkflowUnitOfWorkPort | None = None
+
+    async def __aenter__(self) -> PerPhaseTenantWorkflowUow:
+        gen = self._db_router.get_tenant_session(self._tenant_id, self._shard_id, self._shard_dsn)
+        self._gen = gen
+        try:
+            session = await gen.__anext__()
+            inner = self._workflow_uow_factory(session)
+            await inner.__aenter__()
+            self._inner = inner
+            self.runs = inner.runs
+            self.matches = inner.matches
+            self.queue = inner.queue
+            self.concurrency = inner.concurrency
+            self.rate_limits = inner.rate_limits
+            self.payloads = inner.payloads
+            self.idempotency = inner.idempotency
+            return self
+        except BaseException:
+            if self._inner is not None:
+                await self._inner.__aexit__(None, None, None)
+            await gen.aclose()
+            self._inner = None
+            self._gen = None
+            raise
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        try:
+            if self._inner is not None:
+                await self._inner.__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._gen is not None:
+                await self._gen.aclose()
+            self._inner = None
+            self._gen = None
+
+    async def commit(self) -> None:
+        if self._inner is not None:
+            await self._inner.commit()
+
+    async def rollback(self) -> None:
+        if self._inner is not None:
+            await self._inner.rollback()
+
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        if self._inner is not None:
+            await self._inner.acquire_advisory_xact_lock(lock_key)
+
+
+class _TenantSessionRoutingDecisionRepository(StitchRoutingDecisionRepositoryPort):
+    """Persists each StitchRoutingDecision in its own RLS-scoped transaction."""
+
+    def __init__(
+        self,
+        *,
+        db_router: DatabaseRouterPort,
+        shard_id: str,
+        shard_dsn: str,
+        repo_factory: Callable[[AsyncSession], StitchRoutingDecisionRepositoryPort],
+    ) -> None:
+        self._db_router = db_router
+        self._shard_id = shard_id
+        self._shard_dsn = shard_dsn
+        self._repo_factory = repo_factory
+
+    async def save(self, decision: StitchRoutingDecision) -> None:
+        async with contextlib.aclosing(
+            self._db_router.get_tenant_session(decision.tenant_id, self._shard_id, self._shard_dsn)
+        ) as gen:
+            async for session in gen:
+                repo = self._repo_factory(session)
+                await repo.save(decision)
+                await session.commit()
+
+    async def list_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> Sequence[StitchRoutingDecision]:
+        async with contextlib.aclosing(
+            self._db_router.get_tenant_session(tenant_id, self._shard_id, self._shard_dsn)
+        ) as gen:
+            async for session in gen:
+                return await self._repo_factory(session).list_by_trace_id(
+                    tenant_id=tenant_id,
+                    trace_id=trace_id,
+                )
+        return ()
+
+    async def delete_older_than_batch(
+        self,
+        *,
+        tenant_id: str,
+        cutoff: datetime,
+        limit: int = 500,
+    ) -> int:
+        async with contextlib.aclosing(
+            self._db_router.get_tenant_session(tenant_id, self._shard_id, self._shard_dsn)
+        ) as gen:
+            async for session in gen:
+                deleted = await self._repo_factory(session).delete_older_than_batch(
+                    tenant_id=tenant_id,
+                    cutoff=cutoff,
+                    limit=limit,
+                )
+                await session.commit()
+                return deleted
+        return 0
+
+
 class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, StitchShardGatewayPort):
     """Routes `DispatchCanonicalEventToStitchesCommand` and run queries to the tenant's IP data plane."""
 
@@ -85,15 +252,17 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
         stitch_catalog: StitchCatalogRegistryPort,
         definition_registry: WorkflowDefinitionRegistryPort,
         workflow_uow_factory: Callable[[AsyncSession], WorkflowUnitOfWorkPort],
-        control_plane_uow_factory: Callable[[AsyncSession], IpControlPlaneUnitOfWorkPort]
+        routing_decision_repo_factory: Callable[[AsyncSession], StitchRoutingDecisionRepositoryPort]
         | None = None,
+        payload_blob_store: PayloadBlobStorePort | None = None,
     ) -> None:
         self._db_router = db_router
         self._dp_uow_provider = dp_uow_provider
         self._stitch_catalog = stitch_catalog
         self._definition_registry = definition_registry
         self._workflow_uow_factory = workflow_uow_factory
-        self._control_plane_uow_factory = control_plane_uow_factory
+        self._routing_decision_repo_factory = routing_decision_repo_factory
+        self._payload_blob_store = payload_blob_store
         self._scheduler = WorkflowStepSchedulerService()
 
     async def get_run(
@@ -228,148 +397,449 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
             )
         shard_id, shard_dsn = shard_res.unwrap()
 
-        async with contextlib.aclosing(
-            self._db_router.get_tenant_session(command.tenant_id, shard_id, shard_dsn)
-        ) as tenant_gen:
-            async for session in tenant_gen:
-
-                def _uow_factory(s: AsyncSession = session) -> WorkflowUnitOfWorkPort:
-                    return self._workflow_uow_factory(s)
-
-                match_resolver = ResolveMatchConditionsUseCase(
-                    uow_factory=_uow_factory,
-                    definition_registry=self._definition_registry,
-                    step_scheduler=self._scheduler,
-                )
-                start_run = StartRunUseCase(
-                    uow_factory=_uow_factory,
-                    definition_registry=self._definition_registry,
-                    step_scheduler=self._scheduler,
-                )
-                orchestrator = DurableWorkflowOrchestratorAdapter(
-                    start_run_use_case=start_run,
-                    resolve_matches_use_case=match_resolver,
-                    definition_registry=self._definition_registry,
-                )
-                if self._control_plane_uow_factory is not None:
-                    async with contextlib.aclosing(
-                        self._db_router.get_global_session()
-                    ) as global_gen:
-                        async for global_session in global_gen:
-                            cp_uow = self._control_plane_uow_factory(global_session)
-                            use_case = DispatchCanonicalEventToStitchesUseCase(
-                                stitch_catalog=self._stitch_catalog,
-                                orchestrator=orchestrator,
-                                control_plane_uow=cp_uow,
-                            )
-                            return _to_dispatch_workflow_result(await use_case.execute(command))
-
-                use_case = DispatchCanonicalEventToStitchesUseCase(
-                    stitch_catalog=self._stitch_catalog,
-                    orchestrator=orchestrator,
-                )
-                return _to_dispatch_workflow_result(await use_case.execute(command))
-
-        return Result.ok(
-            DispatchCanonicalEventResultDTO(
-                started_run_ids=(),
-                deduplicated_run_ids=(),
-                signalled_step_ids=(),
+        def _uow_factory() -> WorkflowUnitOfWorkPort:
+            return PerPhaseTenantWorkflowUow(
+                db_router=self._db_router,
+                tenant_id=command.tenant_id,
+                shard_id=shard_id,
+                shard_dsn=shard_dsn,
+                workflow_uow_factory=self._workflow_uow_factory,
             )
+
+        start_run = StartRunUseCase(
+            uow_factory=_uow_factory,
+            definition_registry=self._definition_registry,
+            step_scheduler=self._scheduler,
+            payload_blob_store=self._payload_blob_store,
         )
+        orchestrator = DurableWorkflowOrchestratorAdapter(
+            start_run_use_case=start_run,
+            definition_registry=self._definition_registry,
+        )
+        routing_decision_repo: StitchRoutingDecisionRepositoryPort | None = (
+            _TenantSessionRoutingDecisionRepository(
+                db_router=self._db_router,
+                shard_id=shard_id,
+                shard_dsn=shard_dsn,
+                repo_factory=self._routing_decision_repo_factory,
+            )
+            if self._routing_decision_repo_factory is not None
+            else None
+        )
+        use_case = DispatchCanonicalEventToStitchesUseCase(
+            stitch_catalog=self._stitch_catalog,
+            orchestrator=orchestrator,
+            routing_decision_repo=routing_decision_repo,
+        )
+        dispatch_res = await use_case.execute(command)
+        return _to_dispatch_workflow_result(dispatch_res)
+
+
+class _PerPhaseShardWorkflowUow(WorkflowUnitOfWorkPort):
+    """Opens a fresh independent AsyncSession per `async with` so concurrent slots and
+    background lease heartbeats never collide on a shared asyncpg connection."""
+
+    runs: WorkflowRunRepositoryPort
+    matches: WorkflowMatchRepositoryPort
+    queue: WorkflowQueuePort
+    concurrency: WorkflowConcurrencyPort
+    rate_limits: WorkflowRateLimitPort
+    payloads: WorkflowPayloadStorePort
+    idempotency: WorkflowIdempotencyPort
+
+    def __init__(
+        self,
+        *,
+        db_router: DatabaseRouterPort,
+        shard_name: str,
+        shard_dsn: str,
+        workflow_uow_factory: Callable[[AsyncSession], WorkflowUnitOfWorkPort],
+    ) -> None:
+        self._db_router = db_router
+        self._shard_name = shard_name
+        self._shard_dsn = shard_dsn
+        self._workflow_uow_factory = workflow_uow_factory
+        self._gen: AsyncGenerator[AsyncSession, None] | None = None
+        self._inner: WorkflowUnitOfWorkPort | None = None
+        self.active_session: AsyncSession | None = None
+
+    async def __aenter__(self) -> _PerPhaseShardWorkflowUow:
+        gen = self._db_router.get_shard_session(self._shard_name, self._shard_dsn)
+        self._gen = gen
+        try:
+            session = await gen.__anext__()
+            self.active_session = session
+            inner = self._workflow_uow_factory(session)
+            await inner.__aenter__()
+            self._inner = inner
+            self.runs = inner.runs
+            self.matches = inner.matches
+            self.queue = inner.queue
+            self.concurrency = inner.concurrency
+            self.rate_limits = inner.rate_limits
+            self.payloads = inner.payloads
+            self.idempotency = inner.idempotency
+            return self
+        except BaseException:
+            if self._inner is not None:
+                await self._inner.__aexit__(None, None, None)
+            await gen.aclose()
+            self._inner = None
+            self._gen = None
+            self.active_session = None
+            raise
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        try:
+            if self._inner is not None:
+                await self._inner.__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._gen is not None:
+                await self._gen.aclose()
+            self._inner = None
+            self._gen = None
+            self.active_session = None
+
+    async def commit(self) -> None:
+        if self._inner is not None:
+            await self._inner.commit()
+
+    async def rollback(self) -> None:
+        if self._inner is not None:
+            await self._inner.rollback()
+
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        if self._inner is not None:
+            await self._inner.acquire_advisory_xact_lock(lock_key)
+
+
+class _SingleSessionGemTxScope(GemWorkflowTransactionScope):
+    """Single-session transaction scope bundling WorkflowUnitOfWorkPort + entity_maps."""
+
+    def __init__(
+        self,
+        *,
+        workflow: WorkflowUnitOfWorkPort,
+        entity_maps: GlobalEntityMapRepositoryPort,
+    ) -> None:
+        self._workflow = workflow
+        self._entity_maps = entity_maps
+
+    @property
+    def workflow(self) -> WorkflowUnitOfWorkPort:
+        return self._workflow
+
+    @property
+    def entity_maps(self) -> GlobalEntityMapRepositoryPort:
+        return self._entity_maps
+
+    async def commit(self) -> None:
+        await self._workflow.commit()
+
+
+@dataclass(frozen=True)
+class _ShardTickOutcome:
+    completed: tuple[str, ...]
+    failed: tuple[str, ...]
+    parked: tuple[str, ...]
+    woken: tuple[str, ...]
+    waiting: tuple[str, ...]
+    requeued: tuple[str, ...]
+    reaped: tuple[str, ...]
 
 
 class IpStitchWorkerTickAdapter(IpStitchWorkerTickExecutorPort):
-    """Executes `ExecuteStitchWorkerTickUseCase` across all active IP tenant shards."""
+    """Claims steps uniformly per shard, reaps expired leases, and dispatches Job Handlers concurrently."""
 
     def __init__(
         self,
         *,
         db_router: DatabaseRouterPort,
         definition_registry: WorkflowDefinitionRegistryPort,
-        handler_registry: StepHandlerRegistryPort,
+        job_handler_registry: HandlerRegistryPort,
         workflow_uow_factory: Callable[[AsyncSession], WorkflowUnitOfWorkPort],
-        app_slug: str = "ip",
+        entity_map_repo_factory: Callable[[AsyncSession], GlobalEntityMapRepositoryPort]
+        | None = None,
+        payload_blob_store: PayloadBlobStorePort | None = None,
+        app_slug: str = IP_CONFIG_APP_ID,
+        max_shard_concurrency: int = 16,
     ) -> None:
         self._db_router = db_router
         self._definition_registry = definition_registry
-        self._handler_registry = handler_registry
+        self._job_handler_registry = job_handler_registry
         self._workflow_uow_factory = workflow_uow_factory
+        self._entity_map_repo_factory = entity_map_repo_factory
+        self._payload_blob_store = payload_blob_store
         self._app_slug = app_slug
+        self._max_shard_concurrency = max(1, max_shard_concurrency)
         self._scheduler = WorkflowStepSchedulerService()
         self._error_policy = DefaultStepErrorPolicy()
+
+    def _build_shard_uow_factory(
+        self,
+        *,
+        shard_name: str,
+        shard_dsn: str,
+    ) -> Callable[[], WorkflowUnitOfWorkPort]:
+        def _factory() -> WorkflowUnitOfWorkPort:
+            return _PerPhaseShardWorkflowUow(
+                db_router=self._db_router,
+                shard_name=shard_name,
+                shard_dsn=shard_dsn,
+                workflow_uow_factory=self._workflow_uow_factory,
+            )
+
+        return _factory
+
+    def _build_gem_coordinator(
+        self,
+        *,
+        uow_factory: Callable[[], WorkflowUnitOfWorkPort],
+        match_resolver: ResolveMatchConditionsUseCase,
+    ) -> GemDependencyCoordinator | None:
+        if self._entity_map_repo_factory is None:
+            return None
+        repo_factory = self._entity_map_repo_factory
+
+        def _repo_from_uow(uow: WorkflowUnitOfWorkPort) -> GlobalEntityMapRepositoryPort:
+            if isinstance(uow, _PerPhaseShardWorkflowUow) and uow.active_session is not None:
+                return repo_factory(uow.active_session)
+            raise RuntimeError("Expected _PerPhaseShardWorkflowUow with active AsyncSession.")
+
+        @asynccontextmanager
+        async def _tx_scope() -> AsyncIterator[GemWorkflowTransactionScope]:
+            async with uow_factory() as uow:
+                yield _SingleSessionGemTxScope(
+                    workflow=uow,
+                    entity_maps=_repo_from_uow(uow),
+                )
+
+        entity_map_from_uow: EntityMapRepoFromUowFactory = _repo_from_uow
+        return GemDependencyCoordinator(
+            tx_scope_factory=_tx_scope,
+            match_resolver=match_resolver,
+            entity_map_repo_from_uow=entity_map_from_uow,
+        )
+
+    async def _execute_shard_tick(
+        self,
+        *,
+        shard_name: str,
+        shard_dsn: str,
+        command: ExecuteStitchWorkerTickCommand,
+    ) -> _ShardTickOutcome:
+        uow_factory = self._build_shard_uow_factory(
+            shard_name=shard_name,
+            shard_dsn=shard_dsn,
+        )
+        match_resolver = ResolveMatchConditionsUseCase(
+            uow_factory=uow_factory,
+            definition_registry=self._definition_registry,
+            step_scheduler=self._scheduler,
+        )
+        claim_steps = ClaimStepsUseCase(
+            uow_factory=uow_factory,
+            definition_registry=self._definition_registry,
+            step_scheduler=self._scheduler,
+            match_resolver=match_resolver,
+        )
+        complete_step = CompleteStepUseCase(
+            uow_factory=uow_factory,
+            definition_registry=self._definition_registry,
+            step_scheduler=self._scheduler,
+            match_resolver=match_resolver,
+        )
+        fail_step = FailStepUseCase(
+            uow_factory=uow_factory,
+            definition_registry=self._definition_registry,
+            error_policy=self._error_policy,
+            step_scheduler=self._scheduler,
+            match_resolver=match_resolver,
+        )
+        reap_leases = ReapExpiredLeasesUseCase(
+            uow_factory=uow_factory,
+            definition_registry=self._definition_registry,
+            fail_step_use_case=fail_step,
+            complete_step_use_case=complete_step,
+        )
+
+        # Reap crashed-worker expired leases & timed-out steps first so slots recover promptly.
+        shard_reaped: list[str] = []
+        reap_res = await reap_leases.execute(
+            ReapExpiredLeasesCommand(
+                batch_limit=max(20, command.free_slots * 2),
+                now=command.now,
+            )
+        )
+        if reap_res.is_ok:
+            reap_dto = reap_res.unwrap()
+            shard_reaped.extend(reap_dto.reaped_lease_step_ids)
+            shard_reaped.extend(reap_dto.reconciled_step_ids)
+            shard_reaped.extend(reap_dto.timed_out_step_ids)
+        else:
+            reap_err = reap_res.unwrap_err()
+            logger.error(
+                "ip_stitch_tick_shard_lease_reap_failed",
+                shard_name=shard_name,
+                error_code=reap_err.code.value,
+                message=reap_err.message,
+            )
+
+        claim_res = await claim_steps.execute(
+            ClaimStepsCommand(
+                worker_id=command.worker_id,
+                queue_name=command.queue_name,
+                free_slots=command.free_slots,
+                lease_ttl=command.lease_ttl,
+                now=command.now,
+            )
+        )
+        if claim_res.is_err:
+            err = claim_res.unwrap_err()
+            logger.error(
+                "ip_stitch_tick_shard_claim_failed",
+                shard_name=shard_name,
+                error_code=err.code.value,
+                message=err.message,
+            )
+            return _ShardTickOutcome(
+                completed=(),
+                failed=(),
+                parked=(),
+                woken=(),
+                waiting=(),
+                requeued=(),
+                reaped=tuple(shard_reaped),
+            )
+        claim_dto = claim_res.unwrap()
+
+        shard_completed: list[str] = []
+        shard_failed: list[str] = []
+        shard_waiting: list[str] = []
+        shard_requeued: list[str] = []
+        shard_parked: list[str] = list(claim_dto.parked_step_ids)
+        shard_woken: list[str] = list(claim_dto.woken_timer_step_ids)
+
+        gem_coordinator = self._build_gem_coordinator(
+            uow_factory=uow_factory,
+            match_resolver=match_resolver,
+        )
+
+        if claim_dto.claimed_steps:
+            job_executor = JobHandlerExecutor(
+                uow_factory=uow_factory,
+                handler_registry=self._job_handler_registry,
+                claim_steps_use_case=claim_steps,
+                complete_step_use_case=complete_step,
+                fail_step_use_case=fail_step,
+                definition_registry=self._definition_registry,
+                step_scheduler=self._scheduler,
+                match_resolver=match_resolver,
+                payload_blob_store=self._payload_blob_store,
+                dependency_readiness=gem_coordinator,
+                in_tx_completion_hook=gem_coordinator,
+            )
+            job_dto = await job_executor.execute_claimed_steps(
+                claimed_steps=claim_dto.claimed_steps,
+                worker_id=command.worker_id,
+                queue_name=command.queue_name,
+                lease_ttl=command.lease_ttl,
+                frozen_now=command.now,
+            )
+            shard_completed.extend(job_dto.completed_step_ids)
+            shard_completed.extend(job_dto.skipped_step_ids)
+            shard_waiting.extend(job_dto.waiting_step_ids)
+            shard_requeued.extend(job_dto.requeued_step_ids)
+            shard_failed.extend(job_dto.failed_or_retried_step_ids)
+
+        if gem_coordinator is not None:
+            expire_res = await gem_coordinator.expire_timed_out_waits(now=command.now)
+            if expire_res.is_ok:
+                shard_failed.extend(expire_res.unwrap())
+
+        return _ShardTickOutcome(
+            completed=tuple(shard_completed),
+            failed=tuple(shard_failed),
+            parked=tuple(shard_parked),
+            woken=tuple(shard_woken),
+            waiting=tuple(shard_waiting),
+            requeued=tuple(shard_requeued),
+            reaped=tuple(shard_reaped),
+        )
 
     async def execute(
         self, command: ExecuteStitchWorkerTickCommand
     ) -> Result[StitchWorkerTickResultDTO, WorkflowError]:
         shards = await self._db_router.get_all_shards(app_slug=self._app_slug)
+        if not shards:
+            return Result.ok(
+                StitchWorkerTickResultDTO(
+                    completed_step_ids=(),
+                    failed_or_retried_step_ids=(),
+                    parked_step_ids=(),
+                    woken_timer_step_ids=(),
+                    waiting_step_ids=(),
+                    requeued_step_ids=(),
+                    reaped_step_ids=(),
+                )
+            )
+
+        sem = asyncio.Semaphore(self._max_shard_concurrency)
+
+        async def _run_bounded(shard_name: str, shard_dsn: str) -> _ShardTickOutcome:
+            async with sem:
+                return await self._execute_shard_tick(
+                    shard_name=shard_name,
+                    shard_dsn=shard_dsn,
+                    command=command,
+                )
+
+        raw_outcomes = await asyncio.gather(
+            *(_run_bounded(name, dsn) for name, dsn in shards),
+            return_exceptions=True,
+        )
+
         completed: list[str] = []
         failed: list[str] = []
         parked: list[str] = []
         woken: list[str] = []
+        waiting: list[str] = []
+        requeued: list[str] = []
+        reaped: list[str] = []
+        shard_failures = 0
 
-        for shard_name, shard_dsn in shards:
-            try:
-                async with contextlib.aclosing(
-                    self._db_router.get_shard_session(shard_name, shard_dsn)
-                ) as shard_gen:
-                    async for session in shard_gen:
-
-                        def _uow_factory(s: AsyncSession = session) -> WorkflowUnitOfWorkPort:
-                            return self._workflow_uow_factory(s)
-
-                        match_resolver = ResolveMatchConditionsUseCase(
-                            uow_factory=_uow_factory,
-                            definition_registry=self._definition_registry,
-                            step_scheduler=self._scheduler,
-                        )
-                        claim_steps = ClaimStepsUseCase(
-                            uow_factory=_uow_factory,
-                            definition_registry=self._definition_registry,
-                            step_scheduler=self._scheduler,
-                            match_resolver=match_resolver,
-                        )
-                        complete_step = CompleteStepUseCase(
-                            uow_factory=_uow_factory,
-                            definition_registry=self._definition_registry,
-                            step_scheduler=self._scheduler,
-                            match_resolver=match_resolver,
-                        )
-                        fail_step = FailStepUseCase(
-                            uow_factory=_uow_factory,
-                            definition_registry=self._definition_registry,
-                            error_policy=self._error_policy,
-                            step_scheduler=self._scheduler,
-                            match_resolver=match_resolver,
-                        )
-                        tick_uc = ExecuteStitchWorkerTickUseCase(
-                            claim_steps_use_case=claim_steps,
-                            complete_step_use_case=complete_step,
-                            fail_step_use_case=fail_step,
-                            handler_registry=self._handler_registry,
-                        )
-                        res = await tick_uc.execute(command)
-                        if res.is_err:
-                            err = res.unwrap_err()
-                            logger.error(
-                                "ip_stitch_tick_shard_failed",
-                                shard_name=shard_name,
-                                error_code=err.code.value,
-                                message=err.message,
-                            )
-                            continue
-                        dto = res.unwrap()
-                        completed.extend(dto.completed_step_ids)
-                        failed.extend(dto.failed_or_retried_step_ids)
-                        parked.extend(dto.parked_step_ids)
-                        woken.extend(dto.woken_timer_step_ids)
-            except Exception as exc:  # noqa: BLE001 - Shard boundary isolation: unhandled error on one shard must not starve ticks on remaining healthy shards
+        for (shard_name, _), outcome in zip(shards, raw_outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                shard_failures += 1
                 logger.error(
                     "ip_stitch_tick_shard_exception",
                     shard_name=shard_name,
-                    error=str(exc),
+                    error=str(outcome),
+                    exc_info=(type(outcome), outcome, outcome.__traceback__),
                 )
                 continue
+            completed.extend(outcome.completed)
+            failed.extend(outcome.failed)
+            parked.extend(outcome.parked)
+            woken.extend(outcome.woken)
+            waiting.extend(outcome.waiting)
+            requeued.extend(outcome.requeued)
+            reaped.extend(outcome.reaped)
+
+        if shard_failures == len(shards):
+            return Result.err(
+                WorkflowError(
+                    code=WorkflowErrorCode.HANDLER_EXECUTION_ERROR,
+                    message=f"All {len(shards)} IP shard tick(s) failed.",
+                )
+            )
 
         return Result.ok(
             StitchWorkerTickResultDTO(
@@ -377,6 +847,9 @@ class IpStitchWorkerTickAdapter(IpStitchWorkerTickExecutorPort):
                 failed_or_retried_step_ids=tuple(failed),
                 parked_step_ids=tuple(parked),
                 woken_timer_step_ids=tuple(woken),
+                waiting_step_ids=tuple(waiting),
+                requeued_step_ids=tuple(requeued),
+                reaped_step_ids=tuple(reaped),
             )
         )
 
@@ -384,4 +857,5 @@ class IpStitchWorkerTickAdapter(IpStitchWorkerTickExecutorPort):
 __all__ = [
     "IpStitchCanonicalDispatcherAdapter",
     "IpStitchWorkerTickAdapter",
+    "PerPhaseTenantWorkflowUow",
 ]

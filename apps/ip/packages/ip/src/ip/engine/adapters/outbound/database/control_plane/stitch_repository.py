@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import structlog
 from config_sync.domain.checksum import compute_payload_checksum
 from config_sync.domain.enums import ConfigChangeAction
 from identity.domain.identity_context import PLATFORM_TENANT_ID
@@ -11,15 +12,19 @@ from ip.engine.adapters.outbound.database.base_repository import GlobalSqlAlchem
 from ip.engine.adapters.outbound.database.models.control_plane import StitchRecord
 from ip.engine.domain.config_payloads import stitch_to_config_payload
 from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
+from ip.engine.domain.stitch.filter_predicate import ConditionGroup, StitchCondition
 from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
-from seedwork.domain.types import JsonDict, JsonPrimitive
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
 from sqlalchemy import case, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.config_changelog import record_config_changelog_entry
+
+logger = structlog.get_logger(__name__)
+
+_FAIL_CLOSED_CONDITION = ConditionGroup(any=())
 
 
 class SqlAlchemyStitchRepository(GlobalSqlAlchemyRepository, StitchRepositoryPort):
@@ -29,63 +34,70 @@ class SqlAlchemyStitchRepository(GlobalSqlAlchemyRepository, StitchRepositoryPor
         super().__init__(session)
 
     @staticmethod
-    def _sanitize_filter_conditions(raw: object) -> dict[str, JsonPrimitive]:
+    def _parse_condition(
+        raw: object,
+        *,
+        stitch_id: str,
+        tenant_id: str,
+    ) -> StitchCondition | None:
         if raw is None:
-            return {}
+            return None
         if not isinstance(raw, dict):
-            raise TypeError(f"filter_conditions must be a dictionary, got {type(raw).__name__}")
-        cleaned: dict[str, JsonPrimitive] = {}
-        for k, v in raw.items():
-            if isinstance(v, (str, int, float, bool)) or v is None:
-                cleaned[str(k)] = v
-            else:
-                raise ValueError(
-                    f"filter_conditions value for key '{k}' must be a primitive (str, int, float, bool, None), "
-                    f"got {type(v).__name__}"
-                )
-        return cleaned
+            logger.error(
+                "stitch_db_condition_corrupted_fail_closed",
+                tenant_id=tenant_id,
+                stitch_id=stitch_id,
+                raw_type=type(raw).__name__,
+            )
+            return _FAIL_CLOSED_CONDITION
+        res = ConditionGroup.from_dict(raw)
+        if res.is_ok:
+            return res.unwrap()
+        logger.error(
+            "stitch_db_condition_parse_failed_fail_closed",
+            tenant_id=tenant_id,
+            stitch_id=stitch_id,
+            error=res.unwrap_err().message,
+        )
+        return _FAIL_CLOSED_CONDITION
 
     @staticmethod
     def _to_domain_model(record: StitchRecord) -> Stitch:
-        raw_filters = (
-            dict(record.filter_conditions) if isinstance(record.filter_conditions, dict) else {}
-        )
-        idemp_field = str(raw_filters.pop("__idempotency_key_field__", "") or "")
-        conc_field = str(raw_filters.pop("__concurrency_key_field__", "") or "")
-        linked_id = str(raw_filters.pop("__linked_stitch_id__", "") or "") or None
         return Stitch(
             id=record.id,
             tenant_id=record.tenant_id,
             name=record.name,
             description=record.description,
+            target_connection_id=record.target_connection_id,
             mapping_spec_id=record.mapping_spec_id,
             canonical_event_type=record.canonical_event_type,
             target_workflow_id=record.target_workflow_id,
-            filter_conditions=SqlAlchemyStitchRepository._sanitize_filter_conditions(raw_filters),
+            condition=SqlAlchemyStitchRepository._parse_condition(
+                record.condition,
+                stitch_id=record.id,
+                tenant_id=record.tenant_id,
+            ),
             is_active=record.is_active,
-            idempotency_key_field=idemp_field,
-            concurrency_key_field=conc_field,
-            linked_stitch_id=linked_id,
+            idempotency_key_field=record.idempotency_key_field,
+            concurrency_key_field=record.concurrency_key_field,
+            linked_stitch_id=record.linked_stitch_id,
         )
 
     @staticmethod
     def _to_orm_model(stitch: Stitch, now: datetime) -> StitchRecord:
-        raw_filters: JsonDict = dict(stitch.filter_conditions)
-        if stitch.idempotency_key_field:
-            raw_filters["__idempotency_key_field__"] = stitch.idempotency_key_field
-        if stitch.concurrency_key_field:
-            raw_filters["__concurrency_key_field__"] = stitch.concurrency_key_field
-        if stitch.linked_stitch_id:
-            raw_filters["__linked_stitch_id__"] = stitch.linked_stitch_id
         return StitchRecord(
             id=stitch.id,
             tenant_id=stitch.tenant_id,
             name=stitch.name,
             description=stitch.description,
+            target_connection_id=stitch.target_connection_id,
             mapping_spec_id=stitch.mapping_spec_id,
             canonical_event_type=stitch.canonical_event_type,
             target_workflow_id=stitch.target_workflow_id,
-            filter_conditions=raw_filters,
+            condition=stitch.condition.to_dict() if stitch.condition is not None else None,
+            idempotency_key_field=stitch.idempotency_key_field,
+            concurrency_key_field=stitch.concurrency_key_field,
+            linked_stitch_id=stitch.linked_stitch_id,
             is_active=stitch.is_active,
             created_at=now,
             updated_at=now,
@@ -97,18 +109,17 @@ class SqlAlchemyStitchRepository(GlobalSqlAlchemyRepository, StitchRepositoryPor
         stitch: Stitch,
         now: datetime,
     ) -> None:
-        raw_filters: JsonDict = dict(stitch.filter_conditions)
-        if stitch.idempotency_key_field:
-            raw_filters["__idempotency_key_field__"] = stitch.idempotency_key_field
-        if stitch.concurrency_key_field:
-            raw_filters["__concurrency_key_field__"] = stitch.concurrency_key_field
         record.tenant_id = stitch.tenant_id
         record.name = stitch.name
         record.description = stitch.description
+        record.target_connection_id = stitch.target_connection_id
         record.mapping_spec_id = stitch.mapping_spec_id
         record.canonical_event_type = stitch.canonical_event_type
         record.target_workflow_id = stitch.target_workflow_id
-        record.filter_conditions = raw_filters
+        record.condition = stitch.condition.to_dict() if stitch.condition is not None else None
+        record.idempotency_key_field = stitch.idempotency_key_field
+        record.concurrency_key_field = stitch.concurrency_key_field
+        record.linked_stitch_id = stitch.linked_stitch_id
         record.is_active = stitch.is_active
         record.updated_at = now
 
@@ -204,6 +215,24 @@ class SqlAlchemyStitchRepository(GlobalSqlAlchemyRepository, StitchRepositoryPor
                 by_id[r.id] = self._to_domain_model(r)
         return list(by_id.values())
 
+    async def count_active_by_tenant(
+        self,
+        *,
+        tenant_id: str,
+    ) -> int:
+        """Counts active Stitches visible to a tenant with scalar column projection."""
+        stmt = (
+            select(StitchRecord.id, StitchRecord.tenant_id, StitchRecord.is_active)
+            .where(StitchRecord.tenant_id.in_((tenant_id, PLATFORM_TENANT_ID)))
+            .order_by(StitchRecord.id.asc())
+        )
+        result = await self.session.execute(stmt)
+        active_by_id: dict[str, bool] = {}
+        for stitch_id, row_tenant_id, is_active in result.all():
+            if stitch_id not in active_by_id or row_tenant_id == tenant_id:
+                active_by_id[stitch_id] = bool(is_active)
+        return sum(1 for active in active_by_id.values() if active)
+
     async def list_for_event(
         self,
         *,
@@ -247,19 +276,38 @@ class SqlAlchemyStitchRepository(GlobalSqlAlchemyRepository, StitchRepositoryPor
         records = result.scalars().all()
         return [self._to_domain_model(r) for r in records]
 
+    async def list_owned_by_tenant(
+        self,
+        *,
+        tenant_id: str,
+    ) -> list[Stitch]:
+        """Lists strictly tenant-owned Stitches (excludes platform-shared blueprints)."""
+        stmt = (
+            select(StitchRecord)
+            .where(StitchRecord.tenant_id == tenant_id)
+            .order_by(StitchRecord.id.asc())
+        )
+        result = await self.session.execute(stmt)
+        return [self._to_domain_model(r) for r in result.scalars().all()]
+
     async def delete(
         self,
         *,
         tenant_id: str,
         stitch_id: str,
     ) -> None:
-        """Deletes a Stitch record for a tenant and appends a DELETE changelog delta."""
-        stmt = delete(StitchRecord).where(
-            StitchRecord.id == stitch_id,
-            StitchRecord.tenant_id == tenant_id,
+        """Deletes a Stitch record for a tenant and appends a DELETE changelog delta if deleted."""
+        stmt = (
+            delete(StitchRecord)
+            .where(
+                StitchRecord.id == stitch_id,
+                StitchRecord.tenant_id == tenant_id,
+            )
+            .returning(StitchRecord.id)
         )
-        await self.session.execute(stmt)
-        tombstone: JsonDict = {"id": stitch_id, "tenant_id": tenant_id}
+        deleted_id = (await self.session.execute(stmt)).scalar_one_or_none()
+        if deleted_id is None:
+            return
         await record_config_changelog_entry(
             self.session,
             event_id=generate_id(SystemIdPrefix.GENERIC),
@@ -268,8 +316,8 @@ class SqlAlchemyStitchRepository(GlobalSqlAlchemyRepository, StitchRepositoryPor
             entity_type=IpConfigEntityType.STITCH.value,
             entity_id=stitch_id,
             action=ConfigChangeAction.DELETE.value,
-            checksum=compute_payload_checksum(tombstone),
-            payload=dict(tombstone),
+            checksum=compute_payload_checksum({}),
+            payload={},
         )
 
 

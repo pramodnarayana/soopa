@@ -114,6 +114,9 @@ class _InMemoryConnectionRepo(ConnectionRepositoryPort):
     async def delete(self, connection: Connection) -> None:
         self.connections.pop(connection.id, None)
 
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
+
 
 class _FakeCipher(CipherPort):
     def encrypt_str(self, text: str) -> str:

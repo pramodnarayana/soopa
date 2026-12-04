@@ -59,6 +59,7 @@ from ip.engine.bootstrap.container import (
     create_ip_stitch_dispatcher,
     create_ip_stitch_worker_tick,
     create_ip_tenant_resolver,
+    create_ip_workflow_payload_blob_store,
 )
 from ip.engine.bootstrap.publisher_factory import IP_ORCHESTRATOR_DP_EVENT_TYPES
 from ip.engine.domain.enums import IP_CONFIG_APP_ID
@@ -161,7 +162,7 @@ class _SessionScopedIpAutoBindTransformationExecutor(IpAutoBindDefaultTransforma
 class IpOrchestratorWorkerModule(LaunchableWorker):
     """Physical worker bulkhead for IP internal data pipeline orchestration (L2, L3, L4).
 
-    Consumes from both the `realtime` ($N=1$) and `bulk` ($N=K$) orchestrator SQS queues
+    Consumes from both the `realtime` ($N=1$) and `bulk` ($N=K$) PostgreSQL Pub/Sub queues
     and runs the background `IpMultiShardStitchTickLoop`.
     """
 
@@ -222,11 +223,22 @@ class IpOrchestratorWorkerModule(LaunchableWorker):
             dp_uow_provider=dp_uow_provider,
             stitch_catalog=container.stitch_catalog(),
             definition_registry=container.workflow_definition_registry(),
+            payload_blob_store=create_ip_workflow_payload_blob_store(
+                storage_client=container.payload_storage()
+            ),
         )
         stitch_tick_adapter = create_ip_stitch_worker_tick(
             db_router=self.db_router,
             definition_registry=container.workflow_definition_registry(),
-            handler_registry=container.step_handler_registry(),
+            job_handler_registry=container.job_handler_registry(),
+            payload_blob_store=create_ip_workflow_payload_blob_store(
+                storage_client=container.payload_storage()
+            ),
+        )
+        self.stitch_tick_loop = IpMultiShardStitchTickLoop(
+            tick_executor=stitch_tick_adapter,
+            free_slots=self.settings.orchestrator_chunk_concurrency,
+            interval_seconds=self.settings.stitch_tick_interval_sec,
         )
 
         self.route_registry = IpOrchestratorRouteRegistry(
@@ -241,20 +253,15 @@ class IpOrchestratorWorkerModule(LaunchableWorker):
             extractor_registry=container.extractor_registry(),
             tiered_storage=container.tiered_storage(),
             stitch_dispatcher=stitch_dispatcher,
-            stitch_worker_tick=stitch_tick_adapter,
+            wake_stitch_tick=self.stitch_tick_loop.wake,
             max_chunk_concurrency=self.settings.orchestrator_chunk_concurrency,
             max_causation_depth=self.settings.max_causation_depth,
+            worker_id=self.stitch_tick_loop.worker_id,
         )
         self.dispatcher = EventEnvelopeDispatcher()
         self.route_registry.register_routes(self.dispatcher)
 
         self._start_queue_managers(self.settings, self.dispatcher)
-
-        self.stitch_tick_loop = IpMultiShardStitchTickLoop(
-            tick_executor=stitch_tick_adapter,
-            free_slots=self.settings.orchestrator_chunk_concurrency,
-            interval_seconds=self.settings.stitch_tick_interval_sec,
-        )
         self.stitch_tick_loop.start()
 
         watch_base_url = self.settings.config_watch_base_url.strip()
@@ -266,6 +273,7 @@ class IpOrchestratorWorkerModule(LaunchableWorker):
                 bearer_token=watch_token,
             )
             stitch_catalog = container.stitch_catalog()
+            runtime_config_registry = container.runtime_config_registry()
 
             def _create_ip_sink(tenant_id: str) -> ConfigApplySinkPort:
                 lkg_path = Path(lkg_dir) / f"ip_config_{tenant_id}.json" if lkg_dir else None
@@ -278,6 +286,7 @@ class IpOrchestratorWorkerModule(LaunchableWorker):
                     stitch_catalog=stitch_catalog,
                     backing_sink=backing_sink,
                     tenant_id=tenant_id,
+                    runtime_config_registry=runtime_config_registry,
                 )
 
             self.config_watch_manager = ConfigSyncProvider.create_multi_tenant_watch_manager(

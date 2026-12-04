@@ -1,12 +1,8 @@
 import {
   Button,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
+  ConfirmActionDialog,
   Input,
+  PageHeader,
   Skeleton,
   StatusBadge,
   StatusTone,
@@ -27,13 +23,14 @@ import {
   Webhook,
   Zap,
 } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { useCatalogAppsQuery } from '../../application/use-catalog-queries';
 import {
   useConnectionsQuery,
   useDeleteConnectionMutation,
 } from '../../application/use-connection-queries';
+import { IpCapability } from '../../domain/capabilities';
 import type { CatalogAppSummary } from '../../domain/catalog';
 import { type Connection, groupActiveConnectionsByApp } from '../../domain/connection';
 import {
@@ -41,11 +38,10 @@ import {
   ConnectorRuntimeArchitecture,
   EngineConnectorId,
 } from '../../domain/enums';
+import type { IpConnectionsSearchParams } from '../../domain/search-params';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
-import { IpPageHeader } from '../shared/IpPageHeader';
 import { ActiveConnectionCard } from './ActiveConnectionCard';
-import { CreateConnectionModal } from './CreateConnectionModal';
 
 const MAIN_TAB_DIRECTORY = 'directory';
 const MAIN_TAB_ACTIVE = 'active';
@@ -97,7 +93,7 @@ function getAppIcon(
 ) {
   const normalizedAppId = appId?.toLowerCase();
   if (normalizedAppId === EngineConnectorId.WEBHOOK || normalizedAppId?.includes('webhook')) {
-    return <Webhook className="h-5 w-5 text-indigo-500" />;
+    return <Webhook className="h-5 w-5 text-[var(--status-replay-fg)]" />;
   }
   const cat = category?.toUpperCase();
   const arch = runtimeArchitecture?.toUpperCase();
@@ -105,50 +101,123 @@ function getAppIcon(
     return <Globe className="h-5 w-5 text-brand-ink" />;
   if (cat === CatalogAppCategory.BILLING)
     return <CreditCard className="h-5 w-5 text-status-healthy-fg" />;
-  if (cat === CatalogAppCategory.CRM) return <Cloud className="h-5 w-5 text-primary" />;
+  if (cat === CatalogAppCategory.CRM) return <Cloud className="h-5 w-5 text-brand-ink" />;
   if (cat === CatalogAppCategory.STORAGE || arch === ConnectorRuntimeArchitecture.NATIVE_PROTOCOL)
     return <Server className="h-5 w-5 text-status-warning-fg" />;
   if (cat === CatalogAppCategory.SANDBOX || arch === ConnectorRuntimeArchitecture.NATIVE_SIMULATOR)
     return <Zap className="h-5 w-5 text-brand-ink" />;
-  return <Layers className="h-5 w-5 text-primary" />;
+  return <Layers className="h-5 w-5 text-brand-ink" />;
 }
 
 export interface IpConnectionsPageProps {
   readonly initialTab?: typeof MAIN_TAB_DIRECTORY | typeof MAIN_TAB_ACTIVE;
+  readonly initialSearch?: string;
+  readonly onSearchChange?: (next: IpConnectionsSearchParams) => void;
 }
 
 export function IpConnectionsPage({
   initialTab = MAIN_TAB_DIRECTORY,
+  initialSearch = '',
+  onSearchChange,
 }: IpConnectionsPageProps = {}) {
-  const { navigation, tenantSlug, baseUrl } = useIpWorkspace();
-  const [mainTab, setMainTab] = useState<string>(initialTab);
-  const [activeSearch, setActiveSearch] = useState('');
-  const [search, setSearch] = useState('');
+  const { navigation, tenantSlug, baseUrl, hasCapability } = useIpWorkspace();
+  const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
+  const [mainTab, setMainTab] = useState<'directory' | 'active'>(initialTab);
+  const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+  const [activeSearch, setActiveSearch] = useState(initialSearch);
+  const [search, setSearch] = useState(initialSearch);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialSearch.trim());
+  const [prevInitialSearch, setPrevInitialSearch] = useState(initialSearch);
   const [selectedCategory, setSelectedCategory] = useState<string>('');
-  const [configuredApp, setConfiguredApp] = useState<CatalogAppSummary | null>(null);
-  const [createOpen, setCreateOpen] = useState(false);
+  const [lastEmittedUrl, setLastEmittedUrl] = useState<{
+    readonly tab: 'directory' | 'active';
+    readonly q: string;
+  }>(() => ({
+    tab: initialTab,
+    q: initialSearch.trim(),
+  }));
   const [connectionToDelete, setConnectionToDelete] = useState<Connection | null>(null);
+  const [deleteErrorMessage, setDeleteErrorMessage] = useState<string | null>(null);
   const deleteMutation = useDeleteConnectionMutation();
 
-  // 1. Fetch catalog apps for the plugin directory and active connection metadata lookup
-  const allCatalogView = useCatalogAppsQuery();
-  const catalogView = useCatalogAppsQuery({
-    category: selectedCategory || undefined,
-    search: search.trim() || undefined,
-  });
-  const apps = catalogView.data ?? [];
+  if (initialTab !== prevInitialTab) {
+    setPrevInitialTab(initialTab);
+    if (initialTab !== lastEmittedUrl.tab) {
+      setMainTab(initialTab);
+      setLastEmittedUrl((prev) => ({ ...prev, tab: initialTab }));
+    }
+  }
+  if (initialSearch !== prevInitialSearch) {
+    setPrevInitialSearch(initialSearch);
+    const trimmedInit = initialSearch.trim();
+    if (trimmedInit !== lastEmittedUrl.q) {
+      setSearch(initialSearch);
+      setActiveSearch(initialSearch);
+      setDebouncedSearch(trimmedInit);
+      setLastEmittedUrl((prev) => ({ ...prev, q: trimmedInit }));
+    }
+  }
+
+  useEffect(() => {
+    const raw = mainTab === MAIN_TAB_DIRECTORY ? search : activeSearch;
+    const trimmed = raw.trim();
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+      if (lastEmittedUrl.tab !== mainTab || lastEmittedUrl.q !== trimmed) {
+        setLastEmittedUrl({ tab: mainTab, q: trimmed });
+        onSearchChange?.({
+          tab: mainTab === MAIN_TAB_DIRECTORY ? undefined : mainTab,
+          q: trimmed || undefined,
+        });
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [search, activeSearch, mainTab, lastEmittedUrl, onSearchChange]);
+
+  const handleTabSwitch = (nextTab: 'directory' | 'active'): void => {
+    setMainTab(nextTab);
+    const currentQuery = (nextTab === MAIN_TAB_DIRECTORY ? search : activeSearch).trim();
+    setDebouncedSearch(currentQuery);
+    if (lastEmittedUrl.tab !== nextTab || lastEmittedUrl.q !== currentQuery) {
+      setLastEmittedUrl({ tab: nextTab, q: currentQuery });
+      onSearchChange?.({
+        tab: nextTab === MAIN_TAB_DIRECTORY ? undefined : nextTab,
+        q: currentQuery || undefined,
+      });
+    }
+  };
+
+  // 1. Fetch catalog apps once for both plugin directory filtering and active connection metadata
+  const catalogView = useCatalogAppsQuery();
+  const allCatalogApps = catalogView.data ?? [];
+  const apps = useMemo(() => {
+    const q = debouncedSearch.toLowerCase();
+    return allCatalogApps.filter((app) => {
+      if (selectedCategory && app.category.toUpperCase() !== selectedCategory.toUpperCase()) {
+        return false;
+      }
+      if (!q) {
+        return true;
+      }
+      return (
+        app.displayName.toLowerCase().includes(q) ||
+        app.appId.toLowerCase().includes(q) ||
+        app.category.toLowerCase().includes(q) ||
+        app.authType.toLowerCase().includes(q) ||
+        app.runtimeArchitecture.toLowerCase().includes(q)
+      );
+    });
+  }, [allCatalogApps, selectedCategory, debouncedSearch]);
+
   const catalogAppsById = useMemo(() => {
     const map = new Map<string, CatalogAppSummary>();
-    for (const app of allCatalogView.data ?? apps) {
+    for (const app of allCatalogApps) {
       map.set(app.appId, app);
     }
     return map;
-  }, [allCatalogView.data, apps]);
+  }, [allCatalogApps]);
 
-  const categoryPills = useMemo(
-    () => deriveCategoryPills(allCatalogView.data ?? apps),
-    [allCatalogView.data, apps],
-  );
+  const categoryPills = useMemo(() => deriveCategoryPills(allCatalogApps), [allCatalogApps]);
 
   // 2. Fetch all connections for badge count and Active Apps card grid
   const allConnectionsView = useConnectionsQuery();
@@ -169,12 +238,12 @@ export function IpConnectionsPage({
   }, [connections, activeSearch]);
 
   const handleConnectApp = (app: CatalogAppSummary) => {
-    setConfiguredApp(app);
-    setCreateOpen(true);
+    navigation.toCreateConnection(app.appId);
   };
 
   const handleConfirmDelete = async () => {
     if (!connectionToDelete) return;
+    setDeleteErrorMessage(null);
     const res = await deleteMutation.mutateAsync(connectionToDelete.id);
     if (res.ok) {
       toast.success(
@@ -182,15 +251,21 @@ export function IpConnectionsPage({
       );
       setConnectionToDelete(null);
     } else {
-      toast.error(res.error.message || 'Failed to delete connection.');
+      setDeleteErrorMessage(res.error.message || 'Failed to delete connection.');
     }
   };
 
   return (
     <div className="space-y-6">
-      <IpPageHeader title="Connections" />
+      <PageHeader title="Connections" />
 
-      <Tabs value={mainTab} onValueChange={setMainTab}>
+      <Tabs
+        value={mainTab}
+        onValueChange={(next) => {
+          const resolved = next === MAIN_TAB_ACTIVE ? MAIN_TAB_ACTIVE : MAIN_TAB_DIRECTORY;
+          handleTabSwitch(resolved);
+        }}
+      >
         <TabsList>
           <TabsTrigger value={MAIN_TAB_DIRECTORY} className="gap-1.5">
             <LayoutGrid className="h-4 w-4" />
@@ -210,6 +285,7 @@ export function IpConnectionsPage({
             <div className="relative w-full max-w-md">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
+                aria-label="Search catalog apps"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search apps by name, category, or protocol..."
@@ -226,6 +302,7 @@ export function IpConnectionsPage({
                     type="button"
                     size="sm"
                     variant={isSelected ? 'default' : 'outline'}
+                    aria-pressed={isSelected}
                     onClick={() => setSelectedCategory(cat.value)}
                     className="h-8 rounded-lg text-xs"
                   >
@@ -304,16 +381,18 @@ export function IpConnectionsPage({
 
                     <div className="mt-5 flex items-center justify-between border-t border-border/60 pt-3">
                       <StatusBadge label={app.authType} tone={StatusTone.NEUTRAL} />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={isInstalled ? 'outline' : 'default'}
-                        onClick={() => handleConnectApp(app)}
-                        className="gap-1.5 font-medium"
-                      >
-                        <Plus className="h-4 w-4" />
-                        <span>{isInstalled ? 'Add Another' : 'Connect'}</span>
-                      </Button>
+                      {canWriteFlows ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={isInstalled ? 'outline' : 'default'}
+                          onClick={() => handleConnectApp(app)}
+                          className="gap-1.5 font-medium"
+                        >
+                          <Plus className="h-4 w-4" />
+                          <span>{isInstalled ? 'Add Another' : 'Connect'}</span>
+                        </Button>
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -333,6 +412,7 @@ export function IpConnectionsPage({
             <div className="relative w-full max-w-md">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
+                aria-label="Search active connections"
                 value={activeSearch}
                 onChange={(e) => setActiveSearch(e.target.value)}
                 placeholder="Search active apps by name, connector, or status..."
@@ -355,17 +435,17 @@ export function IpConnectionsPage({
               <Cable className="h-8 w-8 text-muted-foreground" />
               <h3 className="mt-3 font-semibold text-foreground">No Active Apps</h3>
               <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                No active connections matched your search. Explore All Apps to connect your first
+                No active connections matched your search. Explore the Catalog to connect your first
                 integration.
               </p>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => setMainTab(MAIN_TAB_DIRECTORY)}
+                onClick={() => handleTabSwitch(MAIN_TAB_DIRECTORY)}
                 className="mt-4"
               >
-                Browse All Apps
+                Browse Catalog
               </Button>
             </div>
           ) : (
@@ -384,8 +464,16 @@ export function IpConnectionsPage({
                     )}
                     baseUrl={baseUrl}
                     tenantSlug={tenantSlug}
+                    detailHref={navigation.getConnectionHref?.(conn.id)}
                     onOpenDetail={(id) => navigation.toConnectionDetail(id)}
-                    onRequestDelete={(c) => setConnectionToDelete(c)}
+                    onRequestDelete={
+                      canWriteFlows
+                        ? (c) => {
+                            setDeleteErrorMessage(null);
+                            setConnectionToDelete(c);
+                          }
+                        : undefined
+                    }
                   />
                 );
               })}
@@ -394,53 +482,28 @@ export function IpConnectionsPage({
         </div>
       )}
 
-      <CreateConnectionModal
-        open={createOpen}
-        onOpenChange={(open) => {
-          setCreateOpen(open);
-          if (!open) setConfiguredApp(null);
-        }}
-        initialApp={configuredApp}
-        onCreated={(id) => navigation.toConnectionDetail(id)}
-      />
-
-      <Dialog
+      <ConfirmActionDialog
         open={connectionToDelete !== null}
         onOpenChange={(open) => {
-          if (!open) setConnectionToDelete(null);
+          if (!open) {
+            setDeleteErrorMessage(null);
+            setConnectionToDelete(null);
+          }
         }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Delete Connection</DialogTitle>
-            <DialogDescription>
-              Are you sure you want to delete{' '}
-              <span className="font-semibold text-foreground">{connectionToDelete?.name}</span>?
-              Historical entities and synced data will remain preserved.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="mt-4 gap-2 sm:gap-0">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={deleteMutation.isPending}
-              onClick={() => setConnectionToDelete(null)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              disabled={deleteMutation.isPending}
-              onClick={() => void handleConfirmDelete()}
-            >
-              {deleteMutation.isPending ? 'Deleting...' : 'Delete Connection'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        title="Delete Connection"
+        description={
+          <>
+            Are you sure you want to delete{' '}
+            <span className="font-semibold text-foreground">{connectionToDelete?.name}</span>?
+            Historical entities and synced data will remain preserved.
+          </>
+        }
+        confirmLabel="Delete Connection"
+        pendingLabel="Deleting..."
+        isPending={deleteMutation.isPending}
+        errorMessage={deleteErrorMessage}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 }

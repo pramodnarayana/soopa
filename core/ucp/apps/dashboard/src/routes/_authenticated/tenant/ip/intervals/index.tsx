@@ -1,23 +1,16 @@
-import { IpIntervalStreamsPage } from '@soopa/ip-ui';
-import { createFileRoute } from '@tanstack/react-router';
-
-export interface IpIntervalsSearchParams {
-  readonly connectionId?: string;
-}
+import { parseIpIntervalsSearchParams } from '@soopa/ip-ui';
+import { createFileRoute, redirect } from '@tanstack/react-router';
 
 export const Route = createFileRoute('/_authenticated/tenant/ip/intervals/')({
-  validateSearch: (search: Record<string, unknown>): IpIntervalsSearchParams => ({
-    connectionId:
-      typeof search.connectionId === 'string' && search.connectionId.length > 0
-        ? search.connectionId
-        : undefined,
-  }),
-  component: IpIntervalsRoute,
+  validateSearch: parseIpIntervalsSearchParams,
+  beforeLoad: ({ search }) => {
+    throw redirect({
+      to: '/tenant/ip/data-explorer',
+      search: {
+        ...(search.connectionId ? { connectionId: search.connectionId } : {}),
+        entity: 'Interval Readings',
+      },
+      replace: true,
+    });
+  },
 });
-
-function IpIntervalsRoute() {
-  const { connectionId } = Route.useSearch();
-  return (
-    <IpIntervalStreamsPage key={connectionId ?? 'default'} initialConnectionId={connectionId} />
-  );
-}

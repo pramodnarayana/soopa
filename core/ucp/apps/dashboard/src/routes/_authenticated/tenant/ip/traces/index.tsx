@@ -1,18 +1,36 @@
-import { IpTracesTimelinePage } from '@soopa/ip-ui';
+import {
+  type IpTracesSearchParams,
+  IpTracesTimelinePage,
+  parseIpTracesSearchParams,
+} from '@soopa/ip-ui';
 import { createFileRoute } from '@tanstack/react-router';
-
-export interface IpTracesSearchParams {
-  readonly q?: string;
-}
+import { useCallback } from 'react';
 
 export const Route = createFileRoute('/_authenticated/tenant/ip/traces/')({
-  validateSearch: (search: Record<string, unknown>): IpTracesSearchParams => ({
-    q: typeof search.q === 'string' && search.q.length > 0 ? search.q : undefined,
-  }),
+  validateSearch: parseIpTracesSearchParams,
   component: IpTracesTimelineRoute,
 });
 
 function IpTracesTimelineRoute() {
-  const { q } = Route.useSearch();
-  return <IpTracesTimelinePage key={q ?? 'all'} initialCorrelationQuery={q} />;
+  const { q, status, replayedOnly } = Route.useSearch();
+  const navigate = Route.useNavigate();
+
+  const handleSearchChange = useCallback(
+    (next: IpTracesSearchParams) => {
+      void navigate({
+        search: next,
+        replace: true,
+      });
+    },
+    [navigate],
+  );
+
+  return (
+    <IpTracesTimelinePage
+      initialCorrelationQuery={q}
+      initialStatus={status}
+      initialReplayedOnly={replayedOnly}
+      onSearchChange={handleSearchChange}
+    />
+  );
 }

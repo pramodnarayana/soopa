@@ -8,10 +8,11 @@ import {
   CommandSeparator,
   StatusBadge,
 } from '@soopa/ui';
-import { Activity, Cable, Compass, GitMerge, Search, Sparkles, Workflow } from 'lucide-react';
+import { Activity, Cable, Compass, Database, Search, Sparkles, Workflow } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchTracesByCorrelationQuery } from '../../application/use-trace-queries';
-import type { IpNavigationPort } from '../../provider/IpRepositoriesContext';
+import { IpCapability } from '../../domain/capabilities';
+import { type IpNavigationPort, useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import {
   buildCommandPaletteInstantCommands,
   buildCommandPaletteWorkspaceItems,
@@ -70,14 +71,14 @@ function renderInstantCommandText(
 
 function renderWorkspaceIcon(id: CommandPaletteWorkspaceIdValue): React.ReactNode {
   switch (id) {
-    case CommandPaletteWorkspaceId.COMMAND_CENTER:
+    case CommandPaletteWorkspaceId.OVERVIEW:
       return <Compass className="h-4 w-4" />;
-    case CommandPaletteWorkspaceId.TRACES:
-      return <Activity className="h-4 w-4" />;
     case CommandPaletteWorkspaceId.CONNECTIONS:
       return <Cable className="h-4 w-4" />;
-    case CommandPaletteWorkspaceId.TRANSFORMATIONS:
-      return <GitMerge className="h-4 w-4" />;
+    case CommandPaletteWorkspaceId.DATA_EXPLORER:
+      return <Database className="h-4 w-4" />;
+    case CommandPaletteWorkspaceId.STITCH_MAPPER:
+      return <Sparkles className="h-4 w-4" />;
     case CommandPaletteWorkspaceId.STITCHES:
     default:
       return <Workflow className="h-4 w-4" />;
@@ -96,9 +97,11 @@ function useDebounceValue<T>(value: T, delayMs = 250): T {
 }
 
 export function CommandPalette({ open, onOpenChange, navigation }: CommandPaletteProps) {
+  const { hasCapability } = useIpWorkspace();
+  const canReadTraces = hasCapability(IpCapability.TRACES_READ);
   const [query, setQuery] = useState('');
   const debouncedQuery = useDebounceValue(query, 250);
-  const searchView = useSearchTracesByCorrelationQuery(debouncedQuery, 8);
+  const searchView = useSearchTracesByCorrelationQuery(debouncedQuery, 8, open && canReadTraces);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -111,21 +114,31 @@ export function CommandPalette({ open, onOpenChange, navigation }: CommandPalett
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [open, onOpenChange]);
 
+  const handleOpenChange = (nextOpen: boolean): void => {
+    if (!nextOpen) {
+      setQuery('');
+    }
+    onOpenChange(nextOpen);
+  };
+
   const closeAndRun = (action: () => void): void => {
-    onOpenChange(false);
-    setQuery('');
+    handleOpenChange(false);
     action();
   };
 
   const instantCommands = useMemo(
-    () => buildCommandPaletteInstantCommands(query, navigation),
-    [query, navigation],
+    () => buildCommandPaletteInstantCommands(query, navigation, { canReadTraces }),
+    [query, navigation, canReadTraces],
   );
-  const workspaceItems = useMemo(() => buildCommandPaletteWorkspaceItems(navigation), [navigation]);
+  const workspaceItems = useMemo(
+    () => buildCommandPaletteWorkspaceItems(navigation, { canReadTraces }),
+    [navigation, canReadTraces],
+  );
   const matches = searchView.data ?? [];
+  const hasDebouncedQuery = debouncedQuery.trim().length > 0;
 
   return (
-    <CommandDialog open={open} onOpenChange={onOpenChange}>
+    <CommandDialog open={open} onOpenChange={handleOpenChange}>
       <CommandInput
         placeholder="Search business correlation ID (e.g. MTR-700, ORD-99), trace ID (ip_trc_...), or jump to workspace..."
         value={query}
@@ -133,6 +146,18 @@ export function CommandPalette({ open, onOpenChange, navigation }: CommandPalett
       />
       <CommandList>
         <CommandEmpty>No matching correlation traces or workspaces.</CommandEmpty>
+
+        {canReadTraces && hasDebouncedQuery && searchView.isFetching ? (
+          <div className="px-3 py-2 text-xs text-muted-foreground">
+            Searching live correlation traces...
+          </div>
+        ) : null}
+
+        {canReadTraces && hasDebouncedQuery && searchView.problem ? (
+          <div role="alert" className="px-3 py-2 text-xs text-status-critical-fg">
+            Live correlation search failed: {searchView.problem.message}
+          </div>
+        ) : null}
 
         {instantCommands.length > 0 ? (
           <CommandGroup heading="Instant Correlation & Entity Lookup">

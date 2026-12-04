@@ -4,14 +4,22 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from config_sync.domain.checksum import compute_payload_checksum
+from config_sync.domain.enums import ConfigChangeAction
 from ip.engine.adapters.outbound.database.base_repository import GlobalSqlAlchemyRepository
 from ip.engine.adapters.outbound.database.models.control_plane import ConnectionPolicyRecord
+from ip.engine.domain.config_payloads import connection_policy_to_config_payload
 from ip.engine.domain.connection.connection_policy import ConnectionPolicy
+from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
 from ip.engine.ports.outbound.connection_policy_repository_port import (
     ConnectionPolicyRepositoryPort,
 )
+from seedwork.id_registry import SystemIdPrefix
+from seedwork.utils import generate_id
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from database.config_changelog import record_config_changelog_entry
 
 
 class SqlAlchemyConnectionPolicyRepository(
@@ -111,6 +119,15 @@ class SqlAlchemyConnectionPolicyRepository(
         record = result.scalars().first()
         return self._to_domain_model(record) if record is not None else None
 
+    async def list_by_tenant(self, tenant_id: str) -> list[ConnectionPolicy]:
+        stmt = (
+            select(ConnectionPolicyRecord)
+            .where(ConnectionPolicyRecord.tenant_id == tenant_id)
+            .order_by(ConnectionPolicyRecord.id.asc())
+        )
+        result = await self.session.execute(stmt)
+        return [self._to_domain_model(record) for record in result.scalars().all()]
+
     async def save(self, policy: ConnectionPolicy) -> None:
         now = datetime.now(UTC)
         stmt = select(ConnectionPolicyRecord).where(
@@ -126,6 +143,18 @@ class SqlAlchemyConnectionPolicyRepository(
             self._update_record_from_domain(record, policy, now)
 
         self._drain_events(policy, default_tenant_id=policy.tenant_id)
+        payload = connection_policy_to_config_payload(policy)
+        await record_config_changelog_entry(
+            self.session,
+            event_id=generate_id(SystemIdPrefix.GENERIC),
+            app_id=IP_CONFIG_APP_ID,
+            tenant_id=policy.tenant_id,
+            entity_type=IpConfigEntityType.CONNECTION_POLICY.value,
+            entity_id=policy.id,
+            action=ConfigChangeAction.UPSERT.value,
+            checksum=compute_payload_checksum(payload),
+            payload=dict(payload),
+        )
 
     async def delete(
         self,
@@ -146,7 +175,20 @@ class SqlAlchemyConnectionPolicyRepository(
         )
         result = await self.session.execute(stmt)
         deleted_id = result.scalar_one_or_none()
-        return deleted_id is not None
+        if deleted_id is not None:
+            await record_config_changelog_entry(
+                self.session,
+                event_id=generate_id(SystemIdPrefix.GENERIC),
+                app_id=IP_CONFIG_APP_ID,
+                tenant_id=tenant_id,
+                entity_type=IpConfigEntityType.CONNECTION_POLICY.value,
+                entity_id=deleted_id,
+                action=ConfigChangeAction.DELETE.value,
+                checksum=compute_payload_checksum({}),
+                payload={},
+            )
+            return True
+        return False
 
 
 __all__ = ["SqlAlchemyConnectionPolicyRepository"]

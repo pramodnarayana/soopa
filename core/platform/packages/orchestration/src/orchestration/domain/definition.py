@@ -33,6 +33,7 @@ class RetryPolicy:
         StepFailureCode.UPSTREAM_4XX,
         StepFailureCode.ENTITY_NOT_FOUND,
         StepFailureCode.AMBIGUOUS_EFFECT,
+        StepFailureCode.DEPENDENCY_TIMEOUT,
     )
 
     def compute_backoff(self, app_retry_count: int) -> timedelta:

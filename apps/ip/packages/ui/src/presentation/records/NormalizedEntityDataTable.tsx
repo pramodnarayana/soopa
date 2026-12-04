@@ -262,7 +262,7 @@ export function NormalizedEntityDataTable({
           <div className="flex items-center gap-1.5 font-semibold text-foreground">
             <span>{label}</span>
             {isPk ? (
-              <span className="rounded bg-primary/10 px-1 py-0.5 text-[10px] font-mono font-medium text-primary">
+              <span className="rounded bg-primary/10 px-1 py-0.5 text-[10px] font-mono font-medium text-brand-ink">
                 PK
               </span>
             ) : null}
@@ -396,7 +396,7 @@ export function NormalizedEntityDataTable({
       {/* Table Toolbar: Entity Name, Total Count, Search and Refresh */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-1">
         <div className="flex items-center gap-2.5">
-          <Database className="h-4 w-4 text-primary shrink-0" />
+          <Database className="h-4 w-4 text-brand-ink shrink-0" />
           <span className="font-semibold text-xs text-foreground uppercase tracking-wide">
             {formatHeaderLabel(streamName)}
           </span>

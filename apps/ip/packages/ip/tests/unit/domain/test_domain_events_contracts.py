@@ -31,13 +31,7 @@ from ip.engine.domain.replication.events import (
     SyncRunStartedEvent,
 )
 from ip.engine.domain.stitch.events import StitchRegisteredEvent
-from ip.engine.domain.stitch.steps import (
-    EmitNotificationStepInput,
-    EmitNotificationStepOutput,
-    ExecuteHttpActionStepInput,
-    QueryReplicaStepInput,
-    QueryReplicaStepOutput,
-)
+from ip.engine.domain.stitch.filter_predicate import ConditionGroup, FilterOperator, FilterPredicate
 from ip.engine.domain.stitch.stitch import Stitch
 from seedwork.events import EventProcessingLane
 
@@ -284,53 +278,18 @@ def test_normalization_dispatch_control_plane_events_expose_routing_headers() ->
     assert stitch_evt.get_processing_lane() is EventProcessingLane.BULK
 
 
-def test_stitch_aggregate_evaluates_filter_conditions() -> None:
+def test_stitch_aggregate_evaluates_condition_tree() -> None:
     stitch = Stitch(
         id="st_1",
         tenant_id="t_1",
         target_workflow_id="wf_1",
         canonical_event_type="canonical.v1",
-        filter_conditions={"status": "ACTIVE", "tier": 2},
+        condition=ConditionGroup(
+            all=(
+                FilterPredicate(field="status", op=FilterOperator.EQ, value="ACTIVE"),
+                FilterPredicate(field="tier", op=FilterOperator.EQ, value=2),
+            )
+        ),
     )
     assert stitch.matches_payload({"status": "ACTIVE", "tier": 2, "entity_id": "ent_1"}) is True
     assert stitch.matches_payload({"status": "INACTIVE", "tier": 2}) is False
-
-
-def test_stitch_step_dto_codecs_validate_payloads() -> None:
-    qr_ok = QueryReplicaStepInput.from_payload(
-        {"connection_id": "c_1", "stream": "orders", "record_key": "rk_1"}
-    )
-    assert qr_ok.is_ok
-    assert QueryReplicaStepInput.from_payload({"connection_id": ""}).is_err
-    qr_out = QueryReplicaStepOutput(found=True, record_id="r_1", version=1, data={"k": "v"})
-    assert qr_out.to_payload()["found"] is True
-
-    notif_ok = EmitNotificationStepInput.from_payload(
-        {
-            "channel": "email",
-            "template_id": "tpl_1",
-            "recipient": "ops@example.com",
-            "variables": {"id": "1"},
-        }
-    )
-    assert notif_ok.is_ok
-    assert EmitNotificationStepInput.from_payload({"channel": ""}).is_err
-    notif_out = EmitNotificationStepOutput(envelope_id="env_1", event_type="notification.requested")
-    assert notif_out.to_payload()["envelope_id"] == "env_1"
-
-    http_ok = ExecuteHttpActionStepInput.from_payload(
-        {
-            "connection_id": "c_1",
-            "stream_name": "orders",
-            "operation": "create",
-            "payload": {"amount": 42},
-            "conflict_strategy": "INVALID_FALLBACK",
-            "causation_depth": 2,
-        }
-    )
-    assert http_ok.is_ok
-    assert http_ok.unwrap().causation_depth == 2
-    assert ExecuteHttpActionStepInput.from_payload({"connection_id": ""}).is_err
-    assert ExecuteHttpActionStepInput.from_payload(
-        {"connection_id": "c_1", "stream_name": "orders", "operation": "BOGUS"}
-    ).is_err

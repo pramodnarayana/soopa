@@ -1,5 +1,6 @@
 import type { ApiProblem, Result } from '@soopa/ui';
 import type {
+  HandlerSpecSummary,
   ListStitchRunsFilter,
   RegisterStitchInput,
   Stitch,
@@ -11,6 +12,17 @@ import type {
 } from '../domain/stitch';
 
 export interface StitchRepositoryPort {
+  listHandlers(
+    tenantId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<readonly HandlerSpecSummary[], ApiProblem>>;
+
+  getHandler(
+    tenantId: string,
+    handlerId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<HandlerSpecSummary, ApiProblem>>;
+
   listDefinitions(
     tenantId: string,
     signal?: AbortSignal,

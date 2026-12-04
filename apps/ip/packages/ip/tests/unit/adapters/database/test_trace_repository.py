@@ -396,7 +396,7 @@ async def test_trace_stage_specs_map_in_flight_outbound_status_with_deduplicated
             uow = create_ip_data_plane_uow(session, storage=_StubTieredStorage())
             envelope = EventEnvelope(
                 id="evt_01",
-                event_type="notification.requested",
+                event_type="notification.triggered",
                 source="soopa.ip",
                 tenant_id="ten_01",
                 trace_id="ip_trc_inflight_01",
@@ -409,7 +409,7 @@ async def test_trace_stage_specs_map_in_flight_outbound_status_with_deduplicated
             await uow.stage_outbox_envelope(envelope)
             retry_envelope = EventEnvelope(
                 id="evt_02_retry",
-                event_type="notification.requested",
+                event_type="notification.triggered",
                 source="soopa.ip",
                 tenant_id="ten_01",
                 trace_id="ip_trc_inflight_01",

@@ -7,6 +7,8 @@ to one another.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from orchestration.domain.exceptions import Result as WorkflowResult
@@ -48,12 +50,32 @@ from ip.engine.application.use_cases.stitch.dispatch_canonical_event_to_stitches
     DispatchCanonicalEventResultDTO,
     DispatchCanonicalEventToStitchesCommand,
 )
-from ip.engine.application.use_cases.stitch.execute_stitch_worker_tick_use_case import (
-    ExecuteStitchWorkerTickCommand,
-    StitchWorkerTickResultDTO,
-)
 from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.ports.inbound.worker_ports import IpStreamDefinitionResolver
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExecuteStitchWorkerTickCommand:
+    """Command to claim and execute up to `free_slots` ready Stitch job handler steps."""
+
+    worker_id: str
+    queue_name: str = "default"
+    free_slots: int = 10
+    lease_ttl: timedelta = timedelta(seconds=30)
+    now: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True, kw_only=True)
+class StitchWorkerTickResultDTO:
+    """Summary of steps completed, waiting, requeued, reaped, failed/retried, parked, and woken timers."""
+
+    completed_step_ids: tuple[str, ...]
+    failed_or_retried_step_ids: tuple[str, ...]
+    parked_step_ids: tuple[str, ...]
+    woken_timer_step_ids: tuple[str, ...]
+    waiting_step_ids: tuple[str, ...] = ()
+    requeued_step_ids: tuple[str, ...] = ()
+    reaped_step_ids: tuple[str, ...] = ()
 
 
 class IpProcessInboundRangeExecutorPort(Protocol):
@@ -133,6 +155,7 @@ class IpProcessIntervalBatchExecutorPort(Protocol):
 
 
 __all__ = [
+    "ExecuteStitchWorkerTickCommand",
     "IpAutoBindDefaultTransformationExecutorPort",
     "IpBackfillStreamNormalizationExecutorPort",
     "IpFetchRecordExecutorPort",
@@ -144,4 +167,5 @@ __all__ = [
     "IpStitchCanonicalDispatcherPort",
     "IpStitchWorkerTickExecutorPort",
     "IpStreamDefinitionResolver",
+    "StitchWorkerTickResultDTO",
 ]

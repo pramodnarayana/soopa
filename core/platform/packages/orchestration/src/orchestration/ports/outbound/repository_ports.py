@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -23,6 +24,7 @@ from orchestration.domain.exceptions import (
     RunNotFoundError,
     WorkflowError,
 )
+from orchestration.domain.handler import HandlerCompleted, HandlerExecutionScope
 from orchestration.domain.matching import WorkflowMatch
 from orchestration.domain.run import (
     ActiveLease,
@@ -79,7 +81,12 @@ class WorkflowRunRepositoryPort(Protocol):
         now: datetime,
     ) -> Result[ActiveLease, WorkflowError]: ...
 
-    async def release_lease(self, step_run_id: str) -> None: ...
+    async def release_lease(
+        self,
+        step_run_id: str,
+        *,
+        fencing_retry_count: int | None = None,
+    ) -> None: ...
 
     async def list_expired_leases(
         self, *, now: datetime, limit: int = 100
@@ -275,6 +282,68 @@ class WorkflowIdempotencyPort(Protocol):
     ) -> None: ...
 
 
+PAYLOAD_INLINE_MAX_BYTES = 65_536
+SPILLED_URI_KEY = "__spilled_s3_uri__"
+SPILLED_SHA_KEY = "__spilled_sha256__"
+SPILLED_SIZE_KEY = "__spilled_size_bytes__"
+
+
+@dataclass(frozen=True)
+class SpilledPayloadRef:
+    """Claim-check reference returned when a payload exceeds PAYLOAD_INLINE_MAX_BYTES."""
+
+    s3_uri: str
+    sha256: str
+    size_bytes: int
+
+
+class PayloadBlobStorePort(Protocol):
+    """External blob storage port for transparent >64 KB payload claim-check spillover."""
+
+    async def put_json_bytes(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        owner_id: str,
+        attempt_id: str,
+        payload_type: PayloadType,
+        data: bytes,
+    ) -> Result[SpilledPayloadRef, WorkflowError]: ...
+
+    async def get_json_bytes(
+        self,
+        *,
+        s3_uri: str,
+    ) -> Result[bytes, WorkflowError]: ...
+
+
+class DependencyReadinessPort(Protocol):
+    """In-transaction port re-checking external dependency readiness under advisory lock."""
+
+    async def is_ready_in_uow(
+        self,
+        *,
+        uow: WorkflowUnitOfWorkPort,
+        scope: HandlerExecutionScope,
+        wait_key: str,
+    ) -> bool: ...
+
+
+class InTxCompletionHookPort(Protocol):
+    """In-transaction port invoked inside Phase 3 before COMMIT on step completion."""
+
+    async def on_completed_in_uow(
+        self,
+        *,
+        uow: WorkflowUnitOfWorkPort,
+        scope: HandlerExecutionScope,
+        completed: HandlerCompleted,
+        input_payload: JsonDict,
+        now: datetime,
+    ) -> Result[None, WorkflowError]: ...
+
+
 class WorkflowUnitOfWorkPort(UnitOfWorkPort, Protocol):
     """Transactional Unit of Work bundling all Workflow Engine outbound ports."""
 
@@ -286,8 +355,20 @@ class WorkflowUnitOfWorkPort(UnitOfWorkPort, Protocol):
     payloads: WorkflowPayloadStorePort
     idempotency: WorkflowIdempotencyPort
 
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        """Acquire a transaction-scoped advisory lock to serialize check-then-register races."""
+        ...
+
 
 __all__ = [
+    "PAYLOAD_INLINE_MAX_BYTES",
+    "SPILLED_SHA_KEY",
+    "SPILLED_SIZE_KEY",
+    "SPILLED_URI_KEY",
+    "DependencyReadinessPort",
+    "InTxCompletionHookPort",
+    "PayloadBlobStorePort",
+    "SpilledPayloadRef",
     "WorkflowConcurrencyPort",
     "WorkflowIdempotencyPort",
     "WorkflowMatchRepositoryPort",

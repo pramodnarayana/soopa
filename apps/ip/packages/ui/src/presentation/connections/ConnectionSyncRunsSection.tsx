@@ -65,7 +65,7 @@ export function ConnectionSyncRunsSection({
     getCoreRowModel: getCoreRowModel(),
   });
 
-  if (runRows.length === 0) {
+  if (!isLoading && runRows.length === 0) {
     return null;
   }
 

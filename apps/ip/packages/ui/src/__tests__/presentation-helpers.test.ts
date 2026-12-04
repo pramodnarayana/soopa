@@ -488,11 +488,10 @@ describe('IP Presentation Helpers: Command Palette Actions', () => {
 
     const workspaces = buildCommandPaletteWorkspaceItems(nav);
     expect(workspaces.map((w) => w.id)).toEqual([
-      CommandPaletteWorkspaceId.COMMAND_CENTER,
-      CommandPaletteWorkspaceId.TRACES,
+      CommandPaletteWorkspaceId.OVERVIEW,
       CommandPaletteWorkspaceId.CONNECTIONS,
-      CommandPaletteWorkspaceId.TRANSFORMATIONS,
       CommandPaletteWorkspaceId.STITCHES,
+      CommandPaletteWorkspaceId.DATA_EXPLORER,
       CommandPaletteWorkspaceId.STITCH_MAPPER,
     ]);
     for (const ws of workspaces) {
@@ -504,10 +503,9 @@ describe('IP Presentation Helpers: Command Palette Actions', () => {
       '/tenant/ip/traces/ip_trc_9988',
       '/tenant/ip/stitches/runs/wfr_5544',
       '/tenant/ip',
-      '/tenant/ip/traces',
       '/tenant/ip/connections',
-      '/tenant/ip/transformations',
       '/tenant/ip/stitches',
+      '/tenant/ip/data-explorer',
       '/tenant/ip/stitches/mapper',
     ]);
   });

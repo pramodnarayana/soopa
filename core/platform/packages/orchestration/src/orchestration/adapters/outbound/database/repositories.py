@@ -43,7 +43,6 @@ from orchestration.domain.constants import (
 )
 from orchestration.domain.exceptions import (
     DuplicateIdempotencyKeyError,
-    FencingTokenMismatchError,
     Result,
     RunNotFoundError,
     WorkflowError,
@@ -67,6 +66,9 @@ from orchestration.domain.scheduling import (
     RateLimitBucket,
 )
 from orchestration.ports.outbound.repository_ports import (
+    SPILLED_SHA_KEY,
+    SPILLED_SIZE_KEY,
+    SPILLED_URI_KEY,
     WorkflowConcurrencyPort,
     WorkflowIdempotencyPort,
     WorkflowMatchRepositoryPort,
@@ -243,9 +245,13 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
         lease_ttl: timedelta,
         now: datetime,
     ) -> Result[ActiveLease, WorkflowError]:
-        stmt = select(WorkflowActiveLeaseModel).where(
-            WorkflowActiveLeaseModel.tenant_id == tenant_id,
-            WorkflowActiveLeaseModel.step_run_id == step_run_id,
+        stmt = (
+            select(WorkflowActiveLeaseModel)
+            .where(
+                WorkflowActiveLeaseModel.tenant_id == tenant_id,
+                WorkflowActiveLeaseModel.step_run_id == step_run_id,
+            )
+            .with_for_update()
         )
         record = (await self._session.execute(stmt)).scalar_one_or_none()
         if record is None:
@@ -255,23 +261,39 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
                     message=f"Active lease for step '{step_run_id}' not found.",
                 )
             )
-        if record.retry_count != retry_count or record.worker_id != worker_id:
+        if (
+            record.retry_count != retry_count
+            or record.worker_id != worker_id
+            or record.evicted_at is not None
+            or now >= record.timeout_at
+        ):
             return Result.err(
-                FencingTokenMismatchError.for_step(
-                    step_run_id=step_run_id,
-                    expected_retry_count=record.retry_count,
-                    actual_retry_count=retry_count,
+                WorkflowError(
+                    code=WorkflowErrorCode.FENCING_TOKEN_MISMATCH,
+                    message=(
+                        f"Lease renewal rejected for step '{step_run_id}': "
+                        f"retry_count={record.retry_count}/{retry_count}, "
+                        f"worker_id={record.worker_id}/{worker_id}, "
+                        f"evicted={record.evicted_at is not None}, "
+                        f"timed_out={now >= record.timeout_at}."
+                    ),
                 )
             )
         record.lease_expires_at = now + lease_ttl
         return Result.ok(self._lease_to_domain_model(record))
 
-    async def release_lease(self, step_run_id: str) -> None:
-        await self._session.execute(
-            delete(WorkflowActiveLeaseModel).where(
-                WorkflowActiveLeaseModel.step_run_id == step_run_id
-            )
+    async def release_lease(
+        self,
+        step_run_id: str,
+        *,
+        fencing_retry_count: int | None = None,
+    ) -> None:
+        stmt = delete(WorkflowActiveLeaseModel).where(
+            WorkflowActiveLeaseModel.step_run_id == step_run_id
         )
+        if fencing_retry_count is not None:
+            stmt = stmt.where(WorkflowActiveLeaseModel.retry_count == fencing_retry_count)
+        await self._session.execute(stmt)
 
     async def list_expired_leases(
         self, *, now: datetime, limit: int = 100
@@ -304,9 +326,12 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
             workflow_version=run.workflow_version,
             status=run.status.value,
             priority=int(run.priority),
+            trigger_id=run.trigger_id,
+            resource_scope_id=run.resource_scope_id,
             concurrency_key=run.concurrency_key,
             idempotency_key=run.idempotency_key,
             parent_run_id=run.parent_run_id,
+            parent_step_run_id=run.parent_step_run_id,
             trace_id=run.trace_id,
             correlation_id=run.correlation_id,
             parent_trace_id=run.parent_trace_id,
@@ -323,6 +348,9 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
     def _update_record_from_domain(record: WorkflowRunModel, run: WorkflowRun) -> None:
         record.status = run.status.value
         record.priority = int(run.priority)
+        record.trigger_id = run.trigger_id
+        record.resource_scope_id = run.resource_scope_id
+        record.parent_step_run_id = run.parent_step_run_id
         record.concurrency_key = run.concurrency_key
         record.failure_code = run.failure_code
         record.failure_detail = run.failure_detail
@@ -345,9 +373,12 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
             workflow_version=record.workflow_version,
             status=RunStatus(record.status),
             priority=Priority(record.priority),
+            trigger_id=record.trigger_id,
+            resource_scope_id=record.resource_scope_id,
             concurrency_key=record.concurrency_key,
             idempotency_key=record.idempotency_key,
             parent_run_id=record.parent_run_id,
+            parent_step_run_id=record.parent_step_run_id,
             trace_id=record.trace_id,
             correlation_id=record.correlation_id,
             parent_trace_id=record.parent_trace_id,
@@ -369,11 +400,16 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
             run_created_at=step.run_created_at,
             tenant_id=step.tenant_id,
             node_key=step.node_key,
+            stage=step.stage,
             status=step.status.value,
             retry_count=step.retry_count,
             app_retry_count=step.app_retry_count,
             internal_retry_count=step.internal_retry_count,
             iteration_count=step.iteration_count,
+            expected_children=step.expected_children,
+            completed_children=step.completed_children,
+            failed_children=step.failed_children,
+            duration_ms=step.duration_ms,
             failure_code=step.failure_code,
             failure_detail=step.failure_detail,
             created_at=step.created_at,
@@ -382,11 +418,16 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
 
     @staticmethod
     def _update_step_record_from_domain(record: WorkflowStepRunModel, step: StepRun) -> None:
+        record.stage = step.stage
         record.status = step.status.value
         record.retry_count = step.retry_count
         record.app_retry_count = step.app_retry_count
         record.internal_retry_count = step.internal_retry_count
         record.iteration_count = step.iteration_count
+        record.expected_children = step.expected_children
+        record.completed_children = step.completed_children
+        record.failed_children = step.failed_children
+        record.duration_ms = step.duration_ms
         record.failure_code = step.failure_code
         record.failure_detail = step.failure_detail
         record.finished_at = step.finished_at
@@ -399,11 +440,16 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
             run_created_at=record.run_created_at,
             tenant_id=record.tenant_id,
             node_key=record.node_key,
+            stage=record.stage,
             status=StepStatus(record.status),
             retry_count=record.retry_count,
             app_retry_count=record.app_retry_count,
             internal_retry_count=record.internal_retry_count,
             iteration_count=record.iteration_count,
+            expected_children=record.expected_children,
+            completed_children=record.completed_children,
+            failed_children=record.failed_children,
+            duration_ms=record.duration_ms,
             failure_code=record.failure_code,
             failure_detail=record.failure_detail,
             created_at=record.created_at,
@@ -1230,6 +1276,18 @@ class SqlAlchemyWorkflowPayloadStoreRepository(BaseSqlAlchemyRepository, Workflo
             return None
         return self._to_domain_model(rec)
 
+    @staticmethod
+    def _record_to_step_input(rec: PayloadRecord) -> JsonDict:
+        if rec.location == PayloadLocation.INLINE and rec.inline_content is not None:
+            return dict(rec.inline_content)
+        if rec.location == PayloadLocation.EXTERNAL and rec.external_ref is not None:
+            return {
+                SPILLED_URI_KEY: rec.external_ref,
+                SPILLED_SHA_KEY: rec.sha256 or "",
+                SPILLED_SIZE_KEY: rec.size_bytes,
+            }
+        return {}
+
     async def resolve_step_input(
         self,
         *,
@@ -1243,17 +1301,16 @@ class SqlAlchemyWorkflowPayloadStoreRepository(BaseSqlAlchemyRepository, Workflo
         )
         if rec is None:
             return {}
-        if rec.location == PayloadLocation.INLINE and rec.inline_content is not None:
-            return dict(rec.inline_content)
         if rec.location == PayloadLocation.REFERENCE and rec.payload_reference_id is not None:
             ref_rec = await self.get_payload(
                 tenant_id=tenant_id,
                 owner_id=rec.payload_reference_id,
                 payload_type=PayloadType.RUN_INPUT,
             )
-            if ref_rec is not None and ref_rec.inline_content is not None:
-                return dict(ref_rec.inline_content)
-        return {}
+            if ref_rec is None:
+                return {}
+            return self._record_to_step_input(ref_rec)
+        return self._record_to_step_input(rec)
 
     @staticmethod
     def _to_orm_model(record: PayloadRecord) -> WorkflowPayloadModel:
@@ -1267,6 +1324,7 @@ class SqlAlchemyWorkflowPayloadStoreRepository(BaseSqlAlchemyRepository, Workflo
                 dict(record.inline_content) if record.inline_content is not None else None
             ),
             external_ref=record.external_ref,
+            sha256=record.sha256,
             payload_reference_id=record.payload_reference_id,
             payload_reference_created_at=record.payload_reference_created_at,
             size_bytes=record.size_bytes,
@@ -1280,6 +1338,7 @@ class SqlAlchemyWorkflowPayloadStoreRepository(BaseSqlAlchemyRepository, Workflo
             dict(record.inline_content) if record.inline_content is not None else None
         )
         orm_record.external_ref = record.external_ref
+        orm_record.sha256 = record.sha256
         orm_record.payload_reference_id = record.payload_reference_id
         orm_record.payload_reference_created_at = record.payload_reference_created_at
         orm_record.size_bytes = record.size_bytes
@@ -1297,6 +1356,7 @@ class SqlAlchemyWorkflowPayloadStoreRepository(BaseSqlAlchemyRepository, Workflo
                 dict(record.inline_content) if record.inline_content is not None else None
             ),
             external_ref=record.external_ref,
+            sha256=record.sha256,
             payload_reference_id=record.payload_reference_id,
             payload_reference_created_at=record.payload_reference_created_at,
             size_bytes=record.size_bytes,

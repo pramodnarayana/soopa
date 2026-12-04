@@ -5,11 +5,8 @@ from ip.solutions.domains.energy.building_blocks.protocol_headers import build_s
 from ip.solutions.domains.energy.canonical import MeterReadingQualityFlag
 from ip.solutions.domains.energy.commands import MeterReadingExtractCommand
 from ip.solutions.domains.energy.siemens import (
-    SIEMENS_METER_READINGS_CONNECTOR,
-    SIEMENS_METER_READINGS_TRANSFORMER,
     build_siemens_query_payload,
     fetch_siemens_meter_readings,
-    get_siemens_meter_readings,
     normalize_siemens_meter_reading,
 )
 from seedwork.domain.types import JsonDict
@@ -52,10 +49,6 @@ def test_fetch_siemens_meter_readings_constructs_post_request_spec() -> None:
     assert spec.headers["X-EnergyIP-Version"] == "v1"
     assert isinstance(spec.body, dict)
     assert spec.body["meterIdentifiers"] == ["SIEMENS-999"]
-
-    # Verify alias works identically
-    spec_alias = get_siemens_meter_readings(cmd)
-    assert spec_alias == spec
 
 
 def test_normalize_siemens_meter_reading_pure_transformation() -> None:
@@ -101,16 +94,9 @@ def test_normalize_siemens_meter_reading_converts_wh_to_kwh() -> None:
     assert dto.quality_flag == MeterReadingQualityFlag.ESTIMATED.value
 
 
-def test_normalize_siemens_meter_reading_rejects_missing_meter_or_timestamp() -> None:
+def test_normalize_siemens_meter_reading_rejects_missing_fields() -> None:
     with pytest.raises(ValueError, match="missing required meter identifier"):
         normalize_siemens_meter_reading({"interval_end": "2026-10-01T12:00:00Z"})
 
     with pytest.raises(ValueError, match="missing required timestamp"):
         normalize_siemens_meter_reading({"meter_identifier": "MTR-1"})
-
-
-def test_siemens_specs_metadata() -> None:
-    assert SIEMENS_METER_READINGS_CONNECTOR.app == "siemens_energyip_ami"
-    assert SIEMENS_METER_READINGS_CONNECTOR.entity == "meter_readings"
-    assert SIEMENS_METER_READINGS_TRANSFORMER.app == "siemens_energyip_ami"
-    assert SIEMENS_METER_READINGS_TRANSFORMER.entity == "meter_readings"

@@ -24,6 +24,10 @@ from ip.engine.domain.enums import PipelineStage
 from ip.engine.domain.exceptions import IpErrorCode
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.inbound_record import InboundRecord
+from ip.engine.domain.stitch.routing_decision import (
+    StitchRoutingDecision,
+    StitchRoutingOutcome,
+)
 from ip.engine.domain.trace import IpTraceStatus as TraceStatus
 
 
@@ -260,3 +264,24 @@ def test_derive_overall_status_maps_in_flight_outbound_record_to_pending() -> No
         inbound_record=None,
     )
     assert status == TraceStatus.PENDING
+
+
+def test_derive_overall_status_maps_failed_stitch_routing_decision_to_failed() -> None:
+    failed_decision = StitchRoutingDecision.create(
+        tenant_id="ten_01",
+        trace_id="ip_trc_routing_failed",
+        stitch_id="stc_01",
+        canonical_event_type="canonical.order.v1",
+        outcome=StitchRoutingOutcome.FAILED,
+        reason="Handler dispatch error",
+    )
+    status = GetIpTraceUseCase.derive_overall_status(
+        outbound_records=[],
+        normalization_rejections=[],
+        normalized_records=[],
+        replica_rejections=[],
+        replica_records=[],
+        inbound_record=None,
+        stitch_routing_decisions=[failed_decision],
+    )
+    assert status == TraceStatus.FAILED

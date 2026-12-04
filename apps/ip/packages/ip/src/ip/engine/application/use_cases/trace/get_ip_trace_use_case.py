@@ -18,6 +18,10 @@ from ip.engine.domain.normalization.ledger import NormalizationRejectionEntry
 from ip.engine.domain.normalization.normalized_record import NormalizedRecord
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord, ReplicaRejection
+from ip.engine.domain.stitch.routing_decision import (
+    StitchRoutingDecision,
+    StitchRoutingOutcome,
+)
 from ip.engine.domain.trace import IpTraceStatus, map_outbound_status_to_trace_status
 from ip.engine.ports.outbound.uow import (
     IpDataPlaneUnitOfWorkPort,
@@ -58,10 +62,13 @@ class GetIpTraceUseCase:
         replica_rejections: Sequence[ReplicaRejection],
         replica_records: Sequence[ReplicaRecord],
         inbound_record: InboundRecord | None,
+        stitch_routing_decisions: Sequence[StitchRoutingDecision] = (),
     ) -> IpTraceStatus:
         """Derives the overall trace lifecycle status from its 5-layer stage records."""
         if outbound_records:
             return map_outbound_status_to_trace_status(outbound_records[-1].status)
+        if any(d.outcome == StitchRoutingOutcome.FAILED for d in stitch_routing_decisions):
+            return IpTraceStatus.FAILED
         if normalization_rejections or replica_rejections:
             return IpTraceStatus.REJECTED
         if normalized_records:
@@ -81,11 +88,14 @@ class GetIpTraceUseCase:
         inbound_record: InboundRecord | None,
         replica_records: Sequence[ReplicaRecord],
         trace_events: Sequence[TraceEvent],
+        stitch_routing_decisions: Sequence[StitchRoutingDecision] = (),
     ) -> TraceLineageContext:
         """Extracts parent_trace_id, original_trace_id, replay_count, and correlation_id from the deepest stage."""
         fallback_correlation_id: str | None = None
         if replica_records:
             fallback_correlation_id = replica_records[-1].correlation_id
+        elif stitch_routing_decisions:
+            fallback_correlation_id = stitch_routing_decisions[-1].correlation_id
         elif trace_events:
             fallback_correlation_id = trace_events[-1].correlation_id
 
@@ -182,6 +192,12 @@ class GetIpTraceUseCase:
                 hydrate_payloads=hydrate_payloads,
             )
         )
+        stitch_routing_decisions = list(
+            await uow.routing_decisions.list_by_trace_id(
+                tenant_id=tenant_id,
+                trace_id=trace_id,
+            )
+        )
         trace_events = await uow.traces.list_trace_events(tenant_id, trace_id)
 
         if not any(
@@ -193,6 +209,7 @@ class GetIpTraceUseCase:
                 normalization_rejections,
                 entity_mappings,
                 outbound_records,
+                stitch_routing_decisions,
                 trace_events,
             )
         ):
@@ -205,6 +222,7 @@ class GetIpTraceUseCase:
             inbound_record=inbound_record,
             replica_records=replica_records,
             trace_events=trace_events,
+            stitch_routing_decisions=stitch_routing_decisions,
         )
 
         upstream = await cls._hydrate_upstream_stages(
@@ -224,6 +242,7 @@ class GetIpTraceUseCase:
             replica_rejections=replica_rejections,
             replica_records=upstream.replica_records,
             inbound_record=upstream.inbound_record,
+            stitch_routing_decisions=stitch_routing_decisions,
         )
 
         return IpTraceDTO(
@@ -241,6 +260,7 @@ class GetIpTraceUseCase:
             normalization_rejections=tuple(normalization_rejections),
             entity_mappings=tuple(entity_mappings),
             outbound_records=tuple(outbound_records),
+            stitch_routing_decisions=tuple(stitch_routing_decisions),
             trace_events=tuple(trace_events),
         )
 

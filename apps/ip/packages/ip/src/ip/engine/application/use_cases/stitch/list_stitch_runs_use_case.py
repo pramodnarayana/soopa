@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import structlog
 from orchestration.domain.constants import RunStatus
 
-from ip.engine.application.use_cases.stitch.dtos import StitchRunSummaryDTO, to_run_dto
+from ip.engine.application.use_cases.stitch.responses import StitchRunSummaryDTO, to_run_dto
 from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchShardGatewayPort
 

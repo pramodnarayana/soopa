@@ -1,3 +1,5 @@
+import { BrandAccentPreset, parseBrandColorHex } from '@soopa/ui';
+
 /**
  * Application configuration resolved from Vite environment variables.
  *
@@ -13,6 +15,7 @@ const rawApiOrigin = import.meta.env.VITE_UCP_API_URL?.trim().replace(/\/+$/, ''
 const identityApiUrl = import.meta.env.VITE_IDENTITY_API_URL?.trim().replace(/\/+$/, '');
 const identityClientId = import.meta.env.VITE_IDENTITY_UCP_WEB_CLIENT_ID?.trim();
 const identityProjectId = import.meta.env.VITE_IDENTITY_UCP_PROJECT_ID?.trim();
+const rawIpBrandColor = import.meta.env.VITE_IP_BRAND_COLOR?.trim();
 
 // Fail fast: missing required variables must throw at startup, not produce silent API failures.
 if (!rawApiOrigin) {
@@ -21,8 +24,22 @@ if (!rawApiOrigin) {
   );
 }
 
+if (rawIpBrandColor && !parseBrandColorHex(rawIpBrandColor)) {
+  throw new Error(
+    `FATAL: Invalid VITE_IP_BRAND_COLOR "${rawIpBrandColor}". Use a supported preset (e.g. solar-yellow, emerald, indigo) or a #RGB/#RRGGBB hex color.`,
+  );
+}
+
+// Keep undefined for the default Indigo preset so :root[data-product-theme='ip'] in index.css
+// remains the single zero-FOUC source of truth; setting VITE_IP_BRAND_COLOR overrides to any color.
+const ipBrandColor =
+  rawIpBrandColor && rawIpBrandColor.toLowerCase() !== BrandAccentPreset.INDIGO
+    ? rawIpBrandColor
+    : undefined;
+
 export const config = {
   apiOrigin: rawApiOrigin,
+  ipBrandColor,
   identity: {
     authority: identityApiUrl ?? '',
     clientId: identityClientId ?? '',

@@ -27,6 +27,7 @@ export interface FetchHttpClientConfig {
   readonly fetchImpl?: typeof fetch;
   readonly defaultTimeoutMs?: number;
   readonly logger?: FrontendLoggerPort;
+  readonly onUnauthorized?: () => void;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -77,14 +78,46 @@ function generateUUID(): string {
   });
 }
 
+function isNativeBodyInit(body: unknown): body is BodyInit {
+  if (typeof body === 'string') {
+    return true;
+  }
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    return true;
+  }
+  if (typeof Blob !== 'undefined' && body instanceof Blob) {
+    return true;
+  }
+  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+    return true;
+  }
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    return true;
+  }
+  if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
+    return true;
+  }
+  return false;
+}
+
+function serializeRequestBody(body: unknown): BodyInit | undefined {
+  if (body === undefined) {
+    return undefined;
+  }
+  if (isNativeBodyInit(body)) {
+    return body;
+  }
+  return JSON.stringify(body);
+}
+
 function buildRequestHeaders(
   method: HttpMethodValue,
-  hasBody: boolean,
+  body: unknown,
   token: string | null | undefined,
   options: HttpRequestOptions | undefined,
 ): Headers {
   const headers = new Headers(options?.headers);
-  if (hasBody && !headers.has('Content-Type')) {
+  if (body !== undefined && !isNativeBodyInit(body) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   if (token && !headers.has('Authorization')) {
@@ -103,8 +136,15 @@ function createAbortExecutionContext(
   timeoutMs: number,
 ): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  if (callerSignal?.aborted) {
+    controller.abort(callerSignal.reason);
+    return {
+      signal: controller.signal,
+      cleanup: () => undefined,
+    };
+  }
 
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   if (!callerSignal) {
     return {
       signal: controller.signal,
@@ -112,11 +152,7 @@ function createAbortExecutionContext(
     };
   }
 
-  if (callerSignal.aborted) {
-    controller.abort();
-  }
-
-  const onCallerAbort = (): void => controller.abort();
+  const onCallerAbort = (): void => controller.abort(callerSignal.reason);
   callerSignal.addEventListener('abort', onCallerAbort, { once: true });
 
   return {
@@ -242,10 +278,15 @@ async function parseSuccessPayload<T>(response: Response): Promise<Result<T, Api
   }
 }
 
-function mapTransportFailure(caught: unknown): ApiProblem {
-  const isAbort =
-    (caught instanceof DOMException && caught.name === 'AbortError') ||
-    (caught instanceof Error && caught.name === 'AbortError');
+function mapTransportFailure(caught: unknown, wasAborted: boolean): ApiProblem {
+  const errorName =
+    typeof caught === 'object' &&
+    caught !== null &&
+    'name' in caught &&
+    typeof caught.name === 'string'
+      ? caught.name
+      : undefined;
+  const isAbort = wasAborted || errorName === 'AbortError' || errorName === 'TimeoutError';
   if (isAbort) {
     return {
       code: ApiErrorCode.NETWORK_ABORTED,
@@ -293,6 +334,7 @@ export class FetchHttpClientAdapter implements HttpClientPort {
   private readonly fetchImpl: typeof fetch;
   private readonly defaultTimeoutMs: number;
   private readonly logger?: FrontendLoggerPort;
+  private readonly onUnauthorized?: () => void;
 
   constructor(config: FetchHttpClientConfig) {
     this.baseUrl = config.baseUrl;
@@ -300,6 +342,7 @@ export class FetchHttpClientAdapter implements HttpClientPort {
     this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
     this.defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.logger = config.logger;
+    this.onUnauthorized = config.onUnauthorized;
   }
 
   private async executeAndClassify<T>(
@@ -311,17 +354,38 @@ export class FetchHttpClientAdapter implements HttpClientPort {
     signal: AbortSignal,
     startedAt: number,
   ): Promise<Result<T, ApiProblem>> {
-    const hasBody = body !== undefined;
     const response = await this.fetchImpl(url, {
       method,
       headers,
-      body: hasBody ? JSON.stringify(body) : undefined,
+      body: serializeRequestBody(body),
       signal,
     });
 
     if (!response.ok) {
       const problem = await parseErrorProblem(response);
       emitProblemTelemetry(this.logger, method, path, problem, Date.now() - startedAt);
+      if (response.status === 401 && this.onUnauthorized) {
+        const reportUnauthorizedError = (callbackError: unknown): void => {
+          this.logger?.error('http_request.on_unauthorized_failed', {
+            method,
+            path,
+            error: callbackError instanceof Error ? callbackError.message : String(callbackError),
+          });
+        };
+        try {
+          const maybePromise: unknown = this.onUnauthorized();
+          if (
+            typeof maybePromise === 'object' &&
+            maybePromise !== null &&
+            'then' in maybePromise &&
+            typeof maybePromise.then === 'function'
+          ) {
+            Promise.resolve(maybePromise).catch(reportUnauthorizedError);
+          }
+        } catch (callbackError: unknown) {
+          reportUnauthorizedError(callbackError);
+        }
+      }
       return err(problem);
     }
 
@@ -351,9 +415,14 @@ export class FetchHttpClientAdapter implements HttpClientPort {
 
     try {
       const url = buildRequestUrl(this.baseUrl, path, options?.params);
-      const headers = buildRequestHeaders(method, body !== undefined, this.getToken?.(), options);
+      const headers = buildRequestHeaders(method, body, this.getToken?.(), options);
       const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
       abortContext = createAbortExecutionContext(options?.signal, timeoutMs);
+      if (abortContext.signal.aborted) {
+        const problem = mapTransportFailure(abortContext.signal.reason, true);
+        emitProblemTelemetry(this.logger, method, path, problem, Date.now() - startedAt);
+        return err(problem);
+      }
 
       return await this.executeAndClassify<T>(
         method,
@@ -365,7 +434,7 @@ export class FetchHttpClientAdapter implements HttpClientPort {
         startedAt,
       );
     } catch (caught: unknown) {
-      const problem = mapTransportFailure(caught);
+      const problem = mapTransportFailure(caught, abortContext?.signal.aborted ?? false);
       emitProblemTelemetry(this.logger, method, path, problem, Date.now() - startedAt);
       return err(problem);
     } finally {

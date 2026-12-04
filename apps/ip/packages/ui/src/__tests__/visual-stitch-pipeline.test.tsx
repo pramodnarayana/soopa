@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import { computeDagLayout } from '../domain/dag/compute-dag-layout';
 import { StitchNodeKind } from '../domain/enums';
 import type { StitchDefinition, StitchNode } from '../domain/stitch';
-import { StitchDagCanvas } from '../presentation/stitches/StitchDagCanvas';
 import {
   resolveNodeArchetype,
   VisualStitchPipeline,
@@ -99,13 +98,9 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
           tenantId: 'tenant_main',
           name: 'Partner Integration Pipeline',
           workflowId: 'partner_sync_v2',
-          workflowVersion: 2,
           canonicalEventType: 'canonical.event.sample',
-          isTrigger: true,
-          conditionEventKey: null,
           idempotencyKeyField: 'record_id',
           concurrencyKeyField: null,
-          resourceHintField: null,
           isActive: true,
         }}
       />,
@@ -120,7 +115,7 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     expect(html).toContain('dispatch_sap_erp');
     expect(html).toContain('calculate_rollups');
 
-    expect(html).toContain('⚡ ASYNC GATE');
+    expect(html).toContain('ASYNC GATE');
     expect(html).toContain('wait_for: hes.push.completed');
 
     expect(html).toContain('dagster-arrow');
@@ -272,7 +267,7 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     const html = renderToStaticMarkup(
       <VisualStitchPipeline
         definition={{
-          workflowId: 'platform.hes_historical_extraction_stitch',
+          workflowId: 'platform.historical_extraction_stitch',
           version: 1,
           defaultPriority: 'BULK',
           description: 'Round-trip journey',
@@ -568,7 +563,7 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     const html = renderToStaticMarkup(
       <VisualStitchPipeline
         definition={{
-          workflowId: 'platform.hes_historical_extraction_stitch',
+          workflowId: 'platform.historical_extraction_stitch',
           version: 1,
           defaultPriority: 'BULK',
           description: 'Full 18-node multi-vendor pipeline',
@@ -584,16 +579,5 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     expect(html).toContain('Enterprise Core (MDM / Kafka)');
     expect(html).toContain('Field Infrastructure (HES)');
     expect(html).toContain('dagster-arrow-return');
-  });
-
-  it('preserves backwards-compatibility via StitchDagCanvas facade', () => {
-    const html = renderToStaticMarkup(
-      <StitchDagCanvas nodes={sampleNodes} selectedNodeKey="fetch_partner_records" />,
-    );
-
-    expect(html).toContain('fetch_partner_records');
-    expect(html).toContain('wait_for_hes_push');
-    expect(html).toContain('dispatch_sap_erp');
-    expect(html).toContain('⚡ ASYNC GATE');
   });
 });

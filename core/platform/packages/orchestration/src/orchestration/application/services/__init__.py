@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from orchestration.application.services.handler_registry import InMemoryHandlerRegistry
 from orchestration.application.services.registries import (
     InMemoryPredicateRegistry,
     InMemoryStepHandlerRegistry,
@@ -13,6 +14,7 @@ from orchestration.application.services.step_scheduler_service import (
 )
 
 __all__ = [
+    "InMemoryHandlerRegistry",
     "InMemoryPredicateRegistry",
     "InMemoryStepHandlerRegistry",
     "InMemoryWorkflowDefinitionRegistry",

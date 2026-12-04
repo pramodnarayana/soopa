@@ -1,4 +1,10 @@
-import type { ApiProblem, Result } from '@soopa/ui';
+import {
+  type ApiProblem,
+  type PlatformResultQueryView,
+  projectPlatformResultQuery,
+  type Result,
+  recordPlatformMutationOutcome,
+} from '@soopa/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   BatchManifestSummary,
@@ -13,14 +19,12 @@ import type {
   GetReconciliationParams,
 } from '../ports/interval-repository.port';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
-import { logResultOutcome } from './mutation-telemetry';
 import { ipQueryKeys } from './query-keys';
-import { type IpQueryView, projectResultQuery } from './result-query-state';
 
 export function useIntervalReconciliationQuery(
   params?: GetReconciliationParams,
   enabled = true,
-): IpQueryView<BatchReconciliationOverview> {
+): PlatformResultQueryView<BatchReconciliationOverview> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.intervals.reconciliation(tenantId, params),
@@ -28,13 +32,13 @@ export function useIntervalReconciliationQuery(
       repositories.intervals.getReconciliationOverview(tenantId, params, signal),
     enabled: Boolean(tenantId) && enabled,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useDailyCompletenessQuery(
   params: GetCompletenessParams,
   enabled = true,
-): IpQueryView<readonly IntervalWindowCompleteness[]> {
+): PlatformResultQueryView<readonly IntervalWindowCompleteness[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.intervals.completeness(tenantId, params),
@@ -42,26 +46,26 @@ export function useDailyCompletenessQuery(
     enabled:
       Boolean(tenantId) && Boolean(params.connectionId) && Boolean(params.serviceDate) && enabled,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useDailyTouRollupsQuery(
   params: GetDailyTouRollupsParams,
   enabled = true,
-): IpQueryView<readonly DailyTouRollup[]> {
+): PlatformResultQueryView<readonly DailyTouRollup[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.intervals.touRollups(tenantId, params),
     queryFn: ({ signal }) => repositories.intervals.getDailyTouRollups(tenantId, params, signal),
     enabled: Boolean(tenantId) && Boolean(params.serviceDate) && enabled,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useDeviceIntervalLineageQuery(
   sourceDeviceId: string | null,
   serviceDate: string,
-): IpQueryView<IntervalLineageTrace> {
+): PlatformResultQueryView<IntervalLineageTrace> {
   const { tenantId, repositories } = useIpWorkspace();
   const resolvedDeviceId = sourceDeviceId ?? '';
   const query = useQuery({
@@ -70,7 +74,7 @@ export function useDeviceIntervalLineageQuery(
       repositories.intervals.traceDeviceIntervals(tenantId, resolvedDeviceId, serviceDate, signal),
     enabled: Boolean(tenantId) && Boolean(sourceDeviceId) && Boolean(serviceDate),
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export interface RecordSettlementReceiptVariables {
@@ -92,19 +96,15 @@ export function useRecordSettlementReceiptMutation() {
         batch_id: batchId,
         delivery_receipt_id: deliveryReceiptId,
       });
-      const res = await repositories.intervals.recordSettlementReceipt(
-        tenantId,
-        batchId,
-        deliveryReceiptId,
-      );
-      logResultOutcome(logger, 'ip_interval_receipt', res, {
-        batch_id: batchId,
-        delivery_receipt_id: deliveryReceiptId,
-      });
-      return res;
+      return repositories.intervals.recordSettlementReceipt(tenantId, batchId, deliveryReceiptId);
     },
-    onSuccess: (res) => {
-      if (res.ok) {
+    onSuccess: (res, variables) => {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_interval_receipt', res, {
+          batch_id: variables.batchId,
+          delivery_receipt_id: variables.deliveryReceiptId,
+        })
+      ) {
         void queryClient.invalidateQueries({
           queryKey: ipQueryKeys.intervals.all(tenantId),
         });

@@ -1,3 +1,8 @@
+import {
+  type PlatformResultQueryView,
+  projectPlatformResultQuery,
+  recordPlatformMutationOutcome,
+} from '@soopa/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   BindStreamTransformationInput,
@@ -6,11 +11,11 @@ import type {
   Transformation,
 } from '../domain/transformation';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
-import { logResultOutcome } from './mutation-telemetry';
 import { ipQueryKeys } from './query-keys';
-import { type IpQueryView, projectResultQuery } from './result-query-state';
 
-export function useRegisteredTransformersQuery(): IpQueryView<readonly RegisteredTransformer[]> {
+export function useRegisteredTransformersQuery(): PlatformResultQueryView<
+  readonly RegisteredTransformer[]
+> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.transformations.transformers(tenantId),
@@ -19,12 +24,12 @@ export function useRegisteredTransformersQuery(): IpQueryView<readonly Registere
     enabled: Boolean(tenantId),
     staleTime: 60_000,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useConnectionTransformationsQuery(
   connectionId: string | null,
-): IpQueryView<readonly Transformation[]> {
+): PlatformResultQueryView<readonly Transformation[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.transformations.byConnection(tenantId, connectionId ?? ''),
@@ -36,7 +41,7 @@ export function useConnectionTransformationsQuery(
       ),
     enabled: Boolean(tenantId && connectionId),
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useBindStreamTransformationMutation() {
@@ -55,12 +60,13 @@ export function useBindStreamTransformationMutation() {
         params.input,
       ),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_transformation.bind', res, {
-        connection_id: variables.connectionId,
-        stream: variables.stream,
-        mode: variables.input.mode,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_transformation.bind', res, {
+          connection_id: variables.connectionId,
+          stream: variables.stream,
+          mode: variables.input.mode,
+        })
+      ) {
         void queryClient.invalidateQueries({
           queryKey: ipQueryKeys.transformations.byConnection(tenantId, variables.connectionId),
         });
@@ -80,11 +86,12 @@ export function usePromoteShadowTransformationMutation() {
         params.stream,
       ),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_transformation.promote_shadow', res, {
-        connection_id: variables.connectionId,
-        stream: variables.stream,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_transformation.promote_shadow', res, {
+          connection_id: variables.connectionId,
+          stream: variables.stream,
+        })
+      ) {
         void queryClient.invalidateQueries({
           queryKey: ipQueryKeys.transformations.byConnection(tenantId, variables.connectionId),
         });
@@ -99,7 +106,7 @@ export function usePreviewTransformationMutation() {
     mutationFn: (input: PreviewStreamTransformationInput) =>
       repositories.transformations.previewTransformation(tenantId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_transformation.preview', res, {
+      recordPlatformMutationOutcome(logger, 'ip_transformation.preview', res, {
         connection_id: variables.connectionId,
         stream: variables.stream,
       });

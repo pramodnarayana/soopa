@@ -1,4 +1,11 @@
-import { type ApiProblem, ok, type Result } from '@soopa/ui';
+import {
+  type ApiProblem,
+  ok,
+  type PlatformResultQueryView,
+  projectPlatformResultQuery,
+  type Result,
+  recordPlatformMutationOutcome,
+} from '@soopa/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   AddConnectionEntityInput,
@@ -6,21 +13,19 @@ import type {
   UpdateConnectionEntityInput,
 } from '../domain/connection-entity';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
-import { logResultOutcome } from './mutation-telemetry';
 import { ipQueryKeys } from './query-keys';
-import { type IpQueryView, projectResultQuery } from './result-query-state';
 
 export function useConnectionEntitiesQuery(
   connectionId: string,
   enabled: boolean = true,
-): IpQueryView<readonly ConnectionEntity[]> {
+): PlatformResultQueryView<readonly ConnectionEntity[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.connections.entities(tenantId, connectionId),
     queryFn: ({ signal }) => repositories.entities.listEntities(tenantId, connectionId, signal),
     enabled: Boolean(tenantId && connectionId && enabled),
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useAddConnectionEntityMutation(connectionId: string) {
@@ -30,11 +35,13 @@ export function useAddConnectionEntityMutation(connectionId: string) {
     mutationFn: (input: AddConnectionEntityInput) =>
       repositories.entities.addEntity(tenantId, connectionId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_connection_entity.add', res, {
-        connection_id: connectionId,
-        stream_name: variables.streamName,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection_entity.add', res, {
+          connection_id: connectionId,
+          stream_name: variables.streamName,
+        }) &&
+        res.ok
+      ) {
         queryClient.setQueryData<Result<readonly ConnectionEntity[], ApiProblem>>(
           ipQueryKeys.connections.entities(tenantId, connectionId),
           (previous) => {
@@ -63,11 +70,13 @@ export function useUpdateConnectionEntityMutation(connectionId: string) {
       readonly input: UpdateConnectionEntityInput;
     }) => repositories.entities.updateEntity(tenantId, connectionId, streamName, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_connection_entity.update', res, {
-        connection_id: connectionId,
-        stream_name: variables.streamName,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection_entity.update', res, {
+          connection_id: connectionId,
+          stream_name: variables.streamName,
+        }) &&
+        res.ok
+      ) {
         queryClient.setQueryData<Result<readonly ConnectionEntity[], ApiProblem>>(
           ipQueryKeys.connections.entities(tenantId, connectionId),
           (previous) => {
@@ -94,11 +103,12 @@ export function useRemoveConnectionEntityMutation(connectionId: string) {
     mutationFn: (streamName: string) =>
       repositories.entities.removeEntity(tenantId, connectionId, streamName),
     onSuccess: (res, streamName) => {
-      logResultOutcome(logger, 'ip_connection_entity.remove', res, {
-        connection_id: connectionId,
-        stream_name: streamName,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection_entity.remove', res, {
+          connection_id: connectionId,
+          stream_name: streamName,
+        })
+      ) {
         queryClient.setQueryData<Result<readonly ConnectionEntity[], ApiProblem>>(
           ipQueryKeys.connections.entities(tenantId, connectionId),
           (previous) => {
@@ -121,11 +131,13 @@ export function useResetConnectionEntityCheckpointMutation(connectionId: string)
     mutationFn: (streamName: string) =>
       repositories.entities.resetCheckpoint(tenantId, connectionId, streamName),
     onSuccess: (res, streamName) => {
-      logResultOutcome(logger, 'ip_connection_entity.reset_checkpoint', res, {
-        connection_id: connectionId,
-        stream_name: streamName,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection_entity.reset_checkpoint', res, {
+          connection_id: connectionId,
+          stream_name: streamName,
+        }) &&
+        res.ok
+      ) {
         queryClient.setQueryData<Result<readonly ConnectionEntity[], ApiProblem>>(
           ipQueryKeys.connections.entities(tenantId, connectionId),
           (previous) => {

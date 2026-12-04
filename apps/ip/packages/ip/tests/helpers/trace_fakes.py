@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
 
 from ip.engine.application.responses import IpTraceLineageItemDTO
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
@@ -18,6 +19,7 @@ from ip.engine.domain.normalization.ledger import (
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord, ReplicaRejection
+from ip.engine.domain.stitch.routing_decision import StitchRoutingDecision
 from ip.engine.domain.trace import IpTraceStatus as TraceStatus
 from ip.engine.ports.outbound.entity_map_repository_port import GlobalEntityMapRepositoryPort
 from ip.engine.ports.outbound.inbound_record_repository_port import InboundRecordRepositoryPort
@@ -45,6 +47,9 @@ from ip.engine.ports.outbound.replica_record_repository_port import (
 )
 from ip.engine.ports.outbound.replica_rejection_repository_port import (
     ReplicaRejectionRepositoryPort,
+)
+from ip.engine.ports.outbound.stitch_routing_decision_repository_port import (
+    StitchRoutingDecisionRepositoryPort,
 )
 from ip.engine.ports.outbound.uow import (
     IpDataPlaneUnitOfWorkPort,
@@ -361,6 +366,34 @@ class DummyEntityMapRepo(GlobalEntityMapRepositoryPort):
     ) -> Sequence[GlobalEntityMap]:
         return ()
 
+    async def get_by_source_and_dest(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+        dest_connection_id: str,
+    ) -> GlobalEntityMap | None:
+        return None
+
+    async def list_entries(
+        self,
+        tenant_id: str,
+        *,
+        entity_domain: str | None = None,
+        source_connection_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Sequence[GlobalEntityMap]:
+        return ()
+
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+    ) -> Sequence[GlobalEntityMap]:
+        return ()
+
 
 class DummyLedgerRepo(NormalizationLedgerRepositoryPort):
     async def get_latest_version(
@@ -447,6 +480,32 @@ class InMemoryQuarantineRecordRepo(QuarantineRecordRepositoryPort):
         return items[offset : offset + limit]
 
 
+class InMemoryStitchRoutingDecisionRepo(StitchRoutingDecisionRepositoryPort):
+    def __init__(self) -> None:
+        self.decisions: list[StitchRoutingDecision] = []
+
+    async def save(self, decision: StitchRoutingDecision) -> None:
+        self.decisions.append(decision)
+
+    async def list_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> Sequence[StitchRoutingDecision]:
+        return [d for d in self.decisions if d.tenant_id == tenant_id and d.trace_id == trace_id]
+
+    async def delete_older_than_batch(
+        self,
+        *,
+        tenant_id: str,
+        cutoff: datetime,
+        limit: int = 500,
+    ) -> int:
+        _ = (tenant_id, cutoff, limit)
+        return 0
+
+
 class InMemoryDataPlaneUoW(IpDataPlaneUnitOfWorkPort):
     def __init__(self) -> None:
         self.inbound_records = InMemoryInboundRecordRepo()
@@ -460,6 +519,7 @@ class InMemoryDataPlaneUoW(IpDataPlaneUnitOfWorkPort):
         self.normalization_rejections = DummyNormRejectionRepo()
         self.pending_references = DummyPendingRefRepo()
         self.traces = InMemoryTraceRepo()
+        self.routing_decisions = InMemoryStitchRoutingDecisionRepo()
         self.committed = False
 
     async def __aenter__(self) -> InMemoryDataPlaneUoW:

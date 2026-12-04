@@ -1,12 +1,12 @@
+import { type PlatformResultQueryView, projectPlatformResultQuery } from '@soopa/ui';
 import { useQuery } from '@tanstack/react-query';
 import type { AppSpec, CatalogAppSummary, CatalogAppsFilter } from '../domain/catalog';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
 import { ipQueryKeys } from './query-keys';
-import { type IpQueryView, projectResultQuery } from './result-query-state';
 
 export function useCatalogAppsQuery(
   filter?: CatalogAppsFilter,
-): IpQueryView<readonly CatalogAppSummary[]> {
+): PlatformResultQueryView<readonly CatalogAppSummary[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.catalog.apps(tenantId, filter),
@@ -14,10 +14,10 @@ export function useCatalogAppsQuery(
     enabled: Boolean(tenantId && tenantId.trim().length > 0),
     staleTime: 60_000,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
-export function useCatalogAppSpecQuery(appId: string | null): IpQueryView<AppSpec> {
+export function useCatalogAppSpecQuery(appId: string | null): PlatformResultQueryView<AppSpec> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.catalog.spec(tenantId, appId ?? ''),
@@ -25,5 +25,5 @@ export function useCatalogAppSpecQuery(appId: string | null): IpQueryView<AppSpe
     enabled: Boolean(tenantId && tenantId.trim().length > 0 && appId && appId.trim().length > 0),
     staleTime: 120_000,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }

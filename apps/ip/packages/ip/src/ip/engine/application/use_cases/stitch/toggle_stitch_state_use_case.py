@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ip.engine.application.use_cases.stitch.dtos import StitchSummaryDTO
+from ip.engine.application.use_cases.stitch.responses import StitchSummaryDTO
 from ip.engine.application.use_cases.stitch.update_stitch_use_case import (
     UpdateStitchCommand,
     UpdateStitchUseCase,

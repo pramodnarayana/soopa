@@ -91,6 +91,9 @@ class FakeConnectionRepository(ConnectionRepositoryPort):
     ) -> Sequence[Connection]:
         return list(self.connections.values())
 
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
+
 
 class FakeConnectionEntityRepository(ConnectionEntityRepositoryPort):
     def __init__(self) -> None:

@@ -37,6 +37,7 @@ class InboundRecordModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_inbound_corr", "tenant_id", "correlation_id"),
         Index("idx_inbound_conn", "tenant_id", "connection_id"),
         Index("idx_inbound_app", "tenant_id", "app_id"),
+        Index("idx_inbound_tenant_received_at", "tenant_id", text("received_at DESC")),
         Index(
             "uq_inbound_external_event",
             "tenant_id",
@@ -91,6 +92,7 @@ class ReplicaRecordModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_replica_trace", "tenant_id", "trace_id"),
         Index("idx_replica_corr", "tenant_id", "correlation_id"),
         Index("idx_replica_gen", "tenant_id", "connection_id", "stream", "last_seen_generation"),
+        Index("idx_replica_tenant_updated_at", "tenant_id", text("updated_at DESC")),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -123,6 +125,7 @@ class ReplicaRejectionModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_rejection_tenant_conn", "tenant_id", "connection_id", "stream"),
         Index("idx_rejection_trace", "tenant_id", "trace_id"),
         Index("idx_rejection_corr", "tenant_id", "correlation_id"),
+        Index("idx_rejection_tenant_created_at", "tenant_id", text("created_at DESC")),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -145,6 +148,7 @@ class NormalizedRecordModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_norm_source_id", "tenant_id", "canonical_type", "source_id"),
         Index("idx_norm_trace", "tenant_id", "trace_id"),
         Index("idx_norm_corr", "tenant_id", "correlation_id"),
+        Index("idx_norm_tenant_normalized_at", "tenant_id", text("normalized_at DESC")),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -161,12 +165,21 @@ class GlobalEntityMapModel(IpTenantBase, TenantTraceableOrmModel):
 
     __tablename__ = "global_entity_map"
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_ip_entity_map_source_dest",
             "tenant_id",
             "entity_domain",
             "source_connection_id",
             "source_entity_id",
-            name="uq_ip_entity_map_source",
+            text("COALESCE(dest_connection_id, '')"),
+            unique=True,
+        ),
+        Index(
+            "idx_entity_map_dest_lookup",
+            "tenant_id",
+            "entity_domain",
+            "source_entity_id",
+            "dest_connection_id",
         ),
         Index("idx_entity_map_canonical", "tenant_id", "canonical_id"),
         Index("idx_entity_map_trace", "tenant_id", "trace_id"),
@@ -195,6 +208,7 @@ class OutboundRecordModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_outbound_app", "tenant_id", "app_id"),
         Index("idx_outbound_status", "tenant_id", "status"),
         Index("idx_outbound_idempotency", "tenant_id", "connection_id", "idempotency_key"),
+        Index("idx_outbound_tenant_sent_at", "tenant_id", text("sent_at DESC")),
     )
 
     id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -283,6 +297,7 @@ class NormalizationRejectionModel(IpTenantBase):
     __table_args__ = (
         Index("idx_norm_rej_tenant_replica", "tenant_id", "replica_record_id"),
         Index("idx_norm_rej_trace", "tenant_id", "trace_id"),
+        Index("idx_norm_rej_tenant_created_at", "tenant_id", text("created_at DESC")),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -423,6 +438,7 @@ class BatchManifestModel(IpTenantBase, TenantTraceableOrmModel):
             name="chk_ip_batch_zero_loss_reconciliation",
         ),
         Index("idx_ip_batch_manifests_tenant_conn", "tenant_id", "connection_id", "created_at"),
+        Index("idx_ip_batch_manifests_tenant_created_at", "tenant_id", text("created_at DESC")),
         Index("idx_ip_batch_manifests_trace", "tenant_id", "trace_id"),
     )
 
@@ -498,6 +514,29 @@ class IpReplayLedgerModel(IpTenantBase):
 IpReplayAuditLogModel = IpReplayLedgerModel
 
 
+class StitchRoutingDecisionModel(IpTenantBase):
+    """Range-partition-ready Support-First Stitch routing audit log (`ip_stitch_routing_decisions`)."""
+
+    __tablename__ = "ip_stitch_routing_decisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", "created_at"),
+        Index("idx_ip_srd_tenant_trace", "tenant_id", "trace_id", "created_at"),
+        Index("idx_ip_srd_tenant_corr", "tenant_id", "correlation_id", "created_at"),
+        Index("idx_ip_srd_tenant_created", "tenant_id", text("created_at DESC")),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    stitch_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    canonical_event_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    workflow_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 __all__ = [
     "BatchManifestModel",
     "GlobalEntityMapModel",
@@ -516,5 +555,6 @@ __all__ = [
     "QuarantineRecordModel",
     "ReplicaRecordModel",
     "ReplicaRejectionModel",
+    "StitchRoutingDecisionModel",
     "TimelineEntryModel",
 ]

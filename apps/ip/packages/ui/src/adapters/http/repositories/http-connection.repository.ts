@@ -117,9 +117,12 @@ export class HttpConnectionRepository implements ConnectionRepositoryPort {
   public async discoverCatalog(
     tenantId: string,
     connectionId: string,
+    signal?: AbortSignal,
   ): Promise<Result<DiscoveredCatalog, ApiProblem>> {
     const raw = await this.httpClient.post<unknown>(
       `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/connections/${encodeURIComponent(connectionId)}/discover`,
+      undefined,
+      { signal },
     );
     return parseAndMapResult(
       raw,

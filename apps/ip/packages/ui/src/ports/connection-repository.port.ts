@@ -36,6 +36,7 @@ export interface ConnectionRepositoryPort {
   discoverCatalog(
     tenantId: string,
     connectionId: string,
+    signal?: AbortSignal,
   ): Promise<Result<DiscoveredCatalog, ApiProblem>>;
 
   updateConnection(

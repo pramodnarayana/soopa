@@ -2,7 +2,6 @@ import {
   FetchHttpClientAdapter,
   type HttpRequestOptions,
   type QueryParamsRecord,
-  type Result,
   StructuredJsonLoggerAdapter,
   unwrapOrThrow,
 } from '@soopa/ui';
@@ -53,6 +52,61 @@ function toHttpOptions(config?: EdiNetworkRequestConfig): HttpRequestOptions | u
   };
 }
 
+interface DynamicAuthState {
+  token?: string;
+  onUnauthorized?: () => void;
+}
+
+function createEdiNetworkApi(
+  baseUrl: string,
+  hookName: string,
+  tenantId: string | undefined,
+  getToken: () => string | undefined,
+  onUnauthorized: () => void,
+): EdiNetworkApi {
+  const client = new FetchHttpClientAdapter({
+    baseUrl,
+    getToken,
+    logger: new StructuredJsonLoggerAdapter({
+      bindings: { product: 'edi', context: hookName },
+    }),
+    onUnauthorized,
+  });
+
+  const resolveHttpOptions = (config?: EdiNetworkRequestConfig): HttpRequestOptions | undefined => {
+    const baseOptions = toHttpOptions(config);
+    if (!tenantId) {
+      return baseOptions;
+    }
+    const mergedHeaders = new Headers(config?.headers);
+    if (!mergedHeaders.has('x-tenant-id')) {
+      mergedHeaders.set('x-tenant-id', tenantId);
+    }
+    return {
+      ...baseOptions,
+      headers: mergedHeaders,
+    };
+  };
+
+  return {
+    get: async <T = unknown>(url: string, config?: EdiNetworkRequestConfig) => ({
+      data: unwrapOrThrow(await client.get<T>(url, resolveHttpOptions(config))),
+    }),
+    post: async <T = unknown>(url: string, data?: unknown, config?: EdiNetworkRequestConfig) => ({
+      data: unwrapOrThrow(await client.post<T>(url, data, resolveHttpOptions(config))),
+    }),
+    put: async <T = unknown>(url: string, data?: unknown, config?: EdiNetworkRequestConfig) => ({
+      data: unwrapOrThrow(await client.put<T>(url, data, resolveHttpOptions(config))),
+    }),
+    patch: async <T = unknown>(url: string, data?: unknown, config?: EdiNetworkRequestConfig) => ({
+      data: unwrapOrThrow(await client.patch<T>(url, data, resolveHttpOptions(config))),
+    }),
+    delete: async <T = unknown>(url: string, config?: EdiNetworkRequestConfig) => ({
+      data: unwrapOrThrow(await client.delete<T>(url, resolveHttpOptions(config))),
+    }),
+  };
+}
+
 /**
  * EDI network context backed directly by the centralized @soopa/ui FetchHttpClientAdapter
  * (eliminating duplicate fetch/AbortController plumbing while preserving EDI's { data: T } adapter shape).
@@ -73,56 +127,26 @@ export function createNetworkContext(hookName: string) {
     tenantId?: string;
     onUnauthorized?: () => void;
   }) {
-    const onUnauthorizedRef = useRef<(() => void) | undefined>(onUnauthorized);
+    const authStateRef = useRef<DynamicAuthState>({
+      token,
+      onUnauthorized,
+    });
+
     useLayoutEffect(() => {
-      onUnauthorizedRef.current = onUnauthorized;
-    }, [onUnauthorized]);
+      authStateRef.current = { token, onUnauthorized };
+    }, [token, onUnauthorized]);
 
-    const api = useMemo<EdiNetworkApi>(() => {
-      const client = new FetchHttpClientAdapter({
-        baseUrl,
-        getToken: () => token,
-        logger: new StructuredJsonLoggerAdapter({
-          bindings: { product: 'edi', context: hookName },
-        }),
-      });
-
-      const handleResult = <T,>(result: Result<T>): { data: T } => {
-        if (!result.ok && result.error.status === 401) {
-          onUnauthorizedRef.current?.();
-        }
-        return { data: unwrapOrThrow(result) };
-      };
-
-      const resolveHttpOptions = (
-        config?: EdiNetworkRequestConfig,
-      ): HttpRequestOptions | undefined => {
-        const baseOptions = toHttpOptions(config);
-        if (!tenantId) {
-          return baseOptions;
-        }
-        return {
-          ...baseOptions,
-          headers: {
-            'x-tenant-id': tenantId,
-            ...config?.headers,
-          },
-        };
-      };
-
-      return {
-        get: async <T = unknown>(url: string, config?: EdiNetworkRequestConfig) =>
-          handleResult(await client.get<T>(url, resolveHttpOptions(config))),
-        post: async <T = unknown>(url: string, data?: unknown, config?: EdiNetworkRequestConfig) =>
-          handleResult(await client.post<T>(url, data, resolveHttpOptions(config))),
-        put: async <T = unknown>(url: string, data?: unknown, config?: EdiNetworkRequestConfig) =>
-          handleResult(await client.put<T>(url, data, resolveHttpOptions(config))),
-        patch: async <T = unknown>(url: string, data?: unknown, config?: EdiNetworkRequestConfig) =>
-          handleResult(await client.patch<T>(url, data, resolveHttpOptions(config))),
-        delete: async <T = unknown>(url: string, config?: EdiNetworkRequestConfig) =>
-          handleResult(await client.delete<T>(url, resolveHttpOptions(config))),
-      };
-    }, [baseUrl, token, tenantId]);
+    const api = useMemo<EdiNetworkApi>(
+      () =>
+        createEdiNetworkApi(
+          baseUrl,
+          hookName,
+          tenantId,
+          () => authStateRef.current.token,
+          () => authStateRef.current.onUnauthorized?.(),
+        ),
+      [baseUrl, tenantId],
+    );
 
     return <NetworkContext.Provider value={api}>{children}</NetworkContext.Provider>;
   }

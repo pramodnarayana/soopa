@@ -9,8 +9,10 @@ from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
 from identity.domain.identity_context import IdentityContext
 from ip.engine.adapters.inbound.api.dependencies import (
+    get_effective_ucp_tenant_id,
     get_stitch_shard_gateway,
-    require_tenant_member,
+    require_flows_read,
+    require_flows_write,
 )
 from ip.engine.adapters.inbound.api.dtos.error_dtos import from_ip_error
 from ip.engine.adapters.inbound.api.dtos.stitch_dtos import (
@@ -81,21 +83,21 @@ def to_run_http_response(dto: StitchRunSummaryDTO) -> StitchRunHttpResponse:
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def dispatch_stitch_event(
-    tenant_id: str,
     body: TriggerStitchEventHttpRequest,
-    _identity: Annotated[IdentityContext, Depends(require_tenant_member)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    _identity: Annotated[IdentityContext, Depends(require_flows_write)],
     shard_gateway: Annotated[StitchShardGatewayPort, Depends(get_stitch_shard_gateway)],
 ) -> TriggerStitchEventHttpResponse | JSONResponse:
     """Dispatches a canonical event to matching Stitches on the tenant Data Plane shard."""
     logger.info(
         "http_dispatch_stitch_event.received",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         canonical_event_type=body.canonical_event_type,
     )
     use_case = TriggerStitchEventUseCase(shard_gateway=shard_gateway)
     res = await use_case.execute(
         TriggerStitchEventCommand(
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             canonical_event_type=body.canonical_event_type,
             payload=body.payload,
             event_id=body.event_id,
@@ -107,7 +109,7 @@ async def dispatch_stitch_event(
         err = res.unwrap_err()
         logger.error(
             "http_dispatch_stitch_event.failed",
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             canonical_event_type=body.canonical_event_type,
             error_code=err.code.value,
         )
@@ -116,7 +118,7 @@ async def dispatch_stitch_event(
     dto = res.unwrap()
     logger.info(
         "http_dispatch_stitch_event.completed",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         started_count=len(dto.started_run_ids),
         deduplicated_count=len(dto.deduplicated_run_ids),
         signalled_count=len(dto.signalled_step_ids),
@@ -130,8 +132,8 @@ async def dispatch_stitch_event(
 
 @router.get("/runs", response_model=list[StitchRunHttpResponse])
 async def list_stitch_runs(
-    tenant_id: str,
-    _identity: Annotated[IdentityContext, Depends(require_tenant_member)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    _identity: Annotated[IdentityContext, Depends(require_flows_read)],
     shard_gateway: Annotated[StitchShardGatewayPort, Depends(get_stitch_shard_gateway)],
     workflow_id: Annotated[str | None, Query()] = None,
     status_filter: Annotated[RunStatus | None, Query(alias="status")] = None,
@@ -141,7 +143,7 @@ async def list_stitch_runs(
     """Lists recent durable Stitch WorkflowRuns on the tenant Data Plane shard."""
     logger.info(
         "http_list_stitch_runs.received",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         workflow_id=workflow_id,
         status=status_filter.value if status_filter is not None else None,
         trace_id=trace_id,
@@ -150,7 +152,7 @@ async def list_stitch_runs(
     use_case = ListStitchRunsUseCase(shard_gateway=shard_gateway)
     res = await use_case.execute(
         ListStitchRunsQuery(
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             workflow_id=workflow_id,
             status=status_filter,
             trace_id=trace_id,
@@ -161,14 +163,14 @@ async def list_stitch_runs(
         err = res.unwrap_err()
         logger.error(
             "http_list_stitch_runs.failed",
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             error_code=err.code.value,
         )
         return from_ip_error(err)
     dtos = res.unwrap()
     logger.info(
         "http_list_stitch_runs.completed",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         count=len(dtos),
     )
     return [to_run_http_response(d) for d in dtos]
@@ -176,21 +178,21 @@ async def list_stitch_runs(
 
 @router.get("/runs/{run_id}", response_model=StitchRunHttpResponse)
 async def get_stitch_run(
-    tenant_id: str,
     run_id: str,
-    _identity: Annotated[IdentityContext, Depends(require_tenant_member)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    _identity: Annotated[IdentityContext, Depends(require_flows_read)],
     shard_gateway: Annotated[StitchShardGatewayPort, Depends(get_stitch_shard_gateway)],
 ) -> StitchRunHttpResponse | JSONResponse:
     """Inspects a durable Stitch WorkflowRun and its StepRun states on the tenant Data Plane shard."""
     logger.info(
         "http_get_stitch_run.received",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         run_id=run_id,
     )
     use_case = GetStitchRunUseCase(shard_gateway=shard_gateway)
     res = await use_case.execute(
         GetStitchRunQuery(
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             run_id=run_id,
         )
     )
@@ -198,7 +200,7 @@ async def get_stitch_run(
         err = res.unwrap_err()
         logger.error(
             "http_get_stitch_run.failed",
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             run_id=run_id,
             error_code=err.code.value,
         )
@@ -206,7 +208,7 @@ async def get_stitch_run(
     dto = res.unwrap()
     logger.info(
         "http_get_stitch_run.completed",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         run_id=run_id,
         status=dto.status,
     )

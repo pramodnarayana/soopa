@@ -36,9 +36,6 @@ from ip.engine.ports.outbound.mapping_spec_repository_port import (
     MappingSpecRepositoryPort,
 )
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
-from ip.engine.ports.outbound.stitch_task_config_repository_port import (
-    StitchTaskConfigRepositoryPort,
-)
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
 from ip.engine.ports.outbound.transformation_repository_port import (
     TransformationRepositoryPort,
@@ -75,6 +72,9 @@ class _StubConnectionRepo(ConnectionRepositoryPort):
 
     async def delete_by_id(self, connection_id: str) -> None:
         self.items.pop(connection_id, None)
+
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
 
 
 class _StubConnectionPolicyRepo(ConnectionPolicyRepositoryPort):
@@ -152,14 +152,6 @@ class _FakeControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
 
     @stitches.setter
     def stitches(self, val: StitchRepositoryPort) -> None:
-        pass
-
-    @property
-    def stitch_task_configs(self) -> StitchTaskConfigRepositoryPort:
-        raise NotImplementedError
-
-    @stitch_task_configs.setter
-    def stitch_task_configs(self, val: StitchTaskConfigRepositoryPort) -> None:
         pass
 
     @property

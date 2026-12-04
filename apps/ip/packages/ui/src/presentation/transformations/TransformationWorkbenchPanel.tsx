@@ -48,13 +48,17 @@ function parseSampleJson(raw: string): JsonRecord | null {
   return parsed.ok ? parsed.value : null;
 }
 
+function toTransformerCompositeKey(tr: RegisteredTransformer): string {
+  return `${tr.transformationId}@${tr.transformationVersion}`;
+}
+
 function parseOptionalPositiveInt(raw: string): number | null {
   const trimmed = raw.trim();
-  if (!trimmed) {
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
     return null;
   }
   const parsed = Number(trimmed);
-  return Number.isNaN(parsed) ? null : parsed;
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
 }
 
 function buildPreviewRequest(params: {
@@ -79,6 +83,14 @@ function buildPreviewRequest(params: {
 
 function ShadowDiffResultCards({ result }: { readonly result: TransformationPreviewResult }) {
   const diffEntries = Object.entries(result.shadowDiffs);
+
+  if (result.rejections.length === 0 && result.drafts.length === 0 && diffEntries.length === 0) {
+    return (
+      <div className="flex h-72 items-center justify-center rounded-xl border border-dashed border-border bg-muted/20 p-6 text-center text-xs text-muted-foreground">
+        Dry-run preview completed with no drafts, rejections, or shadow diffs.
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -149,7 +161,7 @@ function ShadowDiffResultCards({ result }: { readonly result: TransformationPrev
 
 function WorkbenchControlStrip({
   transformers,
-  effectiveTransformerId,
+  effectiveTransformerKey,
   onSelectTransformer,
   stream,
   onStreamChange,
@@ -159,7 +171,7 @@ function WorkbenchControlStrip({
   onShadowVersionChange,
 }: {
   readonly transformers: readonly RegisteredTransformer[];
-  readonly effectiveTransformerId: string;
+  readonly effectiveTransformerKey: string;
   readonly onSelectTransformer: (val: string) => void;
   readonly stream: string;
   readonly onStreamChange: (val: string) => void;
@@ -172,19 +184,19 @@ function WorkbenchControlStrip({
     <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
       <div className="space-y-1 md:col-span-2">
         <Label>Code Transformer</Label>
-        <Select value={effectiveTransformerId} onValueChange={onSelectTransformer}>
+        <Select value={effectiveTransformerKey} onValueChange={onSelectTransformer}>
           <SelectTrigger aria-label="Select transformer">
             <SelectValue placeholder="Choose transformer" />
           </SelectTrigger>
           <SelectContent>
-            {transformers.map((tr) => (
-              <SelectItem
-                key={`${tr.transformationId}:${tr.transformationVersion}`}
-                value={tr.transformationId}
-              >
-                {tr.transformationId} (v{tr.transformationVersion})
-              </SelectItem>
-            ))}
+            {transformers.map((tr) => {
+              const key = toTransformerCompositeKey(tr);
+              return (
+                <SelectItem key={key} value={key}>
+                  {tr.transformationId} (v{tr.transformationVersion})
+                </SelectItem>
+              );
+            })}
           </SelectContent>
         </Select>
       </div>
@@ -226,14 +238,16 @@ function WorkbenchControlStrip({
 }
 
 function resolveInitialTransformer(transformers: readonly RegisteredTransformer[]): {
+  readonly key: string;
   readonly id: string;
   readonly version: string;
 } {
   const first = transformers[0];
   if (!first) {
-    return { id: '', version: '1' };
+    return { key: '', id: '', version: '1' };
   }
   return {
+    key: toTransformerCompositeKey(first),
     id: first.transformationId,
     version: String(first.transformationVersion),
   };
@@ -304,20 +318,39 @@ export function TransformationWorkbenchPanel({
   transformers,
 }: TransformationWorkbenchPanelProps) {
   const initial = resolveInitialTransformer(transformers);
-  const [selectedId, setSelectedId] = useState(initial.id);
+  const [selectedKey, setSelectedKey] = useState(initial.key);
   const [stream, setStream] = useState('events');
   const [recordKey, setRecordKey] = useState('rec_1001');
-  const [activeVersion, setActiveVersion] = useState(initial.version);
+  const [activeVersionOverride, setActiveVersionOverride] = useState<string | null>(null);
   const [shadowVersion, setShadowVersion] = useState('');
   const [sampleText, setSampleText] = useState(DEFAULT_SAMPLE_PAYLOAD);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [previewResult, setPreviewResult] = useState<TransformationPreviewResult | null>(null);
+  const [prevConnectionId, setPrevConnectionId] = useState(connectionId);
+
+  if (connectionId !== prevConnectionId) {
+    setPrevConnectionId(connectionId);
+    setPreviewResult(null);
+    setProblem(null);
+  }
 
   const previewMutation = usePreviewTransformationMutation();
-  const effectiveTransformerId = selectedId || initial.id;
+  const effectiveTransformerKey = selectedKey || initial.key;
+  const selectedTransformer = transformers.find(
+    (tr) => toTransformerCompositeKey(tr) === effectiveTransformerKey,
+  );
+  const effectiveTransformerId = selectedTransformer?.transformationId ?? initial.id;
+  const activeVersion =
+    activeVersionOverride ??
+    (selectedTransformer ? String(selectedTransformer.transformationVersion) : initial.version);
   const parsedPayload = parseSampleJson(sampleText);
   const isDisabled =
     !connectionId || !effectiveTransformerId || !parsedPayload || previewMutation.isPending;
+
+  const handleSelectTransformer = (nextKey: string): void => {
+    setSelectedKey(nextKey);
+    setActiveVersionOverride(null);
+  };
 
   const handleRunPreview = async (): Promise<void> => {
     if (!parsedPayload) {
@@ -372,12 +405,12 @@ export function TransformationWorkbenchPanel({
 
         <WorkbenchControlStrip
           transformers={transformers}
-          effectiveTransformerId={effectiveTransformerId}
-          onSelectTransformer={setSelectedId}
+          effectiveTransformerKey={effectiveTransformerKey}
+          onSelectTransformer={handleSelectTransformer}
           stream={stream}
           onStreamChange={setStream}
           activeVersion={activeVersion}
-          onActiveVersionChange={setActiveVersion}
+          onActiveVersionChange={setActiveVersionOverride}
           shadowVersion={shadowVersion}
           onShadowVersionChange={setShadowVersion}
         />

@@ -2,16 +2,17 @@ import {
   Button,
   Card,
   CopyableIdPill,
+  MonacoCodeViewer,
+  PageHeader,
+  Skeleton,
   StatusBadge,
   StatusTone,
   type StatusToneValue,
 } from '@soopa/ui';
 import {
   AlertTriangle,
-  ArrowLeft,
   CheckCircle2,
   Clock,
-  Copy,
   ExternalLink,
   Layers,
   Network,
@@ -25,10 +26,16 @@ import {
   useStitchRunsQuery,
 } from '../../application/use-stitch-queries';
 import { useIpTraceQuery } from '../../application/use-trace-queries';
-import type { Stitch, StitchDefinition, StitchRun, StitchStepRun } from '../../domain/stitch';
+import type { Stitch, StitchDefinition, StitchRun } from '../../domain/stitch';
 import type { OutboundRecord } from '../../domain/trace';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
-import { formatRelativeTimestamp, mapStitchRunStatusTone } from '../shared/status-mapping';
+import { ApiProblemBanner } from '../shared/ApiProblemBanner';
+import {
+  formatCurrencySafe,
+  formatRelativeTimestamp,
+  mapStitchRunStatusTone,
+  mapTraceStatusTone,
+} from '../shared/status-mapping';
 import { VisualStitchPipeline } from '../stitches/VisualStitchPipeline';
 
 export interface IpTraceStitchesPageProps {
@@ -37,7 +44,6 @@ export interface IpTraceStitchesPageProps {
   readonly onBack?: () => void;
   readonly onOpenTraceWaterfall?: (traceId: string) => void;
   readonly onOpenStitchRun?: (runId: string) => void;
-  readonly onOpenStitchDefinition?: (workflowId: string) => void;
 }
 
 interface AttachedStitchTabItem {
@@ -59,12 +65,10 @@ export function IpTraceStitchesPage({
   onBack,
   onOpenTraceWaterfall,
   onOpenStitchRun,
-  onOpenStitchDefinition,
 }: IpTraceStitchesPageProps) {
   const { navigation } = useIpWorkspace();
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
-  const [copiedPayload, setCopiedPayload] = useState<string | null>(null);
 
   // 1. Data queries
   const traceQuery = useIpTraceQuery(traceId);
@@ -206,19 +210,13 @@ export function IpTraceStitchesPage({
 
   const currency = typeof rawData.currency === 'string' ? rawData.currency.toUpperCase() : 'USD';
 
-  const handleCopy = (text: string, label: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedPayload(label);
-    setTimeout(() => setCopiedPayload(null), 2000);
-  };
-
   const handleBack = () => {
     if (onBack) {
       onBack();
     } else if (window.history.length > 1) {
       window.history.back();
     } else {
-      navigation.toCommandCenter();
+      navigation.toOverview();
     }
   };
 
@@ -232,109 +230,95 @@ export function IpTraceStitchesPage({
 
   const isLoading =
     (traceQuery.isLoading && !trace) || (runsQuery.isLoading && runs.length === 0 && !trace);
+  const combinedProblem =
+    traceQuery.problem ?? runsQuery.problem ?? definitionsQuery.problem ?? stitchesQuery.problem;
 
   return (
-    <div className="space-y-4 p-4 max-w-7xl mx-auto">
-      {/* ── 1. Pinned Business Context Header Bar ─────────────────── */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-border bg-card shadow-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={handleBack}
-            className="gap-1.5 text-xs text-muted-foreground hover:text-foreground h-8 px-2.5"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            <span>Back to Records</span>
-          </Button>
-
-          <div className="h-4 w-px bg-border/60 hidden sm:block" />
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            {docIdentifier ? (
-              <span className="font-bold text-foreground">
-                {entityType} #{String(docIdentifier)}
+    <div className="space-y-4 max-w-7xl mx-auto">
+      <PageHeader
+        title={
+          docIdentifier
+            ? `${entityType} #${String(docIdentifier)}`
+            : 'Trace Stitches & Delivery Lineage'
+        }
+        description={customerName ? `Customer: ${customerName}` : `Trace ${traceId}`}
+        backButton={{
+          label: 'Back to Records',
+          onClick: handleBack,
+        }}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {totalAmount !== null ? (
+              <span className="font-mono text-xs font-semibold text-foreground">
+                {formatCurrencySafe(totalAmount, currency)}
               </span>
-            ) : (
-              <span className="font-bold text-foreground">Trace Workflows</span>
-            )}
-
-            {customerName && <span className="text-muted-foreground">· {customerName}</span>}
-
-            {totalAmount !== null && (
-              <span className="font-mono font-semibold text-foreground">
-                · ${totalAmount.toFixed(2)} {currency}
-              </span>
-            )}
-
-            <span className="text-muted-foreground font-mono">· Trace:</span>
+            ) : null}
             <CopyableIdPill value={traceId} truncateLength={16} />
+            {trace ? (
+              <StatusBadge label={trace.status} tone={mapTraceStatusTone(trace.status)} />
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleOpenWaterfall}
+              className="gap-1.5"
+            >
+              <span>Full Trace Waterfall</span>
+              <ExternalLink aria-hidden="true" className="h-3.5 w-3.5 text-muted-foreground" />
+            </Button>
           </div>
-        </div>
+        }
+      />
 
-        <div className="flex items-center gap-2">
-          {trace && (
-            <StatusBadge
-              label={trace.status}
-              tone={
-                trace.status === 'SUCCEEDED'
-                  ? StatusTone.HEALTHY
-                  : trace.status === 'FAILED'
-                    ? StatusTone.CRITICAL
-                    : StatusTone.WARNING
-              }
-            />
-          )}
-
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            onClick={handleOpenWaterfall}
-            className="gap-1.5 text-xs h-8 px-3"
-          >
-            <span>Full Trace Waterfall</span>
-            <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
-          </Button>
-        </div>
-      </div>
+      <ApiProblemBanner
+        problem={combinedProblem}
+        onRetry={() => {
+          void traceQuery.refetch();
+          void runsQuery.refetch();
+          void definitionsQuery.refetch();
+          void stitchesQuery.refetch();
+        }}
+      />
 
       {/* ── 2. Pure Data-Driven Stitch Tabs Bar ──────────────────── */}
       {attachedStitches.length > 0 ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2 border-b border-border pb-2">
             <div className="flex items-center gap-1.5 text-xs font-bold text-muted-foreground uppercase tracking-wider mr-2">
-              <Network className="h-4 w-4 text-primary" />
+              <Network className="h-4 w-4 text-brand-ink" />
               <span>Stitches ({attachedStitches.length}):</span>
             </div>
 
             {attachedStitches.map((item) => {
               const isActive = item.id === currentTab?.id;
               return (
-                <button
+                <Button
                   key={item.id}
                   type="button"
+                  variant={isActive ? 'secondary' : 'outline'}
+                  size="sm"
+                  aria-pressed={isActive}
                   onClick={() => {
                     setActiveTabId(item.id);
                     setSelectedNodeKey(null);
                   }}
-                  className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                  className={
                     isActive
-                      ? 'bg-card border-primary text-foreground shadow-xs ring-1 ring-primary/20'
-                      : 'bg-muted/40 border-border/60 text-muted-foreground hover:text-foreground hover:bg-muted/70'
-                  }`}
+                      ? 'h-auto gap-2 border-primary px-3 py-1.5 text-xs font-semibold ring-1 ring-primary/20'
+                      : 'h-auto gap-2 px-3 py-1.5 text-xs font-semibold'
+                  }
                 >
                   {item.tone === StatusTone.CRITICAL ? (
                     <AlertTriangle className="h-3.5 w-3.5 text-destructive shrink-0" />
                   ) : item.tone === StatusTone.HEALTHY ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[var(--status-healthy-fg)] shrink-0" />
                   ) : (
                     <Clock className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                   )}
                   <span>{item.label}</span>
                   <StatusBadge label={item.status} tone={item.tone} />
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -346,7 +330,7 @@ export function IpTraceStitchesPage({
               <Card className="p-4 border border-border bg-card">
                 <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border/60">
                   <div className="flex items-center gap-2.5">
-                    <div className="p-2 rounded-xl bg-primary/10 text-primary">
+                    <div className="p-2 rounded-xl bg-primary/10 text-brand-ink">
                       <Layers className="h-5 w-5" />
                     </div>
                     <div>
@@ -408,42 +392,47 @@ export function IpTraceStitchesPage({
 
                 {/* ── Visual Interactive DAG Canvas ── */}
                 <div className="mt-4 rounded-xl border border-border bg-muted/10 overflow-hidden">
-                  <VisualStitchPipeline
-                    stitch={currentTab.stitch}
-                    definition={
-                      currentTab.definition ?? {
-                        workflowId: currentTab.workflowId,
-                        version: currentTab.workflowVersion,
-                        defaultPriority: 'DEFAULT',
-                        description: currentTab.label,
-                        nodes: [
-                          {
-                            nodeKey: 'intake',
-                            kind: 'TASK',
-                            stepType: 'intake',
-                            parents: [],
-                            edgeCondition: 'TRUE',
-                            effectPolicy: 'IDEMPOTENT',
-                            waitEventKey: null,
-                            queueName: 'default',
-                          },
-                          {
-                            nodeKey: 'dispatch',
-                            kind: 'TASK',
-                            stepType: 'dispatch',
-                            parents: ['intake'],
-                            edgeCondition: 'ON_SUCCESS',
-                            effectPolicy: 'TRANSACTIONAL',
-                            waitEventKey: null,
-                            queueName: 'default',
-                          },
-                        ],
+                  {definitionsQuery.isLoading && !currentTab.definition ? (
+                    <Skeleton className="h-72 w-full rounded-xl" />
+                  ) : (
+                    <VisualStitchPipeline
+                      stitch={currentTab.stitch}
+                      definition={
+                        currentTab.definition ?? {
+                          workflowId: currentTab.workflowId,
+                          version: currentTab.workflowVersion,
+                          defaultPriority: 'DEFAULT',
+                          description: currentTab.label,
+                          nodes: [
+                            {
+                              nodeKey: 'intake',
+                              kind: 'TASK',
+                              stepType: 'intake',
+                              parents: [],
+                              edgeCondition: 'TRUE',
+                              effectPolicy: 'IDEMPOTENT',
+                              waitEventKey: null,
+                              queueName: 'default',
+                            },
+                            {
+                              nodeKey: 'dispatch',
+                              kind: 'TASK',
+                              stepType: 'dispatch',
+                              parents: ['intake'],
+                              edgeCondition: 'ON_SUCCESS',
+                              effectPolicy: 'TRANSACTIONAL',
+                              waitEventKey: null,
+                              queueName: 'default',
+                            },
+                          ],
+                        }
                       }
-                    }
-                    stepRuns={currentTab.run?.steps ?? []}
-                    selectedNodeKey={selectedNodeKey}
-                    onSelectNode={setSelectedNodeKey}
-                  />
+                      stepRuns={currentTab.run?.steps ?? []}
+                      selectedNodeKey={selectedNodeKey}
+                      onSelectNode={setSelectedNodeKey}
+                      onResetSelection={() => setSelectedNodeKey(null)}
+                    />
+                  )}
                 </div>
               </Card>
 
@@ -452,7 +441,7 @@ export function IpTraceStitchesPage({
                 <Card className="p-4 border border-border bg-card space-y-3">
                   <div className="flex items-center justify-between pb-2 border-b border-border/50">
                     <div className="flex items-center gap-2">
-                      <Send className="h-4 w-4 text-primary" />
+                      <Send className="h-4 w-4 text-brand-ink" />
                       <span className="text-xs font-bold text-foreground">
                         Target System Delivery ({currentTab.outbound.appId.toUpperCase()})
                       </span>
@@ -517,57 +506,27 @@ export function IpTraceStitchesPage({
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
                     {currentTab.outbound.requestBody && (
                       <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="text-[11px] font-bold text-muted-foreground uppercase tracking-wide">
-                            Request
-                          </span>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={() =>
-                              handleCopy(
-                                JSON.stringify(currentTab.outbound!.requestBody, null, 2),
-                                'request',
-                              )
-                            }
-                            className="gap-1 text-xs h-5 px-2"
-                          >
-                            <Copy className="h-3 w-3" />
-                            <span>{copiedPayload === 'request' ? 'Copied' : 'Copy'}</span>
-                          </Button>
+                        <div className="text-[11px] font-bold text-muted-foreground uppercase tracking-wide">
+                          Request
                         </div>
-                        <pre className="text-xs font-mono bg-muted/30 p-3 rounded-lg border border-border/60 text-foreground overflow-x-auto leading-relaxed max-h-64">
-                          {JSON.stringify(currentTab.outbound.requestBody, null, 2)}
-                        </pre>
+                        <MonacoCodeViewer
+                          value={JSON.stringify(currentTab.outbound.requestBody, null, 2)}
+                          language="json"
+                          height={220}
+                        />
                       </div>
                     )}
 
                     {currentTab.outbound.responseBody && (
                       <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="text-[11px] font-bold text-muted-foreground uppercase tracking-wide">
-                            Response
-                          </span>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={() =>
-                              handleCopy(
-                                JSON.stringify(currentTab.outbound!.responseBody, null, 2),
-                                'response',
-                              )
-                            }
-                            className="gap-1 text-xs h-5 px-2"
-                          >
-                            <Copy className="h-3 w-3" />
-                            <span>{copiedPayload === 'response' ? 'Copied' : 'Copy'}</span>
-                          </Button>
+                        <div className="text-[11px] font-bold text-muted-foreground uppercase tracking-wide">
+                          Response
                         </div>
-                        <pre className="text-xs font-mono bg-muted/30 p-3 rounded-lg border border-border/60 text-foreground overflow-x-auto leading-relaxed max-h-64">
-                          {JSON.stringify(currentTab.outbound.responseBody, null, 2)}
-                        </pre>
+                        <MonacoCodeViewer
+                          value={JSON.stringify(currentTab.outbound.responseBody, null, 2)}
+                          language="json"
+                          height={220}
+                        />
                       </div>
                     )}
                   </div>
@@ -578,7 +537,7 @@ export function IpTraceStitchesPage({
         </div>
       ) : isLoading ? (
         <Card className="p-12 text-center text-sm text-muted-foreground flex flex-col items-center justify-center gap-3">
-          <RefreshCw className="h-5 w-5 animate-spin text-primary" />
+          <RefreshCw className="h-5 w-5 animate-spin text-brand-ink" />
           <span>Loading attached workflow stitches for trace {traceId}...</span>
         </Card>
       ) : (

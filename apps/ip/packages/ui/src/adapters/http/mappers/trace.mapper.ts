@@ -191,6 +191,18 @@ export function mapIpTraceFromWire(wire: IpTraceWire): IpTrace {
     })),
     entityMappings: wire.entity_mappings.map(mapGlobalEntityMapFromWire),
     outboundRecords: wire.outbound_records.map(mapOutboundFromWire),
+    stitchRoutingDecisions: wire.stitch_routing_decisions.map((decision) => ({
+      id: decision.id,
+      tenantId: decision.tenant_id,
+      traceId: decision.trace_id,
+      correlationId: decision.correlation_id,
+      stitchId: decision.stitch_id,
+      canonicalEventType: decision.canonical_event_type,
+      outcome: decision.outcome,
+      reason: decision.reason,
+      workflowRunId: decision.workflow_run_id,
+      createdAt: decision.created_at,
+    })),
     traceEvents: wire.trace_events.map((evt) => ({
       id: evt.id,
       tenantId: evt.tenant_id,

@@ -8,6 +8,7 @@ import {
   CardHeader,
   CardTitle,
   cn,
+  Skeleton,
 } from '@soopa/ui';
 import { CheckCircle2, FilterX, Radio } from 'lucide-react';
 import React, { useMemo } from 'react';
@@ -15,6 +16,7 @@ import type { IntervalWindowCompleteness } from '../../domain/intervals';
 
 export interface DailyCompletenessRibbonPanelProps {
   readonly items: readonly IntervalWindowCompleteness[];
+  readonly isLoading?: boolean;
   readonly selectedFeederId: string | null;
   readonly onSelectFeeder: (feederId: string | null) => void;
   readonly serviceDate: string;
@@ -42,6 +44,7 @@ function resolveProgressBarClass(pct: number): string {
 
 export function DailyCompletenessRibbonPanel({
   items,
+  isLoading = false,
   selectedFeederId,
   onSelectFeeder,
   serviceDate,
@@ -79,7 +82,13 @@ export function DailyCompletenessRibbonPanel({
       </CardHeader>
 
       <CardContent className="space-y-4">
-        {items.length === 0 ? (
+        {isLoading ? (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {Array.from({ length: 3 }).map((_, idx) => (
+              <Skeleton key={idx} className="h-32 w-full rounded-lg" />
+            ))}
+          </div>
+        ) : items.length === 0 ? (
           <div className="rounded-lg border border-border bg-muted/20 p-6 text-center text-sm text-muted-foreground">
             No interval completeness windows recorded for {serviceDate}.
           </div>
@@ -102,9 +111,10 @@ export function DailyCompletenessRibbonPanel({
                   <button
                     key={`${item.connectionId}:${item.streamName}:${item.feederId}`}
                     type="button"
+                    aria-pressed={isSelected}
                     onClick={() => onSelectFeeder(isSelected ? null : item.feederId)}
                     className={cn(
-                      'group flex flex-col gap-2.5 rounded-lg border border-border bg-card p-4 text-left transition-colors hover:border-foreground/30',
+                      'group flex flex-col gap-2.5 rounded-lg border border-border bg-card p-4 text-left transition-colors hover:border-foreground/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                       isSelected && 'border-foreground ring-1 ring-foreground',
                     )}
                   >

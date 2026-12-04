@@ -64,13 +64,20 @@ class Aioboto3PayloadStorage(PayloadStoragePort):
         key = f"tenants/{tenant_id}/inbound/{message_id}.bin"
         return await self.upload_key(key=key, payload=payload)
 
-    async def upload_key(self, key: str, payload: bytes) -> str:
+    async def upload_key(
+        self,
+        key: str,
+        payload: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+    ) -> str:
         clean_key = key.lstrip("/")
         async with self.session.client("s3", **self._client_kwargs()) as s3:
             await s3.put_object(
                 Bucket=self.bucket,
                 Key=clean_key,
                 Body=payload,
+                ContentType=content_type,
             )
         return f"s3://{self.bucket}/{clean_key}"
 

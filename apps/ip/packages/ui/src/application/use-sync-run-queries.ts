@@ -1,10 +1,13 @@
+import {
+  type PlatformResultQueryView,
+  projectPlatformResultQuery,
+  recordPlatformMutationOutcome,
+} from '@soopa/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { SyncRunStatus } from '../domain/enums';
 import type { SyncRun, TriggerSyncRunInput } from '../domain/sync-run';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
-import { logResultOutcome } from './mutation-telemetry';
 import { ipQueryKeys } from './query-keys';
-import { type IpQueryView, projectResultQuery } from './result-query-state';
 
 const ACTIVE_SYNC_POLL_MS = 2_500;
 
@@ -17,7 +20,7 @@ function hasActiveSyncRuns(runs: readonly SyncRun[]): boolean {
 export function useSyncRunsQuery(
   connectionId: string,
   limit = 50,
-): IpQueryView<readonly SyncRun[]> {
+): PlatformResultQueryView<readonly SyncRun[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.syncRuns.list(tenantId, connectionId, limit),
@@ -29,7 +32,7 @@ export function useSyncRunsQuery(
       return res && res.ok && hasActiveSyncRuns(res.value) ? ACTIVE_SYNC_POLL_MS : false;
     },
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useTriggerSyncRunMutation(connectionId: string) {
@@ -39,18 +42,23 @@ export function useTriggerSyncRunMutation(connectionId: string) {
     mutationFn: (input: TriggerSyncRunInput) =>
       repositories.syncRuns.triggerSyncRun(tenantId, connectionId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_sync_run.trigger', res, {
-        connection_id: connectionId,
-        stream_name: variables.streamName,
-        forced_kind: variables.forcedKind,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_sync_run.trigger', res, {
+          connection_id: connectionId,
+          stream_name: variables.streamName,
+          forced_kind: variables.forcedKind,
+        })
+      ) {
         void queryClient.invalidateQueries({
           queryKey: ipQueryKeys.syncRuns.all(tenantId, connectionId),
         });
         void queryClient.invalidateQueries({
           queryKey: ipQueryKeys.connections.entities(tenantId, connectionId),
         });
+        void queryClient.invalidateQueries({
+          queryKey: ipQueryKeys.connections.detail(tenantId, connectionId),
+        });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
       }
     },
   });

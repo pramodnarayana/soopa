@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,7 @@ from orchestration.domain.constants import (
     QueueItemKind,
     RunStatus,
     StepStatus,
+    WorkflowErrorCode,
 )
 from orchestration.domain.definition import WorkflowDefinition
 from orchestration.domain.exceptions import (
@@ -32,7 +34,12 @@ from orchestration.domain.exceptions import (
 from orchestration.domain.matching import DagMatchCompiler, WorkflowMatch
 from orchestration.domain.run import PayloadRecord, WorkflowRun
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
-from orchestration.ports.outbound.repository_ports import WorkflowUnitOfWorkPort
+from orchestration.ports.outbound.repository_ports import (
+    PAYLOAD_INLINE_MAX_BYTES,
+    PayloadBlobStorePort,
+    SpilledPayloadRef,
+    WorkflowUnitOfWorkPort,
+)
 
 logger = ObservabilityProvider.logger(__name__)
 
@@ -43,7 +50,7 @@ class StartRunCommand:
 
     tenant_id: str
     workflow_id: str
-    workflow_version: int
+    workflow_version: int | None = None
     idempotency_key: str
     input_payload: JsonDict
     trace_id: str
@@ -51,12 +58,16 @@ class StartRunCommand:
     concurrency_key: str | None = None
     priority: Priority | None = None
     parent_run_id: str | None = None
+    parent_step_run_id: str | None = None
+    trigger_id: str | None = None
+    resource_scope_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
     replay_count: int = 0
     idempotency_eviction_policy: IdempotencyEvictionPolicy = IdempotencyEvictionPolicy.TTL
     idempotency_ttl: timedelta = timedelta(hours=24)
     deduplicate_if_exists: bool = False
+    delay: timedelta | None = None
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -83,13 +94,28 @@ class StartRunUseCase:
         uow_factory: Callable[[], WorkflowUnitOfWorkPort],
         definition_registry: WorkflowDefinitionRegistryPort,
         step_scheduler: WorkflowStepSchedulerService,
+        payload_blob_store: PayloadBlobStorePort | None = None,
+        inline_payload_limit_bytes: int = PAYLOAD_INLINE_MAX_BYTES,
     ) -> None:
         self._uow_factory = uow_factory
         self._definition_registry = definition_registry
         self._step_scheduler = step_scheduler
+        self._payload_blob_store = payload_blob_store
+        self._inline_payload_limit_bytes = inline_payload_limit_bytes
 
     async def execute(self, command: StartRunCommand) -> Result[StartRunResultDTO, WorkflowError]:
-        defn_res = self._definition_registry.get(command.workflow_id, command.workflow_version)
+        if command.delay is not None and command.delay < timedelta(0):
+            return Result.err(
+                WorkflowError(
+                    code=WorkflowErrorCode.INVALID_STATE_TRANSITION,
+                    message="StartRunCommand.delay must be non-negative.",
+                )
+            )
+        defn_res = (
+            self._definition_registry.get(command.workflow_id, command.workflow_version)
+            if command.workflow_version is not None
+            else self._definition_registry.get_latest(command.workflow_id)
+        )
         if defn_res.is_err:
             return Result.err(defn_res.unwrap_err())
         definition = defn_res.unwrap()
@@ -103,11 +129,50 @@ class StartRunUseCase:
             concurrency_key=command.concurrency_key,
             priority=command.priority,
             parent_run_id=command.parent_run_id,
+            parent_step_run_id=command.parent_step_run_id,
+            trigger_id=command.trigger_id,
+            resource_scope_id=command.resource_scope_id,
             parent_trace_id=command.parent_trace_id,
             original_trace_id=command.original_trace_id,
             replay_count=command.replay_count,
             now=command.now,
         )
+
+        # Spill >64KB RUN_INPUT to blob store BEFORE opening the DB transaction.
+        try:
+            encoded_input = json.dumps(command.input_payload, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            return Result.err(
+                WorkflowError(
+                    code=WorkflowErrorCode.CODEC_ERROR,
+                    message=f"Workflow input payload is not JSON-serializable: {exc}",
+                )
+            )
+        external_input_ref: SpilledPayloadRef | None = None
+        if len(encoded_input) > self._inline_payload_limit_bytes:
+            if self._payload_blob_store is None:
+                return Result.err(
+                    WorkflowError(
+                        code=WorkflowErrorCode.CODEC_ERROR,
+                        message=(
+                            f"Input payload size ({len(encoded_input)} bytes) exceeds "
+                            f"{self._inline_payload_limit_bytes} bytes without PayloadBlobStorePort."
+                        ),
+                    )
+                )
+            spill_res = await self._payload_blob_store.put_json_bytes(
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                owner_id=run.id,
+                attempt_id="run_input",
+                payload_type=PayloadType.RUN_INPUT,
+                data=encoded_input,
+            )
+            if spill_res.is_err:
+                return Result.err(spill_res.unwrap_err())
+            external_input_ref = spill_res.unwrap()
+
+        effective_idempotency_ttl = command.idempotency_ttl + (command.delay or timedelta(0))
 
         async with self._uow_factory() as uow:
             claim_res = await uow.idempotency.try_claim_key(
@@ -116,7 +181,7 @@ class StartRunUseCase:
                 key=command.idempotency_key,
                 run_id=run.id,
                 eviction_policy=command.idempotency_eviction_policy,
-                ttl=command.idempotency_ttl,
+                ttl=effective_idempotency_ttl,
                 now=command.now,
             )
             if claim_res.is_err:
@@ -131,11 +196,16 @@ class StartRunUseCase:
                 run=run,
                 definition=definition,
                 input_payload=command.input_payload,
+                input_size_bytes=len(encoded_input),
+                external_input_ref=external_input_ref,
             )
             await self._compile_and_schedule_initial_graph(
                 uow=uow,
                 run=run,
                 definition=definition,
+                available_at=(
+                    command.now + command.delay if command.delay is not None else command.now
+                ),
                 now=command.now,
             )
 
@@ -193,17 +263,30 @@ class StartRunUseCase:
         run: WorkflowRun,
         definition: WorkflowDefinition,
         input_payload: JsonDict,
+        input_size_bytes: int,
+        external_input_ref: SpilledPayloadRef | None,
     ) -> None:
         await uow.runs.save(run)
-        await uow.payloads.save_payload(
-            PayloadRecord.create_inline(
+        if external_input_ref is not None:
+            run_input_record = PayloadRecord.create_external(
+                tenant_id=run.tenant_id,
+                owner_id=run.id,
+                owner_created_at=run.created_at,
+                payload_type=PayloadType.RUN_INPUT,
+                external_ref=external_input_ref.s3_uri,
+                sha256=external_input_ref.sha256,
+                size_bytes=external_input_ref.size_bytes,
+            )
+        else:
+            run_input_record = PayloadRecord.create_inline(
                 tenant_id=run.tenant_id,
                 owner_id=run.id,
                 owner_created_at=run.created_at,
                 payload_type=PayloadType.RUN_INPUT,
                 content=input_payload,
+                size_bytes=input_size_bytes,
             )
-        )
+        await uow.payloads.save_payload(run_input_record)
         for root_node in definition.root_nodes():
             root_step = run.steps[root_node.node_key]
             await uow.payloads.save_payload(
@@ -223,6 +306,7 @@ class StartRunUseCase:
         uow: WorkflowUnitOfWorkPort,
         run: WorkflowRun,
         definition: WorkflowDefinition,
+        available_at: datetime,
         now: datetime,
     ) -> None:
         step_ids_by_node_key = {
@@ -253,7 +337,7 @@ class StartRunUseCase:
                     step=root_step,
                     definition=definition,
                     node=root_node,
-                    available_at=now,
+                    available_at=available_at,
                     now=now,
                 )
 

@@ -88,6 +88,9 @@ class FakeConnectionRepository(ConnectionRepositoryPort):
             if c.tenant_id == tenant_id and (status is None or c.status == status)
         ]
 
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
+
 
 class FakeInboundRecordRepository(InboundRecordRepositoryPort):
     def __init__(self) -> None:

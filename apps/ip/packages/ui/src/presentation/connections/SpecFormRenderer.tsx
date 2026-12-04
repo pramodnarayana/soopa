@@ -9,158 +9,32 @@ import {
   SelectTrigger,
   SelectValue,
   Switch,
+  useClipboardCopy,
 } from '@soopa/ui';
 import { Check, Copy, Eye, EyeOff, KeyRound, Sparkles } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import type { ConnectorPropertySpec } from '../../domain/catalog';
 import { normalizeAuthType } from '../../domain/catalog-auth';
+import { AuthType, ConnectorPropertyKey, ConnectorPropertyType } from '../../domain/enums';
+import { useOptionalIpWorkspace } from '../../provider/IpRepositoriesContext';
 import {
-  AuthType,
-  ConnectorPropertyKey,
-  ConnectorPropertyType,
-  type JsonRecord,
-} from '../../domain/enums';
-import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
+  isPropertyVisible,
+  isSecretConnectorProperty,
+  resolvePropertyDescription,
+  resolvePropertyLabel,
+  type SplitConnectorFormValues,
+  splitSpecFormValues,
+} from './spec-form-utils';
 
-export interface SplitConnectorFormValues {
-  readonly publicConfig: JsonRecord;
-  readonly rawCredentials: JsonRecord;
-}
-
-const AUTH_PROPERTY_VISIBILITY_RULE: Readonly<Record<string, ReadonlySet<string>>> = {
-  [ConnectorPropertyKey.TOKEN]: new Set([AuthType.BEARER_TOKEN, AuthType.API_KEY]),
-  [ConnectorPropertyKey.PARAM_NAME]: new Set([AuthType.API_KEY]),
-  [ConnectorPropertyKey.PLACEMENT]: new Set([AuthType.API_KEY]),
-  [ConnectorPropertyKey.USERNAME]: new Set([
-    AuthType.BASIC_AUTH,
-    AuthType.SASL_PLAINTEXT,
-    AuthType.SASL_SSL,
-  ]),
-  [ConnectorPropertyKey.PASSWORD]: new Set([
-    AuthType.BASIC_AUTH,
-    AuthType.SASL_PLAINTEXT,
-    AuthType.SASL_SSL,
-  ]),
-  [ConnectorPropertyKey.TOKEN_URL]: new Set([AuthType.OAUTH2_CLIENT_CREDENTIALS, AuthType.OAUTH2]),
-  [ConnectorPropertyKey.CLIENT_ID]: new Set([AuthType.OAUTH2_CLIENT_CREDENTIALS, AuthType.OAUTH2]),
-  [ConnectorPropertyKey.CLIENT_SECRET]: new Set([
-    AuthType.OAUTH2_CLIENT_CREDENTIALS,
-    AuthType.OAUTH2,
-  ]),
+export {
+  isPropertyVisible,
+  isSecretConnectorProperty,
+  resolvePropertyDescription,
+  resolvePropertyLabel,
+  type SplitConnectorFormValues,
+  splitSpecFormValues,
 };
-
-export function isSecretConnectorProperty(prop: ConnectorPropertySpec): boolean {
-  return (
-    prop.type === ConnectorPropertyType.SECRET_TEXT || prop.type === ConnectorPropertyType.OAUTH
-  );
-}
-
-export function isPropertyVisible(
-  prop: ConnectorPropertySpec,
-  values: Readonly<Record<string, unknown>>,
-  allProperties?: readonly ConnectorPropertySpec[],
-): boolean {
-  if (prop.name === ConnectorPropertyKey.SECRET_TOKEN || prop.name === 'secret_token') {
-    const rawStrat =
-      values[ConnectorPropertyKey.VERIFICATION_STRATEGY] ??
-      values.verification_strategy ??
-      allProperties?.find(
-        (p) =>
-          p.name === ConnectorPropertyKey.VERIFICATION_STRATEGY ||
-          p.name === 'verification_strategy',
-      )?.defaultValue;
-    if (typeof rawStrat === 'string') {
-      const normalizedStrat = rawStrat.trim().toUpperCase();
-      if (normalizedStrat === 'PUBLIC_UNAUTHENTICATED' || normalizedStrat === 'NO_AUTH') {
-        return false;
-      }
-    }
-  }
-
-  const hasAuthTypeProp =
-    allProperties?.some((p) => p.name === ConnectorPropertyKey.AUTH_TYPE) ?? false;
-  const rawAuthType =
-    values[ConnectorPropertyKey.AUTH_TYPE] ??
-    allProperties?.find((p) => p.name === ConnectorPropertyKey.AUTH_TYPE)?.defaultValue;
-  const currentAuthType = typeof rawAuthType === 'string' ? normalizeAuthType(rawAuthType) : null;
-
-  // Only apply dynamic auth-based filtering if an auth_type discriminator exists
-  if (!hasAuthTypeProp && values[ConnectorPropertyKey.AUTH_TYPE] === undefined) {
-    return true;
-  }
-
-  if (!currentAuthType) {
-    return true;
-  }
-
-  const allowedAuthTypes = AUTH_PROPERTY_VISIBILITY_RULE[prop.name];
-  if (allowedAuthTypes) {
-    return allowedAuthTypes.has(currentAuthType);
-  }
-
-  return true;
-}
-
-export function resolvePropertyLabel(
-  prop: ConnectorPropertySpec,
-  currentAuthType?: string | null,
-): string {
-  if (prop.name === ConnectorPropertyKey.ENDPOINT_SLUG || prop.name === 'endpoint_slug') {
-    return 'Webhook URL';
-  }
-  if (prop.name === ConnectorPropertyKey.TOKEN && currentAuthType) {
-    const normalized = normalizeAuthType(currentAuthType);
-    if (normalized === AuthType.BEARER_TOKEN) {
-      return 'Bearer Token';
-    }
-    if (normalized === AuthType.API_KEY) {
-      return 'API Key Secret';
-    }
-  }
-  return prop.label;
-}
-
-export function resolvePropertyDescription(
-  prop: ConnectorPropertySpec,
-  currentAuthType?: string | null,
-): string | null {
-  if (prop.name === ConnectorPropertyKey.TOKEN && currentAuthType) {
-    const normalized = normalizeAuthType(currentAuthType);
-    if (normalized === AuthType.BEARER_TOKEN) {
-      return 'Bearer token sent in the Authorization header (Authorization: Bearer <token>).';
-    }
-    if (normalized === AuthType.API_KEY) {
-      return 'API key secret passed via header or query parameter.';
-    }
-  }
-  return prop.description;
-}
-
-export function splitSpecFormValues(
-  properties: readonly ConnectorPropertySpec[],
-  values: Readonly<Record<string, unknown>>,
-): SplitConnectorFormValues {
-  const publicConfig: Record<string, unknown> = {};
-  const rawCredentials: Record<string, unknown> = {};
-
-  for (const prop of properties) {
-    if (!isPropertyVisible(prop, values, properties)) {
-      continue;
-    }
-    const rawVal = values[prop.name] !== undefined ? values[prop.name] : prop.defaultValue;
-    if (rawVal === undefined || rawVal === null || rawVal === '') {
-      continue;
-    }
-    if (isSecretConnectorProperty(prop)) {
-      rawCredentials[prop.name] = rawVal;
-    } else {
-      publicConfig[prop.name] = rawVal;
-    }
-  }
-
-  return { publicConfig, rawCredentials };
-}
 
 function coerceScalarString(value: unknown): string {
   if (typeof value === 'string') {
@@ -187,16 +61,16 @@ function SecretPropertyInput({
 }) {
   const [revealed, setRevealed] = useState(false);
   const normalizedAuth = currentAuthType ? normalizeAuthType(currentAuthType) : null;
-  const isSecretToken =
-    prop.name === ConnectorPropertyKey.SECRET_TOKEN || prop.name === 'secret_token';
+  const isSecretToken = prop.name === ConnectorPropertyKey.SECRET_TOKEN;
 
   const handleGenerateSecret = () => {
-    const array = new Uint8Array(24);
-    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-      window.crypto.getRandomValues(array);
-    } else {
-      for (let i = 0; i < array.length; i++) array[i] = Math.floor(Math.random() * 256);
+    const cryptoApi = typeof window !== 'undefined' ? window.crypto : globalThis.crypto;
+    if (!cryptoApi?.getRandomValues) {
+      toast.error('Cryptographic RNG unavailable in this browser; please enter a secret manually.');
+      return;
     }
+    const array = new Uint8Array(24);
+    cryptoApi.getRandomValues(array);
     const token = Array.from(array, (b) => b.toString(16).padStart(2, '0')).join('');
     onChange(token);
     setRevealed(true);
@@ -232,6 +106,7 @@ function SecretPropertyInput({
           type="button"
           variant="outline"
           size="icon"
+          aria-pressed={revealed}
           onClick={() => setRevealed((prev) => !prev)}
           aria-label={revealed ? `Hide ${prop.label}` : `Reveal ${prop.label}`}
         >
@@ -246,7 +121,7 @@ function SecretPropertyInput({
             className="h-9 gap-1 px-2.5 text-xs font-medium text-foreground hover:bg-accent shrink-0"
             title="Generate secure random secret"
           >
-            <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+            <Sparkles className="h-3.5 w-3.5 text-[var(--status-replay-fg)]" />
             <span>Generate</span>
           </Button>
         ) : null}
@@ -345,15 +220,9 @@ function EndpointSlugPropertyInput({
   readonly tenantSlug?: string;
   readonly baseUrl?: string;
 }) {
-  let contextTenantSlug = 'tenant';
-  let contextBaseUrl = '';
-  try {
-    const ws = useIpWorkspace();
-    contextTenantSlug = ws.tenantSlug || 'tenant';
-    contextBaseUrl = ws.baseUrl || '';
-  } catch {
-    // Graceful fallback when rendered outside IpUIProvider in tests
-  }
+  const ws = useOptionalIpWorkspace();
+  const contextTenantSlug = ws?.tenantSlug || 'tenant';
+  const contextBaseUrl = ws?.baseUrl || '';
 
   const effectiveTenantSlug = (tenantSlug || contextTenantSlug || 'tenant').trim();
   const rawBase = (
@@ -369,7 +238,7 @@ function EndpointSlugPropertyInput({
   const slug = coerceScalarString(rawValue ?? prop.defaultValue);
   const fullEndpointUrl = `${prefixUrl}${slug || ''}`;
 
-  const [copied, setCopied] = useState(false);
+  const { copied, copyText } = useClipboardCopy(2_000);
 
   const handleSlugChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawVal = e.target.value;
@@ -382,21 +251,19 @@ function EndpointSlugPropertyInput({
     }
   };
 
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(fullEndpointUrl);
-      setCopied(true);
+  const handleCopy = async (): Promise<void> => {
+    const didCopy = await copyText(fullEndpointUrl);
+    if (didCopy) {
       toast.success('Webhook URL copied to clipboard.');
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      toast.error('Unable to copy Webhook URL.');
+    } else {
+      toast.error('Unable to copy webhook URL to clipboard.');
     }
   };
 
   return (
     <div className="flex items-center rounded-xl border border-input bg-card shadow-xs focus-within:ring-2 focus-within:ring-primary/40 focus-within:border-primary transition-all overflow-hidden w-full">
       <div className="inline-flex select-none items-center border-r border-border bg-muted/60 px-3 py-2 font-mono text-xs text-muted-foreground whitespace-nowrap gap-2">
-        <span className="rounded bg-indigo-600/10 dark:bg-indigo-400/20 px-1.5 py-0.5 font-bold text-[10px] text-indigo-700 dark:text-indigo-300">
+        <span className="rounded border border-status-replay-border bg-status-replay-bg px-1.5 py-0.5 font-bold text-[10px] text-status-replay-fg">
           POST
         </span>
         <span>{prefixUrl}</span>
@@ -420,7 +287,7 @@ function EndpointSlugPropertyInput({
       >
         {copied ? (
           <>
-            <Check className="h-3.5 w-3.5 text-emerald-600" />
+            <Check className="h-3.5 w-3.5 text-[var(--status-healthy-fg)]" />
             <span>Copied</span>
           </>
         ) : (
@@ -451,7 +318,7 @@ export function SingleSpecPropertyControl({
   readonly tenantSlug?: string;
   readonly baseUrl?: string;
 }) {
-  if (prop.name === ConnectorPropertyKey.ENDPOINT_SLUG || prop.name === 'endpoint_slug') {
+  if (prop.name === ConnectorPropertyKey.ENDPOINT_SLUG) {
     return (
       <EndpointSlugPropertyInput
         prop={prop}
@@ -497,6 +364,7 @@ export interface SpecFormRendererProps {
   readonly properties: readonly ConnectorPropertySpec[];
   readonly values: Readonly<Record<string, unknown>>;
   readonly onChangeValue: (name: string, nextVal: unknown) => void;
+  readonly fieldErrors?: Readonly<Record<string, string | undefined>>;
   readonly tenantSlug?: string;
   readonly baseUrl?: string;
 }
@@ -505,6 +373,7 @@ export function SpecFormRenderer({
   properties,
   values,
   onChangeValue,
+  fieldErrors,
   tenantSlug,
   baseUrl,
 }: SpecFormRendererProps) {
@@ -516,15 +385,13 @@ export function SpecFormRenderer({
   const visibleProperties = useMemo(() => {
     const filtered = properties.filter((prop) => isPropertyVisible(prop, values, properties));
     return [...filtered].sort((a, b) => {
-      const isEndA = a.name === ConnectorPropertyKey.ENDPOINT_SLUG || a.name === 'endpoint_slug';
-      const isEndB = b.name === ConnectorPropertyKey.ENDPOINT_SLUG || b.name === 'endpoint_slug';
+      const isEndA = a.name === ConnectorPropertyKey.ENDPOINT_SLUG;
+      const isEndB = b.name === ConnectorPropertyKey.ENDPOINT_SLUG;
       if (isEndA && !isEndB) return 1;
       if (!isEndA && isEndB) return -1;
 
-      const isModA =
-        a.name === ConnectorPropertyKey.WEBHOOK_MODALITY || a.name === 'webhook_modality';
-      const isModB =
-        b.name === ConnectorPropertyKey.WEBHOOK_MODALITY || b.name === 'webhook_modality';
+      const isModA = a.name === ConnectorPropertyKey.WEBHOOK_MODALITY;
+      const isModB = b.name === ConnectorPropertyKey.WEBHOOK_MODALITY;
       if (isModA && !isModB) return -1;
       if (!isModA && isModB) return 1;
 
@@ -545,7 +412,6 @@ export function SpecFormRenderer({
           prop.name === 'base_url' ||
           prop.name === 'description' ||
           prop.name === ConnectorPropertyKey.ENDPOINT_SLUG ||
-          prop.name === 'endpoint_slug' ||
           visibleProperties.length === 1;
 
         return (
@@ -562,6 +428,11 @@ export function SpecFormRenderer({
               tenantSlug={tenantSlug}
               baseUrl={baseUrl}
             />
+            {fieldErrors?.[prop.name] ? (
+              <p role="alert" className="text-xs font-medium text-destructive">
+                {fieldErrors[prop.name]}
+              </p>
+            ) : null}
           </div>
         );
       })}

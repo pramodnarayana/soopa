@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ip.sdk import MutationSpec, RequestBuilder, RequestSpec
+from ip.sdk import RequestBuilder, RequestSpec
 from ip.solutions.domains.energy.building_blocks.protocol_headers import build_sap_odata_headers
 from ip.solutions.domains.energy.sap.commands import CreateServiceOrderCommand
 
@@ -25,15 +25,4 @@ def create_sap_service_order(cmd: CreateServiceOrderCommand) -> RequestSpec:
     )
 
 
-SAP_SERVICE_ORDERS_MUTATION = MutationSpec(
-    app="sap_is_u",
-    entity="service_orders",
-    operation="CREATE",
-    fn=create_sap_service_order,
-    description="Builds OData POST mutation to create service orders in SAP IS-U.",
-)
-
-__all__ = [
-    "SAP_SERVICE_ORDERS_MUTATION",
-    "create_sap_service_order",
-]
+__all__ = ["create_sap_service_order"]

@@ -16,6 +16,7 @@ from ip.engine.domain.dispatch.enums import FailureDisposition
 from ip.engine.domain.exceptions import ConnectionCheckError, KafkaConnectionError, Result
 from ip.engine.ports.outbound.connector_port import WriteRecordCommand
 from ip.engine.ports.outbound.kafka_client_port import (
+    KafkaBatchMessageDTO,
     KafkaProducerClientPort,
     KafkaProduceResultDTO,
 )
@@ -86,6 +87,23 @@ class FakeKafkaProducerClient(KafkaProducerClientPort):
             )
         )
 
+    async def produce_batch(
+        self,
+        topic: str,
+        messages: Sequence[KafkaBatchMessageDTO],
+    ) -> Result[int, KafkaConnectionError]:
+        for message in messages:
+            single = await self.produce(
+                topic=topic,
+                value=message.value,
+                key=message.key,
+                headers=message.headers,
+                partition=message.partition,
+            )
+            if single.is_err:
+                return Result.fail(single.unwrap_err())
+        return Result.ok(len(messages))
+
 
 @pytest.fixture
 def fake_producer() -> FakeKafkaProducerClient:
@@ -123,7 +141,7 @@ def test_kafka_connector_spec(connector: KafkaConnector) -> None:
 async def test_kafka_check_success(connector: KafkaConnector) -> None:
     public_config = {
         "bootstrap_servers": "localhost:9092",
-        "partition_key_field": "meter_serial_number",
+        "partition_key_field": "device_serial_number",
     }
     result = await connector.check(public_config, {})
     assert result.success is True
@@ -163,12 +181,12 @@ async def test_kafka_discover_topics(connector: KafkaConnector) -> None:
 
 
 @pytest.mark.asyncio
-async def test_kafka_write_record_success_with_meter_serial_key(
+async def test_kafka_write_record_success_with_device_serial_key(
     connector: KafkaConnector,
     fake_producer: FakeKafkaProducerClient,
 ) -> None:
     payload: JsonDict = {
-        "meter_serial_number": "MTR-1001",
+        "device_serial_number": "MTR-1001",
         "point_id": "SP-900",
         "reading_timestamp": "2026-10-14T12:00:00Z",
         "kwh_delivered": 14.52,
@@ -186,7 +204,7 @@ async def test_kafka_write_record_success_with_meter_serial_key(
     )
     public_config = {
         "bootstrap_servers": "localhost:9092",
-        "partition_key_field": "meter_serial_number",
+        "partition_key_field": "device_serial_number",
     }
 
     result = await connector.write_record(
@@ -256,7 +274,7 @@ async def test_kafka_write_record_error_classification() -> None:
     command = WriteRecordCommand(
         stream_name="telemetry.readings.inbound",
         operation="CREATE",
-        payload={"meter_serial_number": "MTR-3003"},
+        payload={"device_serial_number": "MTR-3003"},
     )
     result = await failing_connector.write_record(
         stream_name="telemetry.readings.inbound",
@@ -322,3 +340,33 @@ def test_build_confluent_kafka_config_translates_properties() -> None:
     assert conf["acks"] == "all"
     assert conf["enable.idempotence"] is True
     assert conf["retries"] == 10
+
+
+@pytest.mark.asyncio
+async def test_kafka_connector_write_batch_publishes_all_records_in_one_call(
+    fake_producer: FakeKafkaProducerClient,
+) -> None:
+    connector = KafkaConnector(client=fake_producer)
+    commands = [
+        WriteRecordCommand(
+            stream_name="telemetry.readings.inbound",
+            operation="UPSERT",
+            record_id=f"DEV-{idx}",
+            payload={"device_id": f"DEV-{idx}", "value": float(idx)},
+            idempotency_key=f"idem_{idx}",
+            correlation_id="corr_batch_1",
+            trace_id="tr_batch_1",
+        )
+        for idx in range(3)
+    ]
+    res = await connector.write_batch(
+        stream_name="telemetry.readings.inbound",
+        commands=commands,
+        public_config={"bootstrap_servers": "localhost:9092"},
+        credentials={},
+        tenant_id="t1",
+        connection_id="ip_conn_kafka_1",
+    )
+    assert res.success is True
+    assert len(fake_producer.produced_messages) == 3
+    assert [m["key"] for m in fake_producer.produced_messages] == ["DEV-0", "DEV-1", "DEV-2"]

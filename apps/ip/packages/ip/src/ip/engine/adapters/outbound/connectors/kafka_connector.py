@@ -38,6 +38,7 @@ from ip.engine.ports.outbound.connector_port import (
     WriteResultDTO,
 )
 from ip.engine.ports.outbound.kafka_client_port import (
+    KafkaBatchMessageDTO,
     KafkaProducerClientFactoryPort,
     KafkaProducerClientPort,
 )
@@ -484,6 +485,116 @@ class KafkaConnector(BaseConnector):
                 "partition": res.partition,
                 "offset": res.offset,
                 "timestamp_ms": res.timestamp_ms,
+            },
+        )
+
+    async def write_batch(
+        self,
+        *,
+        stream_name: str,
+        commands: Sequence[WriteRecordCommand],
+        public_config: JsonDict,
+        credentials: JsonDict,
+        tenant_id: str = "",
+        connection_id: str = "",
+    ) -> WriteResultDTO:
+        """Publishes a batch of records on one pooled producer client with a single flush."""
+        started_at = time.perf_counter()
+        if not commands:
+            return WriteResultDTO(
+                success=True,
+                record_id="empty_batch",
+                destination_id=f"kafka://{stream_name}",
+                target_url=f"kafka://{stream_name}",
+                http_method="PRODUCE_BATCH",
+                duration_ms=1,
+                response_status_code=200,
+                response_body={"topic": stream_name, "published_count": 0},
+            )
+        topic = self._extract_destination_topic(stream_name, commands[0], public_config)
+        target_url = f"kafka://{topic}"
+        client_res = self._resolve_producer(public_config, credentials)
+        if client_res.is_err or client_res.value is None:
+            duration_ms = max(1, int((time.perf_counter() - started_at) * 1000))
+            err = client_res.error or KafkaConnectionError(
+                bootstrap_servers=str(public_config.get("bootstrap_servers", "")),
+                message="Failed to resolve Kafka producer client.",
+            )
+            return WriteResultDTO.from_error(
+                err,
+                record_id="batch_unresolved",
+                target_url=target_url,
+                http_method="PRODUCE_BATCH",
+                duration_ms=duration_ms,
+                failure_category="TERMINAL",
+            )
+
+        client = client_res.value
+        batch_messages: list[KafkaBatchMessageDTO] = []
+        for command in commands:
+            key_str = self._extract_partition_key(command, public_config)
+            key_bytes = key_str.encode("utf-8") if key_str else None
+            headers = self._build_kafka_headers(command, tenant_id)
+            payload_data = self._extract_value_payload(command)
+            value_bytes = json.dumps(payload_data, separators=(",", ":"), sort_keys=True).encode(
+                "utf-8"
+            )
+            batch_messages.append(
+                KafkaBatchMessageDTO(
+                    value=value_bytes,
+                    key=key_bytes,
+                    headers=headers,
+                )
+            )
+
+        produce_res = await client.produce_batch(topic=topic, messages=batch_messages)
+        duration_ms = max(1, int((time.perf_counter() - started_at) * 1000))
+        if produce_res.is_err or produce_res.value is None:
+            err = produce_res.error or KafkaConnectionError(
+                bootstrap_servers=str(
+                    public_config.get(ConnectorPropertyKey.BOOTSTRAP_SERVERS, "")
+                ),
+                message=f"Kafka batch produce failed on topic '{topic}'",
+                disposition=FailureDisposition.RETRY,
+            )
+            logger.error(
+                "kafka_batch_produce_failed",
+                tenant_id=tenant_id,
+                connection_id=connection_id,
+                topic=topic,
+                batch_size=len(commands),
+                error=err.message,
+                duration_ms=duration_ms,
+            )
+            return WriteResultDTO.from_error(
+                err,
+                record_id="batch_failed",
+                target_url=target_url,
+                http_method="PRODUCE_BATCH",
+                duration_ms=duration_ms,
+                failure_category="TRANSIENT",
+            )
+
+        published_count = produce_res.value
+        logger.info(
+            "kafka_batch_produced_successfully",
+            tenant_id=tenant_id,
+            connection_id=connection_id,
+            topic=topic,
+            published_count=published_count,
+            duration_ms=duration_ms,
+        )
+        return WriteResultDTO(
+            success=True,
+            record_id=f"{topic}:{published_count}",
+            destination_id=f"{topic}:batch:{published_count}",
+            target_url=target_url,
+            http_method="PRODUCE_BATCH",
+            duration_ms=duration_ms,
+            response_status_code=200,
+            response_body={
+                "topic": topic,
+                "published_count": published_count,
             },
         )
 

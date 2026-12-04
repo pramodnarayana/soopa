@@ -149,6 +149,9 @@ class FakeConnectionRepository(ConnectionRepositoryPort):
     async def delete_by_id(self, connection_id: str) -> None:
         self.connections.pop(connection_id, None)
 
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
+
 
 class FakeInboundRecordRepository(InboundRecordRepositoryPort):
     def __init__(self) -> None:
@@ -372,6 +375,11 @@ class DummyStitchRepo(StitchRepositoryPort):
     async def list_for_event(self, *, tenant_id: str, canonical_event_type: str) -> list[Stitch]:
         _ = (tenant_id, canonical_event_type)
         return []
+
+    async def count_active_by_tenant(self, *, tenant_id: str) -> int:
+        return sum(
+            1 for stitch in await self.list_by_tenant(tenant_id=tenant_id) if stitch.is_active
+        )
 
 
 class FakeControlPlaneUnitOfWork(IpControlPlaneUnitOfWorkPort):

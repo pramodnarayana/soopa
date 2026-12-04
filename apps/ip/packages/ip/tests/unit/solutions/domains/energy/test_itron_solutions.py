@@ -6,10 +6,7 @@ from ip.solutions.domains.energy.building_blocks.soap_envelopes import build_soa
 from ip.solutions.domains.energy.canonical import MeterReadingQualityFlag
 from ip.solutions.domains.energy.commands import MeterReadingExtractCommand
 from ip.solutions.domains.energy.itron import (
-    ITRON_METER_READINGS_CONNECTOR,
-    ITRON_METER_READINGS_TRANSFORMER,
     fetch_itron_meter_readings,
-    get_itron_meter_readings,
     normalize_itron_meter_reading,
 )
 from seedwork.domain.types import JsonDict
@@ -47,10 +44,6 @@ def test_fetch_itron_meter_readings_constructs_soap_request_spec() -> None:
     assert isinstance(spec.body, str)
     assert "<DeviceID>ITRON-888</DeviceID>" in spec.body
 
-    # Verify alias works identically
-    spec_alias = get_itron_meter_readings(cmd)
-    assert spec_alias == spec
-
 
 def test_normalize_itron_meter_reading_pure_transformation() -> None:
     raw: JsonDict = {
@@ -85,8 +78,3 @@ def test_normalize_itron_meter_reading_rejects_missing_fields() -> None:
 
     with pytest.raises(ValueError, match="missing required reading timestamp"):
         normalize_itron_meter_reading({"serial_number": "ITRON-1"})
-
-
-def test_itron_specs_metadata() -> None:
-    assert ITRON_METER_READINGS_CONNECTOR.app == "itron_openway_ami"
-    assert ITRON_METER_READINGS_TRANSFORMER.app == "itron_openway_ami"

@@ -1,4 +1,4 @@
-"""Outbound port abstracting durable workflow execution, dispatch, and condition matching."""
+"""Outbound port abstracting durable workflow execution and dispatch."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ class StartWorkflowRunCommand:
     input_payload: JsonDict
     trace_id: str
     correlation_id: str | None = None
+    stitch_id: str | None = None
+    target_connection_id: str | None = None
     parent_run_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
@@ -38,25 +40,6 @@ class StartWorkflowRunResultDTO:
     was_deduplicated: bool
 
 
-@dataclass(frozen=True, kw_only=True)
-class SignalWorkflowEventCommand:
-    """Command to signal an event to waiting workflow condition nodes."""
-
-    tenant_id: str
-    workflow_id: str | None = None
-    event_key: str
-    resource_hint: str | None = None
-    payload: JsonDict
-    now: datetime | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class SignalWorkflowEventResultDTO:
-    """Summary outcome of resolving event match conditions."""
-
-    queued_step_ids: tuple[str, ...]
-
-
 class WorkflowOrchestratorPort(Protocol):
     """Outbound port implemented by workflow engine adapters."""
 
@@ -66,16 +49,8 @@ class WorkflowOrchestratorPort(Protocol):
         """Start a new workflow run or deduplicate against an existing run."""
         ...
 
-    async def signal_event(
-        self, command: SignalWorkflowEventCommand
-    ) -> Result[SignalWorkflowEventResultDTO, IpError]:
-        """Signal an incoming event to resume paused/waiting workflow steps."""
-        ...
-
 
 __all__ = [
-    "SignalWorkflowEventCommand",
-    "SignalWorkflowEventResultDTO",
     "StartWorkflowRunCommand",
     "StartWorkflowRunResultDTO",
     "WorkflowOrchestratorPort",

@@ -1,3 +1,4 @@
+import { zodResolver } from '@hookform/resolvers/zod';
 import {
   type ApiProblem,
   Badge,
@@ -8,20 +9,33 @@ import {
   CardTitle,
   CopyableIdPill,
   DataTable,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  FormRow,
+  Form,
+  FormControl,
+  FormField,
+  FormItem,
+  FormLabel,
+  FormMessage,
   Input,
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
 } from '@soopa/ui';
 import { type ColumnDef, getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import { BarChart3, Check, Receipt, Search } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
+import { useForm } from 'react-hook-form';
+import { z } from 'zod';
 import type { DailyTouRollup } from '../../domain/intervals';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
+
+const settlementReceiptSchema = z.object({
+  receiptId: z.string().trim().min(1, 'Settlement receipt ID is required.'),
+});
+
+type SettlementReceiptFormValues = z.infer<typeof settlementReceiptSchema>;
 
 export interface DailyTouBillingRollupsTableProps {
   readonly rollups: readonly DailyTouRollup[];
@@ -33,6 +47,7 @@ export interface DailyTouBillingRollupsTableProps {
   readonly onRecordSettlementReceipt?: (batchId: string, receiptId: string) => Promise<boolean>;
   readonly isRecordingReceipt?: boolean;
   readonly receiptProblem?: ApiProblem | null;
+  readonly onClearReceiptProblem?: () => void;
 }
 
 export function DailyTouBillingRollupsTable({
@@ -45,9 +60,14 @@ export function DailyTouBillingRollupsTable({
   onRecordSettlementReceipt,
   isRecordingReceipt = false,
   receiptProblem = null,
+  onClearReceiptProblem,
 }: DailyTouBillingRollupsTableProps) {
-  const [receiptModalBatchId, setReceiptModalBatchId] = useState<string | null>(null);
-  const [receiptInput, setReceiptInput] = useState('');
+  const [receiptSheetBatchId, setReceiptSheetBatchId] = useState<string | null>(null);
+  const receiptForm = useForm<SettlementReceiptFormValues>({
+    resolver: zodResolver(settlementReceiptSchema),
+    mode: 'onChange',
+    defaultValues: { receiptId: '' },
+  });
 
   const filteredData = useMemo(() => {
     const query = searchDeviceId.trim().toLowerCase();
@@ -163,8 +183,11 @@ export function DailyTouBillingRollupsTable({
               size="xs"
               onClick={(e) => {
                 e.stopPropagation();
-                setReceiptModalBatchId(row.original.latestBatchId);
-                setReceiptInput(`rcpt_${row.original.serviceDate.replaceAll('-', '')}_01`);
+                onClearReceiptProblem?.();
+                setReceiptSheetBatchId(row.original.latestBatchId);
+                receiptForm.reset({
+                  receiptId: `rcpt_${row.original.serviceDate.replaceAll('-', '')}_01`,
+                });
               }}
             >
               <Receipt className="h-3 w-3" />
@@ -192,7 +215,7 @@ export function DailyTouBillingRollupsTable({
         ),
       },
     ],
-    [onInspectDeviceCurve, onRecordSettlementReceipt],
+    [onInspectDeviceCurve, onRecordSettlementReceipt, onClearReceiptProblem, receiptForm],
   );
 
   const table = useReactTable({
@@ -201,15 +224,16 @@ export function DailyTouBillingRollupsTable({
     getCoreRowModel: getCoreRowModel(),
   });
 
-  const handleConfirmReceipt = async (): Promise<void> => {
-    if (!receiptModalBatchId || !receiptInput.trim() || !onRecordSettlementReceipt) {
+  const receiptIdValue = receiptForm.watch('receiptId');
+  const handleConfirmReceipt = receiptForm.handleSubmit(async (values) => {
+    if (!receiptSheetBatchId || !onRecordSettlementReceipt) {
       return;
     }
-    const result = await onRecordSettlementReceipt(receiptModalBatchId, receiptInput.trim());
+    const result = await onRecordSettlementReceipt(receiptSheetBatchId, values.receiptId);
     if (result === true) {
-      setReceiptModalBatchId(null);
+      setReceiptSheetBatchId(null);
     }
-  };
+  });
 
   return (
     <>
@@ -250,53 +274,76 @@ export function DailyTouBillingRollupsTable({
         </CardContent>
       </Card>
 
-      <Dialog
-        open={Boolean(receiptModalBatchId)}
+      <Sheet
+        open={Boolean(receiptSheetBatchId)}
         onOpenChange={(open) => {
           if (!open) {
-            setReceiptModalBatchId(null);
+            onClearReceiptProblem?.();
+            setReceiptSheetBatchId(null);
           }
         }}
       >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Record Downstream Settlement Receipt</DialogTitle>
-            <DialogDescription>
+        <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-md">
+          <SheetHeader className="border-b border-border px-6 py-4 pr-12 text-left">
+            <SheetTitle>Record Downstream Settlement Receipt</SheetTitle>
+            <SheetDescription>
               Attach the downstream billing or settlement acknowledgement receipt ID to macro-batch{' '}
-              <code className="font-mono text-xs text-foreground">{receiptModalBatchId}</code>.
-            </DialogDescription>
-          </DialogHeader>
-          <ApiProblemBanner problem={receiptProblem} />
-          <FormRow label="Settlement Receipt ID" required htmlFor="settlement-receipt-input">
-            <Input
-              id="settlement-receipt-input"
-              value={receiptInput}
-              onChange={(e) => setReceiptInput(e.target.value)}
-              placeholder="e.g. SETTLE-RCPT-20261029-01"
-              className="font-mono"
-            />
-          </FormRow>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setReceiptModalBatchId(null)}
+              <code className="font-mono text-xs text-foreground">{receiptSheetBatchId}</code>.
+            </SheetDescription>
+          </SheetHeader>
+          <Form {...receiptForm}>
+            <form
+              onSubmit={(e) => void handleConfirmReceipt(e)}
+              className="flex flex-1 flex-col overflow-hidden"
             >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!receiptInput.trim() || isRecordingReceipt}
-              onClick={handleConfirmReceipt}
-            >
-              <Check className="h-3.5 w-3.5" />
-              <span>Save Receipt</span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+              <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+                <ApiProblemBanner problem={receiptProblem} />
+                <FormField
+                  control={receiptForm.control}
+                  name="receiptId"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel htmlFor="settlement-receipt-input">
+                        Settlement Receipt ID *
+                      </FormLabel>
+                      <FormControl>
+                        <Input
+                          {...field}
+                          id="settlement-receipt-input"
+                          placeholder="e.g. SETTLE-RCPT-20261029-01"
+                          className="font-mono"
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              </div>
+              <SheetFooter className="border-t border-border bg-muted/20 px-6 py-4">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    onClearReceiptProblem?.();
+                    setReceiptSheetBatchId(null);
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={!receiptIdValue.trim() || isRecordingReceipt}
+                >
+                  <Check aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>Save Receipt</span>
+                </Button>
+              </SheetFooter>
+            </form>
+          </Form>
+        </SheetContent>
+      </Sheet>
     </>
   );
 }

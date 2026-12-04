@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from seedwork.domain.types import JsonDict
 
 from ip.sdk import (
-    TransformerSpec,
     map_enum,
     parse_iso_datetime,
     safe_float,
@@ -70,20 +69,7 @@ def normalize_itron_meter_reading(raw: JsonDict) -> CanonicalMeterReadingDTO:
     )
 
 
-# Alias for backward compatibility
-normalize_itron_meter = normalize_itron_meter_reading
-
-
-ITRON_METER_READINGS_TRANSFORMER = TransformerSpec(
-    app="itron_openway_ami",
-    entity="meter_readings",
-    fn=normalize_itron_meter_reading,
-    description="Transforms raw Itron OpenWay meter reading JSON/dict into CanonicalMeterReadingDTO.",
-)
-
 __all__ = [
-    "ITRON_METER_READINGS_TRANSFORMER",
     "ITRON_QUALITY_FLAGS",
-    "normalize_itron_meter",
     "normalize_itron_meter_reading",
 ]

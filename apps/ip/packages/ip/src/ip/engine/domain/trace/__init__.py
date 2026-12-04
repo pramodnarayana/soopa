@@ -1,5 +1,26 @@
 """Audit tracing and execution ledger domain package."""
 
+from ip.engine.domain.trace.dashboard import (
+    DEFAULT_IP_STALLED_THRESHOLD_MINUTES,
+    IpBucketEntityTypeCount,
+    IpConnectionHealthSummary,
+    IpDashboardCriteria,
+    IpDashboardKpis,
+    IpDashboardSummary,
+    IpEntityTypeBreakdownItem,
+    IpFailureStage,
+    IpStageFailureBreakdown,
+    IpStageRank,
+    IpTraceDashboardAggregation,
+    IpTraceStageCandidate,
+    IpTraceWindowMetrics,
+    IpVolumeSeriesBucket,
+    aggregate_ip_trace_stage_candidates,
+    build_empty_volume_series,
+    build_ip_dashboard_summary,
+    deduplicate_trace_candidates,
+    summarize_connection_health,
+)
 from ip.engine.domain.trace.enums import (
     IpTraceEventType,
     IpTraceStatus,
@@ -10,11 +31,30 @@ from ip.engine.domain.trace.enums import (
 from ip.engine.domain.trace.trace_event import IpTraceEvent, TraceErrorDetails
 
 __all__ = [
+    "DEFAULT_IP_STALLED_THRESHOLD_MINUTES",
+    "IpBucketEntityTypeCount",
+    "IpConnectionHealthSummary",
+    "IpDashboardCriteria",
+    "IpDashboardKpis",
+    "IpDashboardSummary",
+    "IpEntityTypeBreakdownItem",
+    "IpFailureStage",
+    "IpStageFailureBreakdown",
+    "IpStageRank",
+    "IpTraceDashboardAggregation",
     "IpTraceEvent",
     "IpTraceEventType",
+    "IpTraceStageCandidate",
     "IpTraceStatus",
+    "IpTraceWindowMetrics",
+    "IpVolumeSeriesBucket",
     "PipelineStage",
     "TraceErrorDetails",
     "TraceEventStatus",
+    "aggregate_ip_trace_stage_candidates",
+    "build_empty_volume_series",
+    "build_ip_dashboard_summary",
+    "deduplicate_trace_candidates",
     "map_outbound_status_to_trace_status",
+    "summarize_connection_health",
 ]

@@ -1,6 +1,7 @@
 import type { AppSpec, CatalogAppSummary } from '../domain/catalog';
 import type { Connection, DiscoveredCatalog } from '../domain/connection';
 import type { ConnectionEntity } from '../domain/connection-entity';
+import type { IpDashboardSummary } from '../domain/dashboard';
 import {
   AuthType,
   BatchManifestStatus,
@@ -29,7 +30,7 @@ import type {
   IntervalWindowCompleteness,
 } from '../domain/intervals';
 import { PushCadenceMode, type SimulatorEntity, SimulatorVelocityMode } from '../domain/simulator';
-import type { Stitch, StitchDefinition, StitchRun } from '../domain/stitch';
+import type { HandlerSpecSummary, Stitch, StitchDefinition, StitchRun } from '../domain/stitch';
 import type { SyncRun } from '../domain/sync-run';
 import type { IpTrace, IpTraceLineageItem } from '../domain/trace';
 import type { RegisteredTransformer, Transformation } from '../domain/transformation';
@@ -280,6 +281,25 @@ export const SEED_TRANSFORMATION: Transformation = {
   wasCreated: false,
 };
 
+export const SEED_HANDLERS: readonly HandlerSpecSummary[] = [
+  {
+    id: SEED_WORKFLOW_ID,
+    name: 'Sync Alpha to Globex Sink',
+    description: 'Validates canonical alpha records and dispatches payloads to Globex Sink.',
+    priority: 'REALTIME',
+    timeoutSeconds: 120,
+    tags: ['ip.gem'],
+  },
+  {
+    id: 'workflow.archive_payload_to_sftp',
+    name: 'Archive Payload to SFTP',
+    description: 'Bundles record attachments and uploads them to partner SFTP.',
+    priority: 'BULK',
+    timeoutSeconds: 300,
+    tags: [],
+  },
+];
+
 export const SEED_STITCH_DEFINITION: StitchDefinition = {
   workflowId: SEED_WORKFLOW_ID,
   version: 1,
@@ -313,13 +333,9 @@ export const SEED_STITCH: Stitch = {
   id: 'stc_aabbccddeeff001122334455',
   tenantId: SEED_TENANT_ID,
   workflowId: SEED_WORKFLOW_ID,
-  workflowVersion: 1,
   canonicalEventType: 'canonical.record_alpha.v1',
-  isTrigger: true,
-  conditionEventKey: null,
   idempotencyKeyField: 'source_id',
   concurrencyKeyField: 'record_id',
-  resourceHintField: null,
   isActive: true,
 };
 
@@ -525,6 +541,32 @@ export const SEED_TRACE: IpTrace = {
       sentAt: '2026-10-29T08:01:04Z',
     },
   ],
+  stitchRoutingDecisions: [
+    {
+      id: 'ip_srd_01aabbccddeeff0011223344',
+      tenantId: SEED_TENANT_ID,
+      traceId: SEED_TRACE_ID,
+      correlationId: 'REC-77410',
+      stitchId: SEED_STITCH.id,
+      canonicalEventType: 'canonical.record_alpha.v1',
+      outcome: 'MATCHED',
+      reason: null,
+      workflowRunId: SEED_RUN_ID,
+      createdAt: '2026-10-29T08:01:01Z',
+    },
+    {
+      id: 'ip_srd_02aabbccddeeff0011223344',
+      tenantId: SEED_TENANT_ID,
+      traceId: SEED_TRACE_ID,
+      correlationId: 'REC-77410',
+      stitchId: 'ip_stch_archive_sftp_01',
+      canonicalEventType: 'canonical.record_alpha.v1',
+      outcome: 'FILTERED',
+      reason: 'attachments.length > 0 evaluated to false',
+      workflowRunId: null,
+      createdAt: '2026-10-29T08:01:01Z',
+    },
+  ],
   traceEvents: [
     {
       id: 'tev_01',
@@ -681,4 +723,75 @@ export const SEED_INTERVAL_LINEAGE_TRACE: IntervalLineageTrace = {
       traceId: SEED_TRACE_ID,
     },
   ],
+};
+
+export const SEED_DASHBOARD_SUMMARY: IpDashboardSummary = {
+  window: '24h',
+  granularity: 'hour',
+  windowStart: '2026-10-29T00:00:00Z',
+  windowEnd: '2026-10-30T00:00:00Z',
+  stalledThresholdMinutes: 5,
+  kpis: {
+    totalTraces: 42,
+    succeededTraces: 39,
+    failedTraces: 2,
+    inProgressTraces: 1,
+    stalledTraces: 0,
+    replayedTraces: 3,
+    successRatePct: 95.1,
+    activeConnections: 4,
+    attentionConnections: 1,
+    activeStitches: 6,
+    failedByStage: {
+      ingest: 0,
+      replica: 1,
+      normalize: 0,
+      hydrate: 0,
+      dispatch: 1,
+    },
+  },
+  volumeSeries: [
+    {
+      bucketStart: '2026-10-29T22:00:00Z',
+      bucketEnd: '2026-10-29T23:00:00Z',
+      total: 18,
+      succeeded: 17,
+      failed: 1,
+      inProgress: 0,
+      byEntityType: [
+        { entityType: 'Order', count: 12 },
+        { entityType: 'Invoice', count: 6 },
+      ],
+    },
+    {
+      bucketStart: '2026-10-29T23:00:00Z',
+      bucketEnd: '2026-10-30T00:00:00Z',
+      total: 24,
+      succeeded: 22,
+      failed: 1,
+      inProgress: 1,
+      byEntityType: [
+        { entityType: 'Order', count: 15 },
+        { entityType: 'Invoice', count: 9 },
+      ],
+    },
+  ],
+  entityTypes: [
+    {
+      entityType: 'Order',
+      totalCount: 27,
+      succeededCount: 26,
+      failedCount: 1,
+      inProgressCount: 0,
+    },
+    {
+      entityType: 'Invoice',
+      totalCount: 15,
+      succeededCount: 13,
+      failedCount: 1,
+      inProgressCount: 1,
+    },
+  ],
+  attentionTraces: SEED_TRACE_LINEAGE[0] ? [SEED_TRACE_LINEAGE[0]] : [],
+  recentTraces: SEED_TRACE_LINEAGE,
 };

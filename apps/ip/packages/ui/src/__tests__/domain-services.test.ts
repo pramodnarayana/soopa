@@ -466,14 +466,11 @@ describe('IP Domain: Type Guards', () => {
     }
   });
 
-  it('normalizes RegisterStitchInput for trigger versus wait-condition bindings', () => {
+  it('normalizes RegisterStitchInput trimming handler, event, target connection fields', () => {
     expect(
       buildRegisterStitchInput({
         workflowId: '  ',
-        workflowVersion: 1,
         canonicalEventType: 'canonical.record_alpha.v1',
-        isTrigger: true,
-        conditionKey: '',
         idempotencyField: 'source_id',
         concurrencyField: '',
       }),
@@ -481,35 +478,32 @@ describe('IP Domain: Type Guards', () => {
 
     const triggerInput = buildRegisterStitchInput({
       workflowId: 'workflow.sync_alpha_to_sink',
-      workflowVersion: 2,
       canonicalEventType: ' canonical.record_alpha.v1 ',
-      isTrigger: true,
-      conditionKey: 'ignored_when_trigger',
       idempotencyField: ' source_id ',
       concurrencyField: '   ',
+      targetConnectionId: '  ',
     });
     expect(triggerInput).toEqual({
       workflowId: 'workflow.sync_alpha_to_sink',
-      workflowVersion: 2,
       canonicalEventType: 'canonical.record_alpha.v1',
-      isTrigger: true,
-      conditionEventKey: null,
+      targetConnectionId: null,
+      condition: null,
       idempotencyKeyField: 'source_id',
       concurrencyKeyField: null,
       isActive: true,
     });
 
-    const signalInput = buildRegisterStitchInput({
+    const conditionalInput = buildRegisterStitchInput({
       workflowId: 'workflow.sync_alpha_to_sink',
-      workflowVersion: 1,
       canonicalEventType: 'canonical.approval.granted',
-      isTrigger: false,
-      conditionKey: ' approval_gate ',
       idempotencyField: 'source_id',
       concurrencyField: ' record_id ',
+      targetConnectionId: ' ip_conn_01 ',
+      condition: { field: 'status', op: 'EQ', value: 'APPROVED' },
     });
-    expect(signalInput?.conditionEventKey).toBe('approval_gate');
-    expect(signalInput?.concurrencyKeyField).toBe('record_id');
+    expect(conditionalInput?.targetConnectionId).toBe('ip_conn_01');
+    expect(conditionalInput?.concurrencyKeyField).toBe('record_id');
+    expect(conditionalInput?.condition).toEqual({ field: 'status', op: 'EQ', value: 'APPROVED' });
   });
 
   it('groups non-deactivated connections per appId', () => {

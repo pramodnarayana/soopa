@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import TracebackType
 
@@ -24,7 +24,6 @@ from orchestration.domain.constants import (
 )
 from orchestration.domain.exceptions import (
     DuplicateIdempotencyKeyError,
-    FencingTokenMismatchError,
     Result,
     RunNotFoundError,
     WorkflowError,
@@ -47,6 +46,9 @@ from orchestration.domain.scheduling import (
     RateLimitBucket,
 )
 from orchestration.ports.outbound.repository_ports import (
+    SPILLED_SHA_KEY,
+    SPILLED_SIZE_KEY,
+    SPILLED_URI_KEY,
     WorkflowConcurrencyPort,
     WorkflowIdempotencyPort,
     WorkflowMatchRepositoryPort,
@@ -66,6 +68,7 @@ class InMemoryWorkflowRunRepository(WorkflowRunRepositoryPort):
         self.attempts: list[StepAttempt] = []
         self.leases: dict[str, ActiveLease] = {}
         self.drained_events: list[JsonDict] = []
+        self.renew_lease_calls: int = 0
 
     async def get_by_id(self, tenant_id: str, run_id: str) -> Result[WorkflowRun, RunNotFoundError]:
         run = self.runs.get((tenant_id, run_id))
@@ -135,19 +138,40 @@ class InMemoryWorkflowRunRepository(WorkflowRunRepositoryPort):
                     message=f"Active lease for step '{step_run_id}' not found.",
                 )
             )
-        if lease.retry_count != retry_count or lease.worker_id != worker_id:
+        if (
+            lease.retry_count != retry_count
+            or lease.worker_id != worker_id
+            or lease.evicted_at is not None
+            or now >= lease.timeout_at
+        ):
             return Result.err(
-                FencingTokenMismatchError.for_step(
-                    step_run_id=step_run_id,
-                    expected_retry_count=lease.retry_count,
-                    actual_retry_count=retry_count,
+                WorkflowError(
+                    code=WorkflowErrorCode.FENCING_TOKEN_MISMATCH,
+                    message=(
+                        f"Lease renewal rejected for step '{step_run_id}': "
+                        f"retry_count={lease.retry_count}/{retry_count}, "
+                        f"worker_id={lease.worker_id}/{worker_id}, "
+                        f"evicted={lease.evicted_at is not None}, "
+                        f"timed_out={now >= lease.timeout_at}."
+                    ),
                 )
             )
+        self.renew_lease_calls += 1
         renewed = replace(lease, lease_expires_at=now + lease_ttl)
         self.leases[step_run_id] = renewed
         return Result.ok(renewed)
 
-    async def release_lease(self, step_run_id: str) -> None:
+    async def release_lease(
+        self,
+        step_run_id: str,
+        *,
+        fencing_retry_count: int | None = None,
+    ) -> None:
+        existing = self.leases.get(step_run_id)
+        if existing is None:
+            return
+        if fencing_retry_count is not None and existing.retry_count != fencing_retry_count:
+            return
         self.leases.pop(step_run_id, None)
 
     async def list_expired_leases(
@@ -512,6 +536,18 @@ class InMemoryWorkflowPayloadStore(WorkflowPayloadStorePort):
     ) -> PayloadRecord | None:
         return self.records.get((tenant_id, owner_id, payload_type))
 
+    @staticmethod
+    def _record_to_step_input(rec: PayloadRecord) -> JsonDict:
+        if rec.location == PayloadLocation.INLINE and rec.inline_content is not None:
+            return dict(rec.inline_content)
+        if rec.location == PayloadLocation.EXTERNAL and rec.external_ref is not None:
+            return {
+                SPILLED_URI_KEY: rec.external_ref,
+                SPILLED_SHA_KEY: rec.sha256 or "",
+                SPILLED_SIZE_KEY: rec.size_bytes,
+            }
+        return {}
+
     async def resolve_step_input(
         self,
         *,
@@ -521,13 +557,12 @@ class InMemoryWorkflowPayloadStore(WorkflowPayloadStorePort):
         rec = self.records.get((tenant_id, step_run_id, PayloadType.STEP_INPUT))
         if rec is None:
             return {}
-        if rec.location == PayloadLocation.INLINE and rec.inline_content is not None:
-            return dict(rec.inline_content)
         if rec.location == PayloadLocation.REFERENCE and rec.payload_reference_id is not None:
             ref_rec = self.records.get((tenant_id, rec.payload_reference_id, PayloadType.RUN_INPUT))
-            if ref_rec is not None and ref_rec.inline_content is not None:
-                return dict(ref_rec.inline_content)
-        return {}
+            if ref_rec is None:
+                return {}
+            return self._record_to_step_input(ref_rec)
+        return self._record_to_step_input(rec)
 
 
 class InMemoryWorkflowIdempotency(WorkflowIdempotencyPort):
@@ -588,6 +623,21 @@ class InMemoryWorkflowIdempotency(WorkflowIdempotencyPort):
             self.claims.pop(k, None)
 
 
+@dataclass(frozen=True)
+class _InMemoryUowSnapshot:
+    runs: dict[tuple[str, str], WorkflowRun]
+    attempts: list[StepAttempt]
+    leases: dict[str, ActiveLease]
+    drained_events: list[JsonDict]
+    matches: dict[str, WorkflowMatch]
+    items: list[QueueItem]
+    paused_items: list[PausedQueueItem]
+    slots: list[ConcurrencySlot]
+    buckets: dict[tuple[str, str], RateLimitBucket]
+    records: dict[tuple[str, str, PayloadType], PayloadRecord]
+    claims: dict[tuple[str, str, str], IdempotencyKeyRecord]
+
+
 class InMemoryWorkflowUnitOfWork(WorkflowUnitOfWorkPort):
     """In-memory Unit of Work sharing repository state across use case calls in tests."""
 
@@ -610,8 +660,44 @@ class InMemoryWorkflowUnitOfWork(WorkflowUnitOfWorkPort):
         self.payloads = payloads or InMemoryWorkflowPayloadStore()
         self.idempotency = idempotency or InMemoryWorkflowIdempotency()
         self.committed: bool = False
+        self.committed_count: int = 0
+        self.acquired_locks: list[str] = []
+        self._snapshot_stack: list[_InMemoryUowSnapshot] = []
+
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        self.acquired_locks.append(lock_key)
+
+    def _capture_snapshot(self) -> _InMemoryUowSnapshot:
+        return _InMemoryUowSnapshot(
+            runs=deepcopy(self.runs.runs),
+            attempts=deepcopy(self.runs.attempts),
+            leases=deepcopy(self.runs.leases),
+            drained_events=deepcopy(self.runs.drained_events),
+            matches=deepcopy(self.matches.matches),
+            items=deepcopy(self.queue.items),
+            paused_items=deepcopy(self.queue.paused_items),
+            slots=deepcopy(self.concurrency.slots),
+            buckets=deepcopy(self.rate_limits.buckets),
+            records=deepcopy(self.payloads.records),
+            claims=deepcopy(self.idempotency.claims),
+        )
+
+    def _restore_snapshot(self, snapshot: _InMemoryUowSnapshot) -> None:
+        self.runs.runs = snapshot.runs
+        self.runs.attempts = snapshot.attempts
+        self.runs.leases = snapshot.leases
+        self.runs.drained_events = snapshot.drained_events
+        self.matches.matches = snapshot.matches
+        self.queue.items = snapshot.items
+        self.queue.paused_items = snapshot.paused_items
+        self.concurrency.slots = snapshot.slots
+        self.rate_limits.buckets = snapshot.buckets
+        self.payloads.records = snapshot.records
+        self.idempotency.claims = snapshot.claims
 
     async def __aenter__(self) -> InMemoryWorkflowUnitOfWork:
+        self.committed = False
+        self._snapshot_stack.append(self._capture_snapshot())
         return self
 
     async def __aexit__(
@@ -620,14 +706,20 @@ class InMemoryWorkflowUnitOfWork(WorkflowUnitOfWorkPort):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        if exc_type is not None:
+        if exc_type is not None or not self.committed:
             await self.rollback()
+        elif self._snapshot_stack:
+            self._snapshot_stack.pop()
 
     async def commit(self) -> None:
         self.committed = True
+        self.committed_count += 1
 
     async def rollback(self) -> None:
         self.committed = False
+        if self._snapshot_stack:
+            snapshot = self._snapshot_stack.pop()
+            self._restore_snapshot(snapshot)
 
 
 __all__ = [

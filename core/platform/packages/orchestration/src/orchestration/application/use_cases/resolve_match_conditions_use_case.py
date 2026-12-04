@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import deque
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass, field
@@ -10,6 +11,10 @@ from datetime import UTC, datetime
 from observability import ObservabilityProvider
 from seedwork.domain.types import JsonDict
 
+from orchestration.application.services.foreach_rollup import (
+    TERMINAL_RUN_STATUSES,
+    rollup_foreach_parent_in_uow,
+)
 from orchestration.application.services.step_scheduler_service import (
     WorkflowStepSchedulerService,
 )
@@ -22,6 +27,8 @@ from orchestration.domain.constants import (
     PayloadType,
     QueueItemKind,
     RunStatus,
+    StepFailureCode,
+    WorkflowErrorCode,
 )
 from orchestration.domain.definition import NodeDefinition, WorkflowDefinition
 from orchestration.domain.exceptions import Result, WorkflowError
@@ -33,7 +40,12 @@ from orchestration.domain.matching import (
 )
 from orchestration.domain.run import PayloadRecord, StepRun, WorkflowRun
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
-from orchestration.ports.outbound.repository_ports import WorkflowUnitOfWorkPort
+from orchestration.ports.outbound.repository_ports import (
+    SPILLED_SHA_KEY,
+    SPILLED_SIZE_KEY,
+    SPILLED_URI_KEY,
+    WorkflowUnitOfWorkPort,
+)
 
 logger = ObservabilityProvider.logger(__name__)
 
@@ -60,6 +72,7 @@ class ResolveMatchConditionsResultDTO:
     skipped_step_ids: tuple[str, ...]
     cancelled_step_ids: tuple[str, ...]
     waiting_step_ids: tuple[str, ...]
+    newly_terminated_run_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -73,6 +86,7 @@ class _ResolutionAccumulator:
     cancelled_step_ids: list[str] = field(default_factory=list)
     waiting_step_ids: list[str] = field(default_factory=list)
     affected_runs: dict[tuple[str, str], WorkflowRun] = field(default_factory=dict)
+    newly_terminated_run_ids: list[str] = field(default_factory=list)
 
 
 class ResolveMatchConditionsUseCase:
@@ -143,11 +157,13 @@ class ResolveMatchConditionsUseCase:
                 if step_err is not None:
                     return Result.err(step_err)
 
-        await self._finalize_affected_runs(
+        finalize_err = await self._finalize_affected_runs(
             uow=uow,
-            affected_runs=acc.affected_runs,
+            acc=acc,
             now=now,
         )
+        if finalize_err is not None:
+            return Result.err(finalize_err)
 
         logger.info(
             "workflow_matches_resolved",
@@ -166,6 +182,7 @@ class ResolveMatchConditionsUseCase:
                 skipped_step_ids=tuple(acc.skipped_step_ids),
                 cancelled_step_ids=tuple(acc.cancelled_step_ids),
                 waiting_step_ids=tuple(acc.waiting_step_ids),
+                newly_terminated_run_ids=tuple(acc.newly_terminated_run_ids),
             )
         )
 
@@ -262,7 +279,13 @@ class ResolveMatchConditionsUseCase:
         now: datetime,
     ) -> WorkflowError | None:
         action = updated_match.resolved_action
-        aggregated_input = updated_match.aggregated_payload()
+        # For TASK nodes parked on SIGNAL_WAIT (e.g. dependency wait), preserve the original
+        # step input cleanly without mutating it with a synthetic {"parents": ...} wrapper.
+        aggregated_input = (
+            dict(updated_match.existing_data)
+            if updated_match.kind == MatchKind.SIGNAL_WAIT and node.kind == NodeKind.TASK
+            else updated_match.aggregated_payload()
+        )
 
         if action == MatchAction.SKIP:
             self._apply_skip_action(run=run, node=node, acc=acc, now=now)
@@ -288,6 +311,9 @@ class ResolveMatchConditionsUseCase:
                 now=now,
             )
 
+        preserve_existing_step_input = (
+            updated_match.kind == MatchKind.SIGNAL_WAIT and node.kind == NodeKind.TASK
+        )
         return await self._apply_queue_action(
             uow=uow,
             run=run,
@@ -296,6 +322,7 @@ class ResolveMatchConditionsUseCase:
             aggregated_input=aggregated_input,
             acc=acc,
             now=now,
+            preserve_existing_step_input=preserve_existing_step_input,
         )
 
     @staticmethod
@@ -330,8 +357,26 @@ class ResolveMatchConditionsUseCase:
         acc: _ResolutionAccumulator,
         now: datetime,
     ) -> None:
-        if updated_match.kind == MatchKind.SIGNAL_WAIT and node.kind == NodeKind.WAIT_FOR_EVENT:
-            to_res = run.timeout_step(node_key=node.node_key, now=now)
+        if updated_match.kind == MatchKind.SIGNAL_WAIT and node.kind in (
+            NodeKind.WAIT_FOR_EVENT,
+            NodeKind.TASK,
+        ):
+            failure_code = (
+                StepFailureCode.DEPENDENCY_TIMEOUT
+                if node.kind == NodeKind.TASK
+                else StepFailureCode.TIMEOUT
+            )
+            failure_detail = (
+                "Dependency wait timed out before signal arrived."
+                if node.kind == NodeKind.TASK
+                else "Step wait or execution timed out."
+            )
+            to_res = run.timeout_step(
+                node_key=node.node_key,
+                failure_code=failure_code,
+                failure_detail=failure_detail,
+                now=now,
+            )
             if to_res.is_ok:
                 timed_out_step = to_res.unwrap()
                 acc.cancelled_step_ids.append(timed_out_step.id)
@@ -341,7 +386,7 @@ class ResolveMatchConditionsUseCase:
                         condition_kind=ConditionKind.PARENT_OVERRIDE,
                         event_key=InternalStepEventKey.TIMED_OUT.value,
                         resource_hint=timed_out_step.id,
-                        payload={},
+                        payload={"failure_code": failure_code.value},
                         occurred_at=now,
                     )
                 )
@@ -396,6 +441,7 @@ class ResolveMatchConditionsUseCase:
             uow=uow,
             run=run,
             signal_match=signal_match,
+            step_retry_count=waiting_step.retry_count,
             node_queue_name=node.queue_name,
         )
         return None
@@ -410,21 +456,49 @@ class ResolveMatchConditionsUseCase:
         aggregated_input: JsonDict,
         acc: _ResolutionAccumulator,
         now: datetime,
+        preserve_existing_step_input: bool = False,
     ) -> WorkflowError | None:
         step_res = run.get_step(node.node_key)
         if step_res.is_err:
             return step_res.unwrap_err()
         target_step = step_res.unwrap()
 
-        await uow.payloads.save_payload(
-            PayloadRecord.create_inline(
+        existing_input = (
+            await uow.payloads.get_payload(
                 tenant_id=run.tenant_id,
                 owner_id=target_step.id,
-                owner_created_at=target_step.created_at,
                 payload_type=PayloadType.STEP_INPUT,
-                content=aggregated_input,
             )
+            if preserve_existing_step_input
+            else None
         )
+        if existing_input is None:
+            spilled_uri = aggregated_input.get(SPILLED_URI_KEY)
+            spilled_sha = aggregated_input.get(SPILLED_SHA_KEY)
+            spilled_size = aggregated_input.get(SPILLED_SIZE_KEY)
+            if isinstance(spilled_uri, str) and spilled_uri:
+                payload_record = PayloadRecord.create_external(
+                    tenant_id=run.tenant_id,
+                    owner_id=target_step.id,
+                    owner_created_at=target_step.created_at,
+                    payload_type=PayloadType.STEP_INPUT,
+                    external_ref=spilled_uri,
+                    sha256=spilled_sha if isinstance(spilled_sha, str) else "",
+                    size_bytes=spilled_size if isinstance(spilled_size, int) else 0,
+                )
+            else:
+                encoded_size = len(
+                    json.dumps(aggregated_input, separators=(",", ":")).encode("utf-8")
+                )
+                payload_record = PayloadRecord.create_inline(
+                    tenant_id=run.tenant_id,
+                    owner_id=target_step.id,
+                    owner_created_at=target_step.created_at,
+                    payload_type=PayloadType.STEP_INPUT,
+                    content=aggregated_input,
+                    size_bytes=encoded_size,
+                )
+            await uow.payloads.save_payload(payload_record)
 
         if node.kind == NodeKind.SLEEP or (
             node.kind == NodeKind.WAIT_FOR_EVENT and not node.step_type
@@ -520,7 +594,11 @@ class ResolveMatchConditionsUseCase:
         acc: _ResolutionAccumulator,
         now: datetime,
     ) -> WorkflowError | None:
-        assert node.branch_predicate_id is not None
+        if node.branch_predicate_id is None:
+            return WorkflowError(
+                code=WorkflowErrorCode.INVALID_STATE_TRANSITION,
+                message=f"Branch node '{node.node_key}' is missing branch_predicate_id.",
+            )
         branch_passed = (
             self._predicate_evaluator.evaluate(node.branch_predicate_id, aggregated_input)
             if self._predicate_evaluator is not None
@@ -543,26 +621,73 @@ class ResolveMatchConditionsUseCase:
             now=now,
         )
 
-    @staticmethod
     async def _finalize_affected_runs(
+        self,
         *,
         uow: WorkflowUnitOfWorkPort,
-        affected_runs: MutableMapping[tuple[str, str], WorkflowRun],
+        acc: _ResolutionAccumulator,
         now: datetime,
-    ) -> None:
-        for run in affected_runs.values():
+    ) -> WorkflowError | None:
+        for run in acc.affected_runs.values():
+            was_terminal = run.status in TERMINAL_RUN_STATUSES
             run.finalize_after_match_propagation(now=now)
             await uow.runs.save(run)
-            if run.status in (
-                RunStatus.SUCCEEDED,
-                RunStatus.FAILED,
-                RunStatus.CANCELLED,
-            ):
+            if run.status in TERMINAL_RUN_STATUSES:
+                released_keys = await uow.concurrency.release_slots_for_run(
+                    tenant_id=run.tenant_id,
+                    run_id=run.id,
+                )
+                defn_res = self._definition_registry.get(run.workflow_id, run.workflow_version)
+                if defn_res.is_ok:
+                    definition = defn_res.unwrap()
+                    for strat_id, conc_key in released_keys:
+                        await self._step_scheduler.evaluate_and_advance_concurrency_key(
+                            uow=uow,
+                            tenant_id=run.tenant_id,
+                            definition=definition,
+                            strategy_id=strat_id,
+                            concurrency_key=conc_key,
+                            now=now,
+                        )
                 await uow.idempotency.release_on_terminal_status(
                     tenant_id=run.tenant_id,
                     workflow_id=run.workflow_id,
                     run_id=run.id,
                 )
+                if not was_terminal:
+                    acc.newly_terminated_run_ids.append(run.id)
+                    if run.parent_run_id is not None and run.parent_step_run_id is not None:
+                        rollup_res = await rollup_foreach_parent_in_uow(
+                            uow=uow,
+                            child_run=run,
+                            definition_registry=self._definition_registry,
+                            step_scheduler=self._step_scheduler,
+                            match_resolver=self,
+                            now=now,
+                        )
+                        if rollup_res.is_err:
+                            return rollup_res.unwrap_err()
+                        child_event_res = await self.resolve_in_uow(
+                            uow=uow,
+                            initial_event=MatchEvent(
+                                tenant_id=run.tenant_id,
+                                condition_kind=ConditionKind.CANONICAL_EVENT,
+                                event_key=f"child_run.{run.workflow_id}.completed",
+                                resource_hint=run.parent_run_id,
+                                payload={
+                                    "child_run_id": run.id,
+                                    "child_workflow_id": run.workflow_id,
+                                    "status": run.status.value,
+                                    "trace_id": run.trace_id,
+                                    "correlation_id": run.correlation_id,
+                                },
+                                occurred_at=now,
+                            ),
+                            now=now,
+                        )
+                        if child_event_res.is_err:
+                            return child_event_res.unwrap_err()
+        return None
 
     @staticmethod
     async def _enqueue_signal_timer_if_needed(
@@ -570,6 +695,7 @@ class ResolveMatchConditionsUseCase:
         uow: WorkflowUnitOfWorkPort,
         run: WorkflowRun,
         signal_match: WorkflowMatch,
+        step_retry_count: int,
         node_queue_name: str,
     ) -> None:
         for cond in signal_match.conditions:
@@ -584,7 +710,7 @@ class ResolveMatchConditionsUseCase:
                     run_id=run.id,
                     step_run_id=signal_match.step_run_id,
                     step_created_at=signal_match.step_created_at,
-                    retry_count=0,
+                    retry_count=step_retry_count,
                     item_kind=item_kind,
                     queue_name=node_queue_name,
                     priority=run.priority,

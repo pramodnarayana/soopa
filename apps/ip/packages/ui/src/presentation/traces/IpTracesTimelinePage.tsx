@@ -3,10 +3,13 @@ import {
   Button,
   Card,
   CardContent,
+  Checkbox,
+  ConfirmActionDialog,
   CopyableIdPill,
   DataTable,
   Input,
   Label,
+  PageHeader,
   ReplayBadge,
   Select,
   SelectContent,
@@ -23,20 +26,21 @@ import {
   useReactTable,
 } from '@tanstack/react-table';
 import { Activity, RotateCcw, Search } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   useBulkReplayMutation,
   useRecentTracesQuery,
   useSearchTracesByCorrelationQuery,
 } from '../../application/use-trace-queries';
+import { IpCapability } from '../../domain/capabilities';
 import { ReplayStage, type ReplayStageValue, TraceStatus } from '../../domain/enums';
+import type { IpTracesSearchParams } from '../../domain/search-params';
 import type { IpTraceLineageItem } from '../../domain/trace';
 import { isReplayStageValue } from '../../domain/type-guards';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 import { LayerTagBadge } from '../shared/FiveLayerStagePill';
-import { IpPageHeader } from '../shared/IpPageHeader';
 import {
   formatRelativeTimestamp,
   formatReplayStageLabel,
@@ -64,6 +68,9 @@ const BULK_STAGE_OPTIONS: readonly ReplayStageValue[] = [
 
 export interface IpTracesTimelinePageProps {
   readonly initialCorrelationQuery?: string;
+  readonly initialStatus?: string;
+  readonly initialReplayedOnly?: boolean;
+  readonly onSearchChange?: (next: IpTracesSearchParams) => void;
 }
 
 function BulkReplayCommandBar({
@@ -76,6 +83,8 @@ function BulkReplayCommandBar({
   readonly onProblem: (problem: ApiProblem | null) => void;
 }) {
   const [stage, setStage] = useState<ReplayStageValue>(ReplayStage.RETRY_DELIVER);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const bulkMutation = useBulkReplayMutation();
 
   if (selectedTraceIds.length === 0) {
@@ -84,17 +93,20 @@ function BulkReplayCommandBar({
 
   const handleBulkReplay = async (): Promise<void> => {
     onProblem(null);
+    setConfirmError(null);
     const res = await bulkMutation.mutateAsync({
       traceIds: selectedTraceIds.slice(0, 100),
       stage,
     });
     if (!res.ok) {
+      setConfirmError(res.error.message);
       onProblem(res.error);
       return;
     }
     toast.success(
       `Replayed ${res.value.replayedCount} trace(s) at ${stage} (${res.value.failedItems.length} skipped).`,
     );
+    setConfirmOpen(false);
     onClearSelection();
   };
 
@@ -130,7 +142,10 @@ function BulkReplayCommandBar({
           type="button"
           size="sm"
           disabled={bulkMutation.isPending}
-          onClick={() => void handleBulkReplay()}
+          onClick={() => {
+            setConfirmError(null);
+            setConfirmOpen(true);
+          }}
         >
           {bulkMutation.isPending ? 'Dispatching...' : 'Execute Bulk Replay'}
         </Button>
@@ -138,19 +153,88 @@ function BulkReplayCommandBar({
           Clear
         </Button>
       </div>
+      <ConfirmActionDialog
+        open={confirmOpen}
+        onOpenChange={(next) => {
+          if (!next) setConfirmError(null);
+          setConfirmOpen(next);
+        }}
+        title="Confirm Bulk Replay"
+        description={
+          <>
+            Dispatch replay at stage <span className="font-mono font-semibold">{stage}</span> for{' '}
+            <span className="font-semibold text-foreground">{selectedTraceIds.length}</span>{' '}
+            selected trace(s)?
+          </>
+        }
+        confirmLabel="Dispatch Replay"
+        pendingLabel="Dispatching..."
+        isPending={bulkMutation.isPending}
+        errorMessage={confirmError}
+        onConfirm={() => void handleBulkReplay()}
+      />
     </div>
   );
 }
 
-export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesTimelinePageProps) {
-  const { navigation } = useIpWorkspace();
+export function IpTracesTimelinePage({
+  initialCorrelationQuery = '',
+  initialStatus,
+  initialReplayedOnly = false,
+  onSearchChange,
+}: IpTracesTimelinePageProps) {
+  const { navigation, hasCapability } = useIpWorkspace();
+  const canReplayTraces = hasCapability(IpCapability.FLOWS_WRITE);
   const [correlationInput, setCorrelationInput] = useState(initialCorrelationQuery);
-  const [statusFilter, setStatusFilter] = useState<string>(STATUS_FILTER_ALL);
-  const [replayedOnly, setReplayedOnly] = useState(false);
+  const [debouncedQuery, setDebouncedQuery] = useState(initialCorrelationQuery.trim());
+  const [prevInitialQuery, setPrevInitialQuery] = useState(initialCorrelationQuery);
+  const [statusFilter, setStatusFilter] = useState<string>(initialStatus ?? STATUS_FILTER_ALL);
+  const [prevInitialStatus, setPrevInitialStatus] = useState(initialStatus);
+  const [replayedOnly, setReplayedOnly] = useState(initialReplayedOnly);
+  const [prevInitialReplayedOnly, setPrevInitialReplayedOnly] = useState(initialReplayedOnly);
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [mutationProblem, setMutationProblem] = useState<ApiProblem | null>(null);
 
-  const trimmedQuery = correlationInput.trim();
+  if (initialCorrelationQuery !== prevInitialQuery) {
+    setPrevInitialQuery(initialCorrelationQuery);
+    setCorrelationInput(initialCorrelationQuery);
+    setDebouncedQuery(initialCorrelationQuery.trim());
+  }
+  if (initialStatus !== prevInitialStatus) {
+    setPrevInitialStatus(initialStatus);
+    setStatusFilter(initialStatus ?? STATUS_FILTER_ALL);
+  }
+  if (initialReplayedOnly !== prevInitialReplayedOnly) {
+    setPrevInitialReplayedOnly(initialReplayedOnly);
+    setReplayedOnly(initialReplayedOnly);
+  }
+
+  const emitSearch = (next: { q: string; status: string; replayedOnly: boolean }): void => {
+    onSearchChange?.({
+      q: next.q.trim() || undefined,
+      status: next.status === STATUS_FILTER_ALL ? undefined : next.status,
+      replayedOnly: next.replayedOnly ? true : undefined,
+    });
+  };
+
+  useEffect(() => {
+    const trimmed = correlationInput.trim();
+    if (!trimmed) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedQuery(trimmed);
+      onSearchChange?.({
+        q: trimmed,
+        status: statusFilter === STATUS_FILTER_ALL ? undefined : statusFilter,
+        replayedOnly: replayedOnly ? true : undefined,
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [correlationInput, onSearchChange, replayedOnly, statusFilter]);
+
+  const trimmedQuery = debouncedQuery;
   const isSearchMode = trimmedQuery.length > 0;
 
   const recentView = useRecentTracesQuery(
@@ -166,31 +250,8 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
   const activeView = isSearchMode ? searchView : recentView;
   const rowsData = useMemo(() => [...(activeView.data ?? [])], [activeView.data]);
 
-  const columns = useMemo<ColumnDef<IpTraceLineageItem>[]>(
-    () => [
-      {
-        id: 'select',
-        header: ({ table }) => (
-          <input
-            type="checkbox"
-            aria-label="Select all traces"
-            checked={table.getIsAllRowsSelected()}
-            onChange={table.getToggleAllRowsSelectedHandler()}
-            onClick={(e) => e.stopPropagation()}
-            className="h-4 w-4 rounded border-border"
-          />
-        ),
-        cell: ({ row }) => (
-          <input
-            type="checkbox"
-            aria-label={`Select trace ${row.original.traceId}`}
-            checked={row.getIsSelected()}
-            onChange={row.getToggleSelectedHandler()}
-            onClick={(e) => e.stopPropagation()}
-            className="h-4 w-4 rounded border-border"
-          />
-        ),
-      },
+  const columns = useMemo<ColumnDef<IpTraceLineageItem>[]>(() => {
+    const baseColumns: ColumnDef<IpTraceLineageItem>[] = [
       {
         accessorKey: 'traceId',
         header: 'Trace ID',
@@ -242,9 +303,41 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
           </span>
         ),
       },
-    ],
-    [],
-  );
+    ];
+
+    if (!canReplayTraces) {
+      return baseColumns;
+    }
+
+    return [
+      {
+        id: 'select',
+        header: ({ table }) => (
+          <Checkbox
+            aria-label="Select all traces"
+            checked={
+              table.getIsAllRowsSelected()
+                ? true
+                : table.getIsSomeRowsSelected()
+                  ? 'indeterminate'
+                  : false
+            }
+            onCheckedChange={(checked) => table.toggleAllRowsSelected(Boolean(checked))}
+            onClick={(e) => e.stopPropagation()}
+          />
+        ),
+        cell: ({ row }) => (
+          <Checkbox
+            aria-label={`Select trace ${row.original.traceId}`}
+            checked={row.getIsSelected()}
+            onCheckedChange={(checked) => row.toggleSelected(Boolean(checked))}
+            onClick={(e) => e.stopPropagation()}
+          />
+        ),
+      },
+      ...baseColumns,
+    ];
+  }, [canReplayTraces]);
 
   const table = useReactTable({
     data: rowsData,
@@ -259,7 +352,7 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
 
   return (
     <div className="space-y-6">
-      <IpPageHeader title="Traces" />
+      <PageHeader title="Traces" />
 
       <ApiProblemBanner
         problem={mutationProblem ?? activeView.problem}
@@ -275,7 +368,13 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
               <Input
                 id="ip-correlation-search"
                 value={correlationInput}
-                onChange={(e) => setCorrelationInput(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setCorrelationInput(next);
+                  if (!next.trim()) {
+                    emitSearch({ q: '', status: statusFilter, replayedOnly });
+                  }
+                }}
                 placeholder="Filter by exact business correlation ID (e.g. MTR-700, ORD-1042)..."
                 className="pl-9 font-mono text-sm"
               />
@@ -284,7 +383,14 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
 
           <div className="space-y-1.5 md:col-span-4">
             <Label>Trace Status</Label>
-            <Select value={statusFilter} onValueChange={setStatusFilter} disabled={isSearchMode}>
+            <Select
+              value={statusFilter}
+              onValueChange={(nextStatus) => {
+                setStatusFilter(nextStatus);
+                emitSearch({ q: correlationInput, status: nextStatus, replayedOnly });
+              }}
+              disabled={isSearchMode}
+            >
               <SelectTrigger aria-label="Filter trace status">
                 <SelectValue />
               </SelectTrigger>
@@ -303,7 +409,10 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
               id="replayed-only-toggle"
               checked={replayedOnly}
               disabled={isSearchMode}
-              onCheckedChange={setReplayedOnly}
+              onCheckedChange={(checked) => {
+                setReplayedOnly(checked);
+                emitSearch({ q: correlationInput, status: statusFilter, replayedOnly: checked });
+              }}
             />
             <Label htmlFor="replayed-only-toggle" className="cursor-pointer text-xs">
               Replayed Only
@@ -312,11 +421,13 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
         </CardContent>
       </Card>
 
-      <BulkReplayCommandBar
-        selectedTraceIds={selectedIds}
-        onClearSelection={() => setRowSelection({})}
-        onProblem={setMutationProblem}
-      />
+      {canReplayTraces ? (
+        <BulkReplayCommandBar
+          selectedTraceIds={selectedIds}
+          onClearSelection={() => setRowSelection({})}
+          onProblem={setMutationProblem}
+        />
+      ) : null}
 
       <DataTable
         table={table}
@@ -327,6 +438,9 @@ export function IpTracesTimelinePage({ initialCorrelationQuery = '' }: IpTracesT
         emptyIcon={<Activity className="h-6 w-6" />}
         emptyTitle={isSearchMode ? `No Traces Matched "${trimmedQuery}"` : 'No Traces Found'}
         emptyDescription="No traces found."
+        getRowHref={
+          navigation.getTraceHref ? (row) => navigation.getTraceHref!(row.traceId) : undefined
+        }
         onRowClick={(row) => navigation.toTraceDetail(row.original.traceId)}
       />
     </div>

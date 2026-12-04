@@ -70,6 +70,14 @@ class SqlAlchemyGlobalEntityMapRepository(
                 GlobalEntityMapModel.source_connection_id == entity_map.source_connection_id,
                 GlobalEntityMapModel.source_entity_id == entity_map.source_entity_id,
             )
+            if entity_map.dest_connection_id is None:
+                fallback_stmt = fallback_stmt.where(
+                    GlobalEntityMapModel.dest_connection_id.is_(None)
+                )
+            else:
+                fallback_stmt = fallback_stmt.where(
+                    GlobalEntityMapModel.dest_connection_id == entity_map.dest_connection_id
+                )
             fallback_res = await self._session.execute(fallback_stmt)
             existing = fallback_res.scalar_one_or_none()
 
@@ -89,11 +97,37 @@ class SqlAlchemyGlobalEntityMapRepository(
         source_connection_id: str,
         source_entity_id: str,
     ) -> GlobalEntityMap | None:
+        stmt = (
+            select(GlobalEntityMapModel)
+            .where(
+                GlobalEntityMapModel.tenant_id == tenant_id,
+                GlobalEntityMapModel.entity_domain == str(entity_domain),
+                GlobalEntityMapModel.source_connection_id == source_connection_id,
+                GlobalEntityMapModel.source_entity_id == source_entity_id,
+            )
+            .order_by(GlobalEntityMapModel.created_at.desc())
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        orm = result.scalar_one_or_none()
+        if orm is None:
+            return None
+        return self._to_domain_model(orm)
+
+    async def get_by_source_and_dest(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+        dest_connection_id: str,
+    ) -> GlobalEntityMap | None:
         stmt = select(GlobalEntityMapModel).where(
             GlobalEntityMapModel.tenant_id == tenant_id,
             GlobalEntityMapModel.entity_domain == str(entity_domain),
             GlobalEntityMapModel.source_connection_id == source_connection_id,
             GlobalEntityMapModel.source_entity_id == source_entity_id,
+            GlobalEntityMapModel.dest_connection_id == dest_connection_id,
         )
         result = await self._session.execute(stmt)
         orm = result.scalar_one_or_none()

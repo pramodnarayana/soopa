@@ -392,6 +392,65 @@ class SftpConnector(BaseConnector):
         finally:
             await asyncio.to_thread(client.close)
 
+    async def read_file(
+        self,
+        *,
+        path: str,
+        public_config: JsonDict,
+        credentials: JsonDict,
+    ) -> Result[bytes, SftpConnectionError | EndpointSecurityViolationError]:
+        """Reads raw bytes from a relative path safely pinned under `base_directory`."""
+        host = str(public_config.get("host", ""))
+        clean_path = path.strip().lstrip("/")
+        if (
+            not clean_path
+            or "\\" in clean_path
+            or any(part in ("", ".", "..") for part in clean_path.split("/"))
+        ):
+            return Result.fail(
+                EndpointSecurityViolationError(
+                    endpoint=host,
+                    message=f"Path traversal or invalid SFTP path rejected: '{path}'",
+                )
+            )
+        client_res = await asyncio.to_thread(self._create_client, public_config, credentials)
+        if client_res.error is not None:
+            return Result.fail(client_res.error)
+        if client_res.value is None:
+            return Result.fail(SftpConnectionError(host=host, message="Failed to connect to SFTP"))
+        client = client_res.value
+        try:
+            sftp = await asyncio.to_thread(client.open_sftp)
+            try:
+                base_dir = str(public_config.get("base_directory", "/")).rstrip("/")
+                target_path = f"{base_dir}/{clean_path}" if base_dir else f"/{clean_path}"
+
+                def _read_sync() -> bytes:
+                    with sftp.file(target_path, "rb") as remote_file:
+                        data: bytes = remote_file.read()
+                        return data
+
+                raw = await asyncio.to_thread(_read_sync)
+                return Result.ok(raw)
+            except (paramiko.SSHException, OSError, ValueError) as exc:
+                return Result.fail(
+                    SftpConnectionError(
+                        host=host,
+                        message=f"Failed to read file '{target_path}' from SFTP: {exc}",
+                    )
+                )
+            finally:
+                await asyncio.to_thread(sftp.close)
+        except (paramiko.SSHException, OSError, ValueError) as exc:
+            return Result.fail(
+                SftpConnectionError(
+                    host=host,
+                    message=f"Failed to open SFTP session: {exc}",
+                )
+            )
+        finally:
+            await asyncio.to_thread(client.close)
+
 
 __all__ = [
     "PayloadNotFoundError",

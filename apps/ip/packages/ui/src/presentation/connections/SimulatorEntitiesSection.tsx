@@ -1,4 +1,4 @@
-import { type ApiProblem, Button, DataTable } from '@soopa/ui';
+import { ApiErrorCode, type ApiProblem, Button, ConfirmActionDialog, DataTable } from '@soopa/ui';
 import { type ColumnDef, getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import { Pencil, Plus, Radio, Trash2 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -8,12 +8,14 @@ import {
   useSimulatePushMutation,
   useSimulatorEntitiesQuery,
 } from '../../application/use-simulator-queries';
+import { IpCapability } from '../../domain/capabilities';
 import {
   PushCadenceMode,
   type PushCadenceModeValue,
   type SimulatorEntity,
 } from '../../domain/simulator';
-import { CreateSimulatorEntityModal } from './CreateSimulatorEntityModal';
+import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
+import { SimulatorEntityFormView } from './SimulatorEntityFormView';
 
 export interface SimulatorEntitiesSectionProps {
   readonly connectionId: string;
@@ -192,8 +194,14 @@ export function SimulatorEntitiesSection({
   connectionId,
   onProblem,
 }: SimulatorEntitiesSectionProps): React.JSX.Element {
-  const [modalOpen, setModalOpen] = useState(false);
+  const { hasCapability } = useIpWorkspace();
+  const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
+  const canTriggerSync = hasCapability(IpCapability.SYNC_TRIGGER);
+  const [formViewOpen, setFormViewOpen] = useState(false);
   const [editingEntity, setEditingEntity] = useState<SimulatorEntity | null>(null);
+  const [entityToDelete, setEntityToDelete] = useState<SimulatorEntity | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [simulatingStreams, setSimulatingStreams] = useState<ReadonlySet<string>>(() => new Set());
   const entitiesView = useSimulatorEntitiesQuery(connectionId);
   const deleteEntityMutation = useDeleteSimulatorEntityMutation(connectionId);
   const simulatePushMutation = useSimulatePushMutation(connectionId);
@@ -206,32 +214,56 @@ export function SimulatorEntitiesSection({
 
   const handleSimulateData = useCallback(
     async (entity: SimulatorEntity): Promise<void> => {
-      onProblem(null);
-      const count = resolveEntityPushBatchCount(entity);
-      const res = await simulatePushMutation.mutateAsync({
-        streamName: entity.entityName,
-        count,
-      });
-      if (!res.ok) {
-        onProblem(res.error);
+      if (simulatingStreams.has(entity.entityName)) {
         return;
       }
-      toast.success(
-        `Simulated data for "${entity.entityName}" (${res.value.recordsPushed} record${res.value.recordsPushed === 1 ? '' : 's'} ingested into L1).`,
-      );
+      onProblem(null);
+      setSimulatingStreams((prev) => new Set([...prev, entity.entityName]));
+      try {
+        const count = resolveEntityPushBatchCount(entity);
+        const res = await simulatePushMutation.mutateAsync({
+          streamName: entity.entityName,
+          count,
+        });
+        if (!res.ok) {
+          onProblem(res.error);
+          return;
+        }
+        toast.success(
+          `Simulated data for "${entity.entityName}" (${res.value.recordsPushed} record${res.value.recordsPushed === 1 ? '' : 's'} ingested into L1).`,
+        );
+      } catch (caught) {
+        onProblem({
+          code: ApiErrorCode.SERVER_ERROR,
+          status: 500,
+          message:
+            caught instanceof Error
+              ? caught.message
+              : 'Unexpected error while triggering simulated data push.',
+        });
+      } finally {
+        setSimulatingStreams((prev) => {
+          const next = new Set(prev);
+          next.delete(entity.entityName);
+          return next;
+        });
+      }
     },
-    [simulatePushMutation, onProblem],
+    [simulatingStreams, simulatePushMutation, onProblem],
   );
 
   const handleDeleteEntity = useCallback(
-    async (entity: SimulatorEntity): Promise<void> => {
+    async (entity: SimulatorEntity): Promise<boolean> => {
       onProblem(null);
+      setDeleteError(null);
       const res = await deleteEntityMutation.mutateAsync(entity.id);
       if (!res.ok) {
+        setDeleteError(res.error.message);
         onProblem(res.error);
-        return;
+        return false;
       }
       toast.success(`Removed entity "${entity.entityName}" from Simulator.`);
+      return true;
     },
     [deleteEntityMutation, onProblem],
   );
@@ -294,57 +326,64 @@ export function SimulatorEntitiesSection({
         meta: { className: 'text-right' },
         cell: ({ row }) => (
           <div className="flex items-center justify-end gap-1.5">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={
-                simulatePushMutation.isPending &&
-                simulatePushMutation.variables?.streamName === row.original.entityName
-              }
-              onClick={() => void handleSimulateData(row.original)}
-              className="h-7 gap-1 px-2 text-xs"
-            >
-              <Radio className="h-3 w-3 text-primary" />
-              <span>{formatSimulateDataButtonLabel(row.original)}</span>
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setEditingEntity(row.original);
-                setModalOpen(true);
-              }}
-              className="h-7 gap-1 px-2 text-xs"
-            >
-              <Pencil className="h-3 w-3" />
-              <span>Edit</span>
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={
-                deleteEntityMutation.isPending && deleteEntityMutation.variables === row.original.id
-              }
-              onClick={() => void handleDeleteEntity(row.original)}
-              className="h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive"
-            >
-              <Trash2 className="h-3 w-3" />
-              <span>Delete</span>
-            </Button>
+            {canTriggerSync ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={simulatingStreams.has(row.original.entityName)}
+                onClick={() => void handleSimulateData(row.original)}
+                className="h-7 gap-1 px-2 text-xs"
+              >
+                <Radio className="h-3 w-3 text-brand-ink" />
+                <span>{formatSimulateDataButtonLabel(row.original)}</span>
+              </Button>
+            ) : null}
+            {canWriteFlows ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setEditingEntity(row.original);
+                    setFormViewOpen(true);
+                  }}
+                  className="h-7 gap-1 px-2 text-xs"
+                >
+                  <Pencil className="h-3 w-3" />
+                  <span>Edit</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={
+                    deleteEntityMutation.isPending &&
+                    deleteEntityMutation.variables === row.original.id
+                  }
+                  onClick={() => {
+                    setDeleteError(null);
+                    setEntityToDelete(row.original);
+                  }}
+                  className="h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>Delete</span>
+                </Button>
+              </>
+            ) : null}
           </div>
         ),
       },
     ],
     [
-      simulatePushMutation.isPending,
-      simulatePushMutation.variables?.streamName,
+      canTriggerSync,
+      canWriteFlows,
+      simulatingStreams,
       handleSimulateData,
       deleteEntityMutation.isPending,
       deleteEntityMutation.variables,
-      handleDeleteEntity,
     ],
   );
 
@@ -354,22 +393,43 @@ export function SimulatorEntitiesSection({
     getCoreRowModel: getCoreRowModel(),
   });
 
+  if (formViewOpen) {
+    return (
+      <SimulatorEntityFormView
+        key={editingEntity?.id ?? 'new'}
+        connectionId={connectionId}
+        editingEntity={editingEntity}
+        onProblem={onProblem}
+        onCancel={() => {
+          setFormViewOpen(false);
+          setEditingEntity(null);
+        }}
+        onEntitySaved={() => {
+          setFormViewOpen(false);
+          setEditingEntity(null);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-base font-semibold text-foreground">Simulator Entities</h2>
-        <Button
-          type="button"
-          size="sm"
-          onClick={() => {
-            setEditingEntity(null);
-            setModalOpen(true);
-          }}
-          className="h-8 gap-1.5 text-xs"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>Create Entity</span>
-        </Button>
+        {canWriteFlows ? (
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              setEditingEntity(null);
+              setFormViewOpen(true);
+            }}
+            className="h-8 gap-1.5 text-xs"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Create Entity</span>
+          </Button>
+        ) : null}
       </div>
 
       <DataTable
@@ -381,17 +441,37 @@ export function SimulatorEntitiesSection({
         emptyTitle="No entities"
       />
 
-      <CreateSimulatorEntityModal
-        open={modalOpen}
-        onOpenChange={(nextOpen) => {
-          setModalOpen(nextOpen);
-          if (!nextOpen) {
-            setEditingEntity(null);
+      <ConfirmActionDialog
+        open={entityToDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleteError(null);
+            setEntityToDelete(null);
           }
         }}
-        connectionId={connectionId}
-        editingEntity={editingEntity}
-        onProblem={onProblem}
+        title="Delete Simulator Entity"
+        description={
+          <>
+            Remove simulated entity{' '}
+            <span className="font-mono font-semibold text-foreground">
+              {entityToDelete?.entityName}
+            </span>{' '}
+            from this Simulator connection?
+          </>
+        }
+        confirmLabel="Delete Entity"
+        pendingLabel="Deleting..."
+        isPending={deleteEntityMutation.isPending}
+        errorMessage={deleteError}
+        onConfirm={() => {
+          if (entityToDelete) {
+            void handleDeleteEntity(entityToDelete).then((succeeded) => {
+              if (succeeded) {
+                setEntityToDelete(null);
+              }
+            });
+          }
+        }}
       />
     </div>
   );

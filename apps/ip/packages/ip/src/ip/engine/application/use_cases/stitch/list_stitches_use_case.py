@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import structlog
 
-from ip.engine.application.use_cases.stitch.dtos import StitchSummaryDTO, to_stitch_dto
+from ip.engine.application.use_cases.stitch.responses import StitchSummaryDTO, to_stitch_dto
 from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchCatalogRegistryPort
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort

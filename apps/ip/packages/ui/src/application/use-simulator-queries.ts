@@ -1,4 +1,11 @@
-import { type ApiProblem, ok, type Result } from '@soopa/ui';
+import {
+  type ApiProblem,
+  ok,
+  type PlatformResultQueryView,
+  projectPlatformResultQuery,
+  type Result,
+  recordPlatformMutationOutcome,
+} from '@soopa/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { DiscoveredCatalog } from '../domain/connection';
 import type {
@@ -8,14 +15,12 @@ import type {
   UpdateSimulatorEntityInput,
 } from '../domain/simulator';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
-import { logResultOutcome } from './mutation-telemetry';
 import { ipQueryKeys } from './query-keys';
-import { type IpQueryView, projectResultQuery } from './result-query-state';
 
 export function useSimulatorEntitiesQuery(
   connectionId: string | null | undefined,
   enabled: boolean = true,
-): IpQueryView<readonly SimulatorEntity[]> {
+): PlatformResultQueryView<readonly SimulatorEntity[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const resolvedConnectionId = connectionId?.trim() ?? '';
   const query = useQuery({
@@ -24,7 +29,7 @@ export function useSimulatorEntitiesQuery(
       repositories.simulator.listEntities(tenantId, resolvedConnectionId, signal),
     enabled: Boolean(tenantId && resolvedConnectionId && enabled),
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useCreateSimulatorEntityMutation(connectionId: string | null | undefined) {
@@ -35,11 +40,14 @@ export function useCreateSimulatorEntityMutation(connectionId: string | null | u
     mutationFn: (input: CreateSimulatorEntityInput) =>
       repositories.simulator.createEntity(tenantId, resolvedConnectionId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_simulator.create_entity', res, {
-        connection_id: resolvedConnectionId,
-        entity_name: variables.entityName,
-      });
-      if (res.ok && resolvedConnectionId) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_simulator.create_entity', res, {
+          connection_id: resolvedConnectionId,
+          entity_name: variables.entityName,
+        }) &&
+        res.ok &&
+        resolvedConnectionId
+      ) {
         queryClient.setQueryData<Result<readonly SimulatorEntity[], ApiProblem>>(
           ipQueryKeys.simulator.entities(tenantId, resolvedConnectionId),
           (previous) => {
@@ -72,11 +80,14 @@ export function useUpdateSimulatorEntityMutation(connectionId: string | null | u
       readonly input: UpdateSimulatorEntityInput;
     }) => repositories.simulator.updateEntity(tenantId, resolvedConnectionId, entityId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_simulator.update_entity', res, {
-        connection_id: resolvedConnectionId,
-        entity_id: variables.entityId,
-      });
-      if (res.ok && resolvedConnectionId) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_simulator.update_entity', res, {
+          connection_id: resolvedConnectionId,
+          entity_id: variables.entityId,
+        }) &&
+        res.ok &&
+        resolvedConnectionId
+      ) {
         queryClient.setQueryData<Result<readonly SimulatorEntity[], ApiProblem>>(
           ipQueryKeys.simulator.entities(tenantId, resolvedConnectionId),
           (previous) => {
@@ -103,11 +114,13 @@ export function useDeleteSimulatorEntityMutation(connectionId: string | null | u
     mutationFn: (entityId: string) =>
       repositories.simulator.deleteEntity(tenantId, resolvedConnectionId, entityId),
     onSuccess: (res, entityId) => {
-      logResultOutcome(logger, 'ip_simulator.delete_entity', res, {
-        connection_id: resolvedConnectionId,
-        entity_id: entityId,
-      });
-      if (res.ok && resolvedConnectionId) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_simulator.delete_entity', res, {
+          connection_id: resolvedConnectionId,
+          entity_id: entityId,
+        }) &&
+        resolvedConnectionId
+      ) {
         let deletedEntityName: string | undefined;
         queryClient.setQueryData<Result<readonly SimulatorEntity[], ApiProblem>>(
           ipQueryKeys.simulator.entities(tenantId, resolvedConnectionId),
@@ -147,23 +160,22 @@ export function useSimulatePushMutation(connectionId: string) {
     mutationFn: (input: SimulatePushInput) =>
       repositories.simulator.simulatePush(tenantId, connectionId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_simulator.simulate_push', res, {
-        connection_id: connectionId,
-        stream_name: variables.streamName,
-        count: variables.count ?? 1,
-      });
-      if (res.ok) {
-        const invalidate = () => {
-          void queryClient.invalidateQueries({
-            queryKey: ipQueryKeys.traces.all(tenantId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: ipQueryKeys.records.all(tenantId),
-          });
-        };
-        invalidate();
-        setTimeout(invalidate, 500);
-        setTimeout(invalidate, 1500);
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_simulator.simulate_push', res, {
+          connection_id: connectionId,
+          stream_name: variables.streamName,
+          count: variables.count ?? 1,
+        })
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: ipQueryKeys.traces.all(tenantId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ipQueryKeys.records.all(tenantId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ipQueryKeys.dashboard.all(tenantId),
+        });
       }
     },
   });

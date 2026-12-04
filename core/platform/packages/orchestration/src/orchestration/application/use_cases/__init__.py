@@ -18,6 +18,11 @@ from orchestration.application.use_cases.fail_step_use_case import (
     FailStepResultDTO,
     FailStepUseCase,
 )
+from orchestration.application.use_cases.job_handler_executor import (
+    ExecuteJobWorkerTickCommand,
+    JobHandlerExecutor,
+    JobWorkerTickResultDTO,
+)
 from orchestration.application.use_cases.operator_actions_use_case import (
     CancelRunCommand,
     CancelRunResultDTO,
@@ -56,9 +61,12 @@ __all__ = [
     "CompleteStepCommand",
     "CompleteStepResultDTO",
     "CompleteStepUseCase",
+    "ExecuteJobWorkerTickCommand",
     "FailStepCommand",
     "FailStepResultDTO",
     "FailStepUseCase",
+    "JobHandlerExecutor",
+    "JobWorkerTickResultDTO",
     "ReapExpiredLeasesCommand",
     "ReapExpiredLeasesResultDTO",
     "ReapExpiredLeasesUseCase",

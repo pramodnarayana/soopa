@@ -34,8 +34,6 @@ class IpEventType(StrEnum):
     STITCH_REGISTERED = "ip.stitch.registered"
     STITCH_UPDATED = "ip.stitch.updated"
     STITCH_DELETED = "ip.stitch.deleted"
-    STITCH_TASK_CONFIG_SAVED = "ip.stitch_task_config.saved"
-    STITCH_TASK_CONFIG_DELETED = "ip.stitch_task_config.deleted"
     MAPPING_SPEC_SAVED = "ip.mapping_spec.saved"
     MAPPING_SPEC_DELETED = "ip.mapping_spec.deleted"
     CONNECTION_POLICY_SAVED = "ip.connection_policy.saved"
@@ -49,6 +47,7 @@ class IpEventType(StrEnum):
     INTERVAL_BATCH_INGESTED = "ip.interval_batch.ingested"
     INTERVAL_BATCH_PROCESSED = "ip.interval_batch.processed"
     FEEDER_OUTAGE_DETECTED = "ip.feeder_outage.detected"
+    GEM_MAPPING_CREATED = "ip.gem.mapping_created"
 
 
 class IpIdPrefix(StrEnum):
@@ -78,6 +77,7 @@ class IpIdPrefix(StrEnum):
     SYNC_RUN = "ip_sync"
     TRANSFORMATION = "ip_xfrm"
     STITCH = "ip_stch"
+    STITCH_ROUTING_DECISION = "ip_srd"
     STITCH_TASK_CONFIG = "ip_stc"
     MAPPING_SPEC = "ip_fmap"
     NORMALIZATION_LEDGER = "ip_nlg"
@@ -114,10 +114,12 @@ class PipelineStage(StrEnum):
 
 
 class IpConfigEntityType(StrEnum):
-    """Canonical entity types streamed over IP Dynamic Watch."""
+    """Canonical entity types streamed over IP Dynamic Watch in REPLICATION_GRAPH order."""
 
-    STITCH = "STITCH"
+    CONNECTION = "CONNECTION"
     MAPPING_SPEC = "MAPPING_SPEC"
+    CONNECTION_POLICY = "CONNECTION_POLICY"
+    STITCH = "STITCH"
 
 
 IP_CONFIG_APP_ID = "ip"

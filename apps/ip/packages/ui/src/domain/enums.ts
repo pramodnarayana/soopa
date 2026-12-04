@@ -194,8 +194,11 @@ export type StitchNodeKindValue =
 
 export const StitchRunStatus = {
   PENDING: 'PENDING',
+  READY: 'READY',
   RUNNING: 'RUNNING',
   WAITING: 'WAITING',
+  WAITING_ON_DEPENDENCY: 'WAITING_ON_DEPENDENCY',
+  SKIPPED: 'SKIPPED',
   SUCCEEDED: 'SUCCEEDED',
   FAILED: 'FAILED',
   CANCELLED: 'CANCELLED',
@@ -203,6 +206,31 @@ export const StitchRunStatus = {
 export type StitchRunStatusValue =
   | (typeof StitchRunStatus)[keyof typeof StitchRunStatus]
   | (string & {});
+
+export const StitchRoutingOutcome = {
+  MATCHED: 'MATCHED',
+  FILTERED: 'FILTERED',
+  FAILED: 'FAILED',
+} as const;
+export type StitchRoutingOutcomeValue =
+  | (typeof StitchRoutingOutcome)[keyof typeof StitchRoutingOutcome]
+  | (string & {});
+
+export const FilterOperator = {
+  EQ: 'EQ',
+  NEQ: 'NEQ',
+  IN: 'IN',
+  NOT_IN: 'NOT_IN',
+  GT: 'GT',
+  GTE: 'GTE',
+  LT: 'LT',
+  LTE: 'LTE',
+  CONTAINS: 'CONTAINS',
+  STARTS_WITH: 'STARTS_WITH',
+  EXISTS: 'EXISTS',
+  IS_NON_EMPTY: 'IS_NON_EMPTY',
+} as const;
+export type FilterOperatorValue = (typeof FilterOperator)[keyof typeof FilterOperator];
 
 export const StagePosture = {
   HEALTHY: 'HEALTHY',

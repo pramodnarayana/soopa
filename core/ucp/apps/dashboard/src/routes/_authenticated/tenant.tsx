@@ -51,8 +51,9 @@ function TenantSidebar({ subscriptions }: { subscriptions: string[] }) {
           <div className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground/80">
             Integration Platform
           </div>
+          <NavItem icon={LayoutDashboard} label="IP Overview" to="/tenant/ip" exact />
           <NavItem icon={LayoutGrid} label="Connections" to="/tenant/ip/connections" />
-          <NavItem icon={Workflow} label="Stitches / Workflows" to="/tenant/ip/stitches" />
+          <NavItem icon={Workflow} label="Stitches" to="/tenant/ip/stitches" />
           <NavItem icon={Database} label="Data Explorer" to="/tenant/ip/data-explorer" />
         </div>
       )}

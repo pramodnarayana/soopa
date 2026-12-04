@@ -3,23 +3,31 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
+from config_sync.domain.checksum import compute_payload_checksum
+from config_sync.domain.enums import ConfigChangeAction
 from ip.engine.adapters.outbound.database.base_repository import GlobalSqlAlchemyRepository
 from ip.engine.adapters.outbound.database.models.control_plane import (
     ConnectionEntityRecord,
     ConnectionRecord,
     SyncRunRecord,
 )
+from ip.engine.domain.config_payloads import connection_to_config_payload
 from ip.engine.domain.connection.connection import Connection
 from ip.engine.domain.connection.enums import (
     AuthType,
     ConnectionStatus,
 )
+from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
 from ip.engine.domain.exceptions import DuplicateConnectionFingerprintError, Result
 from ip.engine.ports.outbound.connection_repository_port import ConnectionRepositoryPort
 from seedwork.domain.types import JsonDict
+from seedwork.id_registry import SystemIdPrefix
+from seedwork.utils import generate_id
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from database.config_changelog import record_config_changelog_entry
 
 
 class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepositoryPort):
@@ -131,6 +139,18 @@ class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepos
                 )
             raise
 
+        payload = connection_to_config_payload(connection)
+        await record_config_changelog_entry(
+            self._session,
+            event_id=generate_id(SystemIdPrefix.GENERIC),
+            app_id=IP_CONFIG_APP_ID,
+            tenant_id=connection.tenant_id,
+            entity_type=IpConfigEntityType.CONNECTION.value,
+            entity_id=connection.id,
+            action=ConfigChangeAction.UPSERT.value,
+            checksum=compute_payload_checksum(payload),
+            payload=dict(payload),
+        )
         return Result.ok(connection)
 
     async def get_by_id(self, connection_id: str) -> Connection | None:
@@ -179,6 +199,11 @@ class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepos
         result = await self._session.execute(stmt)
         return [self._to_domain_model(r) for r in result.scalars().all()]
 
+    async def list_statuses_by_tenant(self, tenant_id: str) -> Sequence[ConnectionStatus]:
+        stmt = select(ConnectionRecord.status).where(ConnectionRecord.tenant_id == tenant_id)
+        result = await self._session.execute(stmt)
+        return [ConnectionStatus(raw_status) for raw_status in result.scalars().all()]
+
     async def delete(self, connection: Connection) -> None:
         """Drains aggregate domain events into Outbox and permanently deletes the connection record and its child references."""
         self._drain_events(connection, default_tenant_id=connection.tenant_id)
@@ -193,6 +218,17 @@ class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepos
         stmt = delete(ConnectionRecord).where(ConnectionRecord.id == connection.id)
         await self._session.execute(stmt)
         await self._session.flush()
+        await record_config_changelog_entry(
+            self._session,
+            event_id=generate_id(SystemIdPrefix.GENERIC),
+            app_id=IP_CONFIG_APP_ID,
+            tenant_id=connection.tenant_id,
+            entity_type=IpConfigEntityType.CONNECTION.value,
+            entity_id=connection.id,
+            action=ConfigChangeAction.DELETE.value,
+            checksum=compute_payload_checksum({}),
+            payload={},
+        )
 
     async def delete_by_id(self, connection_id: str) -> None:
         await self._session.execute(
@@ -203,6 +239,22 @@ class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepos
         await self._session.execute(
             delete(SyncRunRecord).where(SyncRunRecord.connection_id == connection_id)
         )
-        stmt = delete(ConnectionRecord).where(ConnectionRecord.id == connection_id)
-        await self._session.execute(stmt)
+        stmt = (
+            delete(ConnectionRecord)
+            .where(ConnectionRecord.id == connection_id)
+            .returning(ConnectionRecord.tenant_id)
+        )
+        deleted_tenant_id = (await self._session.execute(stmt)).scalar_one_or_none()
         await self._session.flush()
+        if deleted_tenant_id is not None:
+            await record_config_changelog_entry(
+                self._session,
+                event_id=generate_id(SystemIdPrefix.GENERIC),
+                app_id=IP_CONFIG_APP_ID,
+                tenant_id=deleted_tenant_id,
+                entity_type=IpConfigEntityType.CONNECTION.value,
+                entity_id=connection_id,
+                action=ConfigChangeAction.DELETE.value,
+                checksum=compute_payload_checksum({}),
+                payload={},
+            )

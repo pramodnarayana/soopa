@@ -239,8 +239,7 @@ depends_on = []
 [[modules]]
 path = "ip.engine.domain"
 depends_on = [
-    "strace.domain",
-    "ip.sdk"
+    "strace.domain"
 ]
 
 [[modules]]
@@ -250,8 +249,7 @@ depends_on = [
     "orchestration.domain",
     "orchestration.ports",
     "strace.domain",
-    "strace.ports",
-    "ip.sdk"
+    "strace.ports"
 ]
 
 [[modules]]
@@ -265,8 +263,7 @@ depends_on = [
     "orchestration.application",
     "strace.domain",
     "strace.ports",
-    "strace.application",
-    "ip.sdk"
+    "strace.application"
 ]
 
 [[modules]]
@@ -276,11 +273,11 @@ depends_on = [
     "ip.engine.ports",
     "ip.engine.application",
     "ip.engine.settings",
-    "ip.sdk",
     "security",
     "database.models",
     "shttp",
     "sftp",
+    "storage",
     "orchestration.domain",
     "orchestration.ports",
     "orchestration.application",
@@ -316,7 +313,8 @@ depends_on = [
 path = "ip.engine.adapters.outbound.database.migrations"
 depends_on = [
     "ip.engine.adapters",
-    "ip.engine.ports"
+    "ip.engine.ports",
+    "identity.domain"
 ]
 
 [[modules]]
@@ -328,7 +326,8 @@ depends_on = [
     "ip.engine.adapters.inbound.api",
     "ip.engine.adapters.outbound.database.migrations",
     "ip.sdk",
-    "identity"
+    "identity",
+    "orchestration.domain"
 ]
 
 [[modules]]
@@ -357,7 +356,9 @@ path = "ip.solutions.registry_loader"
 depends_on = [
     "ip.engine.domain",
     "ip.engine.ports",
+    "ip.engine.adapters",
     "ip.solutions.domains",
+    "identity",
     "orchestration.domain",
     "orchestration.ports",
     "orchestration.application"
@@ -371,7 +372,6 @@ depends_on = [
     "ip.engine.application",
     "ip.engine.adapters",
     "ip.engine.settings",
-    "ip.sdk",
     "database.models",
     "security",
     "shttp",
@@ -411,6 +411,7 @@ depends_on = [
     "ip.solutions.domains",
     "ip.solutions.registry_loader",
     "ip.solutions.transformers",
+    "orchestration.domain",
     "shttp"
 ]
 

@@ -178,7 +178,7 @@
    * background (6%) -> sidebar (8%) -> card (10%) -> popover (15%)
    */
   .dark,
-  .dark[data-product-theme='ip'] {
+  :root.dark[data-product-theme='ip'] {
     color-scheme: dark;
     accent-color: var(--primary);
 
@@ -268,7 +268,8 @@
 
   @media (forced-colors: active) {
     :root,
-    :root[data-product-theme='ip'] {
+    :root[data-product-theme='ip'],
+    :root.dark[data-product-theme='ip'] {
       --background: Canvas;
       --foreground: CanvasText;
       --card: Canvas;
@@ -277,13 +278,21 @@
       --popover-foreground: CanvasText;
       --primary: Highlight;
       --primary-foreground: HighlightText;
+      --brand-ink: LinkText;
+      --accent: Canvas;
+      --accent-foreground: CanvasText;
       --border: ButtonBorder;
       --input: ButtonBorder;
       --ring: Highlight;
       --muted-foreground: GrayText;
       --sidebar: Canvas;
       --sidebar-foreground: CanvasText;
+      --sidebar-primary: Highlight;
+      --sidebar-primary-foreground: HighlightText;
+      --sidebar-accent: Canvas;
+      --sidebar-accent-foreground: CanvasText;
       --sidebar-border: ButtonBorder;
+      --sidebar-ring: Highlight;
     }
   }
 }

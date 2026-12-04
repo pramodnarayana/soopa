@@ -16,7 +16,6 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
-    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -212,6 +211,7 @@ class StitchRecord(IpGlobalBase):
             "canonical_event_type",
         ),
         Index("ix_ip_stitches_target_workflow", "target_workflow_id"),
+        Index("ix_ip_stitches_target_connection_id", "target_connection_id"),
         Index(
             "uq_ip_stitches_concrete_id",
             "id",
@@ -231,13 +231,24 @@ class StitchRecord(IpGlobalBase):
     description: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=text("''")
     )
-    mapping_spec_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    filter_conditions: Mapped[JsonDict] = mapped_column(
-        JSONB,
-        nullable=False,
-        default=dict,
-        server_default=text("'{}'::jsonb"),
+    target_connection_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("ip.connections.id", ondelete="RESTRICT"),
+        nullable=True,
     )
+    mapping_spec_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("ip.mapping_specs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    condition: Mapped[JsonDict | None] = mapped_column(JSONB, nullable=True)
+    idempotency_key_field: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=text("''")
+    )
+    concurrency_key_field: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=text("''")
+    )
+    linked_stitch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -399,6 +410,13 @@ class ConnectionPolicyRecord(IpGlobalBase):
 
     __tablename__ = "connection_policies"
     __table_args__ = (
+        UniqueConstraint("connection_id", name="uq_ip_conn_policies_conn_id"),
+        CheckConstraint("max_query_window_days > 0", name="chk_ip_cpol_window_days"),
+        CheckConstraint("min_query_window_minutes > 0", name="chk_ip_cpol_min_window_minutes"),
+        CheckConstraint("max_entities_per_call > 0", name="chk_ip_cpol_max_entities"),
+        CheckConstraint("max_records_per_batch > 0", name="chk_ip_cpol_max_records"),
+        CheckConstraint("max_concurrency > 0", name="chk_ip_cpol_concurrency"),
+        CheckConstraint("rate_limit_rpm > 0", name="chk_ip_cpol_rpm"),
         Index("idx_ip_conn_policies_lookup", "tenant_id", "connection_id"),
         {"schema": "ip"},
     )
@@ -409,7 +427,6 @@ class ConnectionPolicyRecord(IpGlobalBase):
         String(64),
         ForeignKey("ip.connections.id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
     )
     max_query_window_days: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     max_query_window_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -435,46 +452,6 @@ class ConnectionPolicyRecord(IpGlobalBase):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
-class StitchTaskConfigRecord(IpGlobalBase):
-    """Database record representation of the ip.stitch_task_configs table."""
-
-    __tablename__ = "stitch_task_configs"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["stitch_id", "tenant_id"],
-            ["ip.stitches.id", "ip.stitches.tenant_id"],
-            ondelete="CASCADE",
-            name="fk_ip_stitch_task_configs_stitch",
-        ),
-        UniqueConstraint(
-            "tenant_id", "stitch_id", "node_key", name="uq_ip_stitch_task_config_node"
-        ),
-        Index("idx_ip_stitch_task_configs_lookup", "tenant_id", "stitch_id", "node_key"),
-        {"schema": "ip"},
-    )
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    stitch_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    node_key: Mapped[str] = mapped_column(String(64), nullable=False)
-    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
-    heartbeat_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=15)
-    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
-    initial_delay_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
-    backoff_multiplier: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
-    max_delay_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=60.0)
-    queue_name: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
-    max_in_flight_tasks: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
-    failure_disposition: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="RETRY_THEN_QUARANTINE"
-    )
-    quarantine_stream_name: Mapped[str | None] = mapped_column(
-        String(128), nullable=True, default="dead_letter_records"
-    )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
 __all__ = [
     "ConnectionEntityRecord",
     "ConnectionPolicyRecord",
@@ -482,7 +459,6 @@ __all__ = [
     "IpOutboxRecord",
     "MappingSpecRecord",
     "StitchRecord",
-    "StitchTaskConfigRecord",
     "SyncRunRecord",
     "TransformationRecord",
     "WebhookEndpointRecord",

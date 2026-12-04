@@ -1,4 +1,4 @@
-"""Unit tests for DeliverOutboundRecordUseCase (L5) and ExecuteHttpActionStepHandler (L4->L5)."""
+"""Unit tests for DeliverOutboundRecordUseCase (L5)."""
 
 from __future__ import annotations
 
@@ -16,15 +16,11 @@ from helpers.delivery_fakes import (
     seed_oauth2_connection,
 )
 from ip.engine.adapters.outbound.auth.token_refresh_lock import InMemoryTokenRefreshLockAdapter
-from ip.engine.adapters.outbound.stitches.handlers import ExecuteHttpActionStepHandler
 from ip.engine.application.use_cases.connections.token_manager_service import TokenManagerService
 from ip.engine.application.use_cases.delivery.deliver_outbound_record_use_case import (
     DeliverOutboundBatchCommand,
     DeliverOutboundRecordCommand,
     DeliverOutboundRecordUseCase,
-)
-from ip.engine.application.use_cases.delivery.stage_outbound_delivery_use_case import (
-    StageOutboundDeliveryUseCase,
 )
 from ip.engine.domain.constants import REDACTED_SECRET_VALUE
 from ip.engine.domain.dispatch.enums import (
@@ -37,8 +33,6 @@ from ip.engine.domain.exceptions import UpstreamHttpError
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.events import InboundRecordCreatedEvent
 from ip.engine.ports.outbound.connector_port import WriteResultDTO
-from orchestration.domain.constants import StepFailureCode
-from orchestration.domain.failures import TerminalFailure
 from orchestration.ports.inbound.step_handler_port import StepContext
 from seedwork.domain.types import JsonDict
 
@@ -442,58 +436,6 @@ async def test_deliver_outbound_record_quarantines_exhausted_5xx_retries() -> No
     assert outcome_503.status is OutboundDispatchStatus.FAILED
     assert outcome_503.was_quarantined is True
     assert len(dp_uow.quarantine_records.records) == 1
-
-
-@pytest.mark.asyncio
-async def test_execute_http_action_step_handler_maps_missing_connection_to_terminal() -> None:
-    cp_uow = FakeControlPlaneUnitOfWork()
-    dp_uow = FakeDataPlaneUnitOfWork()
-    stager = StageOutboundDeliveryUseCase(
-        control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
-    )
-    handler = ExecuteHttpActionStepHandler(
-        delivery_stager=stager,
-        outbound_lookup=dp_uow.outbound_records,
-    )
-
-    missing_res = await handler.execute(_make_step_context(), _make_step_input("conn_missing_999"))
-    assert missing_res.is_err
-    err_missing = missing_res.unwrap_err()
-    assert isinstance(err_missing, TerminalFailure)
-    assert err_missing.code is StepFailureCode.VALIDATION_REJECTED
-
-
-@pytest.mark.asyncio
-async def test_execute_http_action_step_handler_reconciles_staged_record_after_crash() -> None:
-    cp_uow = FakeControlPlaneUnitOfWork()
-    dp_uow = FakeDataPlaneUnitOfWork()
-    cipher = FakeCipher()
-    conn = seed_oauth2_connection(cp_uow, cipher, expires_offset_seconds=3600.0)
-    stager = StageOutboundDeliveryUseCase(
-        control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
-    )
-    handler = ExecuteHttpActionStepHandler(
-        delivery_stager=stager,
-        outbound_lookup=dp_uow.outbound_records,
-    )
-
-    step_ctx = _make_step_context()
-    step_input = _make_step_input(conn.id)
-    ok_res = await handler.execute(step_ctx, step_input)
-    assert ok_res.is_ok
-    assert ok_res.unwrap()["status"] == OutboundDispatchStatus.PENDING.value
-
-    reconcile_res = await handler.reconcile(step_ctx, step_input)
-    assert reconcile_res.is_ok
-    reconcile_outcome = reconcile_res.unwrap()
-    assert reconcile_outcome.found is True
-    assert reconcile_outcome.adopted_output is not None
-    assert reconcile_outcome.adopted_output["status"] == OutboundDispatchStatus.PENDING.value
-    assert reconcile_outcome.adopted_output["was_deduplicated"] is True
 
 
 @pytest.mark.asyncio

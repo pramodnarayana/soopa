@@ -18,6 +18,7 @@ from ip.engine.domain.normalization.ledger import NormalizationRejectionEntry
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord, ReplicaRejection
+from ip.engine.domain.stitch.routing_decision import StitchRoutingDecision
 from ip.engine.domain.trace import IpTraceStatus
 from ip.engine.ports.outbound.connector_port import AppSpecDTO
 
@@ -132,6 +133,7 @@ class IpTraceDTO:
     normalization_rejections: tuple[NormalizationRejectionEntry, ...] = ()
     entity_mappings: tuple[GlobalEntityMap, ...] = ()
     outbound_records: tuple[OutboundRecord, ...] = ()
+    stitch_routing_decisions: tuple[StitchRoutingDecision, ...] = ()
     trace_events: tuple[TraceEvent, ...] = ()
 
 
