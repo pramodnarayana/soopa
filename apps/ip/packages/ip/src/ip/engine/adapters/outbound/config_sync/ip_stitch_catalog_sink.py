@@ -68,8 +68,9 @@ def _payload_to_stitch(entity_id: str, tenant_id: str, payload: JsonDict) -> Sti
     raw_mapping_spec = payload.get("mapping_spec_id")
     raw_linked = payload.get("linked_stitch_id")
     raw_active = payload.get("is_active", True)
-    resolved_id = str(payload.get("id") or entity_id)
-    resolved_tenant = str(payload.get("tenant_id") or tenant_id)
+    # Envelope identity is authoritative; inner payload must never override tenant or entity scope.
+    resolved_id = entity_id
+    resolved_tenant = tenant_id
     return Stitch(
         id=resolved_id,
         tenant_id=resolved_tenant,
@@ -109,8 +110,8 @@ def _payload_to_connection_metadata(
     raw_public = payload.get("public_config")
     public_config: JsonDict = dict(raw_public) if isinstance(raw_public, dict) else {}
     return SyncedConnectionMetadataDTO(
-        id=str(payload.get("id") or entity_id),
-        tenant_id=str(payload.get("tenant_id") or tenant_id),
+        id=entity_id,
+        tenant_id=tenant_id,
         app_id=str(payload.get("app_id") or ""),
         name=str(payload.get("name") or ""),
         auth_type=auth_type,
@@ -160,8 +161,8 @@ def _payload_to_connection_policy(
     raw_enabled = payload.get("is_enabled", True)
     raw_wildcard = payload.get("supports_wildcard_queries", False)
     return SyncedConnectionPolicyDTO(
-        id=str(payload.get("id") or entity_id),
-        tenant_id=str(payload.get("tenant_id") or tenant_id),
+        id=entity_id,
+        tenant_id=tenant_id,
         connection_id=str(payload.get("connection_id") or ""),
         max_query_window_days=_as_int(payload.get("max_query_window_days"), 1),
         max_query_window_hours=max_hours,

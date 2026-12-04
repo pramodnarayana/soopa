@@ -22,7 +22,9 @@ pytestmark = pytest.mark.integration
 def test_domain_migration_modules_claim_every_tenant_table_uniquely() -> None:
     """Verifies that every table in IpTenantBase.metadata is owned by exactly one domain branch."""
     all_metadata_tables = set(IpTenantBase.registry.metadata.tables.keys())
-    assert len(all_metadata_tables) == 21
+    expected_declared_count = sum(len(module.owned_tables) for module in DOMAIN_MIGRATION_MODULES)
+    assert len(all_metadata_tables) == expected_declared_count
+    assert "ip_stitch_routing_decisions" in all_metadata_tables
 
     branch_labels: set[str] = set()
     claimed_tables: set[str] = set()
@@ -119,6 +121,7 @@ async def test_tenant_domain_migrations_downgrade_isolation(
         assert "normalized_records" in existing_tables
         assert "global_entity_map" in existing_tables
         assert "outbound_records" in existing_tables
+        assert "ip_stitch_routing_decisions" in existing_tables
 
         # TMS tables must remain intact
         assert "tms_loads" in existing_tables
