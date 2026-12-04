@@ -1,4 +1,5 @@
 import type { CatalogAppsFilter } from '../domain/catalog';
+import type { IpDashboardWindow } from '../domain/dashboard';
 import type { ListMappingSpecsFilter } from '../domain/mapping-spec';
 import type { ListStitchRunsFilter } from '../domain/stitch';
 import type { ListRecentTracesFilter } from '../domain/trace';
@@ -17,6 +18,11 @@ import type {
 
 export const ipQueryKeys = {
   all: ['ip'] as const,
+  dashboard: {
+    all: (tenantId: string) => ['ip', 'tenant', tenantId, 'dashboard'] as const,
+    summary: (tenantId: string, window: IpDashboardWindow) =>
+      ['ip', 'tenant', tenantId, 'dashboard', 'summary', window] as const,
+  },
   catalog: {
     all: (tenantId: string) => ['ip', 'tenant', tenantId, 'catalog'] as const,
     apps: (tenantId: string, filter?: CatalogAppsFilter) =>
@@ -70,6 +76,9 @@ export const ipQueryKeys = {
       ['ip', 'tenant', tenantId, 'transformations', 'connection', connectionId, stream] as const,
   },
   stitches: {
+    handlers: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'handlers'] as const,
+    handler: (tenantId: string, handlerId: string) =>
+      ['ip', 'tenant', tenantId, 'stitches', 'handler', handlerId] as const,
     definitions: (tenantId: string) =>
       ['ip', 'tenant', tenantId, 'stitches', 'definitions'] as const,
     definition: (tenantId: string, workflowId: string, version?: number) =>
@@ -85,6 +94,7 @@ export const ipQueryKeys = {
     list: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'list'] as const,
     detail: (tenantId: string, stitchId: string) =>
       ['ip', 'tenant', tenantId, 'stitches', 'detail', stitchId] as const,
+    runsAll: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'runs'] as const,
     runs: (tenantId: string, filter?: ListStitchRunsFilter) =>
       [
         'ip',
@@ -101,6 +111,7 @@ export const ipQueryKeys = {
       ['ip', 'tenant', tenantId, 'stitches', 'run', runId] as const,
   },
   mappingSpecs: {
+    all: (tenantId: string) => ['ip', 'tenant', tenantId, 'mapping-specs'] as const,
     list: (tenantId: string, filter?: ListMappingSpecsFilter) =>
       [
         'ip',
@@ -231,6 +242,7 @@ export const ipQueryKeys = {
         tenantId,
         'intervals',
         'tou-rollups',
+        params.connectionId ?? '__ALL__',
         params.serviceDate,
         params.feederId ?? '__ALL__',
         params.sourceDeviceId ?? '__ALL__',

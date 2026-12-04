@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { StitchRoutingOutcome } from '../../../domain/enums';
 
 const JsonPrimitiveWireSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 const JsonRecordWireSchema = z.record(z.string(), z.unknown());
@@ -151,6 +152,23 @@ export const OutboundRecordWireSchema = z.object({
   sent_at: z.string(),
 });
 
+export const StitchRoutingDecisionWireSchema = z.object({
+  id: z.string(),
+  tenant_id: z.string(),
+  trace_id: z.string(),
+  correlation_id: z.string().nullable().optional().default(null),
+  stitch_id: z.string(),
+  canonical_event_type: z.string(),
+  outcome: z.enum([
+    StitchRoutingOutcome.MATCHED,
+    StitchRoutingOutcome.FILTERED,
+    StitchRoutingOutcome.FAILED,
+  ]),
+  reason: z.string().nullable().optional().default(null),
+  workflow_run_id: z.string().nullable().optional().default(null),
+  created_at: z.string(),
+});
+
 export const TraceEventWireSchema = z.object({
   id: z.string(),
   tenant_id: z.string(),
@@ -177,6 +195,7 @@ export const IpTraceWireSchema = z.object({
   normalization_rejections: z.array(NormalizationRejectionWireSchema).default([]),
   entity_mappings: z.array(GlobalEntityMapWireSchema).default([]),
   outbound_records: z.array(OutboundRecordWireSchema).default([]),
+  stitch_routing_decisions: z.array(StitchRoutingDecisionWireSchema).default([]),
   trace_events: z.array(TraceEventWireSchema).default([]),
 });
 

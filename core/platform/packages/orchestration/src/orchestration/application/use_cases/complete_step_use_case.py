@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from observability import ObservabilityProvider
 from seedwork.domain.types import JsonDict
 
+from orchestration.application.services.foreach_rollup import (
+    TERMINAL_RUN_STATUSES,
+    rollup_foreach_parent_in_uow,
+)
 from orchestration.application.services.step_scheduler_service import (
     WorkflowStepSchedulerService,
 )
@@ -24,15 +29,22 @@ from orchestration.domain.constants import (
     RunStatus,
     StepFailureCode,
     StepStatus,
+    WorkflowErrorCode,
 )
 from orchestration.domain.definition import NodeDefinition, WorkflowDefinition
 from orchestration.domain.exceptions import Result, WorkflowError
 from orchestration.domain.matching import MatchEvent, MatchPredicateEvaluatorPort
 from orchestration.domain.run import PayloadRecord, StepAttempt, StepRun, WorkflowRun
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
-from orchestration.ports.outbound.repository_ports import WorkflowUnitOfWorkPort
+from orchestration.ports.outbound.repository_ports import (
+    SpilledPayloadRef,
+    WorkflowUnitOfWorkPort,
+)
 
 logger = ObservabilityProvider.logger(__name__)
+
+
+InTxStepHook = Callable[[WorkflowUnitOfWorkPort], Awaitable[Result[None, WorkflowError]]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -46,6 +58,9 @@ class CompleteStepCommand:
     worker_id: str
     attempt_id: str
     output_payload: JsonDict = field(default_factory=dict)
+    external_payload_ref: SpilledPayloadRef | None = None
+    duration_ms: int | None = None
+    in_tx_hook: InTxStepHook | None = None
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -153,28 +168,16 @@ class CompleteStepUseCase:
                 definition=definition,
                 now=command.now,
             )
-            if final_run.parent_run_id is not None and final_run.status in (
-                RunStatus.SUCCEEDED,
-                RunStatus.FAILED,
-            ):
-                await self._match_resolver.resolve_in_uow(
-                    uow=uow,
-                    initial_event=MatchEvent(
-                        tenant_id=final_run.tenant_id,
-                        condition_kind=ConditionKind.CANONICAL_EVENT,
-                        event_key=f"child_run.{final_run.workflow_id}.completed",
-                        resource_hint=final_run.parent_run_id,
-                        payload={
-                            "child_run_id": final_run.id,
-                            "child_workflow_id": final_run.workflow_id,
-                            "status": final_run.status.value,
-                            "trace_id": final_run.trace_id,
-                            "correlation_id": final_run.correlation_id,
-                        },
-                        occurred_at=command.now,
-                    ),
-                    now=command.now,
-                )
+            post_res = await self._run_post_completion_hooks_in_uow(
+                uow=uow,
+                final_run=final_run,
+                already_notified_run_ids=match_dto.newly_terminated_run_ids,
+                in_tx_hook=command.in_tx_hook,
+                now=command.now,
+            )
+            if post_res.is_err:
+                await uow.rollback()
+                return Result.err(post_res.unwrap_err())
             await uow.commit()
 
         logger.info(
@@ -245,7 +248,13 @@ class CompleteStepUseCase:
         node: NodeDefinition,
         command: CompleteStepCommand,
     ) -> Result[CompleteStepResultDTO, WorkflowError]:
-        assert node.repeat_until is not None
+        if node.repeat_until is None:
+            return Result.err(
+                WorkflowError(
+                    code=WorkflowErrorCode.INVALID_STATE_TRANSITION,
+                    message=f"REPEAT_UNTIL node '{node.node_key}' is missing repeat_until policy.",
+                )
+            )
         retry_res = run.reschedule_step_repeat_until(
             node_key=command.node_key,
             fencing_retry_count=command.fencing_retry_count,
@@ -254,7 +263,10 @@ class CompleteStepUseCase:
         if retry_res.is_err:
             return Result.err(retry_res.unwrap_err())
         retried_step = retry_res.unwrap()
-        await uow.runs.release_lease(retried_step.id)
+        await uow.runs.release_lease(
+            retried_step.id,
+            fencing_retry_count=command.fencing_retry_count,
+        )
         await self._release_and_advance_step_concurrency(
             uow=uow,
             tenant_id=run.tenant_id,
@@ -292,7 +304,13 @@ class CompleteStepUseCase:
         node: NodeDefinition,
         command: CompleteStepCommand,
     ) -> Result[CompleteStepResultDTO, WorkflowError]:
-        assert node.repeat_until is not None
+        if node.repeat_until is None:
+            return Result.err(
+                WorkflowError(
+                    code=WorkflowErrorCode.INVALID_STATE_TRANSITION,
+                    message=f"REPEAT_UNTIL node '{node.node_key}' is missing repeat_until policy.",
+                )
+            )
         fail_res = run.fail_step_terminally(
             node_key=command.node_key,
             fencing_retry_count=command.fencing_retry_count,
@@ -305,7 +323,10 @@ class CompleteStepUseCase:
         if fail_res.is_err:
             return Result.err(fail_res.unwrap_err())
         failed_step = fail_res.unwrap()
-        await uow.runs.release_lease(failed_step.id)
+        await uow.runs.release_lease(
+            failed_step.id,
+            fencing_retry_count=command.fencing_retry_count,
+        )
         await self._release_and_advance_step_concurrency(
             uow=uow,
             tenant_id=run.tenant_id,
@@ -314,7 +335,7 @@ class CompleteStepUseCase:
             now=command.now,
         )
         await uow.runs.save(run)
-        await self._match_resolver.resolve_in_uow(
+        match_res = await self._match_resolver.resolve_in_uow(
             uow=uow,
             initial_event=MatchEvent(
                 tenant_id=run.tenant_id,
@@ -326,6 +347,9 @@ class CompleteStepUseCase:
             ),
             now=command.now,
         )
+        if match_res.is_err:
+            await uow.rollback()
+            return Result.err(match_res.unwrap_err())
         refreshed_res = await uow.runs.get_by_id(run.tenant_id, run.id)
         final_run = refreshed_res.unwrap() if refreshed_res.is_ok else run
         final_run.finalize_after_match_propagation(now=command.now)
@@ -337,6 +361,15 @@ class CompleteStepUseCase:
             definition=definition,
             now=command.now,
         )
+        notify_res = await self._notify_parent_run_if_terminal(
+            uow=uow,
+            final_run=final_run,
+            already_notified_run_ids=match_res.unwrap().newly_terminated_run_ids,
+            now=command.now,
+        )
+        if notify_res.is_err:
+            await uow.rollback()
+            return Result.err(notify_res.unwrap_err())
         await uow.commit()
         return Result.ok(
             CompleteStepResultDTO(
@@ -357,7 +390,10 @@ class CompleteStepUseCase:
         definition: WorkflowDefinition,
         command: CompleteStepCommand,
     ) -> None:
-        await uow.runs.release_lease(completed_step.id)
+        await uow.runs.release_lease(
+            completed_step.id,
+            fencing_retry_count=command.fencing_retry_count,
+        )
         await uow.runs.save_attempt(
             StepAttempt(
                 id=command.attempt_id,
@@ -374,15 +410,31 @@ class CompleteStepUseCase:
                 finished_at=command.now,
             )
         )
-        await uow.payloads.save_payload(
-            PayloadRecord.create_inline(
+        if command.duration_ms is not None:
+            completed_step.duration_ms = command.duration_ms
+        if command.external_payload_ref is not None:
+            payload_record = PayloadRecord.create_external(
+                tenant_id=run.tenant_id,
+                owner_id=completed_step.id,
+                owner_created_at=completed_step.created_at,
+                payload_type=PayloadType.STEP_OUTPUT,
+                external_ref=command.external_payload_ref.s3_uri,
+                sha256=command.external_payload_ref.sha256,
+                size_bytes=command.external_payload_ref.size_bytes,
+            )
+        else:
+            encoded_size = len(
+                json.dumps(command.output_payload, separators=(",", ":")).encode("utf-8")
+            )
+            payload_record = PayloadRecord.create_inline(
                 tenant_id=run.tenant_id,
                 owner_id=completed_step.id,
                 owner_created_at=completed_step.created_at,
                 payload_type=PayloadType.STEP_OUTPUT,
                 content=command.output_payload,
+                size_bytes=encoded_size,
             )
-        )
+        await uow.payloads.save_payload(payload_record)
         await uow.runs.save(run)
         await self._release_and_advance_step_concurrency(
             uow=uow,
@@ -450,9 +502,78 @@ class CompleteStepUseCase:
             )
         return final_run
 
+    async def _run_post_completion_hooks_in_uow(
+        self,
+        *,
+        uow: WorkflowUnitOfWorkPort,
+        final_run: WorkflowRun,
+        already_notified_run_ids: tuple[str, ...],
+        in_tx_hook: InTxStepHook | None,
+        now: datetime,
+    ) -> Result[None, WorkflowError]:
+        notify_res = await self._notify_parent_run_if_terminal(
+            uow=uow,
+            final_run=final_run,
+            already_notified_run_ids=already_notified_run_ids,
+            now=now,
+        )
+        if notify_res.is_err:
+            return notify_res
+        if in_tx_hook is not None:
+            return await in_tx_hook(uow)
+        return Result.ok(None)
+
+    async def _notify_parent_run_if_terminal(
+        self,
+        *,
+        uow: WorkflowUnitOfWorkPort,
+        final_run: WorkflowRun,
+        already_notified_run_ids: tuple[str, ...],
+        now: datetime,
+    ) -> Result[None, WorkflowError]:
+        if (
+            final_run.parent_run_id is None
+            or final_run.parent_step_run_id is None
+            or final_run.status not in TERMINAL_RUN_STATUSES
+            or final_run.id in already_notified_run_ids
+        ):
+            return Result.ok(None)
+        rollup_res = await rollup_foreach_parent_in_uow(
+            uow=uow,
+            child_run=final_run,
+            definition_registry=self._definition_registry,
+            step_scheduler=self._step_scheduler,
+            match_resolver=self._match_resolver,
+            now=now,
+        )
+        if rollup_res.is_err:
+            return rollup_res
+        child_res = await self._match_resolver.resolve_in_uow(
+            uow=uow,
+            initial_event=MatchEvent(
+                tenant_id=final_run.tenant_id,
+                condition_kind=ConditionKind.CANONICAL_EVENT,
+                event_key=f"child_run.{final_run.workflow_id}.completed",
+                resource_hint=final_run.parent_run_id,
+                payload={
+                    "child_run_id": final_run.id,
+                    "child_workflow_id": final_run.workflow_id,
+                    "status": final_run.status.value,
+                    "trace_id": final_run.trace_id,
+                    "correlation_id": final_run.correlation_id,
+                },
+                occurred_at=now,
+            ),
+            now=now,
+        )
+        if child_res.is_err:
+            return Result.err(child_res.unwrap_err())
+        return Result.ok(None)
+
 
 __all__ = [
     "CompleteStepCommand",
     "CompleteStepResultDTO",
     "CompleteStepUseCase",
+    "InTxStepHook",
 ]

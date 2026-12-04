@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import structlog
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 
-from ip.engine.application.use_cases.stitch.dtos import (
+from ip.engine.application.use_cases.stitch.responses import (
     StitchDefinitionSummaryDTO,
     to_definition_dto,
 )

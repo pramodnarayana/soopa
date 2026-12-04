@@ -65,15 +65,14 @@ class IpErrorCode(StrEnum):
     REPLICA_RECORD_NOT_FOUND = "REPLICA_RECORD_NOT_FOUND"
     NORMALIZATION_FAILED = "NORMALIZATION_FAILED"
     STITCH_DEFINITION_NOT_FOUND = "STITCH_DEFINITION_NOT_FOUND"
+    HANDLER_NOT_FOUND = "HANDLER_NOT_FOUND"
     STITCH_NOT_FOUND = "STITCH_NOT_FOUND"
     MAPPING_SPEC_NOT_FOUND = "MAPPING_SPEC_NOT_FOUND"
     MAPPING_SPEC_IN_USE = "MAPPING_SPEC_IN_USE"
     CONNECTION_POLICY_NOT_FOUND = "CONNECTION_POLICY_NOT_FOUND"
-    STITCH_TASK_CONFIG_NOT_FOUND = "STITCH_TASK_CONFIG_NOT_FOUND"
     STITCH_RUN_NOT_FOUND = "STITCH_RUN_NOT_FOUND"
     TRACE_NOT_FOUND = "TRACE_NOT_FOUND"
     REPLAY_STAGE_NOT_AVAILABLE = "REPLAY_STAGE_NOT_AVAILABLE"
-    PIPELINE_COMPILATION_FAILED = "PIPELINE_COMPILATION_FAILED"
     INVALID_REPLAY_PAYLOAD = "INVALID_REPLAY_PAYLOAD"
     INTERVAL_BATCH_NOT_FOUND = "INTERVAL_BATCH_NOT_FOUND"
     INTERVAL_RECONCILIATION_IMBALANCE = "INTERVAL_RECONCILIATION_IMBALANCE"
@@ -163,27 +162,6 @@ class ConnectionPolicyNotFoundError(IpError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class StitchTaskConfigNotFoundError(IpError):
-    """Returned when runtime task execution policy is not found for a stitch DAG node."""
-
-    stitch_id: str = ""
-    node_key: str = ""
-    code: IpErrorCode = IpErrorCode.STITCH_TASK_CONFIG_NOT_FOUND
-    disposition: FailureDisposition = FailureDisposition.FAIL
-    http_status: int = 404
-    remediation: str | None = "Configure a runtime execution policy for the DAG node."
-
-    @classmethod
-    def for_node(cls, stitch_id: str, node_key: str) -> StitchTaskConfigNotFoundError:
-        return cls(
-            stitch_id=stitch_id,
-            node_key=node_key,
-            message=f"Task runtime config for node '{node_key}' on stitch '{stitch_id}' was not found.",
-            details={"stitch_id": stitch_id, "node_key": node_key},
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
 class ConnectionEntityDisabledError(IpError):
     """Returned when a sync run is requested or executed for a disabled connection entity."""
 
@@ -243,25 +221,6 @@ class ConnectionPendingAuthError(IpError):
             connection_id=connection_id,
             message=f"Connection '{connection_id}' is pending authentication.",
             details={"connection_id": connection_id, "status": "PENDING_AUTH"},
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class PipelineCompilationError(IpError):
-    """Returned when universal pipeline synthesis fails."""
-
-    pipeline_id: str = ""
-    code: IpErrorCode = IpErrorCode.PIPELINE_COMPILATION_FAILED
-    disposition: FailureDisposition = FailureDisposition.FAIL
-    http_status: int = 400
-    remediation: str | None = "Verify solution function registrations and pipeline parameters."
-
-    @classmethod
-    def with_reason(cls, pipeline_id: str, reason: str) -> PipelineCompilationError:
-        return cls(
-            pipeline_id=pipeline_id,
-            message=f"Pipeline compilation failed for '{pipeline_id}': {reason}",
-            details={"pipeline_id": pipeline_id, "reason": reason},
         )
 
 
@@ -419,17 +378,6 @@ class UpstreamHttpError(IpError):
     disposition: FailureDisposition = FailureDisposition.RETRY
     http_status: int = 502
     remediation: str | None = "Check upstream service status and request payload parameters."
-
-
-@dataclass(frozen=True, kw_only=True)
-class UpstreamRemoteError(IpError):
-    """Returned when a remote application fails during schema discovery or stream operations."""
-
-    status_code: int = 500
-    code: IpErrorCode = IpErrorCode.REMOTE_ERROR
-    disposition: FailureDisposition = FailureDisposition.RETRY
-    http_status: int = 502
-    remediation: str | None = "Check remote service health and retry the operation."
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -604,27 +552,6 @@ class InboundPayloadDecodeError(IpError):
     disposition: FailureDisposition = FailureDisposition.FAIL
     http_status: int = 400
     remediation: str | None = "Ensure payload matches the advertised Content-Type header."
-
-
-@dataclass(frozen=True, kw_only=True)
-class DuplicateExternalEventError(IpError):
-    """Returned when an external push event ID has already been recorded."""
-
-    code: IpErrorCode = IpErrorCode.DUPLICATE_EXTERNAL_EVENT
-    disposition: FailureDisposition = FailureDisposition.IGNORE
-    http_status: int = 200
-    remediation: str | None = "Duplicate event acknowledged as a no-op."
-
-
-@dataclass(frozen=True, kw_only=True)
-class RateLimitExceededError(IpError):
-    """Returned when the upstream API responds with HTTP 429 Too Many Requests."""
-
-    code: IpErrorCode = IpErrorCode.RATE_LIMIT_EXCEEDED
-    disposition: FailureDisposition = FailureDisposition.RETRY
-    http_status: int = 429
-    retry_after_seconds: int = 60
-    remediation: str | None = "Wait for the Retry-After interval before resuming synchronization."
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -813,6 +740,25 @@ class StitchDefinitionNotFoundError(IpError):
             version=version,
             message=f"Stitch workflow definition '{workflow_id}'{suffix} was not found.",
             details={"workflow_id": workflow_id, "version": version},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class HandlerNotFoundError(IpError):
+    """Returned when a requested Hub-and-Spoke integration handler is not registered."""
+
+    handler_id: str = ""
+    code: IpErrorCode = IpErrorCode.HANDLER_NOT_FOUND
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 404
+    remediation: str | None = "Query GET /ip/handlers to inspect registered integration handlers."
+
+    @classmethod
+    def for_id(cls, handler_id: str) -> HandlerNotFoundError:
+        return cls(
+            handler_id=handler_id,
+            message=f"Integration handler '{handler_id}' was not found.",
+            details={"handler_id": handler_id},
         )
 
 
@@ -1017,28 +963,10 @@ class IntervalRollupQueryError(IpError):
     remediation: str | None = "Check interval rollup store health and query parameters."
 
 
-@dataclass(frozen=True, kw_only=True)
-class CodecError(IpError):
-    """Payload decoding or serialization failure."""
-
-    code: IpErrorCode = IpErrorCode.CODEC_ERROR
-    disposition: FailureDisposition = FailureDisposition.FAIL
-    http_status: int = 400
-
-    @classmethod
-    def for_field(cls, field_name: str, reason: str = "Missing or invalid field") -> CodecError:
-        return cls(message=f"Codec error on '{field_name}': {reason}")
-
-    @classmethod
-    def with_message(cls, message: str) -> CodecError:
-        return cls(message=message)
-
-
 __all__ = [
     "ActiveSyncRunAlreadyExistsError",
     "AuthenticationFailedError",
     "CatalogDiscoveryError",
-    "CodecError",
     "ConnectionCheckError",
     "ConnectionDeactivatedError",
     "ConnectionEntityDisabledError",
@@ -1048,9 +976,9 @@ __all__ = [
     "ConnectionPolicyNotFoundError",
     "ConnectorNotFoundError",
     "DuplicateConnectionFingerprintError",
-    "DuplicateExternalEventError",
     "EndpointSecurityViolationError",
     "FailureDisposition",
+    "HandlerNotFoundError",
     "InboundPayloadDecodeError",
     "InboundVerificationFailedError",
     "IntervalBatchNotFoundError",
@@ -1071,7 +999,6 @@ __all__ = [
     "MappingSpecNotFoundError",
     "NormalizationFailedError",
     "PayloadNotFoundError",
-    "RateLimitExceededError",
     "ReplayStageNotAvailableError",
     "ReplicaRecordNotFoundError",
     "Result",
@@ -1079,7 +1006,6 @@ __all__ = [
     "StitchDefinitionNotFoundError",
     "StitchNotFoundError",
     "StitchRunNotFoundError",
-    "StitchTaskConfigNotFoundError",
     "StreamNotFoundError",
     "SyncRunNotFoundError",
     "TenantShardNotFoundError",
@@ -1089,6 +1015,5 @@ __all__ = [
     "UnsupportedWriteOperationError",
     "UpstreamHttpError",
     "UpstreamNetworkError",
-    "UpstreamRemoteError",
     "WriteActionNotConfiguredError",
 ]

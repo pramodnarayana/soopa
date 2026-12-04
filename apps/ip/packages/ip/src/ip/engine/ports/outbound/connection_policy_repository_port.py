@@ -20,6 +20,10 @@ class ConnectionPolicyRepositoryPort(Protocol):
         """Retrieves operational policy by its primary key ID."""
         ...
 
+    async def list_by_tenant(self, tenant_id: str) -> list[ConnectionPolicy]:
+        """Lists all operational policies belonging to a tenant."""
+        ...
+
     async def save(self, policy: ConnectionPolicy) -> None:
         """Persists or updates the ConnectionPolicy aggregate and drains its domain events."""
         ...

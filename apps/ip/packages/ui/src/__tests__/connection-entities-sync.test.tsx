@@ -24,17 +24,17 @@ import {
   reconcileSelectedStreamNames,
 } from '../presentation/connections/ConnectionEntitiesSyncTab';
 import { ConnectionOverviewTab } from '../presentation/connections/ConnectionOverviewTab';
-import {
-  CreateSimulatorEntityForm,
-  findDuplicateSimulatorEntityError,
-  inferSimulatorEntityNameFromFilename,
-  parseSimulatorBlueprint,
-} from '../presentation/connections/CreateSimulatorEntityModal';
 import { resolveConnectionOverviewExtension } from '../presentation/connections/connection-overview-extensions';
 import { IpConnectionDetailPage } from '../presentation/connections/IpConnectionDetailPage';
 import { SimulatorEntitiesSection } from '../presentation/connections/SimulatorEntitiesSection';
+import { SimulatorEntityFormView } from '../presentation/connections/SimulatorEntityFormView';
 import { SpecFormRenderer } from '../presentation/connections/SpecFormRenderer';
 import { SubscribedEntitySchemaPanel } from '../presentation/connections/SubscribedEntitySchemaPanel';
+import {
+  findDuplicateSimulatorEntityError,
+  inferSimulatorEntityNameFromFilename,
+  parseSimulatorBlueprint,
+} from '../presentation/connections/simulator-entity-schema';
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
@@ -99,7 +99,7 @@ function renderEntitiesTab(
         repositories={harness.repositories}
         logger={logger}
         navigation={harness.navigation}
-        defaultUserRole="support"
+        isPlatformAdmin
       >
         {node}
       </IpUIProvider>
@@ -554,10 +554,10 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
     expect(remountedEntitiesHtml).toContain('Sync Selected (2)');
   });
 
-  it('renders CreateSimulatorEntityForm with shared MonacoCodeEditor instead of raw textarea', () => {
+  it('renders SimulatorEntityFormView with shared MonacoCodeEditor instead of raw textarea', () => {
     const qc = createEntitiesQueryClient();
     const html = renderEntitiesTab(
-      <CreateSimulatorEntityForm
+      <SimulatorEntityFormView
         connectionId={SEED_CONNECTION_ID}
         onProblem={() => undefined}
         onCancel={() => undefined}
@@ -684,13 +684,14 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
     );
     expect(standardDetailHtml).toContain('Connection');
     expect(standardDetailHtml).toContain('Entities');
+    expect(standardDetailHtml).toContain('Transformations');
     expect(standardDetailHtml).not.toContain('Simulator Entities');
 
     const simulatorDetailHtml = renderEntitiesTab(
       <IpConnectionDetailPage connectionId={freshSimConnection.id} />,
       qc,
     );
-    expect(simulatorDetailHtml.match(/role="tab"/g)?.length).toBe(2);
+    expect(simulatorDetailHtml.match(/role="tab"/g)?.length).toBe(3);
     expect(simulatorDetailHtml).toContain('Connection Details');
     expect(simulatorDetailHtml).toContain('Simulator Entities');
     expect(simulatorDetailHtml).toContain('Create Entity');

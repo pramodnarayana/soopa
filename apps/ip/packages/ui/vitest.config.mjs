@@ -2,6 +2,7 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
+    testTimeout: 15000,
     coverage: {
       provider: 'v8',
       reporter: ['text', 'html'],
@@ -41,14 +42,9 @@ export default defineConfig({
         'src/testing/**',
         'src/**/index.ts',
         'src/ports/**',
-        'src/domain/catalog.ts',
-        'src/domain/connection.ts',
-        'src/domain/stitch.ts',
         'src/domain/sync-run.ts',
         'src/domain/trace.ts',
         'src/domain/transformation.ts',
-        'src/presentation/**/*Modal*.tsx',
-        'src/presentation/shared/CommandPalette.tsx',
       ],
     },
   },

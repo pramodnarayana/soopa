@@ -19,6 +19,9 @@ from ip.engine.ports.outbound.batch_manifest_repository_port import (
     BatchManifestRepositoryPort,
 )
 from ip.solutions.domains.energy.canonical import CanonicalMeterReadingDTO
+from ip.solutions.domains.energy.continuous_meter_readings_worker import (
+    HesContinuousMeterReadingsWorker,
+)
 from ip.solutions.domains.energy.inspection_dto import (
     MeterReadingSearchFilterDTO,
 )
@@ -27,15 +30,6 @@ from ip.solutions.domains.energy.inspection_service import (
 )
 from ip.solutions.domains.energy.landis.normalize_landis_meter_readings import (
     normalize_landis_meter_reading,
-)
-from ip.solutions.domains.energy.stitches.backfill.hes1_file_backfill_stitch import (
-    HES1_FILE_BACKFILL_STITCH,
-)
-from ip.solutions.domains.energy.stitches.backfill.hes2_kafka_backfill_stitch import (
-    HES2_KAFKA_BACKFILL_STITCH,
-)
-from ip.solutions.domains.energy.stitches.continuous_stream.hes_continuous_meter_readings_worker import (
-    HesContinuousMeterReadingsWorker,
 )
 from pubsub import KafkaPublisherAdapter
 from replay.domain.dtos import (
@@ -486,11 +480,3 @@ async def test_hes_continuous_worker_dual_path_execution() -> None:
     assert len(olap_records) == 2
     assert olap_records[0]["meter_serial_number"] == "MTR-1"
     assert olap_records[1]["meter_serial_number"] == "MTR-2"
-
-
-def test_stitch_blueprint_specs_defined() -> None:
-    assert HES1_FILE_BACKFILL_STITCH.id == "energy.hes1_file_backfill"
-    assert HES1_FILE_BACKFILL_STITCH.destination == "mdm.meter_readings.inbound"
-
-    assert HES2_KAFKA_BACKFILL_STITCH.id == "energy.hes2_kafka_backfill"
-    assert HES2_KAFKA_BACKFILL_STITCH.destination == "mdm.meter_readings.inbound"

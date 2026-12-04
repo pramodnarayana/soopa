@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ip.engine.application.use_cases.stitch.dtos import StitchSummaryDTO, to_stitch_dto
+from ip.engine.application.use_cases.stitch.responses import StitchSummaryDTO, to_stitch_dto
 from ip.engine.domain.exceptions import IpError, Result, StitchNotFoundError
 from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchCatalogRegistryPort
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort

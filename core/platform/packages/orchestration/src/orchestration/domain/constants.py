@@ -106,6 +106,7 @@ class StepFailureCode(StrEnum):
     AMBIGUOUS_EFFECT = "AMBIGUOUS_EFFECT"
     UNHANDLED_EXCEPTION = "UNHANDLED_EXCEPTION"
     LEASE_EXPIRED = "LEASE_EXPIRED"
+    DEPENDENCY_TIMEOUT = "DEPENDENCY_TIMEOUT"
 
 
 class MatchKind(StrEnum):
@@ -183,6 +184,7 @@ class QueueItemKind(StrEnum):
     EXECUTE = "EXECUTE"
     WAIT_TIMEOUT = "WAIT_TIMEOUT"
     SLEEP_WAKE = "SLEEP_WAKE"
+    DELAYED_SCHEDULE = "DELAYED_SCHEDULE"
 
 
 class JoinPolicy(StrEnum):
@@ -191,6 +193,27 @@ class JoinPolicy(StrEnum):
     ALL = "ALL"
     ANY = "ANY"
     ALL_SETTLED = "ALL_SETTLED"
+
+
+DEFAULT_QUEUE_NAME = "default"
+DEFAULT_STEP_STAGE = "EXECUTE"
+
+
+class JobDisposition(StrEnum):
+    """Execution disposition of a single claimed job during a worker tick."""
+
+    COMPLETED = "COMPLETED"
+    SKIPPED = "SKIPPED"
+    WAITING = "WAITING"
+    REQUEUED = "REQUEUED"
+    FAILED = "FAILED"
+
+
+class ForeachChildOutcome(StrEnum):
+    """Terminal settlement outcome for a child run belonging to a ForEach parent step."""
+
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
 
 
 class WorkflowErrorCode(StrEnum):
@@ -204,6 +227,7 @@ class WorkflowErrorCode(StrEnum):
     STEP_NOT_FOUND = "STEP_NOT_FOUND"
     RUN_NOT_FOUND = "RUN_NOT_FOUND"
     STEP_HANDLER_NOT_FOUND = "STEP_HANDLER_NOT_FOUND"
+    HANDLER_EXECUTION_ERROR = "HANDLER_EXECUTION_ERROR"
     CODEC_ERROR = "CODEC_ERROR"
     CONCURRENCY_REJECTED = "CONCURRENCY_REJECTED"
 
@@ -239,6 +263,8 @@ class WorkflowIdPrefix(StrEnum):
 
 
 __all__ = [
+    "DEFAULT_QUEUE_NAME",
+    "DEFAULT_STEP_STAGE",
     "MATCH_ACTION_PRECEDENCE",
     "AttemptStatus",
     "ConcurrencyStrategy",
@@ -246,8 +272,10 @@ __all__ = [
     "EdgeCondition",
     "EffectPolicy",
     "ErrorDecisionKind",
+    "ForeachChildOutcome",
     "IdempotencyEvictionPolicy",
     "InternalStepEventKey",
+    "JobDisposition",
     "JoinPolicy",
     "MatchAction",
     "MatchKind",

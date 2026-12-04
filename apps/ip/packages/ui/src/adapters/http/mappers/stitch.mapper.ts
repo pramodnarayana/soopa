@@ -1,4 +1,5 @@
 import type {
+  HandlerSpecSummary,
   RegisterStitchInput,
   Stitch,
   StitchDefinition,
@@ -8,11 +9,23 @@ import type {
   UpdateStitchInput,
 } from '../../../domain/stitch';
 import type {
+  HandlerWire,
   StitchDefinitionWire,
   StitchRunWire,
   StitchWire,
   TriggerStitchEventWire,
 } from '../schemas/stitch.schema';
+
+export function mapHandlerFromWire(wire: HandlerWire): HandlerSpecSummary {
+  return {
+    id: wire.id,
+    name: wire.name,
+    description: wire.description,
+    priority: wire.priority,
+    timeoutSeconds: wire.timeout_seconds,
+    tags: wire.tags,
+  };
+}
 
 export function mapStitchDefinitionFromWire(wire: StitchDefinitionWire): StitchDefinition {
   return {
@@ -36,21 +49,18 @@ export function mapStitchDefinitionFromWire(wire: StitchDefinitionWire): StitchD
 }
 
 export function mapStitchFromWire(wire: StitchWire): Stitch {
-  const effectiveWorkflowId = wire.target_workflow_id ?? wire.workflow_id ?? '';
   return {
     id: wire.id,
     name: wire.name ?? '',
     description: wire.description ?? '',
+    targetConnectionId: wire.target_connection_id ?? null,
     mappingSpecId: wire.mapping_spec_id,
+    condition: wire.condition ?? null,
     tenantId: wire.tenant_id,
-    workflowId: effectiveWorkflowId,
-    workflowVersion: wire.workflow_version ?? 1,
+    workflowId: wire.target_workflow_id,
     canonicalEventType: wire.canonical_event_type,
-    isTrigger: wire.is_trigger ?? true,
-    conditionEventKey: wire.condition_event_key,
     idempotencyKeyField: wire.idempotency_key_field ?? '',
-    concurrencyKeyField: wire.concurrency_key_field,
-    resourceHintField: wire.resource_hint_field,
+    concurrencyKeyField: wire.concurrency_key_field || null,
     isActive: wire.is_active,
     linkedStitchId: wire.linked_stitch_id,
   };
@@ -104,17 +114,15 @@ export function mapRegisterStitchToWire(input: RegisterStitchInput): Record<stri
     stitch_id: input.stitchId ?? null,
     name: input.name ?? '',
     description: input.description ?? '',
+    target_connection_id: input.targetConnectionId ?? null,
     mapping_spec_id: input.mappingSpecId ?? null,
-    target_workflow_id: input.workflowId,
-    workflow_id: input.workflowId,
-    workflow_version: input.workflowVersion,
     canonical_event_type: input.canonicalEventType,
-    is_trigger: input.isTrigger,
-    condition_event_key: input.conditionEventKey ?? null,
+    target_workflow_id: input.workflowId,
     idempotency_key_field: input.idempotencyKeyField,
-    concurrency_key_field: input.concurrencyKeyField ?? null,
-    resource_hint_field: input.resourceHintField ?? null,
+    concurrency_key_field: input.concurrencyKeyField?.trim() ?? '',
+    condition: input.condition ?? null,
     is_active: input.isActive,
+    linked_stitch_id: input.linkedStitchId ?? null,
   };
 }
 
@@ -134,8 +142,9 @@ export function mapUpdateStitchToWire(input: UpdateStitchInput): Record<string, 
   const wire: Record<string, unknown> = {};
   if (input.name !== undefined) wire.name = input.name;
   if (input.description !== undefined) wire.description = input.description;
+  if (input.targetConnectionId !== undefined) wire.target_connection_id = input.targetConnectionId;
   if (input.mappingSpecId !== undefined) wire.mapping_spec_id = input.mappingSpecId;
-  if (input.filterConditions !== undefined) wire.filter_conditions = input.filterConditions;
+  if (input.condition !== undefined) wire.condition = input.condition;
   if (input.isActive !== undefined) wire.is_active = input.isActive;
   return wire;
 }

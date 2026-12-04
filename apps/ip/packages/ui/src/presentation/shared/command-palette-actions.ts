@@ -26,31 +26,39 @@ export function isCommandPaletteShortcutEvent(event: CommandPaletteShortcutLike)
   return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
 }
 
+export interface CommandPaletteFilterOptions {
+  readonly canReadTraces?: boolean;
+}
+
 export function buildCommandPaletteInstantCommands(
   rawQuery: string,
   navigation: IpNavigationPort,
+  options: CommandPaletteFilterOptions = {},
 ): readonly CommandPaletteInstantCommand[] {
+  const canReadTraces = options.canReadTraces ?? true;
   const trimmed = rawQuery.trim();
   if (!trimmed) {
     return [];
   }
 
-  const commands: CommandPaletteInstantCommand[] = [
-    {
+  const commands: CommandPaletteInstantCommand[] = [];
+
+  if (canReadTraces) {
+    commands.push({
       kind: CommandPaletteInstantActionKind.SEARCH_CORRELATION,
       value: `search-correlation-${trimmed}`,
       targetId: trimmed,
       execute: () => navigation.toTraces(trimmed),
-    },
-  ];
-
-  if (trimmed.startsWith('ip_trc_') || trimmed.startsWith('trc_')) {
-    commands.push({
-      kind: CommandPaletteInstantActionKind.OPEN_TRACE_DETAIL,
-      value: `open-trace-${trimmed}`,
-      targetId: trimmed,
-      execute: () => navigation.toTraceDetail(trimmed),
     });
+
+    if (trimmed.startsWith('ip_trc_') || trimmed.startsWith('trc_')) {
+      commands.push({
+        kind: CommandPaletteInstantActionKind.OPEN_TRACE_DETAIL,
+        value: `open-trace-${trimmed}`,
+        targetId: trimmed,
+        execute: () => navigation.toTraceDetail(trimmed),
+      });
+    }
   }
 
   if (trimmed.startsWith('wfr_') || trimmed.startsWith('run_')) {
@@ -66,12 +74,11 @@ export function buildCommandPaletteInstantCommands(
 }
 
 export const CommandPaletteWorkspaceId = {
-  COMMAND_CENTER: 'COMMAND_CENTER',
-  TRACES: 'TRACES',
+  OVERVIEW: 'OVERVIEW',
   CONNECTIONS: 'CONNECTIONS',
-  TRANSFORMATIONS: 'TRANSFORMATIONS',
   STITCHES: 'STITCHES',
   STITCH_MAPPER: 'STITCH_MAPPER',
+  DATA_EXPLORER: 'DATA_EXPLORER',
 } as const;
 
 export type CommandPaletteWorkspaceIdValue =
@@ -86,47 +93,48 @@ export interface CommandPaletteWorkspaceCommand {
 
 export function buildCommandPaletteWorkspaceItems(
   navigation: IpNavigationPort,
+  _options: CommandPaletteFilterOptions = {},
 ): readonly CommandPaletteWorkspaceCommand[] {
-  return [
+  const items: CommandPaletteWorkspaceCommand[] = [
     {
-      id: CommandPaletteWorkspaceId.COMMAND_CENTER,
-      value: 'workspace command center overview',
-      label: 'IP Command Center',
-      execute: () => navigation.toCommandCenter(),
-    },
-    {
-      id: CommandPaletteWorkspaceId.TRACES,
-      value: 'workspace traces timeline replay',
-      label: 'Traces',
-      execute: () => navigation.toTraces(),
+      id: CommandPaletteWorkspaceId.OVERVIEW,
+      value: 'workspace ip overview dashboard',
+      label: 'IP Overview',
+      execute: () => navigation.toOverview(),
     },
     {
       id: CommandPaletteWorkspaceId.CONNECTIONS,
-      value: 'workspace connections catalog pull sync',
-      label: 'Connections & Pull Sync Checkpoints',
+      value: 'workspace connections catalog pull sync transformations',
+      label: 'Connections',
       execute: () => navigation.toConnections(),
     },
     {
-      id: CommandPaletteWorkspaceId.TRANSFORMATIONS,
-      value: 'workspace transformations canonical shadow diff',
-      label: 'L3 Transformations & Shadow Workbench',
-      execute: () => navigation.toTransformations(),
-    },
-    {
       id: CommandPaletteWorkspaceId.STITCHES,
-      value: 'workspace stitches dag orchestration runs',
-      label: 'L4 Stitches & Durable DAG Runs',
+      value: 'workspace stitches handlers routing dag runs',
+      label: 'Stitches',
       execute: () => navigation.toStitches(),
     },
-    {
+  ];
+
+  if (navigation.toDataExplorer) {
+    const openDataExplorer = navigation.toDataExplorer;
+    items.push({
+      id: CommandPaletteWorkspaceId.DATA_EXPLORER,
+      value: 'workspace data explorer normalized canonical records interval streams traces',
+      label: 'Data Explorer',
+      execute: () => openDataExplorer(),
+    });
+  }
+
+  if (navigation.toStitchMapper) {
+    const openStitchMapper = navigation.toStitchMapper;
+    items.push({
       id: CommandPaletteWorkspaceId.STITCH_MAPPER,
       value: 'workspace stitch field mapper wire contract diff preview',
       label: 'Stitch & Field Mapper',
-      execute: () => {
-        if (navigation.toStitchMapper) {
-          navigation.toStitchMapper();
-        }
-      },
-    },
-  ];
+      execute: () => openStitchMapper(),
+    });
+  }
+
+  return items;
 }

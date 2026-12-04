@@ -6,15 +6,9 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  ConfirmActionDialog,
   DataTable,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  Input,
-  Label,
+  PageHeader,
   Select,
   SelectContent,
   SelectItem,
@@ -29,213 +23,40 @@ import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
 import {
-  useBindStreamTransformationMutation,
   useConnectionTransformationsQuery,
   usePromoteShadowTransformationMutation,
   useRegisteredTransformersQuery,
 } from '../../application/use-transformation-queries';
-import { TransformationMode, type TransformationModeValue } from '../../domain/enums';
-import type {
-  BindStreamTransformationInput,
-  RegisteredTransformer,
-  Transformation,
-} from '../../domain/transformation';
-import { isTransformationModeValue } from '../../domain/type-guards';
+import { IpCapability } from '../../domain/capabilities';
+import type { Transformation } from '../../domain/transformation';
+import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
-import { IpPageHeader } from '../shared/IpPageHeader';
 import { mapTransformationModeTone } from '../shared/status-mapping';
+import { ConfigureTransformationSheet } from './ConfigureTransformationSheet';
 import { TransformationWorkbenchPanel } from './TransformationWorkbenchPanel';
 
 export interface IpTransformationsPageProps {
   readonly initialConnectionId?: string;
-}
-
-function buildBindTransformationPayload(params: {
-  transformationId: string;
-  version: string;
-  mode: TransformationModeValue;
-  shadowVer: string;
-}): BindStreamTransformationInput {
-  const parsedShadow = params.shadowVer.trim() ? Number(params.shadowVer) : null;
-  const validShadow =
-    params.mode === TransformationMode.SHADOW &&
-    parsedShadow !== null &&
-    !Number.isNaN(parsedShadow)
-      ? parsedShadow
-      : null;
-
-  return {
-    transformationId: params.transformationId,
-    transformationVersion: Number(params.version) || 1,
-    mode: params.mode,
-    shadowTransformationVersion: validShadow,
-  };
-}
-
-function ConfigureTransformationModal({
-  open,
-  onOpenChange,
-  connectionId,
-  transformers,
-  onProblem,
-}: {
-  readonly open: boolean;
-  readonly onOpenChange: (open: boolean) => void;
-  readonly connectionId: string;
-  readonly transformers: readonly RegisteredTransformer[];
-  readonly onProblem: (problem: ApiProblem | null) => void;
-}) {
-  const defaultId = transformers[0]?.transformationId ?? '';
-  const defaultVer = String(transformers[0]?.transformationVersion ?? 1);
-  const [stream, setStream] = useState('events');
-  const [transformationId, setTransformationId] = useState(defaultId);
-  const [version, setVersion] = useState(defaultVer);
-  const [mode, setMode] = useState<TransformationModeValue>(TransformationMode.ACTIVE);
-  const [shadowVer, setShadowVer] = useState('');
-  const bindMutation = useBindStreamTransformationMutation();
-
-  const effectiveId = transformationId || defaultId;
-  const trimmedStream = stream.trim();
-
-  const handleSave = async (): Promise<void> => {
-    onProblem(null);
-    const res = await bindMutation.mutateAsync({
-      connectionId,
-      stream: trimmedStream,
-      input: buildBindTransformationPayload({
-        transformationId: effectiveId,
-        version,
-        mode,
-        shadowVer,
-      }),
-    });
-    if (!res.ok) {
-      onProblem(res.error);
-      return;
-    }
-    toast.success(`Configured L3 Transformation for stream "${res.value.stream}".`);
-    onOpenChange(false);
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>Configure Stream L3 Transformation</DialogTitle>
-          <DialogDescription>
-            Attach a versioned code Transformer to normalize L2 replica records into canonical L3
-            entities.
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="space-y-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="cfg-stream-name">Source Stream Name</Label>
-            <Input
-              id="cfg-stream-name"
-              value={stream}
-              onChange={(e) => setStream(e.target.value)}
-              className="font-mono text-sm"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <Label>Registered Code Transformer</Label>
-            <Select value={effectiveId} onValueChange={setTransformationId}>
-              <SelectTrigger aria-label="Select code transformer">
-                <SelectValue placeholder="Choose transformer" />
-              </SelectTrigger>
-              <SelectContent>
-                {transformers.map((tr) => (
-                  <SelectItem
-                    key={`${tr.transformationId}:${tr.transformationVersion}`}
-                    value={tr.transformationId}
-                  >
-                    {tr.transformationId} (v{tr.transformationVersion})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="cfg-tr-ver">Active Version</Label>
-              <Input
-                id="cfg-tr-ver"
-                type="number"
-                value={version}
-                onChange={(e) => setVersion(e.target.value)}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>Execution Mode</Label>
-              <Select
-                value={mode}
-                onValueChange={(v) => {
-                  if (isTransformationModeValue(v)) {
-                    setMode(v);
-                  }
-                }}
-              >
-                <SelectTrigger aria-label="Select transformation mode">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={TransformationMode.ACTIVE}>ACTIVE</SelectItem>
-                  <SelectItem value={TransformationMode.SHADOW}>SHADOW (Dual Eval)</SelectItem>
-                  <SelectItem value={TransformationMode.DISABLED}>DISABLED</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          {mode === TransformationMode.SHADOW ? (
-            <div className="space-y-1.5">
-              <Label htmlFor="cfg-shadow-ver">Shadow Candidate Version</Label>
-              <Input
-                id="cfg-shadow-ver"
-                type="number"
-                value={shadowVer}
-                onChange={(e) => setShadowVer(e.target.value)}
-                placeholder="2"
-              />
-            </div>
-          ) : null}
-        </div>
-
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            disabled={bindMutation.isPending || !effectiveId || !trimmedStream}
-            onClick={() => void handleSave()}
-          >
-            {bindMutation.isPending ? 'Saving...' : 'Save Transformation'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
+  readonly onConnectionChange?: (connectionId: string | undefined) => void;
+  readonly embedded?: boolean;
 }
 
 function StreamTransformationsTable({
   items,
   isLoading,
   isPromoting,
+  canWriteFlows,
   onPromote,
 }: {
   readonly items: readonly Transformation[];
   readonly isLoading: boolean;
   readonly isPromoting: boolean;
+  readonly canWriteFlows: boolean;
   readonly onPromote: (stream: string) => void;
 }) {
   const rows = useMemo(() => [...items], [items]);
-  const columns = useMemo<ColumnDef<Transformation>[]>(
-    () => [
+  const columns = useMemo<ColumnDef<Transformation>[]>(() => {
+    const baseColumns: ColumnDef<Transformation>[] = [
       {
         accessorKey: 'stream',
         header: 'Source Stream',
@@ -273,7 +94,10 @@ function StreamTransformationsTable({
             <span className="text-xs text-muted-foreground">—</span>
           ),
       },
-      {
+    ];
+
+    if (canWriteFlows) {
+      baseColumns.push({
         id: 'promote',
         header: 'Cutover',
         cell: ({ row }) =>
@@ -290,10 +114,11 @@ function StreamTransformationsTable({
               <span>Promote v{row.original.shadowTransformationVersion}</span>
             </Button>
           ) : null,
-      },
-    ],
-    [isPromoting, onPromote],
-  );
+      });
+    }
+
+    return baseColumns;
+  }, [canWriteFlows, isPromoting, onPromote]);
 
   const table = useReactTable({
     data: rows,
@@ -326,34 +151,52 @@ function firstNonNullProblem(
   return null;
 }
 
-export function IpTransformationsPage({ initialConnectionId = '' }: IpTransformationsPageProps) {
+export function IpTransformationsPage({
+  initialConnectionId = '',
+  onConnectionChange,
+  embedded = false,
+}: IpTransformationsPageProps) {
+  const { hasCapability } = useIpWorkspace();
+  const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
   const connectionsView = useConnectionsQuery();
   const transformersView = useRegisteredTransformersQuery();
   const connections = connectionsView.data ?? [];
   const transformers = transformersView.data ?? [];
 
   const [selectedConnectionId, setSelectedConnectionId] = useState(initialConnectionId);
+  const [prevInitialConnectionId, setPrevInitialConnectionId] = useState(initialConnectionId);
   const [configureOpen, setConfigureOpen] = useState(false);
+  const [streamToPromote, setStreamToPromote] = useState<string | null>(null);
+  const [promoteError, setPromoteError] = useState<string | null>(null);
   const [actionProblem, setActionProblem] = useState<ApiProblem | null>(null);
+
+  if (initialConnectionId !== prevInitialConnectionId) {
+    setPrevInitialConnectionId(initialConnectionId);
+    setSelectedConnectionId(initialConnectionId);
+  }
 
   const fallbackConnectionId = connections[0] ? connections[0].id : '';
   const effectiveConnectionId = selectedConnectionId || fallbackConnectionId;
   const transformationsView = useConnectionTransformationsQuery(effectiveConnectionId || null);
   const promoteMutation = usePromoteShadowTransformationMutation();
 
-  const handlePromote = async (stream: string): Promise<void> => {
+  const handleConfirmPromote = async (): Promise<void> => {
+    if (!streamToPromote) return;
     setActionProblem(null);
+    setPromoteError(null);
     const res = await promoteMutation.mutateAsync({
       connectionId: effectiveConnectionId,
-      stream,
+      stream: streamToPromote,
     });
     if (!res.ok) {
+      setPromoteError(res.error.message);
       setActionProblem(res.error);
       return;
     }
     toast.success(
-      `Promoted "${stream}" from v${res.value.previousVersion} to v${res.value.promotedVersion}!`,
+      `Promoted "${res.value.stream}" from v${res.value.previousVersion} to v${res.value.promotedVersion}!`,
     );
+    setStreamToPromote(null);
   };
 
   const bannerProblem = firstNonNullProblem(
@@ -365,51 +208,88 @@ export function IpTransformationsPage({ initialConnectionId = '' }: IpTransforma
 
   return (
     <div className="space-y-6">
-      <IpPageHeader
-        title="Transformations"
-        actions={
-          <Button
-            type="button"
-            size="sm"
-            disabled={!effectiveConnectionId}
-            onClick={() => setConfigureOpen(true)}
-            className="gap-1.5"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Configure Stream Transformation</span>
-          </Button>
-        }
-      />
+      {!embedded ? (
+        <PageHeader
+          title="Transformations"
+          actions={
+            canWriteFlows ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={!effectiveConnectionId}
+                onClick={() => setConfigureOpen(true)}
+                className="gap-1.5"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Configure Stream Transformation</span>
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : null}
 
-      <ApiProblemBanner problem={bannerProblem} />
+      <ApiProblemBanner
+        problem={bannerProblem}
+        onRetry={() => {
+          setActionProblem(null);
+          void connectionsView.refetch();
+          void transformersView.refetch();
+          void transformationsView.refetch();
+        }}
+      />
 
       <Card>
         <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <CardTitle>Active Connection Scope</CardTitle>
+            <CardTitle>{embedded ? 'Stream Transformations' : 'Active Connection Scope'}</CardTitle>
             <CardDescription>Registered code Transformers ({transformers.length})</CardDescription>
           </div>
-          <div className="w-72">
-            <Select value={effectiveConnectionId} onValueChange={setSelectedConnectionId}>
-              <SelectTrigger aria-label="Select connection for transformations">
-                <SelectValue placeholder="Select a connection..." />
-              </SelectTrigger>
-              <SelectContent>
-                {connections.map((conn) => (
-                  <SelectItem key={conn.id} value={conn.id}>
-                    {conn.name} ({conn.appId})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+          {embedded ? (
+            canWriteFlows ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={!effectiveConnectionId}
+                onClick={() => setConfigureOpen(true)}
+                className="gap-1.5"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Configure Stream Transformation</span>
+              </Button>
+            ) : null
+          ) : (
+            <div className="w-72">
+              <Select
+                value={effectiveConnectionId}
+                onValueChange={(next) => {
+                  setSelectedConnectionId(next);
+                  onConnectionChange?.(next || undefined);
+                }}
+              >
+                <SelectTrigger aria-label="Select connection for transformations">
+                  <SelectValue placeholder="Select a connection..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {connections.map((conn) => (
+                    <SelectItem key={conn.id} value={conn.id}>
+                      {conn.name} ({conn.appId})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
         </CardHeader>
         <CardContent>
           <StreamTransformationsTable
             items={transformationsView.data ?? []}
-            isLoading={transformationsView.isLoading}
+            isLoading={connectionsView.isLoading || transformationsView.isLoading}
             isPromoting={promoteMutation.isPending}
-            onPromote={(stream) => void handlePromote(stream)}
+            canWriteFlows={canWriteFlows}
+            onPromote={(stream) => {
+              setPromoteError(null);
+              setStreamToPromote(stream);
+            }}
           />
         </CardContent>
       </Card>
@@ -419,13 +299,39 @@ export function IpTransformationsPage({ initialConnectionId = '' }: IpTransforma
         transformers={transformers}
       />
 
-      <ConfigureTransformationModal
-        open={configureOpen}
-        onOpenChange={setConfigureOpen}
-        connectionId={effectiveConnectionId}
-        transformers={transformers}
-        onProblem={setActionProblem}
-      />
+      {canWriteFlows ? (
+        <>
+          <ConfigureTransformationSheet
+            open={configureOpen}
+            onOpenChange={setConfigureOpen}
+            connectionId={effectiveConnectionId}
+            transformers={transformers}
+          />
+
+          <ConfirmActionDialog
+            open={streamToPromote !== null}
+            onOpenChange={(next) => {
+              if (!next) {
+                setPromoteError(null);
+                setStreamToPromote(null);
+              }
+            }}
+            title="Promote Shadow Transformation"
+            description={
+              <>
+                Cut over active normalization for stream{' '}
+                <span className="font-mono font-semibold text-foreground">{streamToPromote}</span>{' '}
+                to its shadow candidate version?
+              </>
+            }
+            confirmLabel="Promote Version"
+            pendingLabel="Promoting..."
+            isPending={promoteMutation.isPending}
+            errorMessage={promoteError}
+            onConfirm={() => void handleConfirmPromote()}
+          />
+        </>
+      ) : null}
     </div>
   );
 }

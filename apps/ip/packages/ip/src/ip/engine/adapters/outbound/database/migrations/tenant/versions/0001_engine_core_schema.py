@@ -36,6 +36,7 @@ _ENGINE_TABLES: tuple[str, ...] = (
     "ip_processed_events",
     "ip_batch_manifests",
     "ip_replay_ledger",
+    "ip_stitch_routing_decisions",
 )
 
 _ORCHESTRATION_TABLES_RLS: tuple[str, ...] = (
@@ -114,6 +115,11 @@ def upgrade() -> None:
     op.create_index("idx_inbound_conn", "inbound_records", ["tenant_id", "connection_id"])
     op.create_index("idx_inbound_app", "inbound_records", ["tenant_id", "app_id"])
     op.create_index(
+        "idx_inbound_tenant_received_at",
+        "inbound_records",
+        ["tenant_id", sa.text("received_at DESC")],
+    )
+    op.create_index(
         "uq_inbound_external_event",
         "inbound_records",
         ["tenant_id", "connection_id", "external_event_id"],
@@ -179,6 +185,11 @@ def upgrade() -> None:
         "outbound_records",
         ["tenant_id", "connection_id", "idempotency_key"],
     )
+    op.create_index(
+        "idx_outbound_tenant_sent_at",
+        "outbound_records",
+        ["tenant_id", sa.text("sent_at DESC")],
+    )
 
     op.create_table(
         "quarantine_records",
@@ -236,7 +247,9 @@ def upgrade() -> None:
         sa.Column("extracted_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("source_inbound_record_id", sa.String(length=64), server_default="", nullable=False),
+        sa.Column(
+            "source_inbound_record_id", sa.String(length=64), server_default="", nullable=False
+        ),
         sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
         sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
@@ -259,6 +272,11 @@ def upgrade() -> None:
         "idx_replica_gen",
         "replica_records",
         ["tenant_id", "connection_id", "stream", "last_seen_generation"],
+    )
+    op.create_index(
+        "idx_replica_tenant_updated_at",
+        "replica_records",
+        ["tenant_id", sa.text("updated_at DESC")],
     )
 
     op.create_table(
@@ -284,6 +302,11 @@ def upgrade() -> None:
     )
     op.create_index("idx_rejection_trace", "replica_rejections", ["tenant_id", "trace_id"])
     op.create_index("idx_rejection_corr", "replica_rejections", ["tenant_id", "correlation_id"])
+    op.create_index(
+        "idx_rejection_tenant_created_at",
+        "replica_rejections",
+        ["tenant_id", sa.text("created_at DESC")],
+    )
 
     # 4. Layer 3: normalized_records & global_entity_map & ip_trace_events
     op.create_table(
@@ -314,6 +337,11 @@ def upgrade() -> None:
     )
     op.create_index("idx_norm_trace", "normalized_records", ["tenant_id", "trace_id"])
     op.create_index("idx_norm_corr", "normalized_records", ["tenant_id", "correlation_id"])
+    op.create_index(
+        "idx_norm_tenant_normalized_at",
+        "normalized_records",
+        ["tenant_id", sa.text("normalized_at DESC")],
+    )
 
     op.create_table(
         "global_entity_map",
@@ -332,13 +360,23 @@ def upgrade() -> None:
         sa.Column("dest_entity_id", sa.String(length=255), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
+    )
+    op.create_index(
+        "uq_ip_entity_map_source_dest",
+        "global_entity_map",
+        [
             "tenant_id",
             "entity_domain",
             "source_connection_id",
             "source_entity_id",
-            name="uq_ip_entity_map_source",
-        ),
+            sa.text("COALESCE(dest_connection_id, '')"),
+        ],
+        unique=True,
+    )
+    op.create_index(
+        "idx_entity_map_dest_lookup",
+        "global_entity_map",
+        ["tenant_id", "entity_domain", "source_entity_id", "dest_connection_id"],
     )
     op.create_index(
         "idx_entity_map_canonical",
@@ -407,6 +445,11 @@ def upgrade() -> None:
         ["tenant_id", "replica_record_id"],
     )
     op.create_index("idx_norm_rej_trace", "normalization_rejections", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_norm_rej_tenant_created_at",
+        "normalization_rejections",
+        ["tenant_id", sa.text("created_at DESC")],
+    )
 
     # Layer 3: normalization_shadow_diffs
     op.create_table(
@@ -622,6 +665,11 @@ def upgrade() -> None:
         ["tenant_id", "connection_id", "created_at"],
     )
     op.create_index(
+        "idx_ip_batch_manifests_tenant_created_at",
+        "ip_batch_manifests",
+        ["tenant_id", sa.text("created_at DESC")],
+    )
+    op.create_index(
         "idx_ip_batch_manifests_trace",
         "ip_batch_manifests",
         ["tenant_id", "trace_id"],
@@ -681,9 +729,12 @@ def upgrade() -> None:
         sa.Column("workflow_version", sa.Integer(), nullable=False),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("priority", sa.SmallInteger(), server_default=sa.text("2"), nullable=False),
+        sa.Column("trigger_id", sa.String(length=64), nullable=True),
+        sa.Column("resource_scope_id", sa.String(length=64), nullable=True),
         sa.Column("concurrency_key", sa.String(length=255), nullable=True),
         sa.Column("idempotency_key", sa.String(length=255), nullable=False),
         sa.Column("parent_run_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_step_run_id", sa.String(length=64), nullable=True),
         sa.Column("trace_id", sa.String(length=64), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
         sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
@@ -706,6 +757,11 @@ def upgrade() -> None:
     op.create_index("idx_wf_runs_corr", "workflow_runs", ["tenant_id", "correlation_id"])
     op.create_index("idx_wf_runs_parent", "workflow_runs", ["tenant_id", "parent_run_id"])
     op.create_index("idx_wf_runs_orig_trace", "workflow_runs", ["tenant_id", "original_trace_id"])
+    op.create_index(
+        "idx_wf_runs_tenant_created_at",
+        "workflow_runs",
+        ["tenant_id", sa.text("created_at DESC")],
+    )
 
     # 18. Durable Workflow: workflow_step_runs
     op.create_table(
@@ -715,11 +771,23 @@ def upgrade() -> None:
         sa.Column("run_created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("node_key", sa.String(length=128), nullable=False),
+        sa.Column(
+            "stage",
+            sa.String(length=32),
+            server_default=sa.text("'EXECUTE'"),
+            nullable=False,
+        ),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("retry_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("app_retry_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
-        sa.Column("internal_retry_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column(
+            "internal_retry_count", sa.Integer(), server_default=sa.text("0"), nullable=False
+        ),
         sa.Column("iteration_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("expected_children", sa.Integer(), nullable=True),
+        sa.Column("completed_children", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("failed_children", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("duration_ms", sa.Integer(), nullable=True),
         sa.Column("failure_code", sa.String(length=64), nullable=True),
         sa.Column("failure_detail", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
@@ -764,7 +832,9 @@ def upgrade() -> None:
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("id", "started_at"),
     )
-    op.create_index("idx_wf_step_attempts_step", "workflow_step_attempts", ["tenant_id", "step_run_id"])
+    op.create_index(
+        "idx_wf_step_attempts_step", "workflow_step_attempts", ["tenant_id", "step_run_id"]
+    )
 
     # 21. Durable Workflow: workflow_payloads
     op.create_table(
@@ -776,6 +846,7 @@ def upgrade() -> None:
         sa.Column("location", sa.String(length=16), nullable=False),
         sa.Column("inline_content", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("external_ref", sa.String(length=512), nullable=True),
+        sa.Column("sha256", sa.String(length=64), nullable=True),
         sa.Column("payload_reference_id", sa.String(length=64), nullable=True),
         sa.Column("payload_reference_created_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("size_bytes", sa.Integer(), server_default=sa.text("0"), nullable=False),
@@ -828,7 +899,7 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("or_group_id", sa.String(length=64), nullable=False),
         sa.Column("condition_kind", sa.String(length=32), nullable=False),
-        sa.Column("event_key", sa.String(length=128), nullable=False),
+        sa.Column("event_key", sa.String(length=512), nullable=False),
         sa.Column("event_resource_hint", sa.String(length=255), nullable=True),
         sa.Column("predicate_id", sa.String(length=128), nullable=True),
         sa.Column("readable_data_key", sa.String(length=128), nullable=False),
@@ -905,8 +976,12 @@ def upgrade() -> None:
     op.create_table(
         "workflow_queue_cursors",
         sa.Column("queue_name", sa.String(length=64), nullable=False),
-        sa.Column("last_serviced_tenant_id", sa.String(length=128), server_default="", nullable=False),
-        sa.Column("min_unprocessed_id", sa.BigInteger(), server_default=sa.text("0"), nullable=False),
+        sa.Column(
+            "last_serviced_tenant_id", sa.String(length=128), server_default="", nullable=False
+        ),
+        sa.Column(
+            "min_unprocessed_id", sa.BigInteger(), server_default=sa.text("0"), nullable=False
+        ),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("queue_name"),
     )
@@ -962,6 +1037,37 @@ def upgrade() -> None:
         sa.Column("paused_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("paused_until", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("tenant_id", "rate_limit_key"),
+    )
+
+    # 30. Support-First Stitch Routing Decisions (range-partition-ready composite PK)
+    op.create_table(
+        "ip_stitch_routing_decisions",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
+        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("correlation_id", sa.String(length=255), nullable=True),
+        sa.Column("stitch_id", sa.String(length=64), nullable=False),
+        sa.Column("canonical_event_type", sa.String(length=128), nullable=False),
+        sa.Column("outcome", sa.String(length=32), nullable=False),
+        sa.Column("reason", sa.Text(), nullable=True),
+        sa.Column("workflow_run_id", sa.String(length=64), nullable=True),
+        sa.PrimaryKeyConstraint("id", "created_at"),
+    )
+    op.create_index(
+        "idx_ip_srd_tenant_trace",
+        "ip_stitch_routing_decisions",
+        ["tenant_id", "trace_id", "created_at"],
+    )
+    op.create_index(
+        "idx_ip_srd_tenant_corr",
+        "ip_stitch_routing_decisions",
+        ["tenant_id", "correlation_id", "created_at"],
+    )
+    op.create_index(
+        "idx_ip_srd_tenant_created",
+        "ip_stitch_routing_decisions",
+        ["tenant_id", sa.text("created_at DESC")],
     )
 
     # Enable Row-Level Security (RLS) across all tenant-scoped Engine Data Plane tables

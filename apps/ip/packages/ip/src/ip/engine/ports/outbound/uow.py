@@ -49,10 +49,11 @@ from ip.engine.ports.outbound.replica_rejection_repository_port import (
 from ip.engine.ports.outbound.stitch_repository_port import (
     StitchRepositoryPort,
 )
-from ip.engine.ports.outbound.stitch_task_config_repository_port import (
-    StitchTaskConfigRepositoryPort,
+from ip.engine.ports.outbound.stitch_routing_decision_repository_port import (
+    StitchRoutingDecisionRepositoryPort,
 )
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
+from ip.engine.ports.outbound.trace_dashboard_query_port import TraceDashboardQueryPort
 from ip.engine.ports.outbound.transformation_repository_port import (
     TransformationRepositoryPort,
 )
@@ -84,7 +85,6 @@ class IpControlPlaneUnitOfWorkPort(UnitOfWorkPort, Protocol):
     transformations: TransformationRepositoryPort
     mapping_specs: MappingSpecRepositoryPort
     stitches: StitchRepositoryPort
-    stitch_task_configs: StitchTaskConfigRepositoryPort
     webhook_endpoints: WebhookEndpointRepositoryPort
 
 
@@ -105,29 +105,31 @@ class IpDataPlaneUnitOfWorkPort(UnitOfWorkPort, Protocol):
     normalization_rejections: NormalizationRejectionRepositoryPort
     pending_references: PendingReferenceRepositoryPort
     traces: TraceRepositoryPort
+    trace_dashboard: TraceDashboardQueryPort
     batch_manifests: BatchManifestRepositoryPort
     replay_ledger: IpReplayLedgerRepositoryPort
+    routing_decisions: StitchRoutingDecisionRepositoryPort
 
     async def record_idempotency(self, tenant_id: str, idempotency_key: str) -> bool:
         """Atomically claims an inbound event idempotency key inside the current transaction.
 
         Returns True if this is the first time the key is processed, or False if already processed.
         """
-        raise NotImplementedError
+        ...
 
     async def release_idempotency(self, tenant_id: str, idempotency_key: str) -> None:
         """Releases a previously claimed idempotency key when a chunk fails transiently (NACK)."""
-        raise NotImplementedError
+        ...
 
     async def stage_outbox_envelope(self, envelope: EventEnvelope) -> None:
         """Stages an EventEnvelope into the tenant shard transactional outbox (`public.ip_outbox`)."""
-        raise NotImplementedError
+        ...
 
     def resolve_domain_repository(
         self, key: DomainRepositoryKey[TDomainRepo]
     ) -> TDomainRepo | None:
         """Resolves a registered vertical-domain repository bound to the current Data Plane UoW."""
-        raise NotImplementedError
+        ...
 
 
 class IpTenantResolverPort(Protocol):

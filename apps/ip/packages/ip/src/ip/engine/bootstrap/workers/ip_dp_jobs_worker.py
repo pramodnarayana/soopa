@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from datetime import UTC, datetime, timedelta
 
 import structlog
 from database.router import DatabaseRouter, DatabaseRouterPort
@@ -30,10 +32,14 @@ from strace.application.clean_trace_retention_use_case import (
 )
 from strace.ports.retention_repository_port import TraceRetentionRepositoryPort
 
+from ip.engine.adapters.outbound.database.data_plane.stitch_routing_decision_repository import (
+    SqlAlchemyStitchRoutingDecisionRepository,
+)
 from ip.engine.bootstrap.container import (
     create_ip_dp_filtered_outbox_drain_repo,
     create_ip_dp_outbox_components,
     create_ip_dp_outbox_relay,
+    create_ip_tenant_resolver,
 )
 from ip.engine.bootstrap.publisher_factory import (
     IP_DELIVERY_DP_EVENT_TYPES,
@@ -101,7 +107,7 @@ class IpDpJobsWorkerModule(LaunchableWorker):
 
         if is_database_queue_uri(self.settings.ip_orchestrator_realtime_queue_url):
             # Internal DP pipeline events are drained directly by orchestrator & delivery workers.
-            # Bridge only cross-boundary shard events (e.g. `notification.requested`, `ip-events-topic`).
+            # Bridge only cross-boundary shard events (e.g. `notification.triggered`, `ip-events-topic`).
             relay_repo = create_ip_dp_filtered_outbox_drain_repo(
                 db_router=self.db_router,
                 exclude_event_types=(
@@ -142,6 +148,49 @@ class IpDpJobsWorkerModule(LaunchableWorker):
         self._wire_jobs_consumer(self.settings, retention_days=retention_days)
         logger.info("ip_dp_jobs_worker_started")
 
+    async def _cleanup_routing_decisions_chunked(
+        self,
+        *,
+        retention_days: int,
+        batch_size: int = 500,
+    ) -> int:
+        """RLS-safe tenant-scoped chunked retention purge for `ip_stitch_routing_decisions`."""
+        if self.db_router is None:
+            return 0
+        cutoff = datetime.now(UTC) - timedelta(days=max(1, retention_days))
+        total_deleted = 0
+        resolver = create_ip_tenant_resolver(self.db_router)
+        tenant_ids = await resolver.get_all_tenant_ids()
+        for tenant_id in tenant_ids:
+            shard_res = await resolver.resolve_tenant_shard(tenant_id)
+            if shard_res.is_err:
+                continue
+            shard_id, shard_dsn = shard_res.unwrap()
+            while True:
+                deleted = 0
+                async with contextlib.aclosing(
+                    self.db_router.get_tenant_session(tenant_id, shard_id, shard_dsn)
+                ) as tenant_gen:
+                    async for session in tenant_gen:
+                        repo = SqlAlchemyStitchRoutingDecisionRepository(session)
+                        deleted = await repo.delete_older_than_batch(
+                            tenant_id=tenant_id,
+                            cutoff=cutoff,
+                            limit=batch_size,
+                        )
+                        await session.commit()
+                total_deleted += deleted
+                if deleted < batch_size:
+                    break
+                await asyncio.sleep(0.1)
+        if total_deleted > 0:
+            logger.info(
+                "ip_stitch_routing_decisions_purged",
+                deleted_count=total_deleted,
+                cutoff=cutoff.isoformat(),
+            )
+        return total_deleted
+
     def _wire_jobs_consumer(
         self,
         settings: IpEngineSettings,
@@ -166,6 +215,9 @@ class IpDpJobsWorkerModule(LaunchableWorker):
                         processed_event_retention_days=retention_days,
                     )
                 )
+            await self._cleanup_routing_decisions_chunked(
+                retention_days=settings.trace_retention_days,
+            )
 
         dispatcher.subscribe(IpJobName.IP_DATA_PLANE_OUTBOX_SWEEPER.value, _handle_sweeper)
         dispatcher.subscribe(IpJobName.IP_DATA_PLANE_OUTBOX_CLEANUP.value, _handle_outbox_cleanup)

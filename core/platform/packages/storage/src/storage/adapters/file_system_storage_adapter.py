@@ -75,7 +75,14 @@ class FileSystemPayloadStorage(PayloadStoragePort):
         key = f"tenants/{tenant_id}/inbound/{message_id}.bin"
         return await self.upload_key(key=key, payload=payload)
 
-    async def upload_key(self, key: str, payload: bytes) -> str:
+    async def upload_key(
+        self,
+        key: str,
+        payload: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+    ) -> str:
+        _ = content_type
         target_path = self._resolve_path(key.lstrip("/"))
         await asyncio.to_thread(self._atomic_write, target_path, payload)
         return f"{_FILE_URI_PREFIX}{target_path}"

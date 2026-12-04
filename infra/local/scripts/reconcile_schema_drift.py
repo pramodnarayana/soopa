@@ -687,6 +687,36 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
             )
             await shard_session.execute(
                 text(
+                    "CREATE INDEX IF NOT EXISTS idx_inbound_tenant_received_at ON public.inbound_records (tenant_id, received_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_replica_tenant_updated_at ON public.replica_records (tenant_id, updated_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_norm_tenant_normalized_at ON public.normalized_records (tenant_id, normalized_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_outbound_tenant_sent_at ON public.outbound_records (tenant_id, sent_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_rejection_tenant_created_at ON public.replica_rejections (tenant_id, created_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_norm_rej_tenant_created_at ON public.normalization_rejections (tenant_id, created_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
                     "ALTER TABLE public.outbound_records ADD COLUMN IF NOT EXISTS conflict_strategy VARCHAR(32) NOT NULL DEFAULT 'FAIL';"
                 )
             )
@@ -865,6 +895,11 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
             )
             await shard_session.execute(
                 text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_batch_manifests_tenant_created_at ON public.ip_batch_manifests (tenant_id, created_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
                     "CREATE INDEX IF NOT EXISTS idx_ip_batch_manifests_trace ON public.ip_batch_manifests (tenant_id, trace_id);"
                 )
             )
@@ -1007,7 +1042,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 """)
             )
 
-            # Durable Workflow Orchestration Engine (13 tables)
+            # Durable Workflow Orchestration Engine (13 tables) + Support-First Routing Decisions
             for stmt in (
                 """
                 CREATE TABLE IF NOT EXISTS public.workflow_runs (
@@ -1017,9 +1052,12 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     workflow_version INTEGER NOT NULL,
                     status VARCHAR(32) NOT NULL,
                     priority SMALLINT NOT NULL DEFAULT 2,
+                    trigger_id VARCHAR(64),
+                    resource_scope_id VARCHAR(64),
                     concurrency_key VARCHAR(255),
                     idempotency_key VARCHAR(255) NOT NULL,
                     parent_run_id VARCHAR(64),
+                    parent_step_run_id VARCHAR(64),
                     trace_id VARCHAR(64) NOT NULL,
                     correlation_id VARCHAR(255),
                     parent_trace_id VARCHAR(64),
@@ -1033,11 +1071,15 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     PRIMARY KEY (id, created_at)
                 );
                 """,
+                "ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS trigger_id VARCHAR(64);",
+                "ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS resource_scope_id VARCHAR(64);",
+                "ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS parent_step_run_id VARCHAR(64);",
                 "CREATE INDEX IF NOT EXISTS idx_wf_runs_active_conc ON public.workflow_runs (tenant_id, workflow_id, concurrency_key) WHERE status IN ('QUEUED', 'RUNNING', 'WAITING');",
                 "CREATE INDEX IF NOT EXISTS idx_wf_runs_trace ON public.workflow_runs (tenant_id, trace_id);",
                 "CREATE INDEX IF NOT EXISTS idx_wf_runs_corr ON public.workflow_runs (tenant_id, correlation_id);",
                 "CREATE INDEX IF NOT EXISTS idx_wf_runs_parent ON public.workflow_runs (tenant_id, parent_run_id);",
                 "CREATE INDEX IF NOT EXISTS idx_wf_runs_orig_trace ON public.workflow_runs (tenant_id, original_trace_id);",
+                "CREATE INDEX IF NOT EXISTS idx_wf_runs_tenant_created_at ON public.workflow_runs (tenant_id, created_at DESC);",
                 """
                 CREATE TABLE IF NOT EXISTS public.workflow_step_runs (
                     id VARCHAR(64) NOT NULL,
@@ -1045,11 +1087,16 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     run_created_at TIMESTAMPTZ NOT NULL,
                     tenant_id VARCHAR(128) NOT NULL,
                     node_key VARCHAR(128) NOT NULL,
+                    stage VARCHAR(32) NOT NULL DEFAULT 'EXECUTE',
                     status VARCHAR(32) NOT NULL,
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     app_retry_count INTEGER NOT NULL DEFAULT 0,
                     internal_retry_count INTEGER NOT NULL DEFAULT 0,
                     iteration_count INTEGER NOT NULL DEFAULT 0,
+                    expected_children INTEGER,
+                    completed_children INTEGER NOT NULL DEFAULT 0,
+                    failed_children INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER,
                     failure_code VARCHAR(64),
                     failure_detail TEXT,
                     created_at TIMESTAMPTZ NOT NULL,
@@ -1058,6 +1105,11 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     CONSTRAINT uq_wf_step_run_node UNIQUE (run_id, node_key, created_at)
                 );
                 """,
+                "ALTER TABLE public.workflow_step_runs ADD COLUMN IF NOT EXISTS stage VARCHAR(32) NOT NULL DEFAULT 'EXECUTE';",
+                "ALTER TABLE public.workflow_step_runs ADD COLUMN IF NOT EXISTS expected_children INTEGER;",
+                "ALTER TABLE public.workflow_step_runs ADD COLUMN IF NOT EXISTS completed_children INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE public.workflow_step_runs ADD COLUMN IF NOT EXISTS failed_children INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE public.workflow_step_runs ADD COLUMN IF NOT EXISTS duration_ms INTEGER;",
                 "CREATE INDEX IF NOT EXISTS idx_wf_step_runs_run ON public.workflow_step_runs (tenant_id, run_id);",
                 """
                 CREATE TABLE IF NOT EXISTS public.workflow_active_leases (
@@ -1103,6 +1155,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     location VARCHAR(16) NOT NULL,
                     inline_content JSONB,
                     external_ref VARCHAR(512),
+                    sha256 VARCHAR(64),
                     payload_reference_id VARCHAR(64),
                     payload_reference_created_at TIMESTAMPTZ,
                     size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -1110,6 +1163,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     PRIMARY KEY (tenant_id, owner_id, owner_created_at, payload_type)
                 );
                 """,
+                "ALTER TABLE public.workflow_payloads ADD COLUMN IF NOT EXISTS sha256 VARCHAR(64);",
                 """
                 CREATE TABLE IF NOT EXISTS public.workflow_idempotency_keys (
                     tenant_id VARCHAR(128) NOT NULL,
@@ -1146,7 +1200,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     tenant_id VARCHAR(128) NOT NULL,
                     or_group_id VARCHAR(64) NOT NULL,
                     condition_kind VARCHAR(32) NOT NULL,
-                    event_key VARCHAR(128) NOT NULL,
+                    event_key VARCHAR(512) NOT NULL,
                     event_resource_hint VARCHAR(255),
                     predicate_id VARCHAR(128),
                     readable_data_key VARCHAR(128) NOT NULL,
@@ -1158,6 +1212,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     PRIMARY KEY (match_id, id)
                 );
                 """,
+                "ALTER TABLE public.workflow_match_conditions ALTER COLUMN event_key TYPE VARCHAR(512);",
                 "CREATE INDEX IF NOT EXISTS idx_wf_match_cond_event ON public.workflow_match_conditions (tenant_id, condition_kind, event_key, event_resource_hint) WHERE NOT is_satisfied;",
                 "CREATE INDEX IF NOT EXISTS idx_wf_match_cond_timeout ON public.workflow_match_conditions (timeout_at) WHERE NOT is_satisfied AND timeout_at IS NOT NULL;",
                 """
@@ -1240,6 +1295,24 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     PRIMARY KEY (tenant_id, rate_limit_key)
                 );
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS public.ip_stitch_routing_decisions (
+                    id VARCHAR(64) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    tenant_id VARCHAR(128) NOT NULL,
+                    trace_id VARCHAR(64) NOT NULL,
+                    correlation_id VARCHAR(255),
+                    stitch_id VARCHAR(64) NOT NULL,
+                    canonical_event_type VARCHAR(128) NOT NULL,
+                    outcome VARCHAR(32) NOT NULL,
+                    reason TEXT,
+                    workflow_run_id VARCHAR(64),
+                    PRIMARY KEY (id, created_at)
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_ip_srd_tenant_trace ON public.ip_stitch_routing_decisions (tenant_id, trace_id, created_at);",
+                "CREATE INDEX IF NOT EXISTS idx_ip_srd_tenant_corr ON public.ip_stitch_routing_decisions (tenant_id, correlation_id, created_at);",
+                "CREATE INDEX IF NOT EXISTS idx_ip_srd_tenant_created ON public.ip_stitch_routing_decisions (tenant_id, created_at DESC);",
             ):
                 await shard_session.execute(text(stmt))
 
@@ -1256,10 +1329,14 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 "workflow_paused_queue_items",
                 "workflow_concurrency_slots",
                 "workflow_rate_limit_buckets",
+                "ip_stitch_routing_decisions",
             )
             for tbl in orchestration_rls_tables:
                 await shard_session.execute(
                     text(f"ALTER TABLE public.{tbl} ENABLE ROW LEVEL SECURITY;")
+                )
+                await shard_session.execute(
+                    text(f"ALTER TABLE public.{tbl} FORCE ROW LEVEL SECURITY;")
                 )
                 await shard_session.execute(
                     text(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON public.{tbl};")
@@ -1632,7 +1709,104 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
 
                 await session.execute(
                     text(
-                        "ALTER TABLE ip.stitches ADD COLUMN IF NOT EXISTS filter_conditions JSONB NOT NULL DEFAULT '{}'::jsonb;"
+                        """
+                        ALTER TABLE ip.stitches
+                            DROP COLUMN IF EXISTS filter_conditions,
+                            ADD COLUMN IF NOT EXISTS target_connection_id VARCHAR(64) REFERENCES ip.connections(id) ON DELETE RESTRICT,
+                            ADD COLUMN IF NOT EXISTS condition JSONB NULL,
+                            ADD COLUMN IF NOT EXISTS idempotency_key_field VARCHAR(128) NOT NULL DEFAULT '',
+                            ADD COLUMN IF NOT EXISTS concurrency_key_field VARCHAR(128) NOT NULL DEFAULT '',
+                            ADD COLUMN IF NOT EXISTS linked_stitch_id VARCHAR(64) NULL;
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        CREATE INDEX IF NOT EXISTS ix_ip_stitches_target_connection_id
+                            ON ip.stitches (target_connection_id);
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        DROP TABLE IF EXISTS ip.stitch_task_configs CASCADE;
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        CREATE TABLE IF NOT EXISTS ip.connection_policies (
+                            id VARCHAR(64) NOT NULL PRIMARY KEY,
+                            tenant_id VARCHAR(64) NOT NULL,
+                            connection_id VARCHAR(64) NOT NULL REFERENCES ip.connections(id) ON DELETE CASCADE,
+                            max_query_window_days INTEGER NOT NULL DEFAULT 1,
+                            max_query_window_hours INTEGER,
+                            min_query_window_minutes INTEGER NOT NULL DEFAULT 15,
+                            max_entities_per_call INTEGER NOT NULL DEFAULT 100,
+                            max_records_per_batch INTEGER NOT NULL DEFAULT 10000,
+                            supports_wildcard_queries BOOLEAN NOT NULL DEFAULT FALSE,
+                            max_concurrency INTEGER NOT NULL DEFAULT 2,
+                            rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
+                            cooldown_seconds_between_calls DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                            blackout_cron_schedule VARCHAR(64),
+                            blackout_duration_minutes INTEGER NOT NULL DEFAULT 0,
+                            vendor_quirks JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            CONSTRAINT uq_ip_conn_policies_conn_id UNIQUE (connection_id),
+                            CONSTRAINT chk_ip_cpol_window_days CHECK (max_query_window_days > 0),
+                            CONSTRAINT chk_ip_cpol_min_window_minutes CHECK (min_query_window_minutes > 0),
+                            CONSTRAINT chk_ip_cpol_max_entities CHECK (max_entities_per_call > 0),
+                            CONSTRAINT chk_ip_cpol_max_records CHECK (max_records_per_batch > 0),
+                            CONSTRAINT chk_ip_cpol_concurrency CHECK (max_concurrency > 0),
+                            CONSTRAINT chk_ip_cpol_rpm CHECK (rate_limit_rpm > 0)
+                        );
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_ip_conn_policies_lookup
+                            ON ip.connection_policies (tenant_id, connection_id);
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        DO $$
+                        BEGIN
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'chk_ip_cpol_min_window_minutes'
+                            ) THEN
+                                ALTER TABLE ip.connection_policies
+                                ADD CONSTRAINT chk_ip_cpol_min_window_minutes CHECK (min_query_window_minutes > 0);
+                            END IF;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'chk_ip_cpol_max_entities'
+                            ) THEN
+                                ALTER TABLE ip.connection_policies
+                                ADD CONSTRAINT chk_ip_cpol_max_entities CHECK (max_entities_per_call > 0);
+                            END IF;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'chk_ip_cpol_max_records'
+                            ) THEN
+                                ALTER TABLE ip.connection_policies
+                                ADD CONSTRAINT chk_ip_cpol_max_records CHECK (max_records_per_batch > 0);
+                            END IF;
+                        END $$;
+                        """
                     )
                 )
                 await session.commit()

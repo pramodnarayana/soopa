@@ -77,6 +77,9 @@ class _FakeConnectionRepo(ConnectionRepositoryPort):
     ) -> list[Connection]:
         return [c for c in self.items.values() if c.tenant_id == tenant_id]
 
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
+
 
 class _FakeControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
     connections: ConnectionRepositoryPort

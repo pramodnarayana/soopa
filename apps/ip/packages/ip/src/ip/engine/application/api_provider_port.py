@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, TypeVar
 
+from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 from security.ports.cipher_port import CipherPort
 
@@ -83,6 +84,8 @@ class IpApiProviderPort(Protocol[TSession_contra, TRouter_contra]):
     def create_stitch_catalog_registry(self) -> StitchCatalogRegistryPort: ...
 
     def create_workflow_definition_registry(self) -> WorkflowDefinitionRegistryPort: ...
+
+    def create_handler_registry(self) -> HandlerRegistryPort: ...
 
     def create_stitch_shard_gateway(
         self,

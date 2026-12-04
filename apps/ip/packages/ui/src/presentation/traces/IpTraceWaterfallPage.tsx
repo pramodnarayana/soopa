@@ -1,9 +1,11 @@
 import {
   type ApiProblem,
   Button,
+  ConfirmActionDialog,
   CopyableIdPill,
   LineageTree,
   type LineageTreeNode,
+  PageHeader,
   ReplayBadge,
   Select,
   SelectContent,
@@ -13,7 +15,7 @@ import {
   Skeleton,
   StatusBadge,
 } from '@soopa/ui';
-import { ArrowLeft, Edit3, Network, RotateCcw } from 'lucide-react';
+import { Edit3, Network, RotateCcw } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
@@ -21,7 +23,13 @@ import {
   useIpTraceQuery,
   useReplayTransactionMutation,
 } from '../../application/use-trace-queries';
-import { PipelineLayer, type PipelineLayerValue, type ReplayStageValue } from '../../domain/enums';
+import { IpCapability } from '../../domain/capabilities';
+import {
+  PipelineLayer,
+  type PipelineLayerValue,
+  ReplayStage,
+  type ReplayStageValue,
+} from '../../domain/enums';
 import {
   computePipelineWaterfallSummary,
   deriveEligibleReplayStages,
@@ -31,14 +39,13 @@ import { isReplayStageValue } from '../../domain/type-guards';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 import { FiveLayerStageStrip } from '../shared/FiveLayerStagePill';
-import { IpPageHeader } from '../shared/IpPageHeader';
 import {
   formatLayerLabel,
   formatRelativeTimestamp,
   formatReplayStageLabel,
   mapTraceStatusTone,
 } from '../shared/status-mapping';
-import { ModifyAndReplayModal } from './ModifyAndReplayModal';
+import { ModifyAndReplaySheet } from './ModifyAndReplaySheet';
 import { TraceWaterfallStageContent } from './TraceWaterfallStages';
 
 export interface IpTraceWaterfallPageProps {
@@ -60,17 +67,21 @@ function toLineageNodes(items: readonly IpTraceLineageItem[]): LineageTreeNode[]
 
 function ReplayActionControls({
   trace,
+  authorizedModifiableStages,
   onNavigateTrace,
   onOpenModifyStudio,
   onProblem,
 }: {
   readonly trace: IpTrace;
+  readonly authorizedModifiableStages: readonly ReplayStageValue[];
   readonly onNavigateTrace: (traceId: string) => void;
   readonly onOpenModifyStudio: () => void;
   readonly onProblem: (problem: ApiProblem | null) => void;
 }) {
   const eligibility = useMemo(() => deriveEligibleReplayStages(trace), [trace]);
   const [stageOverride, setStageOverride] = useState<ReplayStageValue | null>(null);
+  const [confirmReplayOpen, setConfirmReplayOpen] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const selectedStage = stageOverride ?? eligibility.recommendedStage ?? eligibility.stages[0];
   const replayMutation = useReplayTransactionMutation();
 
@@ -80,14 +91,17 @@ function ReplayActionControls({
 
   const handleReplay = async (): Promise<void> => {
     onProblem(null);
+    setConfirmError(null);
     const res = await replayMutation.mutateAsync({
       traceId: trace.traceId,
       stage: selectedStage,
     });
     if (!res.ok) {
+      setConfirmError(res.error.message);
       onProblem(res.error);
       return;
     }
+    setConfirmReplayOpen(false);
     toast.success(`Spawned child trace ${res.value.newTraceId}`);
     onNavigateTrace(res.value.newTraceId);
   };
@@ -120,14 +134,41 @@ function ReplayActionControls({
         type="button"
         size="sm"
         disabled={replayMutation.isPending}
-        onClick={() => void handleReplay()}
+        onClick={() => {
+          setConfirmError(null);
+          setConfirmReplayOpen(true);
+        }}
         className="gap-1.5"
       >
         <RotateCcw className="h-3.5 w-3.5" />
         <span>{replayMutation.isPending ? 'Replaying...' : 'Deterministic Replay'}</span>
       </Button>
 
-      {eligibility.modifiableStages.length > 0 ? (
+      <ConfirmActionDialog
+        open={confirmReplayOpen}
+        onOpenChange={(next) => {
+          if (!next) setConfirmError(null);
+          setConfirmReplayOpen(next);
+        }}
+        title="Trigger Deterministic Replay"
+        description={
+          <>
+            Spawn a replay trace from stage{' '}
+            <span className="font-semibold text-foreground">
+              {formatReplayStageLabel(selectedStage)}
+            </span>{' '}
+            for <span className="font-mono text-foreground">{trace.traceId}</span>? Downstream
+            execution will run against live tenant configuration.
+          </>
+        }
+        confirmLabel="Confirm Replay"
+        pendingLabel="Replaying..."
+        isPending={replayMutation.isPending}
+        errorMessage={confirmError}
+        onConfirm={() => void handleReplay()}
+      />
+
+      {authorizedModifiableStages.length > 0 ? (
         <Button
           type="button"
           variant="outline"
@@ -156,14 +197,22 @@ function TraceWaterfallBody({
   readonly onHydrateS3: () => void;
   readonly onProblem: (problem: ApiProblem | null) => void;
 }) {
-  const { navigation, userRole } = useIpWorkspace();
-  const defaultLayer =
-    userRole === 'customer' ? PipelineLayer.L3_NORMALIZE : PipelineLayer.L1_INGEST;
+  const { navigation, hasCapability } = useIpWorkspace();
+  const canReplayTraces = hasCapability(IpCapability.FLOWS_WRITE);
+  const canReadRaw = hasCapability(IpCapability.RECORDS_RAW_READ);
+  const defaultLayer = canReadRaw ? PipelineLayer.L1_INGEST : PipelineLayer.L3_NORMALIZE;
   const [activeLayer, setActiveLayer] = useState<PipelineLayerValue>(defaultLayer);
   const [modifyOpen, setModifyOpen] = useState(false);
 
   const waterfallSummary = useMemo(() => computePipelineWaterfallSummary(trace), [trace]);
   const eligibility = useMemo(() => deriveEligibleReplayStages(trace), [trace]);
+  const authorizedModifiableStages = useMemo(
+    () =>
+      canReadRaw
+        ? eligibility.modifiableStages
+        : eligibility.modifiableStages.filter((stage) => stage !== ReplayStage.RETRY_INGEST),
+    [canReadRaw, eligibility.modifiableStages],
+  );
   const lineageNodes = useMemo(() => toLineageNodes(lineageItems), [lineageItems]);
   const hasLineage = lineageNodes.length > 0;
 
@@ -186,26 +235,32 @@ function TraceWaterfallBody({
             variant="outline"
             size="sm"
             onClick={() => {
-              const targetWf =
-                trace.outboundRecords?.[0]?.appId || 'workflow.shopify_orders_to_sap';
-              if (navigation.toStitchDefinition) {
-                navigation.toStitchDefinition(targetWf, { traceId: trace.traceId });
-              } else if (navigation.toTraceStitches) {
+              if (navigation.toTraceStitches) {
                 navigation.toTraceStitches(trace.traceId);
+                return;
+              }
+              const targetWf = trace.outboundRecords?.[0]?.appId;
+              if (targetWf) {
+                navigation.toStitchDefinition(targetWf, { traceId: trace.traceId });
+              } else {
+                navigation.toStitches();
               }
             }}
             className="gap-1.5"
           >
-            <Network className="h-3.5 w-3.5 text-primary" />
+            <Network aria-hidden="true" className="h-3.5 w-3.5 text-brand-ink" />
             <span>Workflow (Stitches) Canvas</span>
           </Button>
 
-          <ReplayActionControls
-            trace={trace}
-            onNavigateTrace={(nextId) => navigation.toTraceDetail(nextId)}
-            onOpenModifyStudio={() => setModifyOpen(true)}
-            onProblem={onProblem}
-          />
+          {canReplayTraces ? (
+            <ReplayActionControls
+              trace={trace}
+              authorizedModifiableStages={authorizedModifiableStages}
+              onNavigateTrace={(nextId) => navigation.toTraceDetail(nextId)}
+              onOpenModifyStudio={() => setModifyOpen(true)}
+              onProblem={onProblem}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -233,17 +288,20 @@ function TraceWaterfallBody({
             hasUnhydratedS3={!hydratePayloads && waterfallSummary.hasUnhydratedS3Payloads}
             onHydrateS3={onHydrateS3}
             onOpenStitches={() => navigation.toStitches()}
+            onOpenRun={(runId) => navigation.toStitchRun(runId)}
           />
         </div>
       </div>
 
-      <ModifyAndReplayModal
-        open={modifyOpen}
-        onOpenChange={setModifyOpen}
-        trace={trace}
-        modifiableStages={eligibility.modifiableStages}
-        onReplayCreated={(newTraceId) => navigation.toTraceDetail(newTraceId)}
-      />
+      {canReplayTraces && authorizedModifiableStages.length > 0 ? (
+        <ModifyAndReplaySheet
+          open={modifyOpen}
+          onOpenChange={setModifyOpen}
+          trace={trace}
+          modifiableStages={authorizedModifiableStages}
+          onReplayCreated={(newTraceId) => navigation.toTraceDetail(newTraceId)}
+        />
+      ) : null}
     </>
   );
 }
@@ -252,6 +310,13 @@ export function IpTraceWaterfallPage({ traceId }: IpTraceWaterfallPageProps) {
   const { navigation } = useIpWorkspace();
   const [hydratePayloads, setHydratePayloads] = useState(false);
   const [actionProblem, setActionProblem] = useState<ApiProblem | null>(null);
+  const [prevTraceId, setPrevTraceId] = useState(traceId);
+
+  if (traceId !== prevTraceId) {
+    setPrevTraceId(traceId);
+    setHydratePayloads(false);
+    setActionProblem(null);
+  }
 
   const traceView = useIpTraceQuery(traceId, hydratePayloads);
   const lineageView = useIpTraceLineageQuery(traceId);
@@ -260,31 +325,35 @@ export function IpTraceWaterfallPage({ traceId }: IpTraceWaterfallPageProps) {
 
   return (
     <div className="space-y-6">
-      <IpPageHeader
+      <PageHeader
         title={`Trace ${traceId}`}
-        actions={
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => navigation.toTraces()}
-            className="gap-1.5"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            <span>Timeline</span>
-          </Button>
-        }
+        backButton={{
+          label: 'Back to Traces Timeline',
+          onClick: () => navigation.toTraces(),
+        }}
       />
 
-      <ApiProblemBanner problem={combinedProblem} onRetry={() => void traceView.refetch()} />
+      <ApiProblemBanner
+        problem={combinedProblem}
+        onRetry={() => {
+          setActionProblem(null);
+          void traceView.refetch();
+          void lineageView.refetch();
+        }}
+      />
 
-      {traceView.isLoading || !trace ? (
+      {traceView.isLoading ? (
         <div className="space-y-4">
           <Skeleton className="h-24 w-full rounded-xl" />
           <Skeleton className="h-80 w-full rounded-xl" />
         </div>
+      ) : traceView.problem && !trace ? null : !trace ? (
+        <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+          Trace <span className="font-mono text-foreground">{traceId}</span> was not found.
+        </div>
       ) : (
         <TraceWaterfallBody
+          key={trace.traceId}
           trace={trace}
           lineageItems={lineageView.data ?? []}
           hydratePayloads={hydratePayloads}

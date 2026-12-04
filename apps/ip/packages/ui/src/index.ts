@@ -2,7 +2,6 @@ export * from './adapters/http';
 export * from './application';
 export * from './domain';
 export * from './ports';
-export { IpCommandCenterPage } from './presentation/command-center/IpCommandCenterPage';
 export {
   ActiveConnectionCard,
   type ActiveConnectionCardProps,
@@ -21,9 +20,9 @@ export {
   type ConnectionSyncRunsSectionProps,
 } from './presentation/connections/ConnectionSyncRunsSection';
 export {
-  CreateSimulatorEntityModal,
-  type CreateSimulatorEntityModalProps,
-} from './presentation/connections/CreateSimulatorEntityModal';
+  CreateConnectionPage,
+  type CreateConnectionPageProps,
+} from './presentation/connections/CreateConnectionPage';
 export {
   CONNECTION_OVERVIEW_EXTENSIONS,
   type ConnectionOverviewExtensionProps,
@@ -40,6 +39,10 @@ export {
   SimulatorEntitiesSection,
   type SimulatorEntitiesSectionProps,
 } from './presentation/connections/SimulatorEntitiesSection';
+export {
+  SimulatorEntityFormView,
+  type SimulatorEntityFormViewProps,
+} from './presentation/connections/SimulatorEntityFormView';
 export {
   SubscribedEntitySchemaPanel,
   type SubscribedEntitySchemaPanelProps,
@@ -64,14 +67,17 @@ export {
   ZeroLossReconciliationBanner,
   type ZeroLossReconciliationBannerProps,
 } from './presentation/intervals/ZeroLossReconciliationBanner';
+export { IpOverviewPage } from './presentation/overview/IpOverviewPage';
 export {
-  BusinessDataExplorer,
-  type BusinessDataExplorerProps,
   DataExplorer,
   type DataExplorerProps,
   deriveFriendlyEntityName,
+  isIntervalEntityKey,
 } from './presentation/records/DataExplorer';
-export { IpDataExplorerPage } from './presentation/records/IpDataExplorerPage';
+export {
+  IpDataExplorerPage,
+  type IpDataExplorerPageProps,
+} from './presentation/records/IpDataExplorerPage';
 export {
   NormalizedEntityDataTable,
   type NormalizedEntityDataTableProps,
@@ -79,24 +85,12 @@ export {
 export {
   type PipelineStage,
   RecordDetail,
-  RecordDetailInlineExpansion,
-  type RecordDetailInlineExpansionProps,
   type RecordDetailProps,
 } from './presentation/records/RecordDetail';
 export {
-  RecordInspectorDrawer,
-  type RecordInspectorDrawerProps,
-} from './presentation/records/RecordInspectorDrawer';
-export {
-  BusinessEntityDataTable,
-  type BusinessEntityDataTableProps,
   RecordsTable,
   type RecordsTableProps,
 } from './presentation/records/RecordsTable';
-export {
-  SyncedDataInspectionPanel,
-  type SyncedDataInspectionPanelProps,
-} from './presentation/records/SyncedDataInspectionPanel';
 export {
   DestinationSchemaMonacoEditor,
   type DestinationSchemaMonacoEditorProps,
@@ -106,23 +100,27 @@ export {
   type IpStitchFieldMapperPageProps,
 } from './presentation/stitch-mapper/IpStitchFieldMapperPage';
 export {
+  ConditionRuleBuilder,
+  type ConditionRuleBuilderProps,
+  sanitizeConditionForWire,
+} from './presentation/stitches/ConditionRuleBuilder';
+export {
+  CreateStitchPage,
+  type CreateStitchPageProps,
+} from './presentation/stitches/CreateStitchPage';
+export {
+  EditStitchPage,
+  type EditStitchPageProps,
+} from './presentation/stitches/EditStitchPage';
+export {
   IpStitchDefinitionPage,
   type IpStitchDefinitionPageProps,
 } from './presentation/stitches/IpStitchDefinitionPage';
-export { IpStitchesPage } from './presentation/stitches/IpStitchesPage';
+export { IpStitchesPage, type IpStitchesPageProps } from './presentation/stitches/IpStitchesPage';
 export {
   IpStitchRunPage,
   type IpStitchRunPageProps,
 } from './presentation/stitches/IpStitchRunPage';
-export {
-  StitchDagCanvas,
-  type StitchDagCanvasProps,
-} from './presentation/stitches/StitchDagCanvas';
-export {
-  type DataPlaneTab,
-  StitchDetailDataExplorer,
-  type StitchDetailDataExplorerProps,
-} from './presentation/stitches/StitchDetailDataExplorer';
 export {
   StitchExecutionsTable,
   type StitchExecutionsTableProps,
@@ -154,11 +152,10 @@ export {
   type IpRepositoriesBundle,
   IpWorkspaceContext,
   type IpWorkspaceContextValue,
-  type RouteStitchMapperParams,
-  type RouteStitchWorkbenchParams,
   type StitchDefinitionNavParams,
   type StitchMapperParams,
   useIpWorkspace,
+  useOptionalIpWorkspace,
 } from './provider/IpRepositoriesContext';
 export {
   IpUIProvider,

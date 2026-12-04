@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from database.uow import BaseSqlAlchemyUnitOfWork
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestration.ports.outbound.repository_ports import (
@@ -48,6 +49,14 @@ class SqlAlchemyWorkflowUnitOfWork(BaseSqlAlchemyUnitOfWork, WorkflowUnitOfWorkP
         self.rate_limits = rate_limits
         self.payloads = payloads
         self.idempotency = idempotency
+        self._session = session
+
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        """Acquire a 64-bit transaction-scoped PostgreSQL advisory lock for race-free waits."""
+        await self._session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": lock_key},
+        )
 
 
 __all__ = ["SqlAlchemyWorkflowUnitOfWork"]

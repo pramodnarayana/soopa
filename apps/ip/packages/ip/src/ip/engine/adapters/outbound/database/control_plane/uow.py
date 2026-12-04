@@ -13,9 +13,6 @@ from ip.engine.ports.outbound.mapping_spec_repository_port import (
     MappingSpecRepositoryPort,
 )
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
-from ip.engine.ports.outbound.stitch_task_config_repository_port import (
-    StitchTaskConfigRepositoryPort,
-)
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
 from ip.engine.ports.outbound.transformation_repository_port import (
     TransformationRepositoryPort,
@@ -39,7 +36,6 @@ class SqlAlchemyIpControlPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpControlPlan
     transformations: TransformationRepositoryPort
     mapping_specs: MappingSpecRepositoryPort
     stitches: StitchRepositoryPort
-    stitch_task_configs: StitchTaskConfigRepositoryPort
     webhook_endpoints: WebhookEndpointRepositoryPort
 
     def __init__(
@@ -53,7 +49,6 @@ class SqlAlchemyIpControlPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpControlPlan
         transformations: TransformationRepositoryPort,
         mapping_specs: MappingSpecRepositoryPort,
         stitches: StitchRepositoryPort,
-        stitch_task_configs: StitchTaskConfigRepositoryPort,
         webhook_endpoints: WebhookEndpointRepositoryPort,
     ) -> None:
         super().__init__(global_session)
@@ -65,7 +60,6 @@ class SqlAlchemyIpControlPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpControlPlan
         self.transformations = transformations
         self.mapping_specs = mapping_specs
         self.stitches = stitches
-        self.stitch_task_configs = stitch_task_configs
         self.webhook_endpoints = webhook_endpoints
 
 

@@ -5,11 +5,12 @@ import {
   TenantSessionProvider,
   useProductTheme,
 } from '@soopa/ui';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   HttpCatalogRepository,
   HttpConnectionEntityRepository,
   HttpConnectionRepository,
+  HttpDashboardRepository,
   HttpIntervalRepository,
   HttpMappingSpecRepository,
   HttpRecordRepository,
@@ -19,8 +20,8 @@ import {
   HttpTraceRepository,
   HttpTransformationRepository,
 } from '../adapters/http';
+import { hasIpCapability, type IpCapabilityValue } from '../domain/capabilities';
 import { IP_PRODUCT_THEME_TOKEN } from '../domain/enums';
-import type { IpUserRole } from '../domain/role';
 import { CommandPalette } from '../presentation/shared/CommandPalette';
 import {
   type IpNavigationPort,
@@ -34,25 +35,31 @@ export interface IpUIProviderProps {
   readonly tenantId: string;
   readonly tenantSlug?: string;
   readonly token?: string | null;
+  readonly onUnauthorized?: () => void;
+  readonly capabilities?: readonly string[];
+  readonly isPlatformAdmin?: boolean;
+  /** Optional brand accent preset (e.g. 'solar-yellow', 'emerald', 'indigo') or any #hex color. */
+  readonly brandColor?: string | null;
   readonly repositories?: IpRepositoriesBundle;
   readonly logger?: FrontendLoggerPort;
   readonly navigation: IpNavigationPort;
-  readonly userRole?: IpUserRole;
-  readonly defaultUserRole?: IpUserRole;
   readonly children: React.ReactNode;
 }
 
 function createHttpRepositoriesBundle(
   baseUrl: string,
   getToken: () => string | null | undefined,
+  onUnauthorized: () => void,
   logger: FrontendLoggerPort,
 ): IpRepositoriesBundle {
   const client = new FetchHttpClientAdapter({
     baseUrl,
     getToken,
+    onUnauthorized,
     logger,
   });
   return {
+    dashboard: new HttpDashboardRepository(client, logger),
     catalog: new HttpCatalogRepository(client, logger),
     connections: new HttpConnectionRepository(client, logger),
     entities: new HttpConnectionEntityRepository(client, logger),
@@ -67,24 +74,42 @@ function createHttpRepositoriesBundle(
   };
 }
 
+const EMPTY_CAPABILITIES: readonly string[] = [];
+
 export function IpUIProvider({
   baseUrl,
   tenantId,
   tenantSlug = '',
   token,
+  onUnauthorized,
+  capabilities: rawCapabilities = EMPTY_CAPABILITIES,
+  isPlatformAdmin = false,
+  brandColor,
   repositories: injectedRepositories,
   logger: injectedLogger,
   navigation,
-  userRole: propUserRole,
-  defaultUserRole,
   children,
 }: IpUIProviderProps) {
-  useProductTheme(IP_PRODUCT_THEME_TOKEN);
+  useProductTheme(IP_PRODUCT_THEME_TOKEN, brandColor);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const userRole: IpUserRole = propUserRole ?? defaultUserRole ?? 'customer';
 
   const tokenRef = useRef(token);
-  tokenRef.current = token;
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  useLayoutEffect(() => {
+    tokenRef.current = token;
+    onUnauthorizedRef.current = onUnauthorized;
+  }, [token, onUnauthorized]);
+
+  const capabilities = useMemo<ReadonlySet<string>>(
+    () => new Set(rawCapabilities),
+    [rawCapabilities],
+  );
+
+  const hasCapability = useCallback(
+    (capability: IpCapabilityValue | string): boolean =>
+      hasIpCapability(capabilities, isPlatformAdmin, capability),
+    [capabilities, isPlatformAdmin],
+  );
 
   const logger = useMemo<FrontendLoggerPort>(
     () =>
@@ -97,7 +122,13 @@ export function IpUIProvider({
 
   const repositories = useMemo<IpRepositoriesBundle>(
     () =>
-      injectedRepositories ?? createHttpRepositoriesBundle(baseUrl, () => tokenRef.current, logger),
+      injectedRepositories ??
+      createHttpRepositoriesBundle(
+        baseUrl,
+        () => tokenRef.current,
+        () => onUnauthorizedRef.current?.(),
+        logger,
+      ),
     [baseUrl, injectedRepositories, logger],
   );
 
@@ -112,9 +143,22 @@ export function IpUIProvider({
       navigation,
       logger,
       openCommandPalette,
-      userRole,
+      capabilities,
+      isPlatformAdmin,
+      hasCapability,
     }),
-    [baseUrl, tenantId, tenantSlug, repositories, navigation, logger, openCommandPalette, userRole],
+    [
+      baseUrl,
+      tenantId,
+      tenantSlug,
+      repositories,
+      navigation,
+      logger,
+      openCommandPalette,
+      capabilities,
+      isPlatformAdmin,
+      hasCapability,
+    ],
   );
 
   return (

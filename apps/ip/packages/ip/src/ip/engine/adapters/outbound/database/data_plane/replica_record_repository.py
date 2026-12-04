@@ -182,6 +182,29 @@ class SqlAlchemyReplicaRecordRepository(TenantSqlAlchemyRepository, ReplicaRecor
             return None
         return self._to_domain_model(orm)
 
+    async def get_latest_by_stream_key(
+        self,
+        tenant_id: str,
+        stream: str,
+        record_key: str,
+    ) -> ReplicaRecord | None:
+        stmt = (
+            select(ReplicaRecordModel)
+            .where(
+                ReplicaRecordModel.tenant_id == tenant_id,
+                ReplicaRecordModel.stream == stream,
+                ReplicaRecordModel.record_key == record_key,
+                ReplicaRecordModel.deleted_at.is_(None),
+            )
+            .order_by(ReplicaRecordModel.updated_at.desc(), ReplicaRecordModel.version.desc())
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        orm = result.scalar_one_or_none()
+        if orm is None:
+            return None
+        return self._to_domain_model(orm)
+
     async def save(self, record: ReplicaRecord) -> None:
         stmt = select(ReplicaRecordModel).where(ReplicaRecordModel.id == record.id)
         result = await self._session.execute(stmt)

@@ -73,6 +73,7 @@ from ip.engine.ports.outbound.uow import (
     IpDataPlaneUnitOfWorkProviderPort,
     IpTenantResolverPort,
 )
+from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 from security.ports.cipher_port import CipherPort
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -403,6 +404,7 @@ def require_ip_permission(
 
 require_raw_records_read = require_ip_permission(IpPermission.IP_RECORDS_RAW_READ)
 require_canonical_records_read = require_ip_permission(IpPermission.IP_RECORDS_CANONICAL_READ)
+require_traces_read = require_ip_permission(IpPermission.IP_TRACES_READ)
 require_flows_read = require_ip_permission(IpPermission.IP_FLOWS_READ)
 require_flows_write = require_ip_permission(IpPermission.IP_FLOWS_WRITE)
 require_sync_trigger = require_ip_permission(IpPermission.IP_SYNC_TRIGGER)
@@ -638,6 +640,19 @@ def get_workflow_definition_registry(request: Request) -> WorkflowDefinitionRegi
     return registry
 
 
+def get_handler_registry(request: Request) -> HandlerRegistryPort:
+    """Provides the app-scoped HandlerRegistryPort from application state."""
+    state = request.app.state
+    try:
+        registry: HandlerRegistryPort | None = state.ip_handler_registry
+    except AttributeError:
+        registry = None
+    if registry is None:
+        registry = _get_api_provider(request).create_handler_registry()
+        state.ip_handler_registry = registry
+    return registry
+
+
 def get_stitch_shard_gateway(
     request: Request,
     dp_uow_provider: Annotated[
@@ -720,6 +735,7 @@ __all__ = [
     "get_discover_catalog_use_case",
     "get_effective_ucp_tenant_id",
     "get_get_sync_run_use_case",
+    "get_handler_registry",
     "get_inbound_ack",
     "get_inbound_decoder",
     "get_inbound_verifier",
@@ -754,5 +770,6 @@ __all__ = [
     "require_raw_records_read",
     "require_sync_trigger",
     "require_tenant_member",
+    "require_traces_read",
     "resolve_tenant_id_by_slug",
 ]

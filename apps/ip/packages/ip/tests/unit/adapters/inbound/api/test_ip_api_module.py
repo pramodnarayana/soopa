@@ -56,6 +56,7 @@ from ip.engine.adapters.inbound.api.dependencies import (
     require_raw_records_read,
     require_sync_trigger,
     require_tenant_member,
+    require_traces_read,
     resolve_tenant_id_by_slug,
 )
 from ip.engine.adapters.inbound.api.dtos.error_dtos import (
@@ -146,6 +147,60 @@ def _assert_connection_route_rbac(app: FastAPI) -> None:
         "POST",
         require_sync_trigger,
     )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/handlers",
+        "GET",
+        require_flows_read,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/handlers/{handler_id}",
+        "GET",
+        require_flows_read,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/stitches",
+        "GET",
+        require_flows_read,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/stitches",
+        "POST",
+        require_flows_write,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/stitches/{stitch_id}",
+        "PATCH",
+        require_flows_write,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/stitches/{stitch_id}",
+        "DELETE",
+        require_flows_write,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/stitches/dispatch",
+        "POST",
+        require_flows_write,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/stitches/runs",
+        "GET",
+        require_flows_read,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/traces/{trace_id}",
+        "GET",
+        require_traces_read,
+    )
 
 
 @pytest.mark.asyncio
@@ -197,10 +252,6 @@ async def test_ip_api_module_registers_routes_with_rbac_guards() -> None:
     )
     assert "/api/v1/tenants/{tenant_id}/ip/stitches/definitions" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/stitches" in route_paths
-    assert "/api/v1/tenants/{tenant_id}/ip/stitches/{stitch_id}/task-configs" in route_paths
-    assert (
-        "/api/v1/tenants/{tenant_id}/ip/stitches/{stitch_id}/task-configs/{node_key}" in route_paths
-    )
     assert "/api/v1/tenants/{tenant_id}/ip/stitches/dispatch" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/stitches/runs/{run_id}" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/records/normalized" in route_paths

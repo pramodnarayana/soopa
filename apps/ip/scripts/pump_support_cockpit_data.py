@@ -464,38 +464,6 @@ async def _seed_stitches_and_configs(conn: asyncpg.Connection, now: datetime) ->
                 m_id,
                 now,
             )
-
-        stitch_id = f"stc_shopify_to_sap_{t_id[:8]}"
-        tasks = [
-            (f"stc_cfg_val_{t_id[:8]}", stitch_id, "validate_payload", 30, "ip-dp-default"),
-            (f"stc_cfg_norm_{t_id[:8]}", stitch_id, "normalize_entities", 30, "ip-dp-default"),
-            (f"stc_cfg_gem_{t_id[:8]}", stitch_id, "gem_crosswalk", 15, "ip-dp-default"),
-            (f"stc_cfg_out_{t_id[:8]}", stitch_id, "outbound_http", 60, "ip-dp-outbound"),
-        ]
-        for cfg_id, stch_id, node_key, timeout, queue in tasks:
-            await conn.execute(
-                """
-                INSERT INTO ip.stitch_task_configs (
-                    id, tenant_id, stitch_id, node_key, timeout_seconds,
-                    heartbeat_interval_seconds, max_attempts, initial_delay_seconds,
-                    backoff_multiplier, max_delay_seconds, queue_name, max_in_flight_tasks,
-                    failure_disposition, created_at, updated_at
-                )
-                VALUES (
-                    $1, $2, $3, $4, $5, 10, 3, 1.0, 2.0, 30.0, $6, 10, 'RETRY', $7, $7
-                )
-                ON CONFLICT (tenant_id, stitch_id, node_key) DO UPDATE SET
-                    timeout_seconds = EXCLUDED.timeout_seconds,
-                    queue_name = EXCLUDED.queue_name;
-                """,
-                cfg_id,
-                t_id,
-                stch_id,
-                node_key,
-                timeout,
-                queue,
-                now,
-            )
         logger.info("control_plane_stitches_seeded", tenant_id=t_id, count=len(stitches))
 
 

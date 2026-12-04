@@ -31,6 +31,7 @@ from identity.domain.identity_context import PLATFORM_TENANT_ID
 from ip.engine.adapters.outbound.config_sync.ip_config_catalog_provider import (
     IpConfigCatalogProvider,
 )
+from ip.engine.bootstrap.container import create_ip_control_plane_uow
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import SettingsConfigDict
 from seedwork.infra.config import CleanBaseSettings, load_settings_safely
@@ -129,6 +130,7 @@ def build_config_catalog_providers(
             IpConfigCatalogProvider(
                 session_factory=session_factory,
                 changelog_repo=changelog_repo,
+                cp_uow_factory=create_ip_control_plane_uow,
             )
         )
     return providers

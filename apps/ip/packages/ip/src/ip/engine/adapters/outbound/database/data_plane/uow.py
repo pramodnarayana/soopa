@@ -34,6 +34,10 @@ from ip.engine.ports.outbound.replica_record_repository_port import ReplicaRecor
 from ip.engine.ports.outbound.replica_rejection_repository_port import (
     ReplicaRejectionRepositoryPort,
 )
+from ip.engine.ports.outbound.stitch_routing_decision_repository_port import (
+    StitchRoutingDecisionRepositoryPort,
+)
+from ip.engine.ports.outbound.trace_dashboard_query_port import TraceDashboardQueryPort
 from ip.engine.ports.outbound.uow import (
     DomainRepositoryKey,
     IpDataPlaneUnitOfWorkPort,
@@ -85,8 +89,10 @@ class SqlAlchemyIpDataPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpDataPlaneUnitO
     normalization_rejections: NormalizationRejectionRepositoryPort
     pending_references: PendingReferenceRepositoryPort
     traces: TraceRepositoryPort
+    trace_dashboard: TraceDashboardQueryPort
     batch_manifests: BatchManifestRepositoryPort
     replay_ledger: IpReplayLedgerRepositoryPort
+    routing_decisions: StitchRoutingDecisionRepositoryPort
 
     def __init__(
         self,
@@ -103,8 +109,10 @@ class SqlAlchemyIpDataPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpDataPlaneUnitO
         normalization_rejections: NormalizationRejectionRepositoryPort,
         pending_references: PendingReferenceRepositoryPort,
         traces: TraceRepositoryPort,
+        trace_dashboard: TraceDashboardQueryPort,
         batch_manifests: BatchManifestRepositoryPort,
         replay_ledger: IpReplayLedgerRepositoryPort,
+        routing_decisions: StitchRoutingDecisionRepositoryPort,
         domain_repositories: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(tenant_session)
@@ -120,8 +128,10 @@ class SqlAlchemyIpDataPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpDataPlaneUnitO
         self.normalization_rejections = normalization_rejections
         self.pending_references = pending_references
         self.traces = traces
+        self.trace_dashboard = trace_dashboard
         self.batch_manifests = batch_manifests
         self.replay_ledger = replay_ledger
+        self.routing_decisions = routing_decisions
         self._domain_repositories: dict[str, object] = (
             dict(domain_repositories) if domain_repositories is not None else {}
         )

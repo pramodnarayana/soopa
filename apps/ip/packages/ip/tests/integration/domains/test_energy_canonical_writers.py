@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime
 
 import pytest
@@ -24,13 +25,14 @@ from ip.engine.domain.normalization.enums import (
     TransformationMode,
 )
 from ip.engine.domain.replication.replica_record import ReplicaRecord
-from ip.engine.domain.stitch.enums import StitchStepType
 from ip.solutions.bootstrap import (
     configure_solution_container,
     create_solution_data_plane_uow,
 )
+from ip.solutions.domains.energy.handlers import EnergyHandlerId, EnergyNotificationEvent
 from ip.solutions.domains.energy.repository import SqlAlchemyEnergyDomainRepository
-from orchestration.ports.inbound.step_handler_port import StepContext
+from notification.domain.constants import NotificationEventType
+from orchestration.domain.handler import HandlerCompleted, HandlerExecutionScope
 from sqlalchemy import select
 
 pytestmark = pytest.mark.integration
@@ -196,12 +198,12 @@ async def test_energy_canonical_writers_back_patch_out_of_order_service_point_re
 
 
 @pytest.mark.asyncio
-async def test_energy_container_executes_registered_stitch_step_handlers(
+async def test_energy_container_executes_registered_job_handlers(
     tenant_session: TenantSession,
     transactional_router: TransactionalTestRouter,
     seeded_ip_tenant: str,
 ) -> None:
-    """Verifies Container registers and executes Stitch step handlers against PostgreSQL."""
+    """Verifies Container registers and executes Energy Job Handlers against real PostgreSQL."""
     container = _configure_test_container(transactional_router)
     dp_uow = create_solution_data_plane_uow(tenant_session)
     conn_id = "ip_conn_itron_energy_02"
@@ -210,7 +212,7 @@ async def test_energy_container_executes_registered_stitch_step_handlers(
         tenant_id=seeded_ip_tenant,
         connection_id=conn_id,
         stream="service_points",
-        record_key="SP-ERCOT-701",
+        record_key="MTR-701",
         data={
             "service_point_id": "SP-ERCOT-701",
             "meter_id": "MTR-701",
@@ -224,54 +226,46 @@ async def test_energy_container_executes_registered_stitch_step_handlers(
     await dp_uow.replica_records.save(sp_rep)
     await dp_uow.commit()
 
-    step_reg = container.step_handler_registry()
-    query_handler_res = step_reg.get(StitchStepType.QUERY_REPLICA.value)
-    notify_handler_res = step_reg.get(StitchStepType.EMIT_NOTIFICATION.value)
-    http_handler_res = step_reg.get(StitchStepType.EXECUTE_HTTP_ACTION.value)
-    assert query_handler_res.is_ok
-    assert notify_handler_res.is_ok
-    assert http_handler_res.is_ok
+    job_reg = container.job_handler_registry()
+    outage_handler_res = job_reg.get(EnergyHandlerId.HANDLE_OUTAGE_DETECTED.value)
+    assert outage_handler_res.is_ok
 
-    step_ctx = StepContext(
+    scope = HandlerExecutionScope(
         tenant_id=seeded_ip_tenant,
         run_id="wfr_energy_01",
         step_run_id="wfs_energy_01",
-        node_key="lookup_service_point",
-        idempotency_key="idem_energy_step_01",
+        handler_id=EnergyHandlerId.HANDLE_OUTAGE_DETECTED.value,
         retry_count=0,
-        app_retry_count=0,
-        internal_retry_count=0,
-        deadline=datetime(2026, 10, 27, 23, 0, 0, tzinfo=UTC),
         trace_id="ip_trc_sp_701",
         correlation_id="MTR-701",
+        resource_scope_id=conn_id,
     )
-    q_res = await query_handler_res.unwrap().execute(
-        step_ctx,
+    raw_outcome = outage_handler_res.unwrap().fn(
         {
-            "connection_id": conn_id,
-            "stream": "service_points",
-            "record_key": "SP-ERCOT-701",
+            "outage_id": "out_701",
+            "meter_serial_number": "MTR-701",
+            "detected_at": "2026-10-27T12:05:00Z",
+            "severity": "CRITICAL",
+            "escalation_delay_hours": 4,
         },
+        scope,
     )
-    assert q_res.is_ok
-    assert q_res.unwrap()["found"] is True
-    assert q_res.unwrap()["record_id"] == sp_rep.id
+    outcome = await raw_outcome if inspect.isawaitable(raw_outcome) else raw_outcome
+    assert isinstance(outcome, HandlerCompleted)
+    meta = outcome.output["metadata"]
+    assert isinstance(meta, dict)
+    assert meta["outage_id"] == "out_701"
+    assert isinstance(meta["escalation_job_id"], str)
 
-    n_res = await notify_handler_res.unwrap().execute(
-        step_ctx,
-        {
-            "channel": "email",
-            "template_id": "energy.grid_outage_restored",
-            "recipient": "grid-ops@utility.example.com",
-            "variables": {"meter_serial": "MTR-701"},
-        },
-    )
-    assert n_res.is_ok
-    envelope_id = n_res.unwrap()["envelope_id"]
-    event_type = n_res.unwrap()["event_type"]
     outbox_stmt = select(IpDataPlaneOutboxRecord).where(
         IpDataPlaneOutboxRecord.tenant_id == seeded_ip_tenant,
-        IpDataPlaneOutboxRecord.event_type == event_type,
+        IpDataPlaneOutboxRecord.event_type == NotificationEventType.NOTIFICATION_TRIGGERED.value,
     )
     outbox_rows = (await tenant_session.execute(outbox_stmt)).scalars().all()
-    assert any(r.payload.get("id") == envelope_id for r in outbox_rows)
+    assert len(outbox_rows) == 1
+    inner_payload = outbox_rows[0].payload.get("payload")
+    assert isinstance(inner_payload, dict)
+    assert inner_payload["notification_type"] == EnergyNotificationEvent.OUTAGE_OPENED.value
+    notif_data = inner_payload["notification_data"]
+    assert isinstance(notif_data, dict)
+    assert notif_data["service_point_id"] == "SP-ERCOT-701"

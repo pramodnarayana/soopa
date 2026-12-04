@@ -53,9 +53,11 @@ from ip.engine.adapters.outbound.database.models.control_plane import Connection
 from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
     InMemoryStitchCatalogRegistry,
 )
+from ip.engine.bootstrap.container import create_ip_control_plane_uow
 from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
 from ip.engine.domain.mapping.enums import MappingRuleType
 from ip.engine.domain.mapping.mapping_spec import MappingRule, MappingSpec
+from ip.engine.domain.stitch.filter_predicate import FilterOperator, FilterPredicate
 from ip.engine.domain.stitch.stitch import Stitch
 from scheduler.domain.constants import JobStatus
 from scheduler.domain.scheduled_job import ScheduledJob
@@ -520,7 +522,7 @@ async def test_ip_control_plane_to_data_plane_dynamic_watch_end_to_end(
                 mapping_spec_id=spec_id,
                 canonical_event_type="shopify.order.created",
                 target_workflow_id="wf_sync_order",
-                filter_conditions={"channel": "web"},
+                condition=FilterPredicate(field="channel", op=FilterOperator.EQ, value="web"),
                 is_active=True,
             )
         )
@@ -533,6 +535,7 @@ async def test_ip_control_plane_to_data_plane_dynamic_watch_end_to_end(
     ip_provider = IpConfigCatalogProvider(
         session_factory=isolated_session_factory,
         changelog_repo=changelog_repo,
+        cp_uow_factory=create_ip_control_plane_uow,
     )
     broadcaster = ConfigSyncProvider.create_broadcaster()
     stream_uc = ConfigSyncProvider.create_stream_use_case(

@@ -1,5 +1,6 @@
 import type { ApiProblem, FrontendLoggerPort, HttpClientPort, Result } from '@soopa/ui';
 import type {
+  HandlerSpecSummary,
   ListStitchRunsFilter,
   RegisterStitchInput,
   Stitch,
@@ -11,6 +12,7 @@ import type {
 } from '../../../domain/stitch';
 import type { StitchRepositoryPort } from '../../../ports/stitch-repository.port';
 import {
+  mapHandlerFromWire,
   mapRegisterStitchToWire,
   mapStitchDefinitionFromWire,
   mapStitchFromWire,
@@ -21,6 +23,8 @@ import {
 } from '../mappers/stitch.mapper';
 import { parseAndMapResult } from '../parse-wire';
 import {
+  HandlerListWireSchema,
+  HandlerWireSchema,
   StitchDefinitionListWireSchema,
   StitchDefinitionWireSchema,
   StitchListWireSchema,
@@ -37,6 +41,41 @@ export class HttpStitchRepository implements StitchRepositoryPort {
   constructor(httpClient: HttpClientPort, logger?: FrontendLoggerPort) {
     this.httpClient = httpClient;
     this.logger = logger;
+  }
+
+  public async listHandlers(
+    tenantId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<readonly HandlerSpecSummary[], ApiProblem>> {
+    const raw = await this.httpClient.get<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/handlers`,
+      { signal },
+    );
+    return parseAndMapResult(
+      raw,
+      HandlerListWireSchema,
+      (items) => items.map(mapHandlerFromWire),
+      'GET /ip/handlers',
+      this.logger,
+    );
+  }
+
+  public async getHandler(
+    tenantId: string,
+    handlerId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<HandlerSpecSummary, ApiProblem>> {
+    const raw = await this.httpClient.get<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/handlers/${encodeURIComponent(handlerId)}`,
+      { signal },
+    );
+    return parseAndMapResult(
+      raw,
+      HandlerWireSchema,
+      mapHandlerFromWire,
+      `GET /ip/handlers/${handlerId}`,
+      this.logger,
+    );
   }
 
   public async listDefinitions(

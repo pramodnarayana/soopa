@@ -1,4 +1,10 @@
-import { ApiErrorCode, err } from '@soopa/ui';
+import {
+  ApiErrorCode,
+  err,
+  type PlatformResultQueryView,
+  projectPlatformResultQuery,
+  recordPlatformMutationOutcome,
+} from '@soopa/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   CheckConnectionInput,
@@ -9,39 +15,45 @@ import type {
   UpdateConnectionInput,
 } from '../domain/connection';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
-import { logResultOutcome } from './mutation-telemetry';
 import { ipQueryKeys } from './query-keys';
-import { type IpQueryView, projectResultQuery } from './result-query-state';
 
-export function useConnectionsQuery(status?: string): IpQueryView<readonly Connection[]> {
+export function useConnectionsQuery(
+  status?: string,
+  enabled = true,
+): PlatformResultQueryView<readonly Connection[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.connections.list(tenantId, status),
     queryFn: ({ signal }) => repositories.connections.listConnections(tenantId, status, signal),
-    enabled: Boolean(tenantId),
+    enabled: Boolean(tenantId) && enabled,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
-export function useConnectionDetailQuery(connectionId: string): IpQueryView<Connection> {
+export function useConnectionDetailQuery(
+  connectionId: string,
+): PlatformResultQueryView<Connection> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.connections.detail(tenantId, connectionId),
     queryFn: ({ signal }) => repositories.connections.getConnection(tenantId, connectionId, signal),
     enabled: Boolean(tenantId && connectionId),
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
-export function useDiscoveredStreamsQuery(connectionId: string): IpQueryView<DiscoveredCatalog> {
+export function useDiscoveredStreamsQuery(
+  connectionId: string,
+): PlatformResultQueryView<DiscoveredCatalog> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.connections.discoveredStreams(tenantId, connectionId),
-    queryFn: () => repositories.connections.discoverCatalog(tenantId, connectionId),
+    queryFn: ({ signal }) =>
+      repositories.connections.discoverCatalog(tenantId, connectionId, signal),
     enabled: false,
     staleTime: Number.POSITIVE_INFINITY,
   });
-  return projectResultQuery(query);
+  return projectPlatformResultQuery(query);
 }
 
 export function useCheckConnectionMutation() {
@@ -50,7 +62,7 @@ export function useCheckConnectionMutation() {
     mutationFn: (input: CheckConnectionInput) =>
       repositories.connections.checkConnection(tenantId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_connection.preflight_check', res, {
+      recordPlatformMutationOutcome(logger, 'ip_connection.preflight_check', res, {
         app_id: variables.appId,
         auth_type: variables.authType,
       });
@@ -65,12 +77,14 @@ export function useCreateConnectionMutation() {
     mutationFn: (input: CreateConnectionInput) =>
       repositories.connections.createConnection(tenantId, input),
     onSuccess: (res, variables) => {
-      logResultOutcome(logger, 'ip_connection.create', res, {
-        app_id: variables.appId,
-        auth_type: variables.authType,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection.create', res, {
+          app_id: variables.appId,
+          auth_type: variables.authType,
+        })
+      ) {
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.connections.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
       }
     },
   });
@@ -82,10 +96,12 @@ export function useDiscoverCatalogMutation(connectionId: string) {
   return useMutation({
     mutationFn: () => repositories.connections.discoverCatalog(tenantId, connectionId),
     onSuccess: (res) => {
-      logResultOutcome(logger, 'ip_connection.discover_catalog', res, {
-        connection_id: connectionId,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection.discover_catalog', res, {
+          connection_id: connectionId,
+        }) &&
+        res.ok
+      ) {
         queryClient.setQueryData(
           ipQueryKeys.connections.discoveredStreams(tenantId, connectionId),
           res,
@@ -102,10 +118,12 @@ export function useUpdateConnectionMutation(connectionId: string) {
     mutationFn: (input: UpdateConnectionInput) =>
       repositories.connections.updateConnection(tenantId, connectionId, input),
     onSuccess: (res) => {
-      logResultOutcome(logger, 'ip_connection.update', res, {
-        connection_id: connectionId,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection.update', res, {
+          connection_id: connectionId,
+        }) &&
+        res.ok
+      ) {
         queryClient.setQueryData(ipQueryKeys.connections.detail(tenantId, connectionId), res);
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.connections.all(tenantId) });
         void queryClient.invalidateQueries({
@@ -123,12 +141,15 @@ export function useRelinkConnectionMutation(connectionId: string) {
     mutationFn: (input: RelinkConnectionInput) =>
       repositories.connections.relinkConnection(tenantId, connectionId, input),
     onSuccess: (res) => {
-      logResultOutcome(logger, 'ip_connection.relink', res, {
-        connection_id: connectionId,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection.relink', res, {
+          connection_id: connectionId,
+        }) &&
+        res.ok
+      ) {
         queryClient.setQueryData(ipQueryKeys.connections.detail(tenantId, connectionId), res);
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.connections.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
       }
     },
   });
@@ -140,11 +161,13 @@ export function useDeactivateConnectionMutation(connectionId: string) {
   return useMutation({
     mutationFn: () => repositories.connections.deactivateConnection(tenantId, connectionId),
     onSuccess: (res) => {
-      logResultOutcome(logger, 'ip_connection.deactivate', res, {
-        connection_id: connectionId,
-      });
-      if (res.ok) {
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection.deactivate', res, {
+          connection_id: connectionId,
+        })
+      ) {
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.connections.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
       }
     },
   });
@@ -168,12 +191,14 @@ export function useDeleteConnectionMutation(defaultConnectionId?: string) {
       return repositories.connections.deleteConnection(tenantId, id);
     },
     onSuccess: (res, targetId) => {
-      const id = targetId ?? defaultConnectionId;
-      logResultOutcome(logger, 'ip_connection.delete', res, {
-        connection_id: id,
-      });
-      if (res.ok) {
+      const id = targetId?.trim() || defaultConnectionId?.trim();
+      if (
+        recordPlatformMutationOutcome(logger, 'ip_connection.delete', res, {
+          connection_id: id,
+        })
+      ) {
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.connections.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
       }
     },
   });

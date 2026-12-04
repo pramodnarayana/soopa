@@ -14,6 +14,7 @@ import type {
   ConnectionEntity,
   UpdateConnectionEntityInput,
 } from '../domain/connection-entity';
+import type { IpDashboardSummary, IpDashboardWindow } from '../domain/dashboard';
 import {
   ConnectionHandshakeStatus,
   ConnectionStatus,
@@ -42,6 +43,7 @@ import type {
   MappingSpec,
   SaveMappingSpecInput,
 } from '../domain/mapping-spec';
+import type { IpTracesSearchParams } from '../domain/search-params';
 import {
   type CreateSimulatorEntityInput,
   PushCadenceMode,
@@ -53,6 +55,7 @@ import {
   type UpdateSimulatorEntityInput,
 } from '../domain/simulator';
 import type {
+  HandlerSpecSummary,
   ListStitchRunsFilter,
   RegisterStitchInput,
   Stitch,
@@ -86,6 +89,7 @@ import type {
 import type { CatalogRepositoryPort } from '../ports/catalog-repository.port';
 import type { ConnectionEntityRepositoryPort } from '../ports/connection-entity-repository.port';
 import type { ConnectionRepositoryPort } from '../ports/connection-repository.port';
+import type { DashboardRepositoryPort } from '../ports/dashboard-repository.port';
 import type {
   GetCompletenessParams,
   GetDailyTouRollupsParams,
@@ -109,8 +113,7 @@ import type { TransformationRepositoryPort } from '../ports/transformation-repos
 import type {
   IpNavigationPort,
   IpRepositoriesBundle,
-  RouteStitchMapperParams,
-  RouteStitchWorkbenchParams,
+  StitchDefinitionNavParams,
   StitchMapperParams,
 } from '../provider/IpRepositoriesContext';
 import {
@@ -118,7 +121,9 @@ import {
   SEED_CONNECTION,
   SEED_CONNECTION_ENTITY,
   SEED_DAILY_TOU_ROLLUPS,
+  SEED_DASHBOARD_SUMMARY,
   SEED_DISCOVERED_CATALOG,
+  SEED_HANDLERS,
   SEED_INTERVAL_COMPLETENESS,
   SEED_INTERVAL_LINEAGE_TRACE,
   SEED_RECONCILIATION_OVERVIEW,
@@ -161,6 +166,24 @@ function validationProblem(message: string): ApiProblem {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export class InMemoryDashboardRepository implements DashboardRepositoryPort {
+  public summary: IpDashboardSummary;
+
+  constructor(summary: IpDashboardSummary = SEED_DASHBOARD_SUMMARY) {
+    this.summary = summary;
+  }
+
+  public async getDashboardSummary(
+    _tenantId: string,
+    window: IpDashboardWindow = '24h',
+  ): Promise<Result<IpDashboardSummary, ApiProblem>> {
+    return ok({
+      ...this.summary,
+      window,
+    });
+  }
 }
 
 export class InMemorySimulatorRepository implements SimulatorRepositoryPort {
@@ -472,6 +495,7 @@ export class InMemoryConnectionRepository implements ConnectionRepositoryPort {
   public async discoverCatalog(
     tenantId: string,
     connectionId: string,
+    _signal?: AbortSignal,
   ): Promise<Result<DiscoveredCatalog, ApiProblem>> {
     const conn = this.items.find((c) => c.tenantId === tenantId && c.id === connectionId);
     if (!conn) {
@@ -865,6 +889,8 @@ export class InMemoryTransformationRepository implements TransformationRepositor
     return found ? ok(found) : err(notFoundProblem(`Transformation for ${stream} not found`));
   }
 
+  private nextBindingIndex = 1;
+
   public async bindStreamTransformation(
     tenantId: string,
     connectionId: string,
@@ -876,7 +902,7 @@ export class InMemoryTransformationRepository implements TransformationRepositor
     );
     const existing = this.bindings[idx];
     const next: Transformation = {
-      id: existing?.id ?? `trn_bound_${this.bindings.length + 1}`,
+      id: existing?.id ?? `trn_bound_${this.nextBindingIndex++}`,
       tenantId,
       connectionId,
       stream,
@@ -951,8 +977,11 @@ export class InMemoryTransformationRepository implements TransformationRepositor
 export class InMemoryMappingSpecRepository implements MappingSpecRepositoryPort {
   public readonly specs: MappingSpec[];
 
+  private nextSpecIndex = 1;
+
   constructor(specs: readonly MappingSpec[] = []) {
     this.specs = [...specs];
+    this.nextSpecIndex = specs.length + 1;
   }
 
   public async saveMappingSpec(
@@ -963,7 +992,7 @@ export class InMemoryMappingSpecRepository implements MappingSpecRepositoryPort 
       ? this.specs.findIndex((s) => s.id === input.mappingSpecId && s.tenantId === tenantId)
       : -1;
 
-    const id = input.mappingSpecId ?? `ip_fmap_${this.specs.length + 1}`;
+    const id = input.mappingSpecId ?? `ip_fmap_${this.nextSpecIndex++}`;
     const version = existingIdx >= 0 ? this.specs[existingIdx].version : 1;
     const spec: MappingSpec = {
       id,
@@ -1025,6 +1054,7 @@ export class InMemoryMappingSpecRepository implements MappingSpecRepositoryPort 
 }
 
 export class InMemoryStitchRepository implements StitchRepositoryPort {
+  private readonly handlers: HandlerSpecSummary[];
   private readonly definitions: StitchDefinition[];
   public readonly stitches: Stitch[];
   public readonly runs: StitchRun[];
@@ -1033,10 +1063,24 @@ export class InMemoryStitchRepository implements StitchRepositoryPort {
     definitions: readonly StitchDefinition[] = [SEED_STITCH_DEFINITION],
     stitches: readonly Stitch[] = [SEED_STITCH],
     runs: readonly StitchRun[] = [SEED_STITCH_RUN],
+    handlers: readonly HandlerSpecSummary[] = SEED_HANDLERS,
   ) {
+    this.handlers = [...handlers];
     this.definitions = [...definitions];
     this.stitches = [...stitches];
     this.runs = [...runs];
+  }
+
+  public async listHandlers(): Promise<Result<readonly HandlerSpecSummary[], ApiProblem>> {
+    return ok(this.handlers);
+  }
+
+  public async getHandler(
+    _tenantId: string,
+    handlerId: string,
+  ): Promise<Result<HandlerSpecSummary, ApiProblem>> {
+    const found = this.handlers.find((h) => h.id === handlerId);
+    return found ? ok(found) : err(notFoundProblem(`Handler '${handlerId}' not found`));
   }
 
   public async listDefinitions(): Promise<Result<readonly StitchDefinition[], ApiProblem>> {
@@ -1067,25 +1111,26 @@ export class InMemoryStitchRepository implements StitchRepositoryPort {
     return found ? ok(found) : err(notFoundProblem(`Stitch '${stitchId}' not found.`));
   }
 
+  private nextStitchIndex = 1;
+
   public async registerStitch(
     tenantId: string,
     input: RegisterStitchInput,
   ): Promise<Result<Stitch, ApiProblem>> {
     const created: Stitch = {
-      id: input.stitchId ?? `stc_reg_${this.stitches.length + 1}`,
+      id: input.stitchId ?? `stc_reg_${this.nextStitchIndex++}`,
       name: input.name ?? '',
       description: input.description ?? '',
+      targetConnectionId: input.targetConnectionId ?? null,
       mappingSpecId: input.mappingSpecId ?? null,
+      condition: input.condition ?? null,
       tenantId,
       workflowId: input.workflowId,
-      workflowVersion: input.workflowVersion,
       canonicalEventType: input.canonicalEventType,
-      isTrigger: input.isTrigger,
-      conditionEventKey: input.conditionEventKey ?? null,
       idempotencyKeyField: input.idempotencyKeyField,
       concurrencyKeyField: input.concurrencyKeyField ?? null,
-      resourceHintField: input.resourceHintField ?? null,
       isActive: input.isActive,
+      linkedStitchId: input.linkedStitchId ?? null,
     };
     this.stitches.push(created);
     return ok(created);
@@ -1107,8 +1152,13 @@ export class InMemoryStitchRepository implements StitchRepositoryPort {
       ...current,
       name: input.name !== undefined ? input.name : current.name,
       description: input.description !== undefined ? input.description : current.description,
+      targetConnectionId:
+        input.targetConnectionId !== undefined
+          ? input.targetConnectionId
+          : current.targetConnectionId,
       mappingSpecId:
         input.mappingSpecId !== undefined ? input.mappingSpecId : current.mappingSpecId,
+      condition: input.condition !== undefined ? input.condition : current.condition,
       isActive: input.isActive !== undefined ? input.isActive : current.isActive,
     };
     this.stitches[idx] = updated;
@@ -1285,20 +1335,34 @@ export class InMemoryTraceRepository implements TraceRepositoryPort {
     traceIds: readonly string[],
     stage: ReplayStageValue,
   ): Promise<Result<BulkReplayResult, ApiProblem>> {
+    const succeededTraceIds: string[] = [];
     const newTraceIds: string[] = [];
+    const failedItems: {
+      readonly traceId: string;
+      readonly errorCode: string;
+      readonly message: string;
+    }[] = [];
     for (const id of traceIds) {
       const res = await this.replayTransaction(tenantId, id, stage);
       if (res.ok) {
+        succeededTraceIds.push(id);
         newTraceIds.push(res.value.newTraceId);
+      } else {
+        failedItems.push({
+          traceId: id,
+          errorCode: res.error.code,
+          message: res.error.message,
+        });
       }
     }
     return ok({
-      status: ReplayDispatchStatus.COMPLETED,
+      status:
+        failedItems.length === 0 ? ReplayDispatchStatus.COMPLETED : ReplayDispatchStatus.PARTIAL,
       stage,
       replayedCount: newTraceIds.length,
-      succeededTraceIds: [...traceIds],
+      succeededTraceIds,
       newTraceIds,
-      failedItems: [],
+      failedItems,
     });
   }
 }
@@ -1560,14 +1624,27 @@ export class InMemoryIntervalRepository implements IntervalRepositoryPort {
 export class InMemoryNavigationFake implements IpNavigationPort {
   public readonly visited: string[] = [];
 
-  public readonly toCommandCenter = (): void => {
+  public readonly toOverview = (): void => {
     this.visited.push('/tenant/ip');
   };
 
-  public readonly toTraces = (correlationQuery?: string): void => {
-    this.visited.push(
-      correlationQuery ? `/tenant/ip/traces?q=${correlationQuery}` : '/tenant/ip/traces',
-    );
+  public readonly toTraces = (queryOrParams?: string | IpTracesSearchParams): void => {
+    if (!queryOrParams) {
+      this.visited.push('/tenant/ip/traces');
+      return;
+    }
+    if (typeof queryOrParams === 'string') {
+      this.visited.push(`/tenant/ip/traces?q=${queryOrParams}`);
+      return;
+    }
+    const query = new URLSearchParams();
+    if (queryOrParams.q) query.set('q', queryOrParams.q);
+    if (queryOrParams.status) query.set('status', queryOrParams.status);
+    if (queryOrParams.replayedOnly !== undefined) {
+      query.set('replayedOnly', String(queryOrParams.replayedOnly));
+    }
+    const qs = query.toString();
+    this.visited.push(qs ? `/tenant/ip/traces?${qs}` : '/tenant/ip/traces');
   };
 
   public readonly toTraceDetail = (traceId: string): void => {
@@ -1576,6 +1653,12 @@ export class InMemoryNavigationFake implements IpNavigationPort {
 
   public readonly toConnections = (): void => {
     this.visited.push('/tenant/ip/connections');
+  };
+
+  public readonly toCreateConnection = (appId?: string): void => {
+    this.visited.push(
+      appId ? `/tenant/ip/connections/new?appId=${appId}` : '/tenant/ip/connections/new',
+    );
   };
 
   public readonly toConnectionDetail = (connectionId: string): void => {
@@ -1594,16 +1677,28 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     this.visited.push('/tenant/ip/stitches');
   };
 
+  public readonly toCreateStitch = (): void => {
+    this.visited.push('/tenant/ip/stitches/new');
+  };
+
+  public readonly toEditStitch = (stitchId: string): void => {
+    this.visited.push(`/tenant/ip/stitches/${stitchId}/edit`);
+  };
+
   public readonly toStitchDefinition = (
     workflowId: string,
-    search?: { traceId?: string; runId?: string },
+    search?: StitchDefinitionNavParams,
   ): void => {
-    const query = search?.traceId
-      ? `?traceId=${search.traceId}`
-      : search?.runId
-        ? `?runId=${search.runId}`
-        : '';
-    this.visited.push(`/tenant/ip/stitches/definitions/${workflowId}${query}`);
+    const query = new URLSearchParams();
+    if (search?.traceId) query.set('traceId', search.traceId);
+    if (search?.runId) query.set('runId', search.runId);
+    if (search?.tab) query.set('tab', search.tab);
+    const qs = query.toString();
+    this.visited.push(
+      qs
+        ? `/tenant/ip/stitches/definitions/${workflowId}?${qs}`
+        : `/tenant/ip/stitches/definitions/${workflowId}`,
+    );
   };
 
   public readonly toStitchRun = (runId: string): void => {
@@ -1612,6 +1707,14 @@ export class InMemoryNavigationFake implements IpNavigationPort {
 
   public readonly toTraceStitches = (traceId: string): void => {
     this.visited.push(`/tenant/ip/traces/${traceId}/stitches`);
+  };
+
+  public readonly toDataExplorer = (connectionId?: string): void => {
+    this.visited.push(
+      connectionId
+        ? `/tenant/ip/data-explorer?connectionId=${connectionId}`
+        : '/tenant/ip/data-explorer',
+    );
   };
 
   public readonly toIntervals = (connectionId?: string): void => {
@@ -1630,17 +1733,19 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     this.visited.push(qs ? `/tenant/ip/stitches/mapper?${qs}` : '/tenant/ip/stitches/mapper');
   };
 
-  public readonly toRouteStitchMapper = (params?: RouteStitchMapperParams): void => {
-    this.toStitchMapper(params);
-  };
+  public readonly getTraceHref = (traceId: string): string =>
+    `/tenant/ip/traces/${encodeURIComponent(traceId)}`;
 
-  public readonly toRouteStitchWorkbench = (params?: RouteStitchWorkbenchParams): void => {
-    this.toStitchMapper(params);
-  };
+  public readonly getStitchRunHref = (runId: string): string =>
+    `/tenant/ip/stitches/runs/${encodeURIComponent(runId)}`;
+
+  public readonly getConnectionHref = (connectionId: string): string =>
+    `/tenant/ip/connections/${encodeURIComponent(connectionId)}`;
 }
 
 export interface InMemoryIpWorkspaceHarness {
   readonly repositories: IpRepositoriesBundle;
+  readonly dashboard: InMemoryDashboardRepository;
   readonly catalog: InMemoryCatalogRepository;
   readonly connections: InMemoryConnectionRepository;
   readonly entities: InMemoryConnectionEntityRepository;
@@ -1702,6 +1807,7 @@ export function createSimulatorDiscoveryPlugin(
 }
 
 export function createInMemoryIpWorkspaceSeed(): InMemoryIpWorkspaceHarness {
+  const dashboard = new InMemoryDashboardRepository();
   const catalog = new InMemoryCatalogRepository();
   const simulator = new InMemorySimulatorRepository();
   const plugins = new Map<string, InMemoryConnectorDiscoveryPlugin>([
@@ -1724,6 +1830,7 @@ export function createInMemoryIpWorkspaceSeed(): InMemoryIpWorkspaceHarness {
 
   return {
     repositories: {
+      dashboard,
       catalog,
       connections,
       entities,
@@ -1736,6 +1843,7 @@ export function createInMemoryIpWorkspaceSeed(): InMemoryIpWorkspaceHarness {
       intervals,
       simulator,
     },
+    dashboard,
     catalog,
     connections,
     entities,

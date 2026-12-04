@@ -15,6 +15,10 @@ from ip.engine.domain.normalization.ledger import NormalizationRejectionEntry
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord, ReplicaRejection
+from ip.engine.domain.stitch.routing_decision import (
+    StitchRoutingDecision,
+    StitchRoutingOutcome,
+)
 from pydantic import BaseModel, Field
 from seedwork.domain.types import JsonDict, JsonPrimitive, JsonValue
 from strace.domain import TraceEvent
@@ -204,6 +208,21 @@ class OutboundRecordHttpResponse(BaseModel):
     sent_at: str
 
 
+class StitchRoutingDecisionHttpResponse(BaseModel):
+    """HTTP representation of a Support-First StitchRoutingDecision audit entry."""
+
+    id: str
+    tenant_id: str
+    trace_id: str
+    correlation_id: str | None = None
+    stitch_id: str
+    canonical_event_type: str
+    outcome: StitchRoutingOutcome
+    reason: str | None = None
+    workflow_run_id: str | None = None
+    created_at: str
+
+
 class TraceEventHttpResponse(BaseModel):
     """HTTP representation of an immutable TraceEvent audit entry."""
 
@@ -234,6 +253,7 @@ class IpTraceHttpResponse(BaseModel):
     normalization_rejections: list[NormalizationRejectionHttpResponse] = Field(default_factory=list)
     entity_mappings: list[GlobalEntityMapHttpResponse] = Field(default_factory=list)
     outbound_records: list[OutboundRecordHttpResponse] = Field(default_factory=list)
+    stitch_routing_decisions: list[StitchRoutingDecisionHttpResponse] = Field(default_factory=list)
     trace_events: list[TraceEventHttpResponse] = Field(default_factory=list)
 
 
@@ -418,6 +438,23 @@ def map_outbound_record_to_http(record: OutboundRecord) -> OutboundRecordHttpRes
     )
 
 
+def map_stitch_routing_decision_to_http(
+    decision: StitchRoutingDecision,
+) -> StitchRoutingDecisionHttpResponse:
+    return StitchRoutingDecisionHttpResponse(
+        id=decision.id,
+        tenant_id=decision.tenant_id,
+        trace_id=decision.trace_id,
+        correlation_id=decision.correlation_id,
+        stitch_id=decision.stitch_id,
+        canonical_event_type=decision.canonical_event_type,
+        outcome=decision.outcome,
+        reason=decision.reason,
+        workflow_run_id=decision.workflow_run_id,
+        created_at=decision.created_at.isoformat(),
+    )
+
+
 def map_trace_event_to_http(event: TraceEvent) -> TraceEventHttpResponse:
     return TraceEventHttpResponse(
         id=event.id,
@@ -453,6 +490,9 @@ def map_ip_trace_dto_to_http(dto: IpTraceDTO) -> IpTraceHttpResponse:
         ],
         entity_mappings=[map_entity_mapping_to_http(m) for m in dto.entity_mappings],
         outbound_records=[map_outbound_record_to_http(r) for r in dto.outbound_records],
+        stitch_routing_decisions=[
+            map_stitch_routing_decision_to_http(d) for d in dto.stitch_routing_decisions
+        ],
         trace_events=[map_trace_event_to_http(e) for e in dto.trace_events],
     )
 
@@ -480,8 +520,10 @@ __all__ = [
     "OutboundRecordHttpResponse",
     "ReplicaRecordHttpResponse",
     "ReplicaRejectionHttpResponse",
+    "StitchRoutingDecisionHttpResponse",
     "TraceEventHttpResponse",
     "map_inbound_record_to_http",
     "map_ip_trace_dto_to_http",
     "map_lineage_item_to_http",
+    "map_stitch_routing_decision_to_http",
 ]

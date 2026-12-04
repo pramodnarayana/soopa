@@ -58,6 +58,8 @@ class ClaimedStepDTO:
     step_type: str
     input_payload: JsonDict
     attempt_id: str
+    trigger_id: str | None = None
+    resource_scope_id: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -189,6 +191,10 @@ class ClaimStepsUseCase:
             return
         run = run_res.unwrap()
 
+        step = self._find_step_by_id(run, item.step_run_id)
+        if step is None or step.retry_count != item.retry_count:
+            return
+
         if item.item_kind in (QueueItemKind.SLEEP_WAKE, QueueItemKind.WAIT_TIMEOUT):
             await self._wake_timer_item(uow=uow, item=item, now=command.now)
             woken_timer_step_ids.append(item.step_run_id)
@@ -218,12 +224,21 @@ class ClaimStepsUseCase:
         if run.restore_from_blocked_version(now=command.now):
             await uow.runs.save(run)
 
-        step = self._find_step_by_id(run, item.step_run_id)
-        if step is None or step.retry_count != item.retry_count:
-            return
-
         node = definition.get_node(step.node_key)
         if node is None:
+            return
+
+        if item.item_kind == QueueItemKind.DELAYED_SCHEDULE:
+            await self._step_scheduler.schedule_ready_step(
+                uow=uow,
+                run=run,
+                step=step,
+                definition=definition,
+                node=node,
+                available_at=command.now,
+                now=command.now,
+            )
+            woken_timer_step_ids.append(item.step_run_id)
             return
 
         if await self._park_if_rate_limited(
@@ -377,6 +392,8 @@ class ClaimStepsUseCase:
             step_type=node.step_type,
             input_payload=input_payload,
             attempt_id=attempt.id,
+            trigger_id=run.trigger_id,
+            resource_scope_id=run.resource_scope_id,
         )
 
     @staticmethod

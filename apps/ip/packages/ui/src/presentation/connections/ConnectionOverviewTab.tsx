@@ -1,19 +1,14 @@
 import {
   type ApiProblem,
   Button,
+  ConfirmActionDialog,
   cn,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
   Input,
   Label,
+  Skeleton,
   StatusBadge,
-  StatusTone,
 } from '@soopa/ui';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { useCatalogAppSpecQuery } from '../../application/use-catalog-queries';
 import {
@@ -22,10 +17,11 @@ import {
   useRelinkConnectionMutation,
   useUpdateConnectionMutation,
 } from '../../application/use-connection-queries';
+import { IpCapability } from '../../domain/capabilities';
 import type { Connection } from '../../domain/connection';
 import { ConnectionStatus, ConnectorPropertyKey } from '../../domain/enums';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
-import { formatRelativeTimestamp } from '../shared/status-mapping';
+import { formatRelativeTimestamp, mapConnectionStatusTone } from '../shared/status-mapping';
 import {
   isPropertyVisible,
   isSecretConnectorProperty,
@@ -47,9 +43,13 @@ export function ConnectionOverviewTab({
   onDeactivated,
   onDeleted,
 }: ConnectionOverviewTabProps) {
-  const { tenantSlug, baseUrl } = useIpWorkspace();
+  const { tenantSlug, baseUrl, hasCapability } = useIpWorkspace();
+  const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
   const [name, setName] = useState(connection.name);
+  const [deactivateDialogOpen, setDeactivateDialogOpen] = useState(false);
+  const [deactivateError, setDeactivateError] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const specView = useCatalogAppSpecQuery(connection.appId);
   const relinkMutation = useRelinkConnectionMutation(connection.id);
   const updateMutation = useUpdateConnectionMutation(connection.id);
@@ -58,12 +58,34 @@ export function ConnectionOverviewTab({
   const isDeactivated = connection.status === ConnectionStatus.DEACTIVATED;
   const isSaving = relinkMutation.isPending || updateMutation.isPending;
 
-  const allProperties = specView.data?.properties ?? [];
+  const allProperties = useMemo(() => specView.data?.properties ?? [], [specView.data?.properties]);
+  const connectionSyncKey = `${connection.id}:${connection.updatedAt ?? connection.name}:${connection.authType}`;
+  const [prevSyncKey, setPrevSyncKey] = useState(connectionSyncKey);
 
   const [formValues, setFormValues] = useState<Record<string, unknown>>(() => ({
     ...connection.publicConfig,
     [ConnectorPropertyKey.AUTH_TYPE]: connection.authType,
   }));
+
+  if (connectionSyncKey !== prevSyncKey) {
+    setPrevSyncKey(connectionSyncKey);
+    setName(connection.name);
+    setFormValues({
+      ...connection.publicConfig,
+      [ConnectorPropertyKey.AUTH_TYPE]: connection.authType,
+    });
+  }
+
+  useEffect(() => {
+    if (specView.problem) {
+      onProblem(specView.problem);
+    }
+  }, [specView.problem, onProblem]);
+
+  const secretKeySet = useMemo(
+    () => new Set(allProperties.filter(isSecretConnectorProperty).map((prop) => prop.name)),
+    [allProperties],
+  );
 
   const visibleProperties = useMemo(() => {
     const filtered = allProperties.filter((prop) =>
@@ -91,10 +113,16 @@ export function ConnectionOverviewTab({
     if (formValues[ConnectorPropertyKey.AUTH_TYPE] !== connection.authType) return true;
     for (const [key, val] of Object.entries(formValues)) {
       if (key === ConnectorPropertyKey.AUTH_TYPE) continue;
+      if (secretKeySet.has(key)) {
+        if (val !== undefined && val !== null && String(val).trim().length > 0) {
+          return true;
+        }
+        continue;
+      }
       if (val !== connection.publicConfig[key]) return true;
     }
     for (const key of Object.keys(connection.publicConfig)) {
-      if (key === ConnectorPropertyKey.AUTH_TYPE) continue;
+      if (key === ConnectorPropertyKey.AUTH_TYPE || secretKeySet.has(key)) continue;
       if (!(key in formValues) || formValues[key] === '' || formValues[key] === undefined) {
         if (connection.publicConfig[key] !== undefined && connection.publicConfig[key] !== '') {
           return true;
@@ -102,10 +130,13 @@ export function ConnectionOverviewTab({
       }
     }
     return false;
-  }, [name, formValues, connection]);
+  }, [name, formValues, connection, secretKeySet]);
 
   const handleSave = async (event: React.FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
+    if (!canWriteFlows || isSaving) {
+      return;
+    }
     onProblem(null);
 
     const { rawCredentials } = splitSpecFormValues(allProperties, formValues);
@@ -139,24 +170,40 @@ export function ConnectionOverviewTab({
       onProblem(res.error);
       return;
     }
+    if (hasSecretPatch) {
+      setFormValues((prev) => {
+        const next = { ...prev };
+        for (const prop of allProperties) {
+          if (isSecretConnectorProperty(prop)) {
+            delete next[prop.name];
+          }
+        }
+        return next;
+      });
+    }
     toast.success(isDeactivated ? 'Connection updated and reactivated.' : 'Connection updated.');
   };
 
   const handleDeactivate = async (): Promise<void> => {
     onProblem(null);
+    setDeactivateError(null);
     const res = await deactivateMutation.mutateAsync();
     if (!res.ok) {
+      setDeactivateError(res.error.message);
       onProblem(res.error);
       return;
     }
     toast.success('Connection deactivated.');
+    setDeactivateDialogOpen(false);
     onDeactivated();
   };
 
   const handleDelete = async (): Promise<void> => {
     onProblem(null);
+    setDeleteError(null);
     const res = await deleteMutation.mutateAsync(connection.id);
     if (!res.ok) {
+      setDeleteError(res.error.message);
       onProblem(res.error);
       return;
     }
@@ -165,53 +212,59 @@ export function ConnectionOverviewTab({
     onDeleted?.();
   };
 
-  const statusTone =
-    connection.status === ConnectionStatus.ACTIVE
-      ? StatusTone.HEALTHY
-      : connection.status === ConnectionStatus.PENDING_AUTH
-        ? StatusTone.WARNING
-        : StatusTone.NEUTRAL;
+  const statusTone = mapConnectionStatusTone(connection.status);
 
   return (
     <div className="p-6 bg-muted/20 rounded-xl border border-border">
       <form onSubmit={(e) => void handleSave(e)} className="space-y-6">
         <div className="flex justify-between items-center pb-4 border-b border-border">
-          <h4 className="text-xs font-semibold text-foreground uppercase tracking-wider">
+          <h3 className="text-xs font-semibold text-foreground uppercase tracking-wider">
             Connection Details
-          </h4>
-          <div className="flex items-center gap-2">
-            <Button type="submit" size="sm" disabled={isSaving || !isDirty} className="text-xs">
-              {isSaving ? 'Saving...' : 'Save Changes'}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={deactivateMutation.isPending || connection.deactivatedAt !== null}
-              onClick={() => void handleDeactivate()}
-              className="text-xs"
-            >
-              {connection.deactivatedAt
-                ? 'Already Deactivated'
-                : deactivateMutation.isPending
-                  ? 'Deactivating...'
-                  : 'Deactivate Connection'}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              disabled={deleteMutation.isPending}
-              onClick={() => setDeleteDialogOpen(true)}
-              className="text-xs"
-            >
-              Delete Connection
-            </Button>
-          </div>
+          </h3>
+          {canWriteFlows ? (
+            <div className="flex items-center gap-2">
+              <Button type="submit" size="sm" disabled={isSaving || !isDirty} className="text-xs">
+                {isSaving ? 'Saving...' : 'Save Changes'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={deactivateMutation.isPending || connection.deactivatedAt !== null}
+                onClick={() => {
+                  setDeactivateError(null);
+                  setDeactivateDialogOpen(true);
+                }}
+                className="text-xs"
+              >
+                {connection.deactivatedAt
+                  ? 'Already Deactivated'
+                  : deactivateMutation.isPending
+                    ? 'Deactivating...'
+                    : 'Deactivate Connection'}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={deleteMutation.isPending}
+                onClick={() => {
+                  setDeleteError(null);
+                  setDeleteDialogOpen(true);
+                }}
+                className="text-xs"
+              >
+                Delete Connection
+              </Button>
+            </div>
+          ) : null}
         </div>
 
         {/* Editable form fields first, starting with Name */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <fieldset
+          disabled={!canWriteFlows}
+          className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6"
+        >
           <div className="space-y-2">
             <Label htmlFor="conn-name">Name</Label>
             <Input
@@ -222,65 +275,74 @@ export function ConnectionOverviewTab({
             />
           </div>
 
-          {visibleProperties.map((prop) => {
-            const displayLabel = resolvePropertyLabel(prop, connection.authType);
-            const isFullWidth =
-              prop.name === ConnectorPropertyKey.ENDPOINT_SLUG || prop.name === 'endpoint_slug';
+          {specView.isLoading ? (
+            <>
+              <Skeleton className="h-16 w-full rounded-lg" />
+              <Skeleton className="h-16 w-full rounded-lg" />
+            </>
+          ) : (
+            visibleProperties.map((prop) => {
+              const displayLabel = resolvePropertyLabel(prop, connection.authType);
+              const isFullWidth =
+                prop.name === ConnectorPropertyKey.ENDPOINT_SLUG || prop.name === 'endpoint_slug';
 
-            return (
-              <div key={prop.name} className={cn('space-y-2', isFullWidth && 'col-span-full')}>
-                <Label htmlFor={`spec-${prop.name}`} className="flex items-center gap-1">
-                  <span>{displayLabel}</span>
-                  {prop.required && !isSecretConnectorProperty(prop) ? (
-                    <span className="text-status-critical-fg">*</span>
-                  ) : null}
-                  {prop.required && isSecretConnectorProperty(prop) ? (
-                    <span className="text-xs font-normal text-muted-foreground">(stored)</span>
-                  ) : null}
-                </Label>
-                <SingleSpecPropertyControl
-                  prop={prop}
-                  rawValue={formValues[prop.name]}
-                  onChange={(nextVal) =>
-                    setFormValues((prev) => ({ ...prev, [prop.name]: nextVal }))
-                  }
-                  currentAuthType={connection.authType}
-                  isEditing={true}
-                  tenantSlug={tenantSlug}
-                  baseUrl={baseUrl}
-                />
-              </div>
-            );
-          })}
-        </div>
+              return (
+                <div key={prop.name} className={cn('space-y-2', isFullWidth && 'col-span-full')}>
+                  <Label htmlFor={`spec-${prop.name}`} className="flex items-center gap-1">
+                    <span>{displayLabel}</span>
+                    {prop.required && !isSecretConnectorProperty(prop) ? (
+                      <span className="text-status-critical-fg">*</span>
+                    ) : null}
+                    {prop.required && isSecretConnectorProperty(prop) ? (
+                      <span className="text-xs font-normal text-muted-foreground">(stored)</span>
+                    ) : null}
+                  </Label>
+                  <SingleSpecPropertyControl
+                    prop={prop}
+                    rawValue={formValues[prop.name]}
+                    onChange={(nextVal) =>
+                      setFormValues((prev) => ({ ...prev, [prop.name]: nextVal }))
+                    }
+                    currentAuthType={connection.authType}
+                    isEditing={true}
+                    tenantSlug={tenantSlug}
+                    baseUrl={baseUrl}
+                  />
+                </div>
+              );
+            })
+          )}
+        </fieldset>
 
         {/* Readonly fields arranged after editable fields */}
         <div className="grid grid-cols-2 gap-6 text-xs sm:grid-cols-4">
           <div className="space-y-1.5">
-            <Label className="text-xs text-muted-foreground">Connector</Label>
+            <span className="block text-xs font-medium text-muted-foreground">Connector</span>
             <div className="font-semibold text-sm text-foreground">
               {specView.data?.displayName || connection.appId}
             </div>
           </div>
           <div className="space-y-1.5">
-            <Label className="text-xs text-muted-foreground">Status</Label>
+            <span className="block text-xs font-medium text-muted-foreground">Status</span>
             <div>
               <StatusBadge label={connection.status} tone={statusTone} />
             </div>
           </div>
           <div className="space-y-1.5">
-            <Label className="text-xs text-muted-foreground">Auth Strategy</Label>
+            <span className="block text-xs font-medium text-muted-foreground">Auth Strategy</span>
             <div className="font-mono text-sm text-foreground">{connection.authType}</div>
           </div>
           <div className="space-y-1.5">
-            <Label className="text-xs text-muted-foreground">Created</Label>
+            <span className="block text-xs font-medium text-muted-foreground">Created</span>
             <div className="text-sm text-foreground">
               {formatRelativeTimestamp(connection.createdAt)}
             </div>
           </div>
           {connection.lastRefreshedAt ? (
             <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Last Refreshed</Label>
+              <span className="block text-xs font-medium text-muted-foreground">
+                Last Refreshed
+              </span>
               <div className="text-sm text-foreground">
                 {formatRelativeTimestamp(connection.lastRefreshedAt)}
               </div>
@@ -289,38 +351,47 @@ export function ConnectionOverviewTab({
         </div>
       </form>
 
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Delete Connection</DialogTitle>
-            <DialogDescription>
-              Are you sure you want to delete{' '}
-              <span className="font-semibold text-foreground">{connection.name}</span>? Historical
-              entities and synced data will remain preserved.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="mt-4 gap-2 sm:gap-0">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={deleteMutation.isPending}
-              onClick={() => setDeleteDialogOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              disabled={deleteMutation.isPending}
-              onClick={() => void handleDelete()}
-            >
-              {deleteMutation.isPending ? 'Deleting...' : 'Delete Connection'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmActionDialog
+        open={deactivateDialogOpen}
+        onOpenChange={(next) => {
+          if (!next) setDeactivateError(null);
+          setDeactivateDialogOpen(next);
+        }}
+        title="Deactivate Connection"
+        description={
+          <>
+            Deactivate <span className="font-semibold text-foreground">{connection.name}</span>?
+            Scheduled sync triggers and inbound webhooks will pause until you update credentials and
+            re-link this connection.
+          </>
+        }
+        confirmLabel="Deactivate Connection"
+        pendingLabel="Deactivating..."
+        isPending={deactivateMutation.isPending}
+        errorMessage={deactivateError}
+        onConfirm={() => void handleDeactivate()}
+      />
+
+      <ConfirmActionDialog
+        open={deleteDialogOpen}
+        onOpenChange={(next) => {
+          if (!next) setDeleteError(null);
+          setDeleteDialogOpen(next);
+        }}
+        title="Delete Connection"
+        description={
+          <>
+            Are you sure you want to delete{' '}
+            <span className="font-semibold text-foreground">{connection.name}</span>? Historical
+            entities and synced data will remain preserved.
+          </>
+        }
+        confirmLabel="Delete Connection"
+        pendingLabel="Deleting..."
+        isPending={deleteMutation.isPending}
+        errorMessage={deleteError}
+        onConfirm={() => void handleDelete()}
+      />
     </div>
   );
 }

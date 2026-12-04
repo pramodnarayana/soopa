@@ -1,23 +1,30 @@
-import { IpTransformationsPage } from '@soopa/ip-ui';
+import { IpTransformationsPage, parseIpTransformationsSearchParams } from '@soopa/ip-ui';
 import { createFileRoute } from '@tanstack/react-router';
-
-export interface IpTransformationsSearchParams {
-  readonly connectionId?: string;
-}
+import { useCallback } from 'react';
 
 export const Route = createFileRoute('/_authenticated/tenant/ip/transformations/')({
-  validateSearch: (search: Record<string, unknown>): IpTransformationsSearchParams => ({
-    connectionId:
-      typeof search.connectionId === 'string' && search.connectionId.length > 0
-        ? search.connectionId
-        : undefined,
-  }),
+  validateSearch: parseIpTransformationsSearchParams,
   component: IpTransformationsRoute,
 });
 
 function IpTransformationsRoute() {
   const { connectionId } = Route.useSearch();
+  const navigate = Route.useNavigate();
+
+  const handleConnectionChange = useCallback(
+    (nextConnectionId: string | undefined) => {
+      void navigate({
+        search: { connectionId: nextConnectionId },
+        replace: true,
+      });
+    },
+    [navigate],
+  );
+
   return (
-    <IpTransformationsPage key={connectionId ?? 'default'} initialConnectionId={connectionId} />
+    <IpTransformationsPage
+      initialConnectionId={connectionId}
+      onConnectionChange={handleConnectionChange}
+    />
   );
 }

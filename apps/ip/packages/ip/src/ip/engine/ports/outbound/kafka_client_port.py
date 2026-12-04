@@ -12,6 +12,16 @@ from ip.engine.domain.exceptions import ConnectionCheckError, KafkaConnectionErr
 
 
 @dataclass(frozen=True)
+class KafkaBatchMessageDTO:
+    """Single message payload inside a batched Kafka produce operation."""
+
+    value: bytes
+    key: bytes | None = None
+    headers: Mapping[str, bytes] | None = None
+    partition: int | None = None
+
+
+@dataclass(frozen=True)
 class KafkaProduceResultDTO:
     """Outcome of writing a record to an Apache Kafka topic."""
 
@@ -43,6 +53,14 @@ class KafkaProducerClientPort(Protocol):
         """Publishes a single message to a Kafka topic and returns partition/offset."""
         ...
 
+    async def produce_batch(
+        self,
+        topic: str,
+        messages: Sequence[KafkaBatchMessageDTO],
+    ) -> Result[int, KafkaConnectionError]:
+        """Publishes a batch of messages to a Kafka topic with a single flush and returns published count."""
+        ...
+
 
 class KafkaProducerClientFactoryPort(Protocol):
     """Factory protocol for producing KafkaProducerClientPort instances from connection configuration."""
@@ -57,6 +75,7 @@ class KafkaProducerClientFactoryPort(Protocol):
 
 
 __all__ = [
+    "KafkaBatchMessageDTO",
     "KafkaProduceResultDTO",
     "KafkaProducerClientFactoryPort",
     "KafkaProducerClientPort",

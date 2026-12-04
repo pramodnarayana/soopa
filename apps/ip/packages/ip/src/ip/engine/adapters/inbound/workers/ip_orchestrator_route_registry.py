@@ -53,10 +53,8 @@ from ip.engine.application.use_cases.stitch.dispatch_canonical_event_to_stitches
     DispatchCanonicalEventResultDTO,
     DispatchCanonicalEventToStitchesCommand,
 )
-from ip.engine.application.use_cases.stitch.execute_stitch_worker_tick_use_case import (
-    ExecuteStitchWorkerTickCommand,
-)
 from ip.engine.application.worker_ports import (
+    ExecuteStitchWorkerTickCommand,
     IpAutoBindDefaultTransformationExecutorPort,
     IpBackfillStreamNormalizationExecutorPort,
     IpNormalizeReplicaExecutorPort,
@@ -129,6 +127,7 @@ class IpOrchestratorRouteRegistry:
         tiered_storage: TieredStoragePort | None = None,
         stitch_dispatcher: IpStitchCanonicalDispatcherPort | None = None,
         stitch_worker_tick: IpStitchWorkerTickExecutorPort | None = None,
+        wake_stitch_tick: Callable[[], None] | None = None,
         stream_definition_resolver: IpStreamDefinitionResolver | None = None,
         max_chunk_concurrency: int = 20,
         max_causation_depth: int = DEFAULT_MAX_CAUSATION_DEPTH,
@@ -144,6 +143,7 @@ class IpOrchestratorRouteRegistry:
         self._tiered_storage = tiered_storage
         self._stitch_dispatcher = stitch_dispatcher
         self._stitch_worker_tick = stitch_worker_tick
+        self._wake_stitch_tick = wake_stitch_tick
         self._stream_definition_resolver = stream_definition_resolver
         self._max_chunk_concurrency = max(1, max_chunk_concurrency)
         self._max_causation_depth = max(1, max_causation_depth)
@@ -390,8 +390,8 @@ class IpOrchestratorRouteRegistry:
             ):
                 started_any = True
 
-        if started_any and self._stitch_worker_tick is not None:
-            await self._drain_inline_stitch_ticks()
+        if started_any:
+            await self._trigger_stitch_tick()
 
         return ConsumerAction.ACK
 
@@ -544,7 +544,7 @@ class IpOrchestratorRouteRegistry:
 
         outcomes = await asyncio.gather(*(_dispatch_change(item) for item in changes))
         action = IpWorkerResultDispositionHandler.to_chunk_consumer_action(envelope, outcomes)
-        if action is ConsumerAction.ACK and self._stitch_worker_tick is not None:
+        if action is ConsumerAction.ACK:
             has_ready_steps = any(
                 r.is_ok
                 and r.value is not None
@@ -552,7 +552,7 @@ class IpOrchestratorRouteRegistry:
                 for r in outcomes
             )
             if has_ready_steps:
-                await self._drain_inline_stitch_ticks()
+                await self._trigger_stitch_tick()
         return action
 
     async def handle_replica_record_changed(self, envelope: EventEnvelope) -> ConsumerAction:
@@ -636,7 +636,7 @@ class IpOrchestratorRouteRegistry:
 
             outcomes = await asyncio.gather(*(_dispatch_one(src_id) for src_id in dto.record_ids))
             action = IpWorkerResultDispositionHandler.to_chunk_consumer_action(envelope, outcomes)
-            if action is ConsumerAction.ACK and self._stitch_worker_tick is not None:
+            if action is ConsumerAction.ACK:
                 has_ready_steps = any(
                     r.is_ok
                     and r.value is not None
@@ -644,7 +644,7 @@ class IpOrchestratorRouteRegistry:
                     for r in outcomes
                 )
                 if has_ready_steps:
-                    await self._drain_inline_stitch_ticks()
+                    await self._trigger_stitch_tick()
             return action
 
         return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_chunk)
@@ -706,8 +706,8 @@ class IpOrchestratorRouteRegistry:
                 *(_dispatch_replayed_one(rec_id) for rec_id in dto.record_ids)
             )
             action = IpWorkerResultDispositionHandler.to_chunk_consumer_action(envelope, outcomes)
-            if action is ConsumerAction.ACK and self._stitch_worker_tick is not None:
-                await self._drain_inline_stitch_ticks()
+            if action is ConsumerAction.ACK:
+                await self._trigger_stitch_tick()
             return action
 
         return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_chunk)
@@ -853,8 +853,7 @@ class IpOrchestratorRouteRegistry:
                     envelope,
                     Result.err(_workflow_error_to_ip_error(res.unwrap_err())),
                 )
-            if self._stitch_worker_tick is not None:
-                await self._drain_inline_stitch_ticks()
+            await self._trigger_stitch_tick()
             return ConsumerAction.ACK
 
         return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_outage_stitch)
@@ -908,6 +907,14 @@ class IpOrchestratorRouteRegistry:
                 merged.setdefault("connection_id", record.connection_id)
                 return merged
         return dict(fallback_payload)
+
+    async def _trigger_stitch_tick(self) -> None:
+        """Signals the background stitch tick loop without blocking Pub/Sub leases."""
+        if self._wake_stitch_tick is not None:
+            self._wake_stitch_tick()
+            return
+        if self._stitch_worker_tick is not None:
+            await self._drain_inline_stitch_ticks()
 
     async def _drain_inline_stitch_ticks(self, max_rounds: int = 10) -> None:
         if self._stitch_worker_tick is None:

@@ -9,8 +9,9 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 from identity.domain.identity_context import IdentityContext
 from ip.engine.adapters.inbound.api.dependencies import (
+    get_effective_ucp_tenant_id,
     get_workflow_definition_registry,
-    require_tenant_member,
+    require_flows_read,
 )
 from ip.engine.adapters.inbound.api.dtos.error_dtos import from_ip_error
 from ip.engine.adapters.inbound.api.dtos.stitch_dtos import (
@@ -60,19 +61,19 @@ def to_definition_http_response(dto: StitchDefinitionSummaryDTO) -> StitchDefini
 
 @router.get("", response_model=list[StitchDefinitionHttpResponse])
 async def list_stitch_definitions(
-    tenant_id: str,
-    _identity: Annotated[IdentityContext, Depends(require_tenant_member)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    _identity: Annotated[IdentityContext, Depends(require_flows_read)],
     definition_registry: Annotated[
         WorkflowDefinitionRegistryPort, Depends(get_workflow_definition_registry)
     ],
 ) -> list[StitchDefinitionHttpResponse]:
     """Lists all registered Stitch WorkflowDefinition DAGs."""
-    logger.info("http_list_stitch_definitions.received", tenant_id=tenant_id)
+    logger.info("http_list_stitch_definitions.received", tenant_id=effective_tenant_id)
     use_case = ListStitchDefinitionsUseCase(definition_registry=definition_registry)
     dtos = use_case.execute()
     logger.info(
         "http_list_stitch_definitions.completed",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         definition_count=len(dtos),
     )
     return [to_definition_http_response(d) for d in dtos]
@@ -80,9 +81,9 @@ async def list_stitch_definitions(
 
 @router.get("/{workflow_id}", response_model=StitchDefinitionHttpResponse)
 async def get_stitch_definition(
-    tenant_id: str,
     workflow_id: str,
-    _identity: Annotated[IdentityContext, Depends(require_tenant_member)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    _identity: Annotated[IdentityContext, Depends(require_flows_read)],
     definition_registry: Annotated[
         WorkflowDefinitionRegistryPort, Depends(get_workflow_definition_registry)
     ],
@@ -91,7 +92,7 @@ async def get_stitch_definition(
     """Retrieves a specific Stitch WorkflowDefinition DAG by ID and optional version."""
     logger.info(
         "http_get_stitch_definition.received",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         workflow_id=workflow_id,
         version=version,
     )
@@ -106,7 +107,7 @@ async def get_stitch_definition(
         err = res.unwrap_err()
         logger.error(
             "http_get_stitch_definition.failed",
-            tenant_id=tenant_id,
+            tenant_id=effective_tenant_id,
             workflow_id=workflow_id,
             version=version,
             error_code=err.code.value,
@@ -115,7 +116,7 @@ async def get_stitch_definition(
     dto = res.unwrap()
     logger.info(
         "http_get_stitch_definition.completed",
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         workflow_id=dto.workflow_id,
         version=dto.version,
     )

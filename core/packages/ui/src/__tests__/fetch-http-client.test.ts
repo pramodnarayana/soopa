@@ -225,11 +225,13 @@ describe('FetchHttpClientAdapter', () => {
   });
 
   it('generates valid Idempotency-Key via fallback when crypto.randomUUID is undefined', async () => {
-    const originalRandomUUID = crypto.randomUUID;
+    const originalDescriptor = Object.getOwnPropertyDescriptor(crypto, 'randomUUID');
     try {
-      // Temporarily remove randomUUID to test fallback
-      // @ts-expect-error test simulation of environments without randomUUID
-      crypto.randomUUID = undefined;
+      Object.defineProperty(crypto, 'randomUUID', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
 
       const transport = createQueuedFetch([
         async () =>
@@ -255,7 +257,165 @@ describe('FetchHttpClientAdapter', () => {
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
       );
     } finally {
-      crypto.randomUUID = originalRandomUUID;
+      if (originalDescriptor) {
+        Object.defineProperty(crypto, 'randomUUID', originalDescriptor);
+      }
     }
+  });
+
+  it('emits 401 telemetry before invoking onUnauthorized and preserves 401 problem if callback throws', async () => {
+    const events: string[] = [];
+    const logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: (event: string) => {
+        events.push(event);
+      },
+      bind: () => logger,
+    };
+    const transport = createQueuedFetch([
+      async () =>
+        new Response(JSON.stringify({ message: 'Session expired' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    ]);
+
+    const client = new FetchHttpClientAdapter({
+      baseUrl: 'https://api.soopa.local/api/v1',
+      fetchImpl: transport.fetchImpl,
+      logger,
+      onUnauthorized: () => {
+        events.push('onUnauthorized');
+        throw new Error('OIDC redirect failed');
+      },
+    });
+
+    const result = await client.get('/ip/dashboard');
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(ApiErrorCode.UNAUTHORIZED);
+      expect(result.error.status).toBe(401);
+      expect(result.error.message).toBe('Session expired');
+    }
+    expect(events).toEqual([
+      'http_request.failed',
+      'onUnauthorized',
+      'http_request.on_unauthorized_failed',
+    ]);
+  });
+
+  it('passes native FormData, URLSearchParams, and raw string bodies through without forcing JSON', async () => {
+    const transport = createQueuedFetch([
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    ]);
+
+    const client = new FetchHttpClientAdapter({
+      baseUrl: 'https://api.soopa.local/api/v1',
+      fetchImpl: transport.fetchImpl,
+    });
+
+    const formData = new FormData();
+    formData.append('file', 'content');
+    const urlParams = new URLSearchParams({ grant_type: 'client_credentials' });
+
+    await client.post('/upload', formData);
+    await client.post('/oauth/token', urlParams);
+    await client.post('/raw-edi', 'ISA*00*...', { headers: { 'Content-Type': 'text/plain' } });
+
+    expect(transport.calls[0]?.init?.body).toBe(formData);
+    expect(new Headers(transport.calls[0]?.init?.headers).get('Content-Type')).toBeNull();
+
+    expect(transport.calls[1]?.init?.body).toBe(urlParams);
+    expect(new Headers(transport.calls[1]?.init?.headers).get('Content-Type')).toBeNull();
+
+    expect(transport.calls[2]?.init?.body).toBe('ISA*00*...');
+    expect(new Headers(transport.calls[2]?.init?.headers).get('Content-Type')).toBe('text/plain');
+  });
+
+  it('short-circuits pre-aborted AbortSignal without invoking fetch transport', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const transport = createQueuedFetch([
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    ]);
+
+    const client = new FetchHttpClientAdapter({
+      baseUrl: 'https://api.soopa.local/api/v1',
+      fetchImpl: transport.fetchImpl,
+    });
+
+    const result = await client.get('/ip/dashboard', { signal: controller.signal });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(ApiErrorCode.NETWORK_ABORTED);
+      expect(result.error.status).toBe(0);
+    }
+    expect(transport.calls).toHaveLength(0);
+  });
+
+  it('classifies cross-realm TimeoutError as NETWORK_ABORTED', async () => {
+    const transport = createQueuedFetch([
+      async () => {
+        const err = new Error('The operation timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      },
+    ]);
+
+    const client = new FetchHttpClientAdapter({
+      baseUrl: 'https://api.soopa.local/api/v1',
+      fetchImpl: transport.fetchImpl,
+    });
+
+    const result = await client.get('/ip/dashboard');
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(ApiErrorCode.NETWORK_ABORTED);
+      expect(result.error.status).toBe(0);
+    }
+  });
+
+  it('catches async rejecting onUnauthorized callback and preserves 401 Result', async () => {
+    const loggedEvents: string[] = [];
+    const logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: (event: string) => {
+        loggedEvents.push(event);
+      },
+      bind: () => logger,
+    };
+    const transport = createQueuedFetch([
+      async () =>
+        new Response(JSON.stringify({ message: 'Token expired' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    ]);
+
+    const client = new FetchHttpClientAdapter({
+      baseUrl: 'https://api.soopa.local/api/v1',
+      fetchImpl: transport.fetchImpl,
+      logger,
+      onUnauthorized: async () => {
+        throw new Error('Async OIDC logout failed');
+      },
+    });
+
+    const result = await client.get('/ip/dashboard');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(ApiErrorCode.UNAUTHORIZED);
+      expect(result.error.status).toBe(401);
+    }
+    expect(loggedEvents).toContain('http_request.on_unauthorized_failed');
   });
 });

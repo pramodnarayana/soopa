@@ -1,18 +1,18 @@
 import {
   Button,
   CopyableIdPill,
+  PageHeader,
   Skeleton,
   SplitInspectorDrawer,
   StatusBadge,
   StatusTone,
 } from '@soopa/ui';
-import { Activity, ArrowLeft } from 'lucide-react';
+import { Activity } from 'lucide-react';
 import React, { useState } from 'react';
 import { useStitchDefinitionQuery, useStitchRunQuery } from '../../application/use-stitch-queries';
 import type { StitchDefinition, StitchRun, StitchStepRun } from '../../domain/stitch';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
-import { IpPageHeader } from '../shared/IpPageHeader';
 import { formatRelativeTimestamp, mapStitchRunStatusTone } from '../shared/status-mapping';
 import { VisualStitchPipeline } from './VisualStitchPipeline';
 
@@ -111,9 +111,11 @@ function StepTelemetryDrawer({
 function StitchRunBody({
   run,
   definition,
+  isDefinitionLoading,
 }: {
   readonly run: StitchRun;
   readonly definition: StitchDefinition | undefined;
+  readonly isDefinitionLoading: boolean;
 }) {
   const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
   const defaultNodeKey = run.steps[0]?.nodeKey ?? null;
@@ -145,8 +147,15 @@ function StitchRunBody({
               onSelectNode={setSelectedNodeKey}
               onResetSelection={() => setSelectedNodeKey(null)}
             />
-          ) : (
+          ) : isDefinitionLoading ? (
             <Skeleton className="h-72 w-full rounded-2xl" />
+          ) : (
+            <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+              Workflow DAG definition{' '}
+              <span className="font-mono text-foreground">{run.workflowId}</span> (v
+              {run.workflowVersion}) could not be loaded. Step telemetry remains available on the
+              right.
+            </div>
           )}
         </div>
 
@@ -171,41 +180,49 @@ export function IpStitchRunPage({ runId }: IpStitchRunPageProps) {
 
   return (
     <div className="space-y-6">
-      <IpPageHeader
+      <PageHeader
         title={`Stitch Run ${runId}`}
+        backButton={{
+          label: 'Back to Stitches',
+          onClick: () => navigation.toStitches(),
+        }}
         actions={
-          <div className="flex items-center gap-2">
-            {run ? (
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => navigation.toTraceDetail(run.traceId)}
-                className="gap-1.5"
-              >
-                <Activity className="h-3.5 w-3.5" />
-                <span>Open 5-Layer Trace</span>
-              </Button>
-            ) : null}
+          run ? (
             <Button
               type="button"
-              variant="ghost"
               size="sm"
-              onClick={() => navigation.toStitches()}
+              onClick={() => navigation.toTraceDetail(run.traceId)}
               className="gap-1.5"
             >
-              <ArrowLeft className="h-4 w-4" />
-              <span>Stitches</span>
+              <Activity aria-hidden="true" className="h-3.5 w-3.5" />
+              <span>Open 5-Layer Trace</span>
             </Button>
-          </div>
+          ) : null
         }
       />
 
-      <ApiProblemBanner problem={combinedProblem} onRetry={() => void runView.refetch()} />
+      <ApiProblemBanner
+        problem={combinedProblem}
+        onRetry={() => {
+          void runView.refetch();
+          if (run?.workflowId) {
+            void defView.refetch();
+          }
+        }}
+      />
 
-      {runView.isLoading || !run ? (
+      {runView.isLoading ? (
         <Skeleton className="h-80 w-full rounded-xl" />
+      ) : runView.problem && !run ? null : !run ? (
+        <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+          Stitch Run <span className="font-mono text-foreground">{runId}</span> was not found.
+        </div>
       ) : (
-        <StitchRunBody run={run} definition={defView.data} />
+        <StitchRunBody
+          run={run}
+          definition={defView.data}
+          isDefinitionLoading={defView.isLoading}
+        />
       )}
     </div>
   );

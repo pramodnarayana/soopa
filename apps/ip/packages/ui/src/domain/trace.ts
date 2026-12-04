@@ -4,6 +4,7 @@ import type {
   PipelineLayerValue,
   ReplayDispatchStatusValue,
   ReplayStageValue,
+  StitchRoutingOutcomeValue,
   TraceStatusValue,
 } from './enums';
 
@@ -155,6 +156,19 @@ export interface OutboundRecord {
   readonly sentAt: string;
 }
 
+export interface StitchRoutingDecision {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly traceId: string;
+  readonly correlationId: string | null;
+  readonly stitchId: string;
+  readonly canonicalEventType: string;
+  readonly outcome: StitchRoutingOutcomeValue;
+  readonly reason: string | null;
+  readonly workflowRunId: string | null;
+  readonly createdAt: string;
+}
+
 export interface TraceEventEntry {
   readonly id: string;
   readonly tenantId: string;
@@ -181,6 +195,7 @@ export interface IpTrace {
   readonly normalizationRejections: readonly NormalizationRejection[];
   readonly entityMappings: readonly GlobalEntityMapEntry[];
   readonly outboundRecords: readonly OutboundRecord[];
+  readonly stitchRoutingDecisions?: readonly StitchRoutingDecision[];
   readonly traceEvents: readonly TraceEventEntry[];
 }
 

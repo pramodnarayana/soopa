@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from abc import abstractmethod
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -12,12 +11,10 @@ from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 class GlobalEntityMapRepositoryPort(Protocol):
     """Outbound repository port for cross-system GlobalEntityMap identity resolution."""
 
-    @abstractmethod
     async def save(self, entity_map: GlobalEntityMap) -> None:
         """Persists or updates a GlobalEntityMap crosswalk entry."""
         ...
 
-    @abstractmethod
     async def get_by_source(
         self,
         tenant_id: str,
@@ -28,7 +25,17 @@ class GlobalEntityMapRepositoryPort(Protocol):
         """Resolves a GlobalEntityMap entry by its source system composite key."""
         ...
 
-    @abstractmethod
+    async def get_by_source_and_dest(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+        dest_connection_id: str,
+    ) -> GlobalEntityMap | None:
+        """Resolves a GlobalEntityMap entry scoped to a specific destination connection."""
+        ...
+
     async def get_by_canonical_id(
         self,
         tenant_id: str,
@@ -47,7 +54,7 @@ class GlobalEntityMapRepositoryPort(Protocol):
         offset: int = 0,
     ) -> Sequence[GlobalEntityMap]:
         """Lists GlobalEntityMap entries filtered by entity domain and/or source connection."""
-        return ()
+        ...
 
     async def get_by_trace_id(
         self,
@@ -55,4 +62,4 @@ class GlobalEntityMapRepositoryPort(Protocol):
         tenant_id: str,
     ) -> Sequence[GlobalEntityMap]:
         """Resolves all GlobalEntityMap entries created or updated under a trace ID."""
-        return ()
+        ...

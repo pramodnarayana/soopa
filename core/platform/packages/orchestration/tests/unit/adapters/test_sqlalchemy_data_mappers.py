@@ -270,3 +270,59 @@ def test_queue_concurrency_rate_limit_payload_and_idempotency_mappers() -> None:
     SqlAlchemyWorkflowIdempotencyRepository._update_record_from_domain(orm_idem, updated_idem)
     restored_idem = SqlAlchemyWorkflowIdempotencyRepository._to_domain_model(orm_idem)
     assert restored_idem.claimed_by_run_id == "wfr_2"
+
+
+def test_workflow_run_phase1_metadata_roundtrip() -> None:
+    now = datetime(2026, 10, 25, 12, 0, 0, tzinfo=UTC)
+    defn = WorkflowDefinition(
+        workflow_id="erp.sync",
+        version=1,
+        nodes=(NodeDefinition(node_key="execute", kind=NodeKind.TASK, step_type="handler"),),
+    )
+    run = WorkflowRun.create(
+        tenant_id="ten_1",
+        definition=defn,
+        idempotency_key="idem_p1",
+        trace_id="trc_p1",
+        trigger_id="ip_stch_1",
+        resource_scope_id="ip_conn_1",
+        parent_step_run_id="wf_step_parent_1",
+        now=now,
+    )
+    step = run.steps["execute"]
+    step.expected_children = 3
+    step.completed_children = 2
+    step.failed_children = 1
+    step.duration_ms = 145
+
+    orm_run = SqlAlchemyWorkflowRunRepository._to_orm_model(run)
+    orm_step = SqlAlchemyWorkflowRunRepository._step_to_orm_model(step)
+    restored = SqlAlchemyWorkflowRunRepository._to_domain_model(orm_run, (orm_step,))
+
+    assert restored.trigger_id == "ip_stch_1"
+    assert restored.resource_scope_id == "ip_conn_1"
+    assert restored.parent_step_run_id == "wf_step_parent_1"
+    restored_step = restored.steps["execute"]
+    assert restored_step.stage == "EXECUTE"
+    assert restored_step.duration_ms == 145
+    assert restored_step.expected_children == 3
+    assert restored_step.completed_children == 2
+    assert restored_step.failed_children == 1
+
+
+def test_external_payload_mapper_roundtrips_sha256() -> None:
+    now = datetime(2026, 10, 25, 12, 0, 0, tzinfo=UTC)
+    ext = PayloadRecord.create_external(
+        tenant_id="ten_1",
+        owner_id="wfr_ext_1",
+        owner_created_at=now,
+        payload_type=PayloadType.RUN_INPUT,
+        external_ref="s3://bucket/tenants/ten_1/wfr_ext_1.json",
+        sha256="a" * 64,
+        size_bytes=70_000,
+    )
+    orm_ext = SqlAlchemyWorkflowPayloadStoreRepository._to_orm_model(ext)
+    restored = SqlAlchemyWorkflowPayloadStoreRepository._to_domain_model(orm_ext)
+    assert restored.external_ref == "s3://bucket/tenants/ten_1/wfr_ext_1.json"
+    assert restored.sha256 == "a" * 64
+    assert restored.size_bytes == 70_000

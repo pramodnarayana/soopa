@@ -11,6 +11,7 @@ from ip.engine.application.use_cases.mapping.mapping_spec_use_cases import (
     DeleteMappingSpecUseCase,
 )
 from ip.engine.domain.connection.connection import Connection
+from ip.engine.domain.connection.enums import ConnectionStatus
 from ip.engine.domain.exceptions import (
     DuplicateConnectionFingerprintError,
     IpErrorCode,
@@ -57,6 +58,9 @@ class _StubConnectionRepo(ConnectionRepositoryPort):
 
     async def delete(self, connection_id: str) -> None:
         self.items.pop(connection_id, None)
+
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
 
 
 class _StubMappingSpecRepo(MappingSpecRepositoryPort):
@@ -130,6 +134,11 @@ class _StubStitchRepo(StitchRepositoryPort):
     async def delete(self, *, tenant_id: str, stitch_id: str) -> None:
         if stitch_id in self.items:
             del self.items[stitch_id]
+
+    async def count_active_by_tenant(self, *, tenant_id: str) -> int:
+        return sum(
+            1 for stitch in await self.list_by_tenant(tenant_id=tenant_id) if stitch.is_active
+        )
 
 
 class _StubControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
@@ -228,7 +237,7 @@ async def test_delete_mapping_spec_rejected_when_referenced_by_active_stitch() -
     stitch = Stitch(
         id="stch_active_user",
         tenant_id="tenant_alpha",
-        workflow_id="wf_pipe",
+        target_workflow_id="wf_pipe",
         workflow_version=1,
         canonical_event_type="canonical.event",
         mapping_spec_id="fmap_test_locked",

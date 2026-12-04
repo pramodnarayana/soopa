@@ -12,6 +12,7 @@ import {
   useToggleStitchStateMutation,
   useUpdateStitchMutation,
 } from '../application/use-stitch-queries';
+import { IpCapability } from '../domain/capabilities';
 import type { Stitch } from '../domain/stitch';
 import { ActiveStitchesTable, IpStitchesPage } from '../presentation/stitches/IpStitchesPage';
 import { IpUIProvider } from '../provider/IpUIProvider';
@@ -31,13 +32,9 @@ const SAMPLE_STITCH: Stitch = {
   mappingSpecId: 'spec_device_to_kafka',
   tenantId: SEED_TENANT_ID,
   workflowId: SEED_STITCH_DEFINITION.workflowId,
-  workflowVersion: 1,
   canonicalEventType: 'telemetry.device_reading',
-  isTrigger: true,
-  conditionEventKey: null,
   idempotencyKeyField: 'id',
   concurrencyKeyField: 'device_id',
-  resourceHintField: null,
   isActive: true,
 };
 
@@ -71,10 +68,8 @@ describe('Stitch CRUD Repository Operations', () => {
       name: 'Outage Restoration Pipeline',
       description: 'Handles outage alerts',
       workflowId: SEED_STITCH_DEFINITION.workflowId,
-      workflowVersion: 1,
       canonicalEventType: 'incident.outage_event',
-      isTrigger: true,
-      idempotencyKeyField: 'outage_id',
+      idempotencyKeyField: 'incident_id',
       isActive: true,
     });
     expect(regRes.ok).toBe(true);
@@ -167,9 +162,7 @@ describe('Stitch CRUD Application Mutations', () => {
       stitchId: 'stc_probe_01',
       name: 'Probe Pipeline',
       workflowId: SEED_STITCH_DEFINITION.workflowId,
-      workflowVersion: 1,
       canonicalEventType: 'probe.event.v1',
-      isTrigger: true,
       idempotencyKeyField: 'id',
       isActive: true,
     });
@@ -201,6 +194,7 @@ describe('Stitch CRUD UI Presentation', () => {
       <ActiveStitchesTable
         stitches={[SAMPLE_STITCH, SEED_STITCH]}
         isLoading={false}
+        canWriteFlows
         onOpenDefinition={() => {}}
         onEditStitch={() => {}}
         onDeleteStitch={() => {}}
@@ -211,13 +205,13 @@ describe('Stitch CRUD UI Presentation', () => {
 
     expect(html).toContain('Device Reading Pipeline');
     expect(html).toContain('telemetry.device_reading');
-    expect(html).toContain('spec_device_to_kafka');
-    expect(html).toContain('DAG Trigger');
+    expect(html).toContain('Dynamic');
+    expect(html).toContain('All events');
     expect(html).toContain('ACTIVE');
     expect(html).toContain('Actions');
   });
 
-  it('renders IpStitchesPage header with primary actions', () => {
+  it('renders IpStitchesPage header with primary actions when authorized', () => {
     const harness = createInMemoryIpWorkspaceSeed();
     const qc = createHydratedQueryClient();
 
@@ -230,6 +224,7 @@ describe('Stitch CRUD UI Presentation', () => {
           tenantId={SEED_TENANT_ID}
           tenantSlug="test-tenant"
           logger={new RecordingLoggerFake()}
+          capabilities={[IpCapability.FLOWS_READ, IpCapability.FLOWS_WRITE]}
         >
           <IpStitchesPage />
         </IpUIProvider>
@@ -241,5 +236,31 @@ describe('Stitch CRUD UI Presentation', () => {
     expect(html).toContain('Stitch &amp; Field Mapper');
     expect(html).toContain('Test Event Dispatch');
     expect(html).toContain('Active Stitches');
+  });
+
+  it('hides write actions on IpStitchesPage when ip:flows:write is absent', () => {
+    const harness = createInMemoryIpWorkspaceSeed();
+    const qc = createHydratedQueryClient();
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <IpUIProvider
+          baseUrl="http://localhost:8000"
+          repositories={harness.repositories}
+          navigation={harness.navigation}
+          tenantId={SEED_TENANT_ID}
+          tenantSlug="test-tenant"
+          logger={new RecordingLoggerFake()}
+          capabilities={[IpCapability.FLOWS_READ]}
+        >
+          <IpStitchesPage />
+        </IpUIProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(html).toContain('Stitches');
+    expect(html).not.toContain('Register Stitch');
+    expect(html).not.toContain('Stitch &amp; Field Mapper');
+    expect(html).not.toContain('Test Event Dispatch');
   });
 });

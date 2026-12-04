@@ -1,6 +1,6 @@
 import { Button, cn, StatusBadge, StatusTone } from '@soopa/ui';
 import { Cpu, Database, Hourglass, RotateCcw, Send, Workflow } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useId, useMemo, useState } from 'react';
 import { computeDagLayout, type DagLayoutEdge } from '../../domain/dag/compute-dag-layout';
 import { StitchNodeKind } from '../../domain/enums';
 import type { Stitch, StitchDefinition, StitchNode, StitchStepRun } from '../../domain/stitch';
@@ -53,11 +53,7 @@ export interface VisualStitchPipelineProps {
   readonly selectedNodeKey?: string | null;
   readonly onSelectNode?: (nodeKey: string) => void;
   readonly onResetSelection?: () => void;
-  // Optional backward-compatibility props for external callers
-  readonly activeTab?: string;
   readonly onSelectStage?: (stageKey: string) => void;
-  readonly showDagCanvas?: boolean;
-  readonly onToggleDagCanvas?: () => void;
 }
 
 export function VisualStitchPipeline({
@@ -70,6 +66,10 @@ export function VisualStitchPipeline({
   onSelectStage,
 }: VisualStitchPipelineProps) {
   const [internalSelectedKey, setInternalSelectedKey] = useState<string | null>(null);
+  const markerBaseId = useId();
+  const arrowId = `${markerBaseId}-dagster-arrow`;
+  const arrowRtlId = `${markerBaseId}-dagster-arrow-rtl`;
+  const arrowReturnId = `${markerBaseId}-dagster-arrow-return`;
   const activeSelectedKey = selectedNodeKey ?? internalSelectedKey;
 
   // Pure mathematical graph without synthetic node mutation
@@ -122,14 +122,14 @@ export function VisualStitchPipeline({
       {/* Dagster-Style Canvas Top Header Toolbar */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-4 py-3 border-b border-border/70 bg-card">
         <div className="flex items-center gap-3">
-          <div className="h-8 w-8 rounded-lg flex items-center justify-center border bg-primary/10 text-primary border-primary/20">
+          <div className="h-8 w-8 rounded-lg flex items-center justify-center border bg-primary/10 text-brand-ink border-primary/20">
             <Workflow className="h-4 w-4" />
           </div>
           <div>
             <div className="flex items-center gap-2">
               <span className="font-mono font-semibold text-xs text-foreground">{workflowId}</span>
               <span className="font-mono text-[10px] px-1.5 py-0.2 bg-muted text-muted-foreground rounded border border-border/60">
-                v{definition?.version ?? stitch?.workflowVersion ?? 1}
+                v{definition?.version ?? 1}
               </span>
               {stitch?.isActive !== undefined && (
                 <StatusBadge
@@ -172,7 +172,7 @@ export function VisualStitchPipeline({
         tabIndex={0}
         role="region"
         aria-label="Interactive Stitch Topological DAG Canvas"
-        className="relative overflow-x-auto overflow-y-auto p-6 min-h-[260px] max-h-[720px] bg-muted/20 [background-image:radial-gradient(rgba(120,120,120,0.22)_1px,transparent_1px)] [background-size:16px_16px] focus-visible:outline-none"
+        className="relative overflow-x-auto overflow-y-auto p-6 min-h-[260px] max-h-[720px] bg-muted/20 [background-image:radial-gradient(color-mix(in_oklab,var(--border)_65%,transparent)_1px,transparent_1px)] [background-size:16px_16px] focus-visible:outline-none"
       >
         {rawNodes.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border p-10 text-center text-xs text-muted-foreground bg-card/60">
@@ -209,9 +209,9 @@ export function VisualStitchPipeline({
                     <span
                       className={cn(
                         'font-mono text-[10px] font-semibold px-2.5 py-0.5 rounded-full border shadow-xs',
-                        isSource && 'bg-primary/10 border-primary/30 text-primary',
+                        isSource && 'bg-primary/10 border-primary/30 text-brand-ink',
                         isDest &&
-                          'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-400',
+                          'bg-[var(--status-warning-bg)] border-[var(--status-warning-border)] text-[var(--status-warning-fg)]',
                         !isSource && !isDest && 'bg-background border-border text-muted-foreground',
                       )}
                     >
@@ -232,7 +232,7 @@ export function VisualStitchPipeline({
               <defs>
                 {/* Arrow pointing right (LTR) */}
                 <marker
-                  id="dagster-arrow"
+                  id={arrowId}
                   viewBox="0 0 10 10"
                   refX="8"
                   refY="5"
@@ -245,7 +245,7 @@ export function VisualStitchPipeline({
 
                 {/* Arrow pointing left (RTL) */}
                 <marker
-                  id="dagster-arrow-rtl"
+                  id={arrowRtlId}
                   viewBox="0 0 10 10"
                   refX="8"
                   refY="5"
@@ -256,9 +256,9 @@ export function VisualStitchPipeline({
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
                 </marker>
 
-                {/* Returning Arc Arrow (Amber) */}
+                {/* Returning Arc Arrow */}
                 <marker
-                  id="dagster-arrow-return"
+                  id={arrowReturnId}
                   viewBox="0 0 10 10"
                   refX="8"
                   refY="5"
@@ -266,7 +266,7 @@ export function VisualStitchPipeline({
                   markerHeight="6"
                   orient="auto"
                 >
-                  <path d="M 0 1 L 10 5 L 0 9 z" className="fill-amber-500" />
+                  <path d="M 0 1 L 10 5 L 0 9 z" className="fill-[var(--status-warning-fg)]" />
                 </marker>
               </defs>
 
@@ -283,15 +283,15 @@ export function VisualStitchPipeline({
                     }
                     markerEnd={
                       isCross
-                        ? 'url(#dagster-arrow-return)'
+                        ? `url(#${arrowReturnId})`
                         : edge.direction === 'rtl'
-                          ? 'url(#dagster-arrow-rtl)'
-                          : 'url(#dagster-arrow)'
+                          ? `url(#${arrowRtlId})`
+                          : `url(#${arrowId})`
                     }
                     className={cn(
                       'transition-colors',
                       isCross
-                        ? 'stroke-amber-500/80 animate-pulse'
+                        ? 'stroke-[var(--status-warning-fg)] animate-pulse'
                         : 'stroke-muted-foreground/70 dark:stroke-muted-foreground/60',
                     )}
                   />
@@ -320,19 +320,20 @@ export function VisualStitchPipeline({
                   }}
                   className="absolute z-10"
                 >
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
                     onClick={() => handleCardClick(node)}
                     className={cn(
-                      'group w-full h-full text-left rounded-xl border p-0 shadow-xs transition-all overflow-hidden flex flex-col justify-between bg-card cursor-pointer',
+                      'group w-full h-full items-stretch text-left rounded-xl border p-0 shadow-xs transition-all overflow-hidden flex flex-col justify-between bg-card hover:bg-card cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                       isAsyncGate &&
-                        'border-dashed border-amber-500/80 bg-amber-500/5 hover:border-amber-500',
+                        'border-dashed border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] hover:bg-[var(--status-warning-bg)] hover:border-[var(--status-warning-fg)]',
                       isStateMutation &&
                         !isAsyncGate &&
-                        'border-border/80 hover:border-cyan-500/80 hover:shadow-md',
+                        'border-border/80 hover:border-[var(--status-replay-border)] hover:shadow-md',
                       isDataQuery &&
                         !isAsyncGate &&
-                        'border-border/80 hover:border-purple-500/80 hover:shadow-md',
+                        'border-border/80 hover:border-[var(--status-shadow-border)] hover:shadow-md',
                       !isAsyncGate &&
                         !isStateMutation &&
                         !isDataQuery &&
@@ -341,17 +342,17 @@ export function VisualStitchPipeline({
                     )}
                   >
                     {/* Card Header Strip */}
-                    <div
+                    <span
                       className={cn(
-                        'flex items-center justify-between px-3 py-1.5 text-[10px] font-semibold border-b',
+                        'flex w-full items-center justify-between px-3 py-1.5 text-[10px] font-semibold border-b',
                         isAsyncGate &&
-                          'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30',
+                          'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)] border-[var(--status-warning-border)]',
                         isStateMutation &&
                           !isAsyncGate &&
-                          'bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 border-cyan-500/20',
+                          'bg-[var(--status-replay-bg)] text-[var(--status-replay-fg)] border-[var(--status-replay-border)]',
                         isDataQuery &&
                           !isAsyncGate &&
-                          'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20',
+                          'bg-[var(--status-shadow-bg)] text-[var(--status-shadow-fg)] border-[var(--status-shadow-border)]',
                         !isAsyncGate &&
                           !isStateMutation &&
                           !isDataQuery &&
@@ -367,7 +368,7 @@ export function VisualStitchPipeline({
                         )}
                         <span>
                           {isAsyncGate
-                            ? '⚡ ASYNC GATE'
+                            ? 'ASYNC GATE'
                             : isStateMutation
                               ? 'DISPATCH'
                               : isDataQuery
@@ -378,21 +379,21 @@ export function VisualStitchPipeline({
                       <span className="font-mono font-normal opacity-80 text-[9px]">
                         {node.stepType.split('.').pop() || node.queueName}
                       </span>
-                    </div>
+                    </span>
 
                     {/* Card Body */}
-                    <div className="px-3 py-2 flex flex-col justify-between flex-1">
-                      <div>
-                        <div className="font-mono text-xs font-semibold text-foreground truncate group-hover:text-primary transition-colors">
+                    <span className="px-3 py-2 flex flex-col justify-between flex-1 w-full">
+                      <span className="block">
+                        <span className="block font-mono text-xs font-semibold text-foreground truncate group-hover:text-brand-ink transition-colors">
                           {node.nodeKey}
-                        </div>
-                        <div className="font-mono text-[10px] text-muted-foreground truncate mt-0.5">
+                        </span>
+                        <span className="block font-mono text-[10px] text-muted-foreground truncate mt-0.5">
                           {node.waitEventKey ? `wait_for: ${node.waitEventKey}` : node.stepType}
-                        </div>
-                      </div>
+                        </span>
+                      </span>
 
                       {/* Clean Card Footer: No 'PURE', No 'Configured' */}
-                      <div className="flex items-center justify-between pt-1 border-t border-border/30 text-[9px] text-muted-foreground">
+                      <span className="flex items-center justify-between pt-1 border-t border-border/30 text-[9px] text-muted-foreground">
                         <span className="font-mono px-1 py-0.2 rounded bg-muted/60 border border-border/40 truncate max-w-[140px]">
                           {node.boundary ?? (item.track === 0 ? 'Outbound' : 'Inbound')}
                         </span>
@@ -406,9 +407,9 @@ export function VisualStitchPipeline({
                             {item.track === 0 ? '→ Out' : '← In'}
                           </span>
                         )}
-                      </div>
-                    </div>
-                  </button>
+                      </span>
+                    </span>
+                  </Button>
                 </div>
               );
             })}

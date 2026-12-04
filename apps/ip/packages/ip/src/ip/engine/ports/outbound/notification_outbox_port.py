@@ -8,6 +8,6 @@ from seedwork.events import EventEnvelope
 
 
 class NotificationOutboxPort(Protocol):
-    """Port for persisting Stage-1 `notification.requested` EventEnvelopes into the local outbox."""
+    """Port for persisting Stage-1 `notification.triggered` EventEnvelopes into the local outbox."""
 
     async def publish_envelope(self, envelope: EventEnvelope) -> None: ...

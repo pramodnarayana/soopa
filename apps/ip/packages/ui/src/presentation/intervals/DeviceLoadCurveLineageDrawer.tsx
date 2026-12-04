@@ -1,4 +1,5 @@
 import {
+  type ApiProblem,
   Badge,
   Button,
   CopyableIdPill,
@@ -14,12 +15,15 @@ import { AlertTriangle, ExternalLink, Layers } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { CimQualityStatus, TariffBucket } from '../../domain/enums';
 import type { IntervalLineagePoint, IntervalLineageTrace } from '../../domain/intervals';
+import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 
 export interface DeviceLoadCurveLineageDrawerProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly trace: IntervalLineageTrace | undefined;
   readonly isLoading?: boolean;
+  readonly problem?: ApiProblem | null;
+  readonly onRetry?: () => void;
   readonly onOpenBatchTrace?: (traceId: string) => void;
 }
 
@@ -66,6 +70,8 @@ export function DeviceLoadCurveLineageDrawer({
   onOpenChange,
   trace,
   isLoading = false,
+  problem = null,
+  onRetry,
   onOpenBatchTrace,
 }: DeviceLoadCurveLineageDrawerProps) {
   const intervals = trace?.intervals ?? [];
@@ -135,11 +141,13 @@ export function DeviceLoadCurveLineageDrawer({
           </SheetDescription>
         </SheetHeader>
 
+        <ApiProblemBanner problem={problem} onRetry={onRetry} />
+
         {isLoading ? (
           <div className="py-12 text-center text-sm text-muted-foreground">
             Loading 96-slot interval lineage...
           </div>
-        ) : !trace || intervals.length === 0 ? (
+        ) : problem && !trace ? null : !trace || intervals.length === 0 ? (
           <div className="rounded-lg border border-border bg-muted/20 p-8 text-center text-sm text-muted-foreground">
             No interval readings recorded for this device on the selected service date.
           </div>
@@ -188,7 +196,7 @@ export function DeviceLoadCurveLineageDrawer({
               </div>
 
               <div
-                role="listbox"
+                role="group"
                 aria-label="96-slot interval bars"
                 className="flex h-32 items-end gap-0.5 border-b border-border pt-4 pb-1"
               >
@@ -215,12 +223,12 @@ export function DeviceLoadCurveLineageDrawer({
                     <button
                       key={pt.intervalEndUtc}
                       type="button"
-                      role="option"
-                      aria-selected={isSelected}
+                      aria-pressed={isSelected}
+                      aria-label={`Slot ${slot.slotIndex + 1} at ${pt.intervalEndUtc}: ${pt.deliveredVolume} (${pt.qualityStatus})`}
                       title={`${pt.intervalEndUtc} · ${pt.deliveredVolume} (${pt.qualityStatus})`}
                       onClick={() => setSelectedSlotIndex(slot.slotIndex)}
                       className={cn(
-                        'flex-1 rounded-t-[2px] transition-opacity hover:opacity-100 focus:outline-none',
+                        'flex-1 rounded-t-[2px] transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                         resolveBarColorClass(pt),
                         isSelected ? 'opacity-100 ring-1 ring-foreground' : 'opacity-75',
                       )}

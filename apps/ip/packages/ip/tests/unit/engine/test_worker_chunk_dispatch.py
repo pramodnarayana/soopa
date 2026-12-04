@@ -1083,13 +1083,13 @@ async def test_orchestrator_routes_command_stream_to_stitch_dispatcher_bypassing
     uow = FakeDataPlaneUoW()
     uow_provider = FakeDataPlaneUoWProvider(uow)
     storage = FakeTieredStorage()
-    stitch_dispatcher = FakeStitchDispatcher(started_run_ids=("wf_run_hes_extract",))
+    stitch_dispatcher = FakeStitchDispatcher(started_run_ids=("wf_run_extract",))
     stitch_tick = FakeStitchTickExecutor()
 
     body: JsonDict = {
         "start_date": "2026-10-01T00:00:00Z",
         "end_date": "2026-10-03T00:00:00Z",
-        "hes_connection_ids": ["conn_hes_01"],
+        "source_connection_ids": ["conn_src_01"],
         "destination_connection_id": "conn_dest_kafka",
         "destination_topic": "telemetry.readings.inbound",
     }
@@ -1151,7 +1151,98 @@ async def test_orchestrator_routes_command_stream_to_stitch_dispatcher_bypassing
     assert cmd.event_id == "cmd:inb_cmd_1"
     assert cmd.trace_id == "tr_cmd_01"
     assert cmd.correlation_id == "corr_cmd_01"
-    assert cmd.payload["hes_connection_ids"] == ["conn_hes_01"]
+    assert cmd.payload["source_connection_ids"] == ["conn_src_01"]
     assert cmd.payload["destination_connection_id"] == "conn_dest_kafka"
     assert cmd.payload["source_inbound_record_id"] == "inb_cmd_1"
     assert len(stitch_tick.commands) > 0
+
+
+def test_multi_shard_stitch_tick_loop_generates_unique_default_worker_id() -> None:
+    tick_exec = FakeStitchTickExecutor()
+    loop_a = IpMultiShardStitchTickLoop(tick_executor=tick_exec)
+    loop_b = IpMultiShardStitchTickLoop(tick_executor=tick_exec)
+    assert loop_a._worker_id.startswith("ip-orchestrator-")
+    assert loop_b._worker_id.startswith("ip-orchestrator-")
+    assert loop_a._worker_id != loop_b._worker_id
+
+
+@pytest.mark.asyncio
+async def test_multi_shard_stitch_tick_loop_wakes_immediately_on_signal() -> None:
+    tick_exec = FakeStitchTickExecutor()
+    loop = IpMultiShardStitchTickLoop(
+        tick_executor=tick_exec,
+        worker_id="ip-orchestrator-wake-test",
+        free_slots=5,
+        interval_seconds=60.0,
+    )
+    loop.start()
+    try:
+        await asyncio.sleep(0.03)
+        before = len(tick_exec.commands)
+        loop.wake()
+        await asyncio.sleep(0.05)
+        assert len(tick_exec.commands) > before
+    finally:
+        await loop.stop()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_route_registry_wakes_tick_loop_without_inline_blocking() -> None:
+    uow = FakeDataPlaneUoW()
+    range_exec = FakeProcessInboundRangeExecutor(
+        canonical_changes=(
+            CanonicalChangeItemDTO(
+                canonical_type="canonical.record_alpha.v1",
+                source_id="REC-701",
+                action="UPSERT",
+                outcome=NormalizationOutcome.NORMALIZED,
+                canonical_payload={"record_id": "REC-701", "amount": 10.0},
+                replica_id="rep_701",
+                replica_version=1,
+                transformation_id="map_alpha",
+                transformation_version=1,
+                trace_id="tr_range_701",
+                correlation_id="REC-701",
+            ),
+        )
+    )
+    stitch_disp = FakeStitchDispatcher(started_run_ids=("wf_run_701",))
+    stitch_tick = FakeStitchTickExecutor()
+    wake_calls: list[int] = []
+
+    registry = IpOrchestratorRouteRegistry(
+        dp_uow_provider=FakeDataPlaneUoWProvider(uow),
+        normalize_use_case=FakeNormalizeExecutor(),
+        backfill_use_case=FakeBackfillExecutor(),
+        process_inbound_range_use_case=range_exec,
+        stitch_dispatcher=stitch_disp,
+        stitch_worker_tick=stitch_tick,
+        wake_stitch_tick=lambda: wake_calls.append(1),
+        max_causation_depth=3,
+    )
+    dispatcher = EventEnvelopeDispatcher()
+    registry.register_routes(dispatcher)
+
+    envelope = EventEnvelope(
+        id="evt_range_701",
+        source="ip.data_plane",
+        event_type=IpEventType.INBOUND_RECORD_CREATED.value,
+        tenant_id="t_01",
+        idempotency_key="idem_range_701",
+        trace_id="tr_range_701",
+        lane=EventProcessingLane.REALTIME,
+        payload={
+            "connection_id": "conn_01",
+            "stream_name": "records_alpha",
+            "batch_id": "ip_bch_701",
+            "range_start": "ip_inb_701_00000000",
+            "range_end": "ip_inb_701_00000001",
+            "count": 1,
+            "causation_depth": 1,
+            "record_ids": ["ip_inb_701_00000000"],
+        },
+    )
+    outcome = await dispatcher.dispatch_envelope(envelope)
+    assert outcome == ConsumerAction.ACK
+    assert len(wake_calls) == 1
+    assert stitch_tick.commands == []

@@ -47,7 +47,7 @@ def test_solution_bootstrap_injects_vertical_plugins_into_container() -> None:
     }.issubset(app_ids)
     assert len(container.transformer_registry().list_transformers()) >= 6
     assert len(container.workflow_definition_registry().list_definitions()) >= 3
-    assert len(container.stitch_catalog().list_stitches(tenant_id="ten_1")) >= 2
+    assert len(container.stitch_catalog().list_stitches(tenant_id=PLATFORM_TENANT_ID)) >= 2
 
 
 def test_solution_api_provider_wires_builtin_solution_registries() -> None:

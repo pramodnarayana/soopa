@@ -1,43 +1,63 @@
-import { Button, CopyableIdPill, Skeleton, StatusBadge } from '@soopa/ui';
 import {
-  ArrowLeft,
+  Badge,
+  Button,
+  CopyableIdPill,
+  PageHeader,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Skeleton,
+  StatusBadge,
+  StatusTone,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+} from '@soopa/ui';
+import {
   CheckCircle2,
   Database,
   ExternalLink,
   History,
   Network,
-  PlayCircle,
+  Search,
   Send,
   Sparkles,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   useNormalizedRecordsQuery,
   useOutboundRecordsQuery,
 } from '../../application/use-record-queries';
 import {
+  useHandlerQuery,
   useStitchDefinitionQuery,
   useStitchesQuery,
   useStitchRunsQuery,
 } from '../../application/use-stitch-queries';
-import type { Stitch, StitchRun } from '../../domain/stitch';
+import { IpCapability } from '../../domain/capabilities';
+import { formatStitchConditionSummary, type Stitch, type StitchRun } from '../../domain/stitch';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { deriveFriendlyEntityName } from '../records/DataExplorer';
 import { RecordsTable } from '../records/RecordsTable';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
-import { IpPageHeader } from '../shared/IpPageHeader';
+import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
 import { formatRelativeTimestamp, mapStitchRunStatusTone } from '../shared/status-mapping';
+import { DispatchCanonicalEventSheet } from './DispatchCanonicalEventSheet';
 import { StitchExecutionsTable } from './StitchExecutionsTable';
-import { DispatchCanonicalEventModal } from './StitchModals';
 import { VisualStitchPipeline } from './VisualStitchPipeline';
 
 export type StitchPageTab = 'canvas' | 'executions' | 'data';
+
+const BLUEPRINT_RUN_VALUE = '__BLUEPRINT__';
 
 export interface IpStitchDefinitionPageProps {
   readonly workflowId: string;
   readonly initialTraceId?: string;
   readonly initialRunId?: string;
   readonly initialTab?: StitchPageTab;
+  readonly onTabChange?: (tab: StitchPageTab) => void;
 }
 
 export function IpStitchDefinitionPage({
@@ -45,24 +65,53 @@ export function IpStitchDefinitionPage({
   initialTraceId,
   initialRunId,
   initialTab,
+  onTabChange,
 }: IpStitchDefinitionPageProps) {
-  const { navigation } = useIpWorkspace();
+  const { navigation, hasCapability } = useIpWorkspace();
+  const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
+  const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
+  const canReadTraces = hasCapability(IpCapability.TRACES_READ);
   const [activeMainTab, setActiveMainTab] = useState<StitchPageTab>(initialTab ?? 'canvas');
+  const [prevInitialTab, setPrevInitialTab] = useState<StitchPageTab | undefined>(initialTab);
   const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId ?? null);
+  const [prevInitialRunId, setPrevInitialRunId] = useState<string | undefined>(initialRunId);
   const [dispatchOpen, setDispatchOpen] = useState(false);
 
-  // Queries
+  if (initialTab !== prevInitialTab) {
+    setPrevInitialTab(initialTab);
+    setActiveMainTab(initialTab ?? 'canvas');
+  }
+  if (initialRunId !== prevInitialRunId) {
+    setPrevInitialRunId(initialRunId);
+    setSelectedRunId(initialRunId ?? null);
+  }
+
+  const handleMainTabChange = (nextTab: StitchPageTab): void => {
+    setActiveMainTab(nextTab);
+    onTabChange?.(nextTab);
+  };
+
+  // Queries — scoped strictly to active tab & trace filter
   const defView = useStitchDefinitionQuery(workflowId);
+  const handlerView = useHandlerQuery(workflowId);
   const stitchesView = useStitchesQuery();
   const runsQuery = useStitchRunsQuery({ workflowId });
   const traceRunsQuery = useStitchRunsQuery(
     initialTraceId ? { traceId: initialTraceId } : undefined,
+    Boolean(initialTraceId),
   );
-  const normalizedQuery = useNormalizedRecordsQuery({ limit: 100 });
-  const outboundQuery = useOutboundRecordsQuery({ limit: 100 });
+  const normalizedQuery = useNormalizedRecordsQuery(
+    { limit: 100 },
+    canReadCanonical && activeMainTab === 'data',
+  );
+  const outboundQuery = useOutboundRecordsQuery(
+    { limit: 100 },
+    canReadCanonical && activeMainTab === 'data',
+  );
 
   const definition = defView.data;
+  const handler = handlerView.data;
   const stitches = stitchesView.data ?? [];
 
   // Match the stitch associated with this workflowId
@@ -86,15 +135,22 @@ export function IpStitchDefinitionPage({
     );
   }, [runsQuery.data, traceRunsQuery.data, workflowId]);
 
-  // Auto-select matched execution when initialTraceId is provided
+  // Auto-select matched execution once per initialTraceId without fighting manual Reset to Blueprint
+  const autoSelectedTraceRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (initialTraceId && !selectedRunId) {
-      const match = allRuns.find((r) => r.traceId === initialTraceId);
-      if (match) {
-        setSelectedRunId(match.runId);
-      }
+    if (!initialTraceId) {
+      autoSelectedTraceRef.current = undefined;
+      return;
     }
-  }, [initialTraceId, allRuns, selectedRunId]);
+    if (autoSelectedTraceRef.current === initialTraceId) {
+      return;
+    }
+    const match = allRuns.find((r) => r.traceId === initialTraceId);
+    if (match) {
+      autoSelectedTraceRef.current = initialTraceId;
+      setSelectedRunId(match.runId);
+    }
+  }, [initialTraceId, allRuns]);
 
   const activeRun = useMemo(
     () => allRuns.find((r) => r.runId === selectedRunId) ?? null,
@@ -156,57 +212,111 @@ export function IpStitchDefinitionPage({
   }, [initialTraceId, traceRunsQuery.data, stitches, workflowId]);
 
   const displayName = currentStitch?.name?.trim() || definition?.workflowId || workflowId;
+  const pageProblem =
+    defView.problem ??
+    stitchesView.problem ??
+    runsQuery.problem ??
+    traceRunsQuery.problem ??
+    (activeMainTab === 'data' ? (normalizedQuery.problem ?? outboundQuery.problem) : null);
 
   return (
     <div className="space-y-6">
-      <IpPageHeader
+      <PageHeader
         title={displayName}
+        backButton={{
+          label: 'Back to Stitches',
+          onClick: () => navigation.toStitches(),
+        }}
         actions={
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => navigation.toStitches()}
-              className="gap-1.5"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span>Back to Stitches</span>
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setDispatchOpen(true)}
-              className="gap-1.5"
-            >
-              <Send className="h-3.5 w-3.5" />
-              <span>Dispatch Test Event</span>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => {
-                if (navigation.toStitchMapper) {
-                  navigation.toStitchMapper();
-                }
-              }}
-              className="gap-1.5"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>Field Mapper</span>
-            </Button>
-          </div>
+          canWriteFlows ? (
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setDispatchOpen(true)}
+                className="gap-1.5"
+              >
+                <Send aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>Dispatch Test Event</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  navigation.toStitchMapper?.();
+                }}
+                className="gap-1.5"
+              >
+                <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>Field Mapper</span>
+              </Button>
+            </div>
+          ) : undefined
         }
       />
 
-      <ApiProblemBanner problem={defView.problem} onRetry={() => void defView.refetch()} />
+      <ApiProblemBanner
+        problem={pageProblem}
+        onRetry={() => {
+          void defView.refetch();
+          void handlerView.refetch();
+          void stitchesView.refetch();
+          void runsQuery.refetch();
+          if (initialTraceId) {
+            void traceRunsQuery.refetch();
+          }
+          if (activeMainTab === 'data') {
+            void normalizedQuery.refetch();
+            void outboundQuery.refetch();
+          }
+        }}
+      />
+
+      {handler || currentStitch ? (
+        <div className="flex flex-col gap-2 rounded-xl border border-border bg-card/60 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono font-medium text-foreground">{workflowId}</span>
+            {handler ? (
+              <Badge variant="outline" className="font-mono text-[10px]">
+                Priority {handler.priority}
+              </Badge>
+            ) : null}
+            {currentStitch ? (
+              <>
+                <StatusBadge
+                  label={formatStitchConditionSummary(currentStitch.condition)}
+                  tone={currentStitch.condition ? StatusTone.REPLAY : StatusTone.NEUTRAL}
+                />
+                <span className="text-muted-foreground">Target:</span>
+                {currentStitch.targetConnectionId ? (
+                  <CopyableIdPill value={currentStitch.targetConnectionId} truncateLength={16} />
+                ) : (
+                  <span className="font-mono text-muted-foreground">Dynamic</span>
+                )}
+              </>
+            ) : null}
+            {handler && handler.tags.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1 ml-auto">
+                {handler.tags.map((tag) => (
+                  <Badge key={tag} variant="secondary" className="font-mono text-[10px]">
+                    {tag}
+                  </Badge>
+                ))}
+              </div>
+            ) : null}
+          </div>
+          {handler?.description ? (
+            <p className="text-muted-foreground leading-relaxed">{handler.description}</p>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Multi-Stitch Switcher for Traces executing multiple workflows */}
       {attachedWorkflowsForTrace.length > 1 && (
         <div className="flex flex-wrap items-center gap-2 border-b border-border pb-3">
           <div className="flex items-center gap-1.5 text-xs font-bold text-muted-foreground uppercase tracking-wider mr-2">
-            <Network className="h-4 w-4 text-primary" />
+            <Network className="h-4 w-4 text-brand-ink" />
             <span>Trace Stitches ({attachedWorkflowsForTrace.length}):</span>
           </div>
           {attachedWorkflowsForTrace.map((item) => (
@@ -220,7 +330,9 @@ export function IpStitchDefinitionPage({
               }
               className="gap-1.5 text-xs h-7"
             >
-              {item.isActive && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />}
+              {item.isActive && (
+                <CheckCircle2 className="h-3.5 w-3.5 text-[var(--status-healthy-fg)]" />
+              )}
               <span>{item.name}</span>
             </Button>
           ))}
@@ -228,62 +340,59 @@ export function IpStitchDefinitionPage({
       )}
 
       {/* Top-Level Navigation Tabs */}
-      <div className="flex items-center gap-1 border-b border-border">
-        <button
-          type="button"
-          onClick={() => setActiveMainTab('canvas')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-all -mb-px ${
-            activeMainTab === 'canvas'
-              ? 'border-primary text-primary bg-primary/5'
-              : 'border-transparent text-muted-foreground hover:text-foreground hover:border-border'
-          }`}
-        >
-          <Network className="h-4 w-4" />
-          <span>Canvas</span>
-          {activeRun && (
-            <span className="ml-1.5 px-1.5 py-0.2 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-mono text-[10px]">
-              Active Run
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveMainTab('executions')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-all -mb-px ${
-            activeMainTab === 'executions'
-              ? 'border-primary text-primary bg-primary/5'
-              : 'border-transparent text-muted-foreground hover:text-foreground hover:border-border'
-          }`}
-        >
-          <History className="h-4 w-4" />
-          <span>Executions</span>
-          <span className="ml-1 px-1.5 py-0.2 rounded-full bg-muted text-muted-foreground font-mono text-[10px]">
-            {allRuns.length}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveMainTab('data')}
-          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-all -mb-px ${
-            activeMainTab === 'data'
-              ? 'border-primary text-primary bg-primary/5'
-              : 'border-transparent text-muted-foreground hover:text-foreground hover:border-border'
-          }`}
-        >
-          <Database className="h-4 w-4" />
-          <span>Data</span>
-          {stitchRecords.length > 0 && (
+      <Tabs
+        value={activeMainTab}
+        onValueChange={(next) => {
+          if (next === 'canvas' || next === 'executions' || next === 'data') {
+            handleMainTabChange(next);
+          }
+        }}
+      >
+        <TabsList className="w-full justify-start rounded-none border-b border-border bg-transparent p-0 h-auto gap-2">
+          <TabsTrigger
+            value="canvas"
+            className="gap-2 rounded-none border-b-2 border-transparent bg-transparent px-4 py-2.5 text-xs font-semibold text-muted-foreground shadow-none -mb-px hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-primary/5 data-[state=active]:text-brand-ink data-[state=active]:shadow-none"
+          >
+            <Network aria-hidden="true" className="h-4 w-4" />
+            <span>Canvas</span>
+            {activeRun ? (
+              <span className="ml-1.5 rounded-full bg-[var(--status-healthy-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-healthy-fg)]">
+                Active Run
+              </span>
+            ) : null}
+          </TabsTrigger>
+          <TabsTrigger
+            value="executions"
+            className="gap-2 rounded-none border-b-2 border-transparent bg-transparent px-4 py-2.5 text-xs font-semibold text-muted-foreground shadow-none -mb-px hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-primary/5 data-[state=active]:text-brand-ink data-[state=active]:shadow-none"
+          >
+            <History aria-hidden="true" className="h-4 w-4" />
+            <span>Executions</span>
             <span className="ml-1 px-1.5 py-0.2 rounded-full bg-muted text-muted-foreground font-mono text-[10px]">
-              {stitchRecords.length}
+              {allRuns.length}
             </span>
-          )}
-        </button>
-      </div>
+          </TabsTrigger>
+          <TabsTrigger
+            value="data"
+            className="gap-2 rounded-none border-b-2 border-transparent bg-transparent px-4 py-2.5 text-xs font-semibold text-muted-foreground shadow-none -mb-px hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-primary/5 data-[state=active]:text-brand-ink data-[state=active]:shadow-none"
+          >
+            <Database aria-hidden="true" className="h-4 w-4" />
+            <span>Data</span>
+            {stitchRecords.length > 0 ? (
+              <span className="ml-1 px-1.5 py-0.2 rounded-full bg-muted text-muted-foreground font-mono text-[10px]">
+                {stitchRecords.length}
+              </span>
+            ) : null}
+          </TabsTrigger>
+        </TabsList>
+      </Tabs>
 
-      {defView.isLoading || !definition ? (
+      {defView.isLoading ? (
         <Skeleton className="h-96 w-full rounded-xl" />
+      ) : defView.problem && !definition ? null : !definition ? (
+        <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+          Workflow definition <span className="font-mono text-foreground">{workflowId}</span> was
+          not found.
+        </div>
       ) : (
         <>
           {/* TAB 1: CANVAS (DAG) */}
@@ -295,18 +404,29 @@ export function IpStitchDefinitionPage({
                   <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                     Overlay Run:
                   </span>
-                  <select
-                    value={selectedRunId ?? ''}
-                    onChange={(e) => setSelectedRunId(e.target.value ? e.target.value : null)}
-                    className="h-8 rounded-lg border border-border bg-background px-3 text-xs font-mono font-medium focus:ring-1 focus:ring-primary"
+                  <Select
+                    value={selectedRunId ?? BLUEPRINT_RUN_VALUE}
+                    onValueChange={(value) =>
+                      setSelectedRunId(value === BLUEPRINT_RUN_VALUE ? null : value)
+                    }
                   >
-                    <option value="">Blueprint (No Run Selected)</option>
-                    {allRuns.map((r) => (
-                      <option key={r.runId} value={r.runId}>
-                        {r.runId} ({r.status}) · {formatRelativeTimestamp(r.createdAt)}
-                      </option>
-                    ))}
-                  </select>
+                    <SelectTrigger
+                      aria-label="Overlay stitch run"
+                      className="h-8 w-80 font-mono text-xs"
+                    >
+                      <SelectValue placeholder="Blueprint (No Run Selected)" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={BLUEPRINT_RUN_VALUE}>
+                        Blueprint (No Run Selected)
+                      </SelectItem>
+                      {allRuns.map((r) => (
+                        <SelectItem key={r.runId} value={r.runId}>
+                          {r.runId} ({r.status}) · {formatRelativeTimestamp(r.createdAt)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
 
                   {activeRun && (
                     <div className="flex items-center gap-2">
@@ -334,21 +454,23 @@ export function IpStitchDefinitionPage({
                       >
                         Reset to Blueprint
                       </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="xs"
-                        onClick={() => navigation.toTraceDetail(activeRun.traceId)}
-                        className="h-7 text-xs gap-1"
-                      >
-                        <span>Trace Waterfall</span>
-                        <ExternalLink className="h-3 w-3" />
-                      </Button>
+                      {canReadTraces ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => navigation.toTraceDetail(activeRun.traceId)}
+                          className="h-7 text-xs gap-1"
+                        >
+                          <span>Trace Waterfall</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </Button>
+                      ) : null}
                       <Button
                         type="button"
                         variant="secondary"
                         size="xs"
-                        onClick={() => setActiveMainTab('data')}
+                        onClick={() => handleMainTabChange('data')}
                         className="h-7 text-xs gap-1"
                       >
                         <Database className="h-3 w-3" />
@@ -360,7 +482,7 @@ export function IpStitchDefinitionPage({
                       type="button"
                       variant="outline"
                       size="xs"
-                      onClick={() => setActiveMainTab('executions')}
+                      onClick={() => handleMainTabChange('executions')}
                       className="h-7 text-xs gap-1"
                     >
                       <History className="h-3 w-3" />
@@ -374,7 +496,8 @@ export function IpStitchDefinitionPage({
               {selectedNodeKey && (
                 <div className="flex items-center justify-between px-3.5 py-2 rounded-xl bg-primary/10 border border-primary/25 text-xs">
                   <span className="flex items-center gap-2 text-foreground font-medium">
-                    <span>🔍 Scoped to DAG Node:</span>
+                    <Search aria-hidden="true" className="h-3.5 w-3.5 text-brand-ink shrink-0" />
+                    <span>Scoped to DAG Node:</span>
                     <code className="font-mono font-semibold bg-background px-2 py-0.5 rounded border border-border">
                       {selectedNodeKey}
                     </code>
@@ -393,7 +516,7 @@ export function IpStitchDefinitionPage({
                       type="button"
                       variant="secondary"
                       size="xs"
-                      onClick={() => setActiveMainTab('data')}
+                      onClick={() => handleMainTabChange('data')}
                       className="h-6 px-2 text-xs gap-1"
                     >
                       <Database className="h-3 w-3" />
@@ -411,7 +534,7 @@ export function IpStitchDefinitionPage({
                 selectedNodeKey={selectedNodeKey}
                 onSelectNode={setSelectedNodeKey}
                 onResetSelection={() => setSelectedNodeKey(null)}
-                onSelectStage={() => setActiveMainTab('data')}
+                onSelectStage={() => handleMainTabChange('data')}
               />
             </div>
           )}
@@ -426,13 +549,13 @@ export function IpStitchDefinitionPage({
                 onSelectRunId={setSelectedRunId}
                 onInspectOnDag={(runId) => {
                   setSelectedRunId(runId);
-                  setActiveMainTab('canvas');
+                  handleMainTabChange('canvas');
                 }}
-                onOpenTrace={navigation.toTraceDetail}
+                onOpenTrace={canReadTraces ? navigation.toTraceDetail : undefined}
                 onOpenData={(traceId) => {
                   const match = allRuns.find((r) => r.traceId === traceId);
                   if (match) setSelectedRunId(match.runId);
-                  setActiveMainTab('data');
+                  handleMainTabChange('data');
                 }}
               />
             </div>
@@ -441,87 +564,106 @@ export function IpStitchDefinitionPage({
           {/* TAB 3: DATA (Exact same Data Explorer UI with zero duplication) */}
           {activeMainTab === 'data' && (
             <div className="space-y-4">
-              {activeRun && (
-                <div className="flex items-center justify-between px-3.5 py-2 rounded-xl bg-primary/10 border border-primary/20 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-primary">Scoped to Execution:</span>
-                    <CopyableIdPill value={activeRun.runId} prefixLabel="Run" truncateLength={16} />
-                    <span className="text-muted-foreground font-mono">· Trace:</span>
-                    <CopyableIdPill value={activeRun.traceId} truncateLength={16} />
-                    <span className="text-muted-foreground">({stitchRecords.length} records)</span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => setSelectedRunId(null)}
-                    className="h-6 text-xs text-muted-foreground hover:text-foreground"
-                  >
-                    Show All Workflow Records
-                  </Button>
-                </div>
-              )}
-
-              {stitchRecords.length === 0 && !normalizedQuery.isLoading ? (
-                <div className="rounded-xl border border-dashed border-border p-12 text-center bg-card/50">
-                  <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-muted/60 text-muted-foreground mb-3">
-                    <Database className="h-6 w-6" />
-                  </div>
-                  <h4 className="text-sm font-semibold text-foreground">
-                    No {entityDisplayName.toLowerCase()} found for this workflow
-                  </h4>
-                  <p className="mt-1 text-xs text-muted-foreground max-w-md mx-auto">
-                    {activeRun
-                      ? `Execution run ${activeRun.runId} did not produce or normalize any ${entityDisplayName.toLowerCase()} records.`
-                      : `When events for ${displayName} are executed, synchronized ${entityDisplayName.toLowerCase()} records will appear here.`}
-                  </p>
-                  <div className="mt-4 flex items-center justify-center gap-3">
-                    {activeRun && (
+              {!canReadCanonical ? (
+                <IpAccessRestrictedCard
+                  title="Canonical Record Inspection Restricted"
+                  description="Viewing normalized records for this Stitch requires canonical record read permissions in this tenant."
+                  requiredCapability={IpCapability.RECORDS_CANONICAL_READ}
+                />
+              ) : (
+                <>
+                  {activeRun && (
+                    <div className="flex items-center justify-between px-3.5 py-2 rounded-xl bg-primary/10 border border-primary/20 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-brand-ink">Scoped to Execution:</span>
+                        <CopyableIdPill
+                          value={activeRun.runId}
+                          prefixLabel="Run"
+                          truncateLength={16}
+                        />
+                        <span className="text-muted-foreground font-mono">· Trace:</span>
+                        <CopyableIdPill value={activeRun.traceId} truncateLength={16} />
+                        <span className="text-muted-foreground">
+                          ({stitchRecords.length} records)
+                        </span>
+                      </div>
                       <Button
                         type="button"
-                        variant="secondary"
+                        variant="ghost"
                         size="xs"
                         onClick={() => setSelectedRunId(null)}
+                        className="h-6 text-xs text-muted-foreground hover:text-foreground"
                       >
-                        View All Workflow Records
+                        Show All Workflow Records
                       </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="default"
-                      size="xs"
-                      onClick={() => setDispatchOpen(true)}
-                      className="gap-1.5"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      <span>Dispatch Test Event</span>
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                /* Reuses the exact same canonical business records table */
-                <RecordsTable
-                  entityName={entityDisplayName}
-                  records={stitchRecords}
-                  isLoading={normalizedQuery.isLoading}
-                  outboundRecords={outboundQuery.data ?? []}
-                  onOpenTraceDetail={navigation.toTraceDetail}
-                  onOpenTraceStitches={(trcId) =>
-                    navigation.toStitchDefinition(workflowId, { traceId: trcId, tab: 'canvas' })
-                  }
-                />
+                    </div>
+                  )}
+
+                  {stitchRecords.length === 0 && !normalizedQuery.isLoading ? (
+                    <div className="rounded-xl border border-dashed border-border p-12 text-center bg-card/50">
+                      <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-muted/60 text-muted-foreground mb-3">
+                        <Database className="h-6 w-6" />
+                      </div>
+                      <h4 className="text-sm font-semibold text-foreground">
+                        No {entityDisplayName.toLowerCase()} found for this workflow
+                      </h4>
+                      <p className="mt-1 text-xs text-muted-foreground max-w-md mx-auto">
+                        {activeRun
+                          ? `Execution run ${activeRun.runId} did not produce or normalize any ${entityDisplayName.toLowerCase()} records.`
+                          : `When events for ${displayName} are executed, synchronized ${entityDisplayName.toLowerCase()} records will appear here.`}
+                      </p>
+                      <div className="mt-4 flex items-center justify-center gap-3">
+                        {activeRun && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => setSelectedRunId(null)}
+                          >
+                            View All Workflow Records
+                          </Button>
+                        )}
+                        {canWriteFlows ? (
+                          <Button
+                            type="button"
+                            variant="default"
+                            size="xs"
+                            onClick={() => setDispatchOpen(true)}
+                            className="gap-1.5"
+                          >
+                            <Send aria-hidden="true" className="h-3.5 w-3.5" />
+                            <span>Dispatch Test Event</span>
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : (
+                    /* Reuses the exact same canonical business records table */
+                    <RecordsTable
+                      entityName={entityDisplayName}
+                      records={stitchRecords}
+                      isLoading={normalizedQuery.isLoading}
+                      outboundRecords={outboundQuery.data ?? []}
+                      onOpenTraceStitches={(trcId) =>
+                        navigation.toStitchDefinition(workflowId, { traceId: trcId, tab: 'canvas' })
+                      }
+                    />
+                  )}
+                </>
               )}
             </div>
           )}
         </>
       )}
 
-      <DispatchCanonicalEventModal
-        open={dispatchOpen}
-        onOpenChange={setDispatchOpen}
-        onOpenRun={(runId) => navigation.toStitchRun(runId)}
-        defaultCanonicalEventType={currentStitch?.canonicalEventType}
-      />
+      {canWriteFlows ? (
+        <DispatchCanonicalEventSheet
+          open={dispatchOpen}
+          onOpenChange={setDispatchOpen}
+          onOpenRun={(runId) => navigation.toStitchRun(runId)}
+          defaultCanonicalEventType={currentStitch?.canonicalEventType}
+        />
+      ) : null}
     </div>
   );
 }

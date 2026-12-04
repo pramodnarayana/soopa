@@ -1,16 +1,53 @@
-"""Pure domain serializers producing canonical Dynamic Watch payloads for IP aggregates."""
+"""Single source of truth Dynamic Watch payload serializers for IP Control Plane aggregates."""
 
 from __future__ import annotations
 
 from seedwork.domain.types import JsonDict, JsonValue
 
+from ip.engine.domain.connection.connection import Connection
+from ip.engine.domain.connection.connection_policy import ConnectionPolicy
 from ip.engine.domain.mapping.mapping_spec import MappingSpec
 from ip.engine.domain.stitch.stitch import Stitch
 
 
+def connection_to_config_payload(connection: Connection) -> JsonDict:
+    """Explicit non-secret Data Mapper from `Connection` aggregate (never streams secrets)."""
+    return {
+        "id": connection.id,
+        "tenant_id": connection.tenant_id,
+        "app_id": connection.app_id,
+        "name": connection.name,
+        "auth_type": connection.auth_type.value,
+        "public_config": dict(connection.public_config),
+        "status": connection.status.value,
+        "updated_at": connection.updated_at,
+    }
+
+
+def connection_policy_to_config_payload(policy: ConnectionPolicy) -> JsonDict:
+    """Explicit Data Mapper from `ConnectionPolicy` aggregate to canonical Dynamic Watch payload."""
+    return {
+        "id": policy.id,
+        "tenant_id": policy.tenant_id,
+        "connection_id": policy.connection_id,
+        "max_query_window_days": policy.max_query_window_days,
+        "max_query_window_hours": policy.max_query_window_hours,
+        "min_query_window_minutes": policy.min_query_window_minutes,
+        "max_entities_per_call": policy.max_entities_per_call,
+        "max_records_per_batch": policy.max_records_per_batch,
+        "supports_wildcard_queries": policy.supports_wildcard_queries,
+        "max_concurrency": policy.max_concurrency,
+        "rate_limit_rpm": policy.rate_limit_rpm,
+        "cooldown_seconds_between_calls": policy.cooldown_seconds_between_calls,
+        "blackout_cron_schedule": policy.blackout_cron_schedule,
+        "blackout_duration_minutes": policy.blackout_duration_minutes,
+        "vendor_quirks": dict(policy.vendor_quirks),
+        "is_enabled": policy.is_enabled,
+    }
+
+
 def stitch_to_config_payload(stitch: Stitch) -> JsonDict:
     """Explicit Data Mapper from `Stitch` aggregate to canonical Dynamic Watch payload."""
-    filter_conditions: JsonDict = {k: v for k, v in stitch.filter_conditions.items()}
     return {
         "id": stitch.id,
         "tenant_id": stitch.tenant_id,
@@ -18,8 +55,9 @@ def stitch_to_config_payload(stitch: Stitch) -> JsonDict:
         "target_workflow_id": stitch.target_workflow_id,
         "name": stitch.name,
         "description": stitch.description,
+        "target_connection_id": stitch.target_connection_id,
         "mapping_spec_id": stitch.mapping_spec_id,
-        "filter_conditions": filter_conditions,
+        "condition": stitch.condition.to_dict() if stitch.condition is not None else None,
         "is_active": stitch.is_active,
         "idempotency_key_field": stitch.idempotency_key_field,
         "concurrency_key_field": stitch.concurrency_key_field,
@@ -53,4 +91,9 @@ def mapping_spec_to_config_payload(spec: MappingSpec) -> JsonDict:
     }
 
 
-__all__ = ["mapping_spec_to_config_payload", "stitch_to_config_payload"]
+__all__ = [
+    "connection_policy_to_config_payload",
+    "connection_to_config_payload",
+    "mapping_spec_to_config_payload",
+    "stitch_to_config_payload",
+]

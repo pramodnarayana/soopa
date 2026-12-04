@@ -1,4 +1,47 @@
 import { z } from 'zod';
+import { FilterOperator } from '../../../domain/enums';
+import type { StitchCondition } from '../../../domain/stitch';
+
+export const FilterOperatorWireSchema = z.enum([
+  FilterOperator.EQ,
+  FilterOperator.NEQ,
+  FilterOperator.IN,
+  FilterOperator.NOT_IN,
+  FilterOperator.GT,
+  FilterOperator.GTE,
+  FilterOperator.LT,
+  FilterOperator.LTE,
+  FilterOperator.CONTAINS,
+  FilterOperator.STARTS_WITH,
+  FilterOperator.EXISTS,
+  FilterOperator.IS_NON_EMPTY,
+]);
+
+export const FilterPredicateWireSchema = z.object({
+  field: z.string(),
+  op: FilterOperatorWireSchema,
+  value: z.unknown().optional(),
+});
+
+export const StitchConditionWireSchema: z.ZodType<StitchCondition> = z.lazy(() =>
+  z.union([
+    FilterPredicateWireSchema,
+    z.object({ all: z.array(StitchConditionWireSchema) }),
+    z.object({ any: z.array(StitchConditionWireSchema) }),
+    z.object({ not: StitchConditionWireSchema }),
+  ]),
+);
+
+export const HandlerWireSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional().default(''),
+  priority: z.string(),
+  timeout_seconds: z.number(),
+  tags: z.array(z.string()).default([]),
+});
+
+export const HandlerListWireSchema = z.array(HandlerWireSchema);
 
 export const StitchNodeWireSchema = z.object({
   node_key: z.string(),
@@ -27,18 +70,14 @@ export const StitchWireSchema = z.object({
   id: z.string(),
   name: z.string().optional().default(''),
   description: z.string().optional().default(''),
+  target_connection_id: z.string().nullable().optional().default(null),
   mapping_spec_id: z.string().nullable().optional().default(null),
   tenant_id: z.string(),
-  target_workflow_id: z.string().optional(),
-  workflow_id: z.string().optional(),
-  workflow_version: z.number().optional().default(1),
+  target_workflow_id: z.string(),
   canonical_event_type: z.string(),
-  is_trigger: z.boolean().optional().default(true),
-  condition_event_key: z.string().nullable().optional().default(null),
+  condition: StitchConditionWireSchema.nullable().optional().default(null),
   idempotency_key_field: z.string().optional().default(''),
-  concurrency_key_field: z.string().nullable().optional().default(null),
-  resource_hint_field: z.string().nullable().optional().default(null),
-  filter_conditions: z.record(z.string(), z.unknown()).optional().default({}),
+  concurrency_key_field: z.string().nullable().optional().default(''),
   is_active: z.boolean(),
   linked_stitch_id: z.string().nullable().optional().default(null),
 });
@@ -86,6 +125,7 @@ export const StitchRunWireSchema = z.object({
 
 export const StitchRunListWireSchema = z.array(StitchRunWireSchema);
 
+export type HandlerWire = z.infer<typeof HandlerWireSchema>;
 export type StitchDefinitionWire = z.infer<typeof StitchDefinitionWireSchema>;
 export type StitchWire = z.infer<typeof StitchWireSchema>;
 export type TriggerStitchEventWire = z.infer<typeof TriggerStitchEventWireSchema>;

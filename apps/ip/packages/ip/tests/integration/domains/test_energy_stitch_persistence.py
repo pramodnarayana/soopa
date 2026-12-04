@@ -35,19 +35,19 @@ async def test_postgres_stitch_repository_persists_tenant_stitches_with_outbox_e
     """Verifies Stitches persist in PostgreSQL (`ip.stitches`) and stage STITCH_REGISTERED outbox events."""
     container = configure_solution_container(Container())
     cp_uow = create_ip_control_plane_uow(global_session)
-    wf_reg = container.workflow_definition_registry()
+    handler_reg = container.job_handler_registry()
     stitch_cat = container.stitch_catalog()
 
     reg_uc = RegisterStitchUseCase(
         stitch_catalog=stitch_cat,
-        definition_registry=wf_reg,
+        handler_registry=handler_reg,
         uow=cp_uow,
     )
     reg_res = await reg_uc.execute(
         RegisterStitchCommand(
             tenant_id=seeded_ip_tenant,
             stitch_id="stitch_energy_custom_pg_01",
-            target_workflow_id="energy.outage_restoration_stitch",
+            target_workflow_id="energy.handle_outage_detected",
             canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
         )
     )
@@ -67,7 +67,7 @@ async def test_postgres_stitch_repository_persists_tenant_stitches_with_outbox_e
         stitch_id="stitch_energy_custom_pg_01",
     )
     assert persisted is not None
-    assert persisted.target_workflow_id == "energy.outage_restoration_stitch"
+    assert persisted.target_workflow_id == "energy.handle_outage_detected"
     assert persisted.canonical_event_type == EnergyEntityType.MDM_SERVICE_POINT.value
 
     cp_outbox_stmt = select(IpOutboxRecord).where(
@@ -88,7 +88,7 @@ async def test_postgres_stitch_repository_supports_wildcard_override_with_confli
     cp_uow = create_ip_control_plane_uow(global_session)
     reg_uc = RegisterStitchUseCase(
         stitch_catalog=container.stitch_catalog(),
-        definition_registry=container.workflow_definition_registry(),
+        handler_registry=container.job_handler_registry(),
         uow=cp_uow,
     )
 
@@ -96,7 +96,7 @@ async def test_postgres_stitch_repository_supports_wildcard_override_with_confli
         RegisterStitchCommand(
             tenant_id=PLATFORM_TENANT_ID,
             stitch_id="stitch_shared_override_test",
-            target_workflow_id="energy.outage_restoration_stitch",
+            target_workflow_id="energy.handle_outage_detected",
             canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
         )
     )
@@ -106,7 +106,7 @@ async def test_postgres_stitch_repository_supports_wildcard_override_with_confli
         RegisterStitchCommand(
             tenant_id=seeded_ip_tenant,
             stitch_id="stitch_shared_override_test",
-            target_workflow_id="energy.outage_restoration_stitch",
+            target_workflow_id="energy.handle_outage_detected",
             canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
         )
     )
@@ -123,7 +123,7 @@ async def test_postgres_stitch_repository_supports_wildcard_override_with_confli
         RegisterStitchCommand(
             tenant_id="other_concrete_tenant_999",
             stitch_id="stitch_shared_override_test",
-            target_workflow_id="energy.outage_restoration_stitch",
+            target_workflow_id="energy.handle_outage_detected",
             canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
         )
     )

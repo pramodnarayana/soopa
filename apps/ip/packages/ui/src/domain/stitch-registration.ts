@@ -1,13 +1,12 @@
-import type { RegisterStitchInput } from './stitch';
+import type { RegisterStitchInput, StitchCondition } from './stitch';
 
 export interface BuildRegisterStitchParams {
   readonly workflowId: string;
-  readonly workflowVersion: number;
   readonly canonicalEventType: string;
-  readonly isTrigger: boolean;
-  readonly conditionKey: string;
   readonly idempotencyField: string;
   readonly concurrencyField: string;
+  readonly targetConnectionId?: string | null;
+  readonly condition?: StitchCondition | null;
 }
 
 export function buildRegisterStitchInput(
@@ -20,15 +19,14 @@ export function buildRegisterStitchInput(
     return null;
   }
 
-  const trimmedCondition = params.conditionKey.trim();
   const trimmedConcurrency = params.concurrencyField.trim();
+  const trimmedTargetConn = params.targetConnectionId?.trim() ?? '';
 
   return {
     workflowId,
-    workflowVersion: params.workflowVersion,
     canonicalEventType,
-    isTrigger: params.isTrigger,
-    conditionEventKey: !params.isTrigger && trimmedCondition ? trimmedCondition : null,
+    targetConnectionId: trimmedTargetConn || null,
+    condition: params.condition ?? null,
     idempotencyKeyField,
     concurrencyKeyField: trimmedConcurrency || null,
     isActive: true,

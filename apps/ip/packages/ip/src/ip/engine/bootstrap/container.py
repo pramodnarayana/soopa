@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 
 from database.router import DatabaseRouterPort
 from dependency_injector import containers, providers
-from orchestration.application.services import InMemoryWorkflowDefinitionRegistry
-from orchestration.application.services.registries import (
-    InMemoryPredicateRegistry,
-    InMemoryStepHandlerRegistry,
+from orchestration.application.services import (
+    InMemoryHandlerRegistry,
+    InMemoryWorkflowDefinitionRegistry,
 )
 from orchestration.bootstrap import WorkflowRunModel, create_workflow_uow
-from orchestration.ports.inbound.step_handler_port import (
-    StepHandlerRegistryPort,
-    WorkflowDefinitionRegistryPort,
-)
+from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
+from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 from orchestration.ports.outbound import WorkflowUnitOfWorkPort
+from orchestration.ports.outbound.repository_ports import PayloadBlobStorePort
 from outbox.adapters.inbound.multi_shard_outbox_drain_relay import MultiShardOutboxDrainRelay
 from outbox.adapters.inbound.outbox_drain_relay import OutboxDrainRelay
 from outbox.adapters.outbound.sqlalchemy_global_outbox_repository import (
@@ -34,8 +32,9 @@ from outbox.ports.outbox_repository_port import OutboxRepositoryPort
 from outbox.ports.shard_outbox_drain_port import ShardOutboxDrainPort
 from security.ports.cipher_port import CipherPort
 from security.provider import SecurityProvider
-from shttp import HttpClient, HttpRequestAuthenticator
+from shttp import HttpRequestAuthenticator
 from sqlalchemy.ext.asyncio import AsyncSession
+from storage.ports.payload_storage_port import PayloadStoragePort
 from strace.adapters import SqlAlchemyTraceRepository
 from strace.adapters.retention_repository import SqlAlchemyShardedTraceRetentionRepository
 from strace.ports.retention_repository_port import TraceRetentionRepositoryPort
@@ -46,6 +45,9 @@ from ip.engine.adapters.outbound.auth.oauth2_strategy import (
 from ip.engine.adapters.outbound.auth.resolver import AuthStrategyResolver
 from ip.engine.adapters.outbound.auth.token_refresh_lock import (
     SqlAlchemyTokenRefreshLockAdapter,
+)
+from ip.engine.adapters.outbound.config_sync.runtime_config_registry import (
+    InMemoryIpRuntimeConfigRegistry,
 )
 from ip.engine.adapters.outbound.connectors.catalog_registry import ConnectorCatalogRegistry
 from ip.engine.adapters.outbound.connectors.confluent_kafka_client import (
@@ -70,9 +72,6 @@ from ip.engine.adapters.outbound.database.control_plane.mapping_spec_repository 
 )
 from ip.engine.adapters.outbound.database.control_plane.stitch_repository import (
     SqlAlchemyStitchRepository,
-)
-from ip.engine.adapters.outbound.database.control_plane.stitch_task_config_repository import (
-    SqlAlchemyStitchTaskConfigRepository,
 )
 from ip.engine.adapters.outbound.database.control_plane.sync_run_repository import (
     SqlAlchemySyncRunRepository,
@@ -126,10 +125,16 @@ from ip.engine.adapters.outbound.database.data_plane.replica_record_repository i
 from ip.engine.adapters.outbound.database.data_plane.replica_rejection_repository import (
     SqlAlchemyReplicaRejectionRepository,
 )
+from ip.engine.adapters.outbound.database.data_plane.stitch_routing_decision_repository import (
+    SqlAlchemyStitchRoutingDecisionRepository,
+)
 from ip.engine.adapters.outbound.database.data_plane.tenant_lookup_adapters import (
     TenantAwareNotificationOutboxAdapter,
-    TenantAwareOutboundRecordLookupAdapter,
     TenantAwareReplicaLookupAdapter,
+)
+from ip.engine.adapters.outbound.database.data_plane.trace_dashboard_query import (
+    SqlAlchemyTraceDashboardQueryRepository,
+    WorkflowRunColumns,
 )
 from ip.engine.adapters.outbound.database.data_plane.trace_specs import (
     IP_TRACE_EVENT_SPEC,
@@ -157,21 +162,14 @@ from ip.engine.adapters.outbound.intervals.interval_batch_normalizer import (
 from ip.engine.adapters.outbound.intervals.interval_rollup_repository import (
     ColumnarIntervalRollupRepositoryAdapter,
 )
-from ip.engine.adapters.outbound.stitches.handlers import (
-    EgressPublishStepHandler,
-    EmitNotificationStepHandler,
-    ExecuteHttpActionStepHandler,
-    HttpDispatchStepHandler,
-    L1PersistStepHandler,
-    L2ReplicaStepHandler,
-    NormalizerStepHandler,
-    QueryReplicaStepHandler,
-    SliceRangeStepHandler,
-    UiFieldMapperStepHandler,
+from ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter import (
+    create_ip_handler_ports_factory,
 )
+from ip.engine.adapters.outbound.stitches.ip_handler_registry import HandlerPortsFactory
 from ip.engine.adapters.outbound.stitches.stitch_adapters import (
     IpStitchCanonicalDispatcherAdapter,
     IpStitchWorkerTickAdapter,
+    PerPhaseTenantWorkflowUow,
 )
 from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
     InMemoryStitchCatalogRegistry,
@@ -180,7 +178,9 @@ from ip.engine.adapters.outbound.storage.tiered_storage_adapter import (
     TieredStorageAdapter,
     create_ip_payload_storage,
 )
-from ip.engine.application.compiler.pipeline_compiler import UniversalPipelineCompiler
+from ip.engine.adapters.outbound.storage.workflow_payload_blob_store_adapter import (
+    StoragePayloadBlobStoreAdapter,
+)
 from ip.engine.application.use_cases.connections.discover_catalog_use_case import (
     DiscoverCatalogUseCase,
 )
@@ -194,11 +194,6 @@ from ip.engine.application.use_cases.delivery.deliver_outbound_record_use_case i
 )
 from ip.engine.application.use_cases.delivery.replay_deliver_stage import (
     DeliverStageReplayProcessor,
-)
-from ip.engine.application.use_cases.delivery.stage_outbound_delivery_use_case import (
-    StageOutboundDeliveryCommand,
-    StageOutboundDeliveryResponse,
-    StageOutboundDeliveryUseCase,
 )
 from ip.engine.application.use_cases.ingestion.fetch_record_use_case import (
     FetchRecordUseCase,
@@ -305,22 +300,13 @@ from ip.engine.ports.outbound.catalog_registry_port import (
     CatalogConnectorMapping,
 )
 from ip.engine.ports.outbound.columnar_batch_processor_port import ColumnarBatchProcessorPort
-from ip.engine.ports.outbound.connection_repository_port import ConnectionRepositoryPort
 from ip.engine.ports.outbound.connector_port import ConnectorPort, DestinationConnectorPort
 from ip.engine.ports.outbound.inbound_ack_port import InboundAckPort
 from ip.engine.ports.outbound.inbound_payload_decoder_port import InboundPayloadDecoderPort
 from ip.engine.ports.outbound.inbound_verifier_port import InboundVerifierPort
 from ip.engine.ports.outbound.interval_rollup_repository_port import IntervalRollupRepositoryPort
-from ip.engine.ports.outbound.mapping_spec_repository_port import (
-    MappingSpecRepositoryPort,
-)
-from ip.engine.ports.outbound.outbound_delivery_stager_port import (
-    OutboundDeliveryStagerPort,
-)
-from ip.engine.ports.outbound.outbound_record_lookup_port import (
-    OutboundRecordLookupPort,
-)
 from ip.engine.ports.outbound.record_extractor_port import RecordExtractorRegistry
+from ip.engine.ports.outbound.runtime_config_registry_port import IpRuntimeConfigRegistryPort
 from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchCatalogRegistryPort
 from ip.engine.ports.outbound.tenant_repository_port import TenantRepositoryPort
 from ip.engine.ports.outbound.tiered_storage_port import TieredStoragePort
@@ -333,7 +319,6 @@ from ip.engine.ports.outbound.uow import (
     IpTenantResolverPort,
 )
 from ip.engine.settings import IpEngineSettings
-from ip.sdk.registry import DomainFunctionRegistry
 
 DomainRepositoryFactory = Callable[[AsyncSession], object]
 
@@ -410,7 +395,6 @@ def create_ip_control_plane_uow(
         transformations=SqlAlchemyTransformationRepository(global_session),
         mapping_specs=SqlAlchemyMappingSpecRepository(global_session),
         stitches=SqlAlchemyStitchRepository(global_session),
-        stitch_task_configs=SqlAlchemyStitchTaskConfigRepository(global_session),
         webhook_endpoints=SqlAlchemyWebhookEndpointRepository(global_session),
     )
 
@@ -461,8 +445,23 @@ def create_ip_data_plane_uow(
             event_spec=IP_TRACE_EVENT_SPEC,
             stage_specs=(*IP_TRACE_STAGE_SPECS, build_workflow_trace_stage_spec(WorkflowRunModel)),
         ),
+        trace_dashboard=SqlAlchemyTraceDashboardQueryRepository(
+            tenant_session,
+            workflow_run_columns=WorkflowRunColumns(
+                tenant_id=WorkflowRunModel.tenant_id,
+                workflow_id=WorkflowRunModel.workflow_id,
+                status=WorkflowRunModel.status,
+                trace_id=WorkflowRunModel.trace_id,
+                correlation_id=WorkflowRunModel.correlation_id,
+                replay_count=WorkflowRunModel.replay_count,
+                parent_trace_id=WorkflowRunModel.parent_trace_id,
+                original_trace_id=WorkflowRunModel.original_trace_id,
+                created_at=WorkflowRunModel.created_at,
+            ),
+        ),
         batch_manifests=SqlAlchemyBatchManifestRepository(tenant_session),
         replay_ledger=SqlAlchemyReplayLedgerRepository(tenant_session),
+        routing_decisions=SqlAlchemyStitchRoutingDecisionRepository(tenant_session),
         domain_repositories=resolved_domain_repos,
     )
 
@@ -503,15 +502,9 @@ def create_ip_columnar_batch_processor() -> ColumnarBatchProcessorPort:
     return VectorizedIntervalBatchNormalizerAdapter()
 
 
-_shared_rollup_repository: IntervalRollupRepositoryPort | None = None
-
-
 def create_ip_interval_rollup_repository() -> IntervalRollupRepositoryPort:
     """Composition root factory assembling ColumnarIntervalRollupRepositoryAdapter."""
-    global _shared_rollup_repository
-    if _shared_rollup_repository is None:
-        _shared_rollup_repository = ColumnarIntervalRollupRepositoryAdapter()
-    return _shared_rollup_repository
+    return ColumnarIntervalRollupRepositoryAdapter()
 
 
 def create_ip_inbound_verifier() -> InboundVerifierPort:
@@ -547,12 +540,29 @@ def create_ip_workflow_uow(session: AsyncSession) -> WorkflowUnitOfWorkPort:
     )
 
 
+def create_ip_job_handler_registry(
+    *,
+    definition_registry: WorkflowDefinitionRegistryPort,
+) -> HandlerRegistryPort:
+    """Composition root factory assembling InMemoryHandlerRegistry synchronized with definition_registry."""
+    return InMemoryHandlerRegistry(definition_registry=definition_registry)
+
+
+def create_ip_workflow_payload_blob_store(
+    *,
+    storage_client: PayloadStoragePort | None = None,
+) -> PayloadBlobStorePort:
+    """Composition root factory assembling StoragePayloadBlobStoreAdapter for >64 KB workflow spillover."""
+    return StoragePayloadBlobStoreAdapter(storage_client=storage_client)
+
+
 def create_ip_stitch_dispatcher(
     *,
     db_router: DatabaseRouterPort,
     dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
     stitch_catalog: StitchCatalogRegistryPort,
     definition_registry: WorkflowDefinitionRegistryPort,
+    payload_blob_store: PayloadBlobStorePort | None = None,
 ) -> IpStitchCanonicalDispatcherAdapter:
     """Composition root factory assembling IpStitchCanonicalDispatcherAdapter."""
     return IpStitchCanonicalDispatcherAdapter(
@@ -561,7 +571,12 @@ def create_ip_stitch_dispatcher(
         stitch_catalog=stitch_catalog,
         definition_registry=definition_registry,
         workflow_uow_factory=create_ip_workflow_uow,
-        control_plane_uow_factory=create_ip_control_plane_uow,
+        routing_decision_repo_factory=SqlAlchemyStitchRoutingDecisionRepository,
+        payload_blob_store=(
+            payload_blob_store
+            if payload_blob_store is not None
+            else create_ip_workflow_payload_blob_store()
+        ),
     )
 
 
@@ -569,14 +584,91 @@ def create_ip_stitch_worker_tick(
     *,
     db_router: DatabaseRouterPort,
     definition_registry: WorkflowDefinitionRegistryPort,
-    handler_registry: StepHandlerRegistryPort,
+    job_handler_registry: HandlerRegistryPort,
+    payload_blob_store: PayloadBlobStorePort | None = None,
 ) -> IpStitchWorkerTickExecutorPort:
     """Composition root factory assembling IpStitchWorkerTickAdapter."""
     return IpStitchWorkerTickAdapter(
         db_router=db_router,
         definition_registry=definition_registry,
-        handler_registry=handler_registry,
+        job_handler_registry=job_handler_registry,
         workflow_uow_factory=create_ip_workflow_uow,
+        entity_map_repo_factory=SqlAlchemyGlobalEntityMapRepository,
+        payload_blob_store=(
+            payload_blob_store
+            if payload_blob_store is not None
+            else create_ip_workflow_payload_blob_store()
+        ),
+    )
+
+
+def create_ip_tenant_workflow_uow_resolver(
+    *,
+    db_router: DatabaseRouterPort,
+    dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
+) -> Callable[[str], Awaitable[Callable[[], WorkflowUnitOfWorkPort]]]:
+    """Resolves a per-phase RLS-scoped WorkflowUnitOfWorkPort factory for a tenant's shard."""
+
+    async def _resolve(tenant_id: str) -> Callable[[], WorkflowUnitOfWorkPort]:
+        shard_res = await dp_uow_provider.resolve_shard_info(tenant_id)
+        if shard_res.is_err:
+            raise ValueError(
+                f"Cannot resolve Data Plane shard for tenant '{tenant_id}': "
+                f"{shard_res.unwrap_err().message}"
+            )
+        shard_id, shard_dsn = shard_res.unwrap()
+
+        def _uow_factory() -> WorkflowUnitOfWorkPort:
+            return PerPhaseTenantWorkflowUow(
+                db_router=db_router,
+                tenant_id=tenant_id,
+                shard_id=shard_id,
+                shard_dsn=shard_dsn,
+                workflow_uow_factory=create_ip_workflow_uow,
+            )
+
+        return _uow_factory
+
+    return _resolve
+
+
+def create_ip_runtime_handler_ports_factory(
+    *,
+    db_router: DatabaseRouterPort,
+    dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
+    definition_registry: WorkflowDefinitionRegistryPort,
+    cipher: CipherPort,
+    payload_storage: PayloadStoragePort,
+    runtime_config_registry: IpRuntimeConfigRegistryPort | None = None,
+    auth_resolver: AuthStrategyResolverPort[HttpRequestAuthenticator] | None = None,
+    token_refresh_lock: TokenRefreshLockPort | None = None,
+    token_refresher: OAuth2TokenRefresherPort | None = None,
+    allow_private_ips: bool = False,
+) -> HandlerPortsFactory:
+    """Assembles the live Composition-Root HandlerPortsFactory for plain sync Python handlers."""
+    return create_ip_handler_ports_factory(
+        definition_registry=definition_registry,
+        uow_factory_resolver=create_ip_tenant_workflow_uow_resolver(
+            db_router=db_router,
+            dp_uow_provider=dp_uow_provider,
+        ),
+        dp_uow_provider=dp_uow_provider,
+        replica_lookup=TenantAwareReplicaLookupAdapter(dp_uow_provider),
+        notification_outbox=TenantAwareNotificationOutboxAdapter(dp_uow_provider),
+        runtime_config_registry=runtime_config_registry,
+        db_router=db_router,
+        cp_uow_factory=create_ip_control_plane_uow,
+        cipher=cipher,
+        auth_resolver=auth_resolver or AuthStrategyResolver(),
+        token_refresh_lock=token_refresh_lock
+        or SqlAlchemyTokenRefreshLockAdapter(db_router=db_router),
+        token_refresher=token_refresher
+        or OAuth2StrategyTokenRefresher(allow_private_ips=allow_private_ips),
+        kafka_connector=KafkaConnector(client_factory=ConfluentKafkaProducerClientFactory()),
+        sftp_connector=SftpConnector(allow_local=allow_private_ips),
+        payload_storage=payload_storage,
+        payload_blob_store=create_ip_workflow_payload_blob_store(storage_client=payload_storage),
+        allow_private_ips=allow_private_ips,
     )
 
 
@@ -728,82 +820,9 @@ class SessionScopedOutboundDeliveryExecutor(IpOutboundDeliveryExecutorPort):
             return await use_case.execute(command)
 
 
-class SessionScopedOutboundDeliveryStager(OutboundDeliveryStagerPort):
-    """Opens an isolated Control Plane GlobalSession per pure L4->L5 egress outbox staging call."""
-
-    def __init__(
-        self,
-        *,
-        db_router: DatabaseRouterPort,
-        dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
-        tiered_storage: TieredStoragePort,
-    ) -> None:
-        self._db_router = db_router
-        self._dp_uow_provider = dp_uow_provider
-        self._tiered_storage = tiered_storage
-
-    async def execute(
-        self,
-        command: StageOutboundDeliveryCommand,
-    ) -> Result[StageOutboundDeliveryResponse, IpError]:
-        async with self._db_router.global_session_scope() as global_session:
-            cp_uow = create_ip_control_plane_uow(global_session)
-            use_case = StageOutboundDeliveryUseCase(
-                control_plane_uow=cp_uow,
-                data_plane_uow_provider=self._dp_uow_provider,
-                tiered_storage=self._tiered_storage,
-            )
-            return await use_case.execute(command)
-
-
 def create_default_stitch_catalog() -> InMemoryStitchCatalogRegistry:
     """Creates an empty domain-agnostic InMemoryStitchCatalogRegistry."""
     return InMemoryStitchCatalogRegistry()
-
-
-def create_default_step_handler_registry(
-    *,
-    uow_provider: IpDataPlaneUnitOfWorkProviderPort,
-    delivery_stager: OutboundDeliveryStagerPort,
-    outbound_lookup: OutboundRecordLookupPort,
-    tiered_storage: TieredStoragePort | None = None,
-    connection_repo: ConnectionRepositoryPort | None = None,
-    mapping_spec_repo: MappingSpecRepositoryPort | None = None,
-    domain_registry: DomainFunctionRegistry | None = None,
-    http_client: HttpClient | None = None,
-) -> InMemoryStepHandlerRegistry:
-    """Creates and populates an InMemoryStepHandlerRegistry with all built-in IP Stitch step handlers."""
-    registry = InMemoryStepHandlerRegistry()
-    registry.register(
-        QueryReplicaStepHandler(replica_lookup=TenantAwareReplicaLookupAdapter(uow_provider))
-    )
-    registry.register(
-        EmitNotificationStepHandler(outbox=TenantAwareNotificationOutboxAdapter(uow_provider))
-    )
-    registry.register(
-        ExecuteHttpActionStepHandler(
-            delivery_stager=delivery_stager,
-            outbound_lookup=outbound_lookup,
-        )
-    )
-    registry.register(SliceRangeStepHandler())
-    registry.register(
-        HttpDispatchStepHandler(
-            registry=domain_registry,
-            connection_repository=connection_repo,
-            http_client=http_client,
-        )
-    )
-    registry.register(L1PersistStepHandler(storage=tiered_storage))
-    registry.register(L2ReplicaStepHandler(uow_provider=uow_provider))
-    registry.register(NormalizerStepHandler(registry=domain_registry))
-    registry.register(UiFieldMapperStepHandler(mapping_spec_repository=mapping_spec_repo))
-    registry.register(
-        EgressPublishStepHandler(
-            notification_outbox=TenantAwareNotificationOutboxAdapter(uow_provider)
-        )
-    )
-    return registry
 
 
 def create_default_stage_replay_processors() -> dict[PipelineStage, StageReplayProcessorPort]:
@@ -834,7 +853,7 @@ class Container(containers.DeclarativeContainer):
     cipher = providers.Singleton(SecurityProvider.get_cipher)
     auth_resolver = providers.Singleton(AuthStrategyResolver)
 
-    catalog_registry = providers.Factory(
+    catalog_registry = providers.Singleton(
         create_engine_catalog_registry,
         allow_private_ips=config.allow_private_ips.as_(bool),
         auth_resolver=auth_resolver,
@@ -871,7 +890,7 @@ class Container(containers.DeclarativeContainer):
         domain_repository_factories=domain_repository_factories,
         reader_registry=reader_registry,
     )
-    dp_uow_provider = providers.Factory(
+    dp_uow_provider = providers.Singleton(
         create_ip_tenant_uow_provider,
         resolver=tenant_resolver,
         db_router=db_router,
@@ -982,10 +1001,6 @@ class Container(containers.DeclarativeContainer):
         tiered_storage=tiered_storage,
         token_manager=token_manager,
     )
-    outbound_record_lookup = providers.Factory(
-        TenantAwareOutboundRecordLookupAdapter,
-        uow_provider=dp_uow_provider,
-    )
     session_scoped_outbound_delivery = providers.Factory(
         SessionScopedOutboundDeliveryExecutor,
         db_router=db_router,
@@ -998,40 +1013,19 @@ class Container(containers.DeclarativeContainer):
         max_delivery_attempts=config.max_delivery_attempts.as_(int),
         max_causation_depth=config.max_causation_depth.as_(int),
     )
-    session_scoped_outbound_delivery_stager = providers.Factory(
-        SessionScopedOutboundDeliveryStager,
-        db_router=db_router,
-        dp_uow_provider=dp_uow_provider,
-        tiered_storage=tiered_storage,
-    )
-    stage_outbound_delivery_use_case = providers.Factory(
-        StageOutboundDeliveryUseCase,
-        control_plane_uow=cp_uow,
-        data_plane_uow_provider=dp_uow_provider,
-        tiered_storage=tiered_storage,
-    )
-    execute_http_action_step_handler = providers.Factory(
-        ExecuteHttpActionStepHandler,
-        delivery_stager=session_scoped_outbound_delivery_stager,
-        outbound_lookup=outbound_record_lookup,
-    )
 
     # -----------------------------------------------------------------------
     # Stitch / Durable Workflow Registries (Layer 4)
     # -----------------------------------------------------------------------
     stitch_catalog = providers.Singleton(create_default_stitch_catalog)
+    runtime_config_registry: providers.Singleton[IpRuntimeConfigRegistryPort] = providers.Singleton(
+        InMemoryIpRuntimeConfigRegistry
+    )
     workflow_definition_registry = providers.Singleton(create_empty_workflow_definition_registry)
-    step_handler_registry = providers.Singleton(
-        create_default_step_handler_registry,
-        uow_provider=dp_uow_provider,
-        delivery_stager=session_scoped_outbound_delivery_stager,
-        outbound_lookup=outbound_record_lookup,
-        tiered_storage=tiered_storage,
+    job_handler_registry = providers.Singleton(
+        create_ip_job_handler_registry,
+        definition_registry=workflow_definition_registry,
     )
-    pipeline_compiler = providers.Factory(
-        UniversalPipelineCompiler,
-    )
-    predicate_registry = providers.Singleton(InMemoryPredicateRegistry)
 
     # -----------------------------------------------------------------------
     # Support Timeline, Trace Lineage & Deterministic Replay (Phase 9)
@@ -1108,7 +1102,6 @@ __all__ = [
     "Container",
     "DomainRepositoryFactory",
     "SessionScopedOutboundDeliveryExecutor",
-    "SessionScopedOutboundDeliveryStager",
     "create_default_stage_replay_processors",
     "create_default_stitch_catalog",
     "create_empty_canonical_reader_registry",
@@ -1128,14 +1121,18 @@ __all__ = [
     "create_ip_inbound_decoder",
     "create_ip_inbound_verifier",
     "create_ip_interval_rollup_repository",
+    "create_ip_job_handler_registry",
+    "create_ip_runtime_handler_ports_factory",
     "create_ip_scoped_tenant_repository",
     "create_ip_stitch_dispatcher",
     "create_ip_stitch_worker_tick",
     "create_ip_tenant_repository",
     "create_ip_tenant_resolver",
     "create_ip_tenant_uow_provider",
+    "create_ip_tenant_workflow_uow_resolver",
     "create_ip_tiered_storage",
     "create_ip_token_refresh_lock",
     "create_ip_token_refresher",
+    "create_ip_workflow_payload_blob_store",
     "create_ip_workflow_uow",
 ]

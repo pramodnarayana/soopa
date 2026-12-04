@@ -84,6 +84,13 @@ class CategoryBucketCount:
     count: int
 
 
+def ensure_utc(timestamp: datetime) -> datetime:
+    """Normalize a datetime to UTC without shifting naive values by host timezone."""
+    if timestamp.tzinfo is None:
+        return timestamp.replace(tzinfo=UTC)
+    return timestamp.astimezone(UTC)
+
+
 def get_bucket_step(granularity: TimeBucketGranularity) -> timedelta:
     """Return the fixed UTC duration of a single time-series bucket."""
     return _GRANULARITY_STEPS[granularity]
@@ -94,7 +101,7 @@ def truncate_to_utc_bucket(
     granularity: TimeBucketGranularity,
 ) -> datetime:
     """Floor a timestamp to the start of its UTC aggregation bucket."""
-    utc_dt = timestamp.astimezone(UTC)
+    utc_dt = ensure_utc(timestamp)
     if granularity == TimeBucketGranularity.FIFTEEN_MINUTES:
         floored_minute = (utc_dt.minute // 15) * 15
         return utc_dt.replace(minute=floored_minute, second=0, microsecond=0)
@@ -108,7 +115,7 @@ def resolve_time_window_bounds(
     now: datetime | None = None,
 ) -> TimeWindowBounds:
     """Resolve deterministic UTC window bounds and contiguous bucket start timestamps."""
-    resolved_now = (now or datetime.now(UTC)).astimezone(UTC)
+    resolved_now = ensure_utc(now) if now is not None else datetime.now(UTC)
     spec = _WINDOW_SPECS[window]
     current_bucket = truncate_to_utc_bucket(resolved_now, spec.granularity)
 
@@ -165,6 +172,7 @@ __all__ = [
     "TimeBucketGranularity",
     "TimeWindowBounds",
     "compute_rate_pct",
+    "ensure_utc",
     "fold_top_category_counts",
     "get_bucket_step",
     "resolve_time_window_bounds",

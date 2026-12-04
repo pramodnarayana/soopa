@@ -91,11 +91,20 @@ function deriveL3Posture(trace: IpTrace): StagePostureValue {
 }
 
 function deriveL4Posture(trace: IpTrace): StagePostureValue {
+  const decisions = trace.stitchRoutingDecisions ?? [];
+  if (decisions.some((d) => d.outcome === 'FAILED')) {
+    return StagePosture.CRITICAL;
+  }
+  const hasMatchedDecision = decisions.some((d) => d.outcome === 'MATCHED');
   const hasStitchActivity =
+    hasMatchedDecision ||
     trace.outboundRecords.length > 0 ||
     trace.traceEvents.some((evt) => evt.eventType.toLowerCase().includes('stitch'));
   if (hasStitchActivity) {
     return StagePosture.HEALTHY;
+  }
+  if (decisions.length > 0) {
+    return StagePosture.WARNING;
   }
   return trace.normalizedRecords.length > 0 ? StagePosture.WARNING : StagePosture.SKIPPED;
 }
@@ -154,7 +163,10 @@ export function computePipelineWaterfallSummary(trace: IpTrace): PipelineWaterfa
       label: 'Stitch / Workflow',
       subtitle: 'Workflow Orchestration',
       posture: deriveL4Posture(trace),
-      countLabel: `${trace.traceEvents.length} audit evt`,
+      countLabel:
+        (trace.stitchRoutingDecisions?.length ?? 0) > 0
+          ? `${trace.stitchRoutingDecisions?.length ?? 0} route · ${trace.traceEvents.length} evt`
+          : `${trace.traceEvents.length} audit evt`,
     },
     {
       layer: PipelineLayer.L5_DELIVER,

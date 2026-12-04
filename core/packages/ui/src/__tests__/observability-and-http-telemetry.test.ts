@@ -139,7 +139,7 @@ describe('StructuredJsonLoggerAdapter & FetchHttpClientAdapter Telemetry', () =>
     expect(logger.entries[0]?.attributes.error_code).toBe(ApiErrorCode.NETWORK_ABORTED);
   });
 
-  it('routes DEBUG, INFO, WARN, ERROR through ConsoleJsonLogSink and exercises PUT/PATCH/DELETE verbs', async () => {
+  it('routes DEBUG, INFO, WARN, and ERROR entries through ConsoleJsonLogSink', () => {
     const bucket: Record<string, string[]> = { debug: [], info: [], warn: [], error: [] };
     const sink = new ConsoleJsonLogSink({
       debug: (msg) => bucket.debug?.push(msg),
@@ -161,7 +161,10 @@ describe('StructuredJsonLoggerAdapter & FetchHttpClientAdapter Telemetry', () =>
     expect(bucket.info).toHaveLength(1);
     expect(bucket.warn).toHaveLength(1);
     expect(bucket.error).toHaveLength(1);
+  });
 
+  it('executes PUT, PATCH, and DELETE verbs with structured telemetry', async () => {
+    const logger = new RecordingLoggerFake();
     const fakeFetch = createQueuedFetch([
       async () =>
         new Response(JSON.stringify({ updated: true }), {
@@ -186,6 +189,7 @@ describe('StructuredJsonLoggerAdapter & FetchHttpClientAdapter Telemetry', () =>
     expect((await client.put('/ip/transformations', { mode: 'ACTIVE' })).ok).toBe(true);
     expect((await client.patch('/ip/connections/conn_1', { name: 'New' })).ok).toBe(true);
     expect((await client.delete('/ip/connections/conn_1')).ok).toBe(true);
+    expect(logger.entries).toHaveLength(3);
   });
 
   it('classifies NestJS array errors, structured detail objects, plain-text 502s, empty 200s, and non-Error throws', async () => {
@@ -225,5 +229,29 @@ describe('StructuredJsonLoggerAdapter & FetchHttpClientAdapter Telemetry', () =>
 
     const rawThrow = await client.get('crash');
     expect(!rawThrow.ok && rawThrow.error.code).toBe(ApiErrorCode.NETWORK_FAILURE);
+  });
+
+  it('invokes onUnauthorized exclusively on HTTP 401 responses', async () => {
+    let unauthorizedCalls = 0;
+    const fakeFetch = createQueuedFetch([
+      async () => new Response(JSON.stringify({ detail: 'Forbidden' }), { status: 403 }),
+      async () => new Response(JSON.stringify({ detail: 'Token expired' }), { status: 401 }),
+    ]);
+
+    const client = new FetchHttpClientAdapter({
+      baseUrl: 'https://api.soopa.local/api/v1',
+      fetchImpl: fakeFetch,
+      onUnauthorized: () => {
+        unauthorizedCalls += 1;
+      },
+    });
+
+    const forbiddenRes = await client.get('protected');
+    expect(!forbiddenRes.ok && forbiddenRes.error.status).toBe(403);
+    expect(unauthorizedCalls).toBe(0);
+
+    const unauthRes = await client.get('session');
+    expect(!unauthRes.ok && unauthRes.error.code).toBe(ApiErrorCode.UNAUTHORIZED);
+    expect(unauthorizedCalls).toBe(1);
   });
 });

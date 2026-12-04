@@ -49,7 +49,7 @@ from ip.engine.application.use_cases.stitch.dispatch_canonical_event_to_stitches
     DispatchCanonicalEventResultDTO,
     DispatchCanonicalEventToStitchesCommand,
 )
-from ip.engine.application.use_cases.stitch.execute_stitch_worker_tick_use_case import (
+from ip.engine.application.worker_ports import (
     ExecuteStitchWorkerTickCommand,
     StitchWorkerTickResultDTO,
 )

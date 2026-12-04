@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Self
 
-from pydantic import BaseModel, Field, model_validator
-from seedwork.domain.types import JsonDict, JsonPrimitive
+from pydantic import BaseModel, Field
+from seedwork.domain.types import JsonDict
+
+
+class HandlerHttpResponse(BaseModel):
+    """HTTP response DTO representing a registered Hub-and-Spoke integration handler."""
+
+    id: str
+    name: str
+    description: str = ""
+    priority: str
+    timeout_seconds: int
+    tags: list[str] = Field(default_factory=list)
 
 
 class StitchNodeHttpResponse(BaseModel):
@@ -40,27 +50,15 @@ class RegisterStitchHttpRequest(BaseModel):
     stitch_id: str | None = None
     name: str = Field(default="", max_length=255)
     description: str = Field(default="")
+    target_connection_id: str | None = None
     mapping_spec_id: str | None = None
     canonical_event_type: str = Field(..., min_length=1)
-    target_workflow_id: str | None = None
-    workflow_id: str | None = None
-    workflow_version: int = 1
-    is_trigger: bool = True
+    target_workflow_id: str = Field(..., min_length=1)
     idempotency_key_field: str = ""
-    concurrency_key_field: str = ""
-    filter_conditions: dict[str, JsonPrimitive] = Field(default_factory=dict)
+    concurrency_key_field: str | None = None
+    condition: JsonDict | None = None
     is_active: bool = True
     linked_stitch_id: str | None = None
-
-    @model_validator(mode="after")
-    def resolve_workflow_ids(self) -> Self:
-        if not self.target_workflow_id and self.workflow_id:
-            self.target_workflow_id = self.workflow_id
-        elif not self.workflow_id and self.target_workflow_id:
-            self.workflow_id = self.target_workflow_id
-        if not self.target_workflow_id:
-            raise ValueError("target_workflow_id or workflow_id is required.")
-        return self
 
 
 class StitchHttpResponse(BaseModel):
@@ -69,22 +67,16 @@ class StitchHttpResponse(BaseModel):
     id: str
     tenant_id: str
     canonical_event_type: str
-    target_workflow_id: str = ""
-    workflow_id: str = ""
+    target_workflow_id: str
     name: str = ""
     description: str = ""
+    target_connection_id: str | None = None
     mapping_spec_id: str | None = None
-    filter_conditions: dict[str, JsonPrimitive] = Field(default_factory=dict)
+    condition: JsonDict | None = None
+    idempotency_key_field: str = ""
+    concurrency_key_field: str = ""
     is_active: bool
     linked_stitch_id: str | None = None
-
-    @model_validator(mode="after")
-    def sync_workflow_ids(self) -> Self:
-        if not self.target_workflow_id and self.workflow_id:
-            self.target_workflow_id = self.workflow_id
-        elif not self.workflow_id and self.target_workflow_id:
-            self.workflow_id = self.target_workflow_id
-        return self
 
 
 class TriggerStitchEventHttpRequest(BaseModel):
@@ -147,8 +139,9 @@ class UpdateStitchHttpRequest(BaseModel):
 
     name: str | None = None
     description: str | None = None
+    target_connection_id: str | None = None
     mapping_spec_id: str | None = None
-    filter_conditions: dict[str, JsonPrimitive] | None = None
+    condition: JsonDict | None = None
     is_active: bool | None = None
 
 
@@ -159,6 +152,7 @@ class ToggleStitchStateHttpRequest(BaseModel):
 
 
 __all__ = [
+    "HandlerHttpResponse",
     "RegisterStitchHttpRequest",
     "StitchDefinitionHttpResponse",
     "StitchHttpResponse",

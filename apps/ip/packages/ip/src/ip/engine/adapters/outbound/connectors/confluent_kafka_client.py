@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from typing import Final
@@ -13,6 +16,7 @@ from confluent_kafka.admin import AdminClient
 from ip.engine.domain.dispatch.enums import FailureDisposition
 from ip.engine.domain.exceptions import ConnectionCheckError, KafkaConnectionError, Result
 from ip.engine.ports.outbound.kafka_client_port import (
+    KafkaBatchMessageDTO,
     KafkaProducerClientFactoryPort,
     KafkaProducerClientPort,
     KafkaProduceResultDTO,
@@ -314,6 +318,83 @@ class ConfluentKafkaProducerClient(KafkaProducerClientPort):
             )
         )
 
+    async def produce_batch(
+        self,
+        topic: str,
+        messages: Sequence[KafkaBatchMessageDTO],
+    ) -> Result[int, KafkaConnectionError]:
+        """Enqueues all messages onto the pooled librdkafka producer and flushes once."""
+        if not messages:
+            return Result.ok(0)
+        servers = str(self._config.get("bootstrap.servers", ""))
+        producer = self._get_producer()
+        timeout_sec = (
+            float(self._config.get("socket.timeout.ms", _DEFAULT_SOCKET_TIMEOUT_MS)) / 1000.0
+        )
+
+        def _produce_all_and_flush() -> Result[int, KafkaConnectionError]:
+            errors: list[str] = []
+            delivered = 0
+
+            def _on_delivery(err: KafkaError | None, _msg: Message) -> None:
+                nonlocal delivered
+                if err is not None:
+                    errors.append(err.str())
+                else:
+                    delivered += 1
+
+            for item in messages:
+                headers_list: list[tuple[str, str | bytes | None]] | None = (
+                    [(str(k), bytes(v)) for k, v in item.headers.items()]
+                    if item.headers is not None
+                    else None
+                )
+                target_partition = item.partition if item.partition is not None else -1
+                try:
+                    producer.produce(
+                        topic=topic,
+                        value=item.value,
+                        key=item.key,
+                        partition=target_partition,
+                        headers=headers_list,
+                        on_delivery=_on_delivery,
+                    )
+                except BufferError:
+                    producer.poll(0.1)
+                    producer.produce(
+                        topic=topic,
+                        value=item.value,
+                        key=item.key,
+                        partition=target_partition,
+                        headers=headers_list,
+                        on_delivery=_on_delivery,
+                    )
+                producer.poll(0)
+
+            remaining = producer.flush(timeout_sec)
+            if remaining > 0:
+                return Result.fail(
+                    KafkaConnectionError(
+                        bootstrap_servers=servers,
+                        message=(
+                            f"Kafka batch flush timed out after {timeout_sec:.1f}s "
+                            f"with {remaining} message(s) still queued."
+                        ),
+                        disposition=FailureDisposition.RETRY,
+                    )
+                )
+            if errors:
+                return Result.fail(
+                    KafkaConnectionError(
+                        bootstrap_servers=servers,
+                        message=f"Kafka batch produce failed ({len(errors)} error(s)): {errors[0]}",
+                        disposition=FailureDisposition.RETRY,
+                    )
+                )
+            return Result.ok(delivered)
+
+        return await asyncio.to_thread(_produce_all_and_flush)
+
     async def close(self) -> None:
         """Flushes in-flight messages and releases producer resources."""
         if self._producer is not None:
@@ -323,7 +404,17 @@ class ConfluentKafkaProducerClient(KafkaProducerClientPort):
 
 
 class ConfluentKafkaProducerClientFactory(KafkaProducerClientFactoryPort):
-    """Factory translating IP connection configuration into ConfluentKafkaProducerClient instances."""
+    """Pooled factory translating IP connection configuration into reusable ConfluentKafkaProducerClient instances."""
+
+    def __init__(self, *, max_pool_size: int = 64) -> None:
+        self._max_pool_size = max(1, max_pool_size)
+        self._pool: dict[str, ConfluentKafkaProducerClient] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _config_fingerprint(config: Mapping[str, str | int | float | bool]) -> str:
+        canonical = json.dumps(dict(sorted(config.items())), separators=(",", ":"), sort_keys=True)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def create_producer(
         self,
@@ -331,7 +422,24 @@ class ConfluentKafkaProducerClientFactory(KafkaProducerClientFactoryPort):
         credentials: JsonDict,
     ) -> KafkaProducerClientPort:
         config = build_confluent_kafka_config(public_config, credentials)
-        return ConfluentKafkaProducerClient(config)
+        key = self._config_fingerprint(config)
+        with self._lock:
+            existing = self._pool.get(key)
+            if existing is not None:
+                return existing
+            if len(self._pool) >= self._max_pool_size:
+                oldest_key = next(iter(self._pool))
+                self._pool.pop(oldest_key, None)
+            client = ConfluentKafkaProducerClient(config)
+            self._pool[key] = client
+            return client
+
+    async def close_all(self) -> None:
+        with self._lock:
+            clients = list(self._pool.values())
+            self._pool.clear()
+        for client in clients:
+            await client.close()
 
 
 __all__ = [

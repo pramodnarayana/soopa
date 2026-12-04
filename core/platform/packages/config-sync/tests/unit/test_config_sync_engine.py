@@ -461,7 +461,7 @@ async def test_stream_watch_use_case_streams_chunked_snapshot_dedups_and_catches
     assert catchup_frames[0].data["version"] == 6
 
 
-async def test_atomic_in_memory_sink_lkg_survivability_and_cross_tenant_wildcard_isolation(
+async def test_atomic_in_memory_sink_recovers_lkg_snapshot_with_restricted_permissions(
     tmp_path: Path,
 ) -> None:
     lkg_path = tmp_path / "ip_ten_1_lkg.json"
@@ -483,46 +483,102 @@ async def test_atomic_in_memory_sink_lkg_survivability_and_cross_tenant_wildcard
     assert lkg_path.exists()
     assert stat.S_IMODE(os.stat(lkg_path).st_mode) == 0o600
 
-    # Pre-seed a platform-shared stitch that belongs to all tenants
     registry = InMemoryStitchCatalogRegistry()
-    registry.register_stitch(
-        Stitch(
-            id="st_global_shared",
-            tenant_id=PLATFORM_TENANT_ID,
-            canonical_event_type="order.created",
-            target_workflow_id="wf_global",
-            name="Global Stitch",
-            is_active=True,
-        )
-    )
-
     recovered_sink = AtomicInMemoryConfigSink(
         app_id=IP_CONFIG_APP_ID,
         tenant_id="ten_1",
         lkg_file_path=lkg_path,
     )
-    ip_sink = IpStitchCatalogSink(
+    IpStitchCatalogSink(
         stitch_catalog=registry,
         backing_sink=recovered_sink,
         tenant_id="ten_1",
     )
     assert registry.get_stitch(tenant_id="ten_1", stitch_id="st_lkg") is not None
-    # Platform-shared stitch MUST NOT be deleted by ten_1's snapshot hydration!
-    assert registry.get_stitch(tenant_id="ten_other", stitch_id="st_global_shared") is not None
 
-    # Concrete tenant override + delete MUST NOT delete the platform-shared stitch for other tenants!
-    await ip_sink.apply_delta(
-        _make_delta(entity_id="st_global_shared", tenant_id="ten_1", version=13)
-    )
-    await ip_sink.apply_delta(
-        _make_delta(
-            entity_id="st_global_shared",
-            tenant_id="ten_1",
-            action=ConfigChangeAction.DELETE,
-            version=14,
+
+async def test_ip_stitch_catalog_sink_enforces_strict_tenant_isolation(
+    tmp_path: Path,
+) -> None:
+    registry = InMemoryStitchCatalogRegistry()
+    registry.register_stitch(
+        Stitch(
+            id="st_shared_id",
+            tenant_id=PLATFORM_TENANT_ID,
+            canonical_event_type="order.created",
+            target_workflow_id="wf_platform",
+            name="Platform Stitch",
+            is_active=True,
         )
     )
-    assert registry.get_stitch(tenant_id="ten_other", stitch_id="st_global_shared") is not None
+    registry.register_stitch(
+        Stitch(
+            id="st_shared_id",
+            tenant_id="ten_other",
+            canonical_event_type="order.created",
+            target_workflow_id="wf_other",
+            name="Other Tenant Stitch",
+            is_active=True,
+        )
+    )
+
+    backing = AtomicInMemoryConfigSink(
+        app_id=IP_CONFIG_APP_ID,
+        tenant_id="ten_1",
+        lkg_file_path=tmp_path / "ip_ten_1_isolation.json",
+    )
+    ip_sink = IpStitchCatalogSink(
+        stitch_catalog=registry,
+        backing_sink=backing,
+        tenant_id="ten_1",
+    )
+
+    # Strict include_shared=False: ten_1 does not inherit PLATFORM_TENANT_ID or ten_other stitches
+    assert registry.get_stitch(tenant_id="ten_1", stitch_id="st_shared_id") is None
+
+    # ten_1 upsert and delete with same ID must not affect platform or ten_other stitches
+    await ip_sink.apply_delta(_make_delta(entity_id="st_shared_id", tenant_id="ten_1", version=1))
+    assert registry.get_stitch(tenant_id="ten_1", stitch_id="st_shared_id") is not None
+    await ip_sink.apply_delta(
+        _make_delta(
+            entity_id="st_shared_id",
+            tenant_id="ten_1",
+            action=ConfigChangeAction.DELETE,
+            version=2,
+        )
+    )
+    assert registry.get_stitch(tenant_id="ten_1", stitch_id="st_shared_id") is None
+
+    # Stray cross-tenant DELETE delta targeting ten_other delivered to ten_1 sink must be ignored
+    await ip_sink.apply_delta(
+        _make_delta(
+            entity_id="st_shared_id",
+            tenant_id="ten_other",
+            action=ConfigChangeAction.DELETE,
+            version=3,
+        )
+    )
+
+    # Spoofed inner payload["tenant_id"] inside ten_1's envelope must stay pinned to ten_1
+    await ip_sink.apply_delta(
+        _make_delta(
+            entity_id="st_spoofed",
+            tenant_id="ten_1",
+            version=4,
+            payload={
+                "id": "st_spoofed",
+                "tenant_id": "ten_other",
+                "canonical_event_type": "order.created",
+                "target_workflow_id": "wf_spoofed",
+                "name": "Spoofed",
+                "is_active": True,
+            },
+        )
+    )
+    assert registry.get_stitch(tenant_id="ten_other", stitch_id="st_spoofed") is None
+    assert registry.get_stitch(tenant_id="ten_1", stitch_id="st_spoofed") is not None
+    assert registry.get_stitch(tenant_id=PLATFORM_TENANT_ID, stitch_id="st_shared_id") is not None
+    assert registry.get_stitch(tenant_id="ten_other", stitch_id="st_shared_id") is not None
 
 
 async def test_fastapi_sse_watch_router_fail_closed_auth_and_first_class_client_results(

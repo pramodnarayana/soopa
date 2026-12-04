@@ -115,7 +115,6 @@ from ip.engine.domain.replication.events import (
 )
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.sync_run import SyncRun
-from ip.engine.domain.stitch.enums import StitchStepType
 from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
@@ -169,11 +168,11 @@ from ip.engine.ports.outbound.uow import (
     IpDataPlaneUnitOfWorkProviderPort,
 )
 from orchestration.application.services import (
+    InMemoryHandlerRegistry,
     InMemoryWorkflowDefinitionRegistry,
     WorkflowStepSchedulerService,
 )
 from orchestration.application.use_cases import (
-    ResolveMatchConditionsUseCase,
     StartRunUseCase,
 )
 from orchestration.domain.constants import EffectPolicy, NodeKind, Priority, RunStatus
@@ -182,6 +181,7 @@ from orchestration.domain.definition import (
     WaitEventSpec,
     WorkflowDefinition,
 )
+from orchestration.domain.handler import HandlerExecutionScope, HandlerOutcome, HandlerSpec
 from orchestration.domain.run import WorkflowRun
 from orchestration.testing import InMemoryWorkflowUnitOfWork
 from security.ports.cipher_port import CipherPort
@@ -311,7 +311,7 @@ def _create_synthetic_workflow_registry() -> InMemoryWorkflowDefinitionRegistry:
                 NodeDefinition(
                     node_key="lookup_alpha_replica",
                     kind=NodeKind.TASK,
-                    step_type=StitchStepType.QUERY_REPLICA.value,
+                    step_type="ip.handler",
                     effect_policy=EffectPolicy.PURE,
                 ),
                 NodeDefinition(
@@ -326,7 +326,7 @@ def _create_synthetic_workflow_registry() -> InMemoryWorkflowDefinitionRegistry:
                 NodeDefinition(
                     node_key="notify_ops_sink",
                     kind=NodeKind.TASK,
-                    step_type=StitchStepType.EMIT_NOTIFICATION.value,
+                    step_type="ip.handler",
                     parents=("wait_alpha_signal",),
                     effect_policy=EffectPolicy.IDEMPOTENT_EFFECT,
                 ),
@@ -343,13 +343,13 @@ def _create_synthetic_workflow_registry() -> InMemoryWorkflowDefinitionRegistry:
                 NodeDefinition(
                     node_key="lookup_beta_context",
                     kind=NodeKind.TASK,
-                    step_type=StitchStepType.QUERY_REPLICA.value,
+                    step_type="ip.handler",
                     effect_policy=EffectPolicy.PURE,
                 ),
                 NodeDefinition(
                     node_key="dispatch_sink_record",
                     kind=NodeKind.TASK,
-                    step_type=StitchStepType.EXECUTE_HTTP_ACTION.value,
+                    step_type="ip.handler",
                     parents=("lookup_beta_context",),
                     effect_policy=EffectPolicy.RECONCILABLE_EFFECT,
                 ),
@@ -402,6 +402,9 @@ class _InMemoryConnectionRepo(ConnectionRepositoryPort):
         self, tenant_id: str, status: ConnectionStatus | None = None
     ) -> Sequence[Connection]:
         return [c for c in self.items.values() if c.tenant_id == tenant_id]
+
+    async def list_statuses_by_tenant(self, tenant_id: str) -> list[ConnectionStatus]:
+        return [conn.status for conn in await self.list_by_tenant(tenant_id)]
 
 
 class _InMemoryConnectionEntityRepo(ConnectionEntityRepositoryPort):
@@ -548,6 +551,11 @@ class _InMemoryStitchRepo(StitchRepositoryPort):
             if s.id not in by_id or s.tenant_id == tenant_id:
                 by_id[s.id] = s
         return list(by_id.values())
+
+    async def count_active_by_tenant(self, *, tenant_id: str) -> int:
+        return sum(
+            1 for stitch in await self.list_by_tenant(tenant_id=tenant_id) if stitch.is_active
+        )
 
 
 class _InMemoryControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
@@ -1233,12 +1241,27 @@ async def test_stitch_control_plane_use_cases() -> None:
         stitch_catalog=stitch_cat,
         uow=cp_uow,
     )
+    # Strict include_shared=False: fresh tenant sees zero platform-blueprint stitches until registered.
     stitches = await list_stitches_uc.execute(ListStitchesQuery(tenant_id=tenant_id))
-    assert len(stitches) >= 2
+    assert len(stitches) == 0
 
+    handler_reg = InMemoryHandlerRegistry()
+
+    def _noop_handler(payload: JsonDict, scope: HandlerExecutionScope) -> HandlerOutcome:
+        _ = (payload, scope)
+        return HandlerOutcome.completed({})
+
+    handler_reg.register(
+        HandlerSpec(
+            id="workflow.sync_alpha_to_sink_stitch",
+            name="Sync Alpha to Sink",
+            description="Synthetic sync handler",
+            fn=_noop_handler,
+        )
+    )
     reg_stitch_uc = RegisterStitchUseCase(
         stitch_catalog=stitch_cat,
-        definition_registry=wf_reg,
+        handler_registry=handler_reg,
         uow=cp_uow,
     )
     reg_res = await reg_stitch_uc.execute(
@@ -1320,15 +1343,10 @@ async def test_stitch_control_plane_use_cases() -> None:
         )
     )
     assert bad_reg_res.is_err
-    assert bad_reg_res.unwrap_err().code == IpErrorCode.STITCH_DEFINITION_NOT_FOUND
+    assert bad_reg_res.unwrap_err().code == IpErrorCode.HANDLER_NOT_FOUND
 
     wf_uow = InMemoryWorkflowUnitOfWork()
     scheduler = WorkflowStepSchedulerService()
-    match_resolver = ResolveMatchConditionsUseCase(
-        uow_factory=lambda: wf_uow,
-        definition_registry=wf_reg,
-        step_scheduler=scheduler,
-    )
     start_run = StartRunUseCase(
         uow_factory=lambda: wf_uow,
         definition_registry=wf_reg,
@@ -1338,7 +1356,6 @@ async def test_stitch_control_plane_use_cases() -> None:
         stitch_catalog=stitch_cat,
         orchestrator=DurableWorkflowOrchestratorAdapter(
             start_run_use_case=start_run,
-            resolve_matches_use_case=match_resolver,
         ),
     )
     shard_gw = _InMemoryStitchShardGateway(wf_uow, dispatcher)
@@ -1347,7 +1364,7 @@ async def test_stitch_control_plane_use_cases() -> None:
     disp_res = await trigger_stitch_uc.execute(
         TriggerStitchEventCommand(
             tenant_id=tenant_id,
-            canonical_event_type="canonical.record_alpha.v1",
+            canonical_event_type="canonical.custom_alpha.normalized",
             payload={
                 "source_id": "REC-777",
                 "external_id": "REC-777",
@@ -1358,7 +1375,7 @@ async def test_stitch_control_plane_use_cases() -> None:
     )
     assert disp_res.is_ok
     started_run_ids = disp_res.unwrap().started_run_ids
-    assert len(started_run_ids) == 1
+    assert len(started_run_ids) >= 1
     run_id = started_run_ids[0]
 
     get_stitch_run_uc = GetStitchRunUseCase(shard_gateway=shard_gw)

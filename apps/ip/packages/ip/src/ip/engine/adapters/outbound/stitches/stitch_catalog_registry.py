@@ -29,16 +29,13 @@ class InMemoryStitchCatalogRegistry(StitchCatalogRegistryPort):
         tenant_id: str,
         canonical_event_type: str,
     ) -> Sequence[Stitch]:
-        by_id: dict[str, Stitch] = {}
-        for s in self._stitches:
-            if s.tenant_id in (tenant_id, PLATFORM_TENANT_ID) and (
-                s.id not in by_id or s.tenant_id == tenant_id
-            ):
-                by_id[s.id] = s
+        # Strict include_shared=False: event dispatch executes ONLY tenant-owned Stitches.
         return tuple(
             s
-            for s in by_id.values()
-            if s.canonical_event_type == canonical_event_type and s.is_active
+            for s in self._stitches
+            if s.tenant_id == tenant_id
+            and s.canonical_event_type == canonical_event_type
+            and s.is_active
         )
 
     def list_stitches(
@@ -46,12 +43,8 @@ class InMemoryStitchCatalogRegistry(StitchCatalogRegistryPort):
         *,
         tenant_id: str,
     ) -> Sequence[Stitch]:
-        matching = [s for s in self._stitches if s.tenant_id in (tenant_id, PLATFORM_TENANT_ID)]
-        by_id: dict[str, Stitch] = {}
-        for s in matching:
-            if s.id not in by_id or s.tenant_id == tenant_id:
-                by_id[s.id] = s
-        return tuple(by_id.values())
+        # Strict include_shared=False: expose only tenant-owned Stitches.
+        return tuple(s for s in self._stitches if s.tenant_id == tenant_id)
 
     def get_stitch(
         self,
@@ -59,12 +52,8 @@ class InMemoryStitchCatalogRegistry(StitchCatalogRegistryPort):
         tenant_id: str,
         stitch_id: str,
     ) -> Stitch | None:
-        # Prioritize exact tenant match before platform-shared fallback
         for stitch in self._stitches:
             if stitch.id == stitch_id and stitch.tenant_id == tenant_id:
-                return stitch
-        for stitch in self._stitches:
-            if stitch.id == stitch_id and stitch.tenant_id == PLATFORM_TENANT_ID:
                 return stitch
         return None
 

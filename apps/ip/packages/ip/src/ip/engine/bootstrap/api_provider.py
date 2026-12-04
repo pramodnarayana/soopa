@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 
 from database.router import DatabaseRouterPort
+from orchestration.application.services import InMemoryHandlerRegistry
+from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 from security.ports.cipher_port import CipherPort
 from security.provider import SecurityProvider
@@ -74,6 +76,7 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
         stitch_catalog_factory: Callable[[], StitchCatalogRegistryPort] | None = None,
         workflow_definition_registry_factory: Callable[[], WorkflowDefinitionRegistryPort]
         | None = None,
+        handler_registry_factory: Callable[[], HandlerRegistryPort] | None = None,
         domain_repository_factories: Mapping[str, DomainRepositoryFactory] | None = None,
         columnar_batch_processor: ColumnarBatchProcessorPort | None = None,
         interval_rollup_repository: IntervalRollupRepositoryPort | None = None,
@@ -87,6 +90,7 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
         self._workflow_definition_registry_factory = (
             workflow_definition_registry_factory or create_empty_workflow_definition_registry
         )
+        self._handler_registry_factory = handler_registry_factory or InMemoryHandlerRegistry
         self._domain_repository_factories = domain_repository_factories
         self._columnar_batch_processor = (
             columnar_batch_processor or create_ip_columnar_batch_processor()
@@ -168,6 +172,9 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
 
     def create_workflow_definition_registry(self) -> WorkflowDefinitionRegistryPort:
         return self._workflow_definition_registry_factory()
+
+    def create_handler_registry(self) -> HandlerRegistryPort:
+        return self._handler_registry_factory()
 
     def create_stitch_shard_gateway(
         self,

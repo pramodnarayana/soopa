@@ -78,6 +78,15 @@ class ReplicaRecordRepositoryPort(Protocol):
         """Retrieves an existing replica snapshot by stream and record key."""
         ...
 
+    async def get_latest_by_stream_key(
+        self,
+        tenant_id: str,
+        stream: str,
+        record_key: str,
+    ) -> ReplicaRecord | None:
+        """Retrieves the most recently updated replica snapshot across connections for `(tenant_id, stream, record_key)`."""
+        return None
+
     @abstractmethod
     async def merge_batch(
         self,

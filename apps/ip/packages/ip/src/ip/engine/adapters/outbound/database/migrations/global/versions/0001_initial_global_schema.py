@@ -369,13 +369,26 @@ def upgrade() -> None:
         sa.Column("target_workflow_id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), server_default="", nullable=False),
         sa.Column("description", sa.Text(), server_default="", nullable=False),
+        sa.Column("target_connection_id", sa.String(length=64), nullable=True),
         sa.Column("mapping_spec_id", sa.String(length=64), nullable=True),
         sa.Column(
-            "filter_conditions",
+            "condition",
             postgresql.JSONB(astext_type=sa.Text()),
-            server_default=sa.text("'{}'::jsonb"),
+            nullable=True,
+        ),
+        sa.Column(
+            "idempotency_key_field",
+            sa.String(length=128),
+            server_default="",
             nullable=False,
         ),
+        sa.Column(
+            "concurrency_key_field",
+            sa.String(length=128),
+            server_default="",
+            nullable=False,
+        ),
+        sa.Column("linked_stitch_id", sa.String(length=64), nullable=True),
         sa.Column(
             "is_active",
             sa.Boolean(),
@@ -384,6 +397,11 @@ def upgrade() -> None:
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["target_connection_id"],
+            ["ip.connections.id"],
+            ondelete="RESTRICT",
+        ),
         sa.ForeignKeyConstraint(
             ["mapping_spec_id"],
             ["ip.mapping_specs.id"],
@@ -403,6 +421,13 @@ def upgrade() -> None:
         "ix_ip_stitches_target_workflow",
         "stitches",
         ["target_workflow_id"],
+        unique=False,
+        schema="ip",
+    )
+    op.create_index(
+        "ix_ip_stitches_target_connection_id",
+        "stitches",
+        ["target_connection_id"],
         unique=False,
         schema="ip",
     )
@@ -572,6 +597,9 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("connection_id", name="uq_ip_conn_policies_conn_id"),
         sa.CheckConstraint("max_query_window_days > 0", name="chk_ip_cpol_window_days"),
+        sa.CheckConstraint("min_query_window_minutes > 0", name="chk_ip_cpol_min_window_minutes"),
+        sa.CheckConstraint("max_entities_per_call > 0", name="chk_ip_cpol_max_entities"),
+        sa.CheckConstraint("max_records_per_batch > 0", name="chk_ip_cpol_max_records"),
         sa.CheckConstraint("max_concurrency > 0", name="chk_ip_cpol_concurrency"),
         sa.CheckConstraint("rate_limit_rpm > 0", name="chk_ip_cpol_rpm"),
         schema="ip",
@@ -583,97 +611,6 @@ def upgrade() -> None:
         unique=False,
         schema="ip",
     )
-
-    op.create_table(
-        "stitch_task_configs",
-        sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
-        sa.Column("stitch_id", sa.String(length=64), nullable=False),
-        sa.Column("node_key", sa.String(length=64), nullable=False),
-        sa.Column(
-            "timeout_seconds",
-            sa.Integer(),
-            server_default=sa.text("60"),
-            nullable=False,
-        ),
-        sa.Column(
-            "heartbeat_interval_seconds",
-            sa.Integer(),
-            server_default=sa.text("15"),
-            nullable=False,
-        ),
-        sa.Column(
-            "max_attempts",
-            sa.Integer(),
-            server_default=sa.text("5"),
-            nullable=False,
-        ),
-        sa.Column(
-            "initial_delay_seconds",
-            sa.Float(),
-            server_default=sa.text("2.0"),
-            nullable=False,
-        ),
-        sa.Column(
-            "backoff_multiplier",
-            sa.Float(),
-            server_default=sa.text("2.0"),
-            nullable=False,
-        ),
-        sa.Column(
-            "max_delay_seconds",
-            sa.Float(),
-            server_default=sa.text("60.0"),
-            nullable=False,
-        ),
-        sa.Column(
-            "queue_name",
-            sa.String(length=64),
-            server_default="default",
-            nullable=False,
-        ),
-        sa.Column(
-            "max_in_flight_tasks",
-            sa.Integer(),
-            server_default=sa.text("3"),
-            nullable=False,
-        ),
-        sa.Column(
-            "failure_disposition",
-            sa.String(length=32),
-            server_default="RETRY_THEN_QUARANTINE",
-            nullable=False,
-        ),
-        sa.Column(
-            "quarantine_stream_name",
-            sa.String(length=128),
-            server_default="dead_letter_records",
-            nullable=True,
-        ),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["stitch_id", "tenant_id"],
-            ["ip.stitches.id", "ip.stitches.tenant_id"],
-            ondelete="CASCADE",
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "tenant_id",
-            "stitch_id",
-            "node_key",
-            name="uq_ip_stitch_task_config_node",
-        ),
-        schema="ip",
-    )
-    op.create_index(
-        "idx_ip_stitch_task_configs_lookup",
-        "stitch_task_configs",
-        ["tenant_id", "stitch_id", "node_key"],
-        unique=False,
-        schema="ip",
-    )
-
 
 def downgrade() -> None:
     """Downgrade Control Plane schema."""
@@ -698,12 +635,11 @@ def downgrade() -> None:
     )
     op.drop_table("webhook_endpoints", schema="ip", if_exists=True)
     op.drop_index(
-        "idx_ip_stitch_task_configs_lookup",
-        table_name="stitch_task_configs",
+        "ix_ip_stitches_target_connection_id",
+        table_name="stitches",
         schema="ip",
         if_exists=True,
     )
-    op.drop_table("stitch_task_configs", schema="ip", if_exists=True)
     op.drop_index(
         "uq_ip_stitches_concrete_id",
         table_name="stitches",

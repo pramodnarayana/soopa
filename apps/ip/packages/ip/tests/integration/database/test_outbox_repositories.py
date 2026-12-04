@@ -27,9 +27,7 @@ from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
 from ip.engine.application.use_cases.stitch.dispatch_canonical_event_to_stitches_use_case import (
     DispatchCanonicalEventToStitchesCommand,
 )
-from ip.engine.application.use_cases.stitch.execute_stitch_worker_tick_use_case import (
-    ExecuteStitchWorkerTickCommand,
-)
+from ip.engine.application.worker_ports import ExecuteStitchWorkerTickCommand
 from ip.engine.bootstrap.container import (
     create_ip_tenant_uow_provider,
     create_ip_workflow_uow,
@@ -45,8 +43,8 @@ from ip.engine.domain.enums import (
     IpOutboxSource,
 )
 from ip.engine.settings import IpEngineSettings
-from orchestration.application.services.registries import (
-    InMemoryStepHandlerRegistry,
+from orchestration.application.services import (
+    InMemoryHandlerRegistry,
     InMemoryWorkflowDefinitionRegistry,
 )
 from outbox.adapters.inbound.multi_shard_outbox_drain_relay import (
@@ -467,7 +465,7 @@ async def test_stitch_runtime_adapters_dispatch_canonical_events(
     )
     stitch_catalog = InMemoryStitchCatalogRegistry()
     def_registry = InMemoryWorkflowDefinitionRegistry()
-    handler_registry = InMemoryStepHandlerRegistry()
+    job_handler_registry = InMemoryHandlerRegistry(definition_registry=def_registry)
 
     stitch_dispatcher = IpStitchCanonicalDispatcherAdapter(
         db_router=transactional_router,
@@ -502,7 +500,7 @@ async def test_stitch_runtime_adapters_dispatch_canonical_events(
     stitch_tick = IpStitchWorkerTickAdapter(
         db_router=transactional_router,
         definition_registry=def_registry,
-        handler_registry=handler_registry,
+        job_handler_registry=job_handler_registry,
         workflow_uow_factory=create_ip_workflow_uow,
     )
     tick_res = await stitch_tick.execute(
@@ -614,7 +612,7 @@ async def test_sharded_outbox_exclude_filter_skips_excluded_events(
         id="dp_notif_bridge_1",
         tenant_id=seeded_ip_tenant,
         idempotency_key="idem_dp_notif_bridge_1",
-        event_type="notification.requested",
+        event_type="notification.triggered",
         lane=EventProcessingLane.REALTIME.value,
         payload={"template_id": "alert"},
         status=OutboxStatus.PENDING.value,
@@ -657,7 +655,7 @@ async def test_sharded_outbox_retry_backoff_defers_reclaim(
         id="dp_notif_backoff_1",
         tenant_id=seeded_ip_tenant,
         idempotency_key="idem_dp_notif_backoff_1",
-        event_type="notification.requested",
+        event_type="notification.triggered",
         lane=EventProcessingLane.REALTIME.value,
         payload={"template_id": "alert"},
         status=OutboxStatus.PENDING.value,
@@ -717,7 +715,7 @@ async def test_sharded_outbox_dead_letter_marks_failed(
         id="dp_dlq_1",
         tenant_id=seeded_ip_tenant,
         idempotency_key="idem_dp_dlq_1",
-        event_type="notification.requested",
+        event_type="notification.triggered",
         lane=EventProcessingLane.REALTIME.value,
         payload={"template_id": "bad"},
         status=OutboxStatus.PENDING.value,

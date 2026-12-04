@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import structlog
+from notification.domain.constants import NotificationEventType
 from outbox.adapters.outbound.event_type_router import EventTypeOutboxRouter, RouteKey
 from outbox.ports.outbox_publisher_port import OutboxPublisherPort
 from pubsub.adapters.database.sqlalchemy_database_queue_repository import SessionScopeFactory
@@ -14,7 +15,7 @@ from ip.engine.settings import IpEngineSettings
 
 logger = structlog.get_logger(__name__)
 
-NOTIFICATION_REQUESTED_EVENT_TYPE = "notification.requested"
+NOTIFICATION_TRIGGERED_EVENT_TYPE = NotificationEventType.NOTIFICATION_TRIGGERED.value
 
 IP_ORCHESTRATOR_DP_EVENT_TYPES: tuple[str, ...] = (
     IpEventType.INBOUND_RECORD_CREATED.value,
@@ -140,7 +141,7 @@ def build_ip_cp_outbox_router(
         (IpEventType.GENERATION_COMPLETED, EventProcessingLane.BULK): orchestrator_bulk_publisher,
         (IpEventType.SYNC_RUN_REQUESTED, EventProcessingLane.REALTIME): delivery_realtime_publisher,
         (IpEventType.SYNC_RUN_REQUESTED, EventProcessingLane.BULK): delivery_bulk_publisher,
-        NOTIFICATION_REQUESTED_EVENT_TYPE: notification_publisher,
+        NOTIFICATION_TRIGGERED_EVENT_TYPE: notification_publisher,
     }
     return EventTypeOutboxRouter(
         routes=routes,
@@ -219,7 +220,7 @@ def build_ip_dp_outbox_router(
             IpEventType.FEEDER_OUTAGE_DETECTED,
             EventProcessingLane.BULK,
         ): orchestrator_realtime_publisher,
-        NOTIFICATION_REQUESTED_EVENT_TYPE: notification_publisher,
+        NOTIFICATION_TRIGGERED_EVENT_TYPE: notification_publisher,
     }
     return EventTypeOutboxRouter(
         routes=routes,
@@ -310,7 +311,7 @@ def create_ip_dp_outbox_publisher(
 __all__ = [
     "IP_DELIVERY_DP_EVENT_TYPES",
     "IP_ORCHESTRATOR_DP_EVENT_TYPES",
-    "NOTIFICATION_REQUESTED_EVENT_TYPE",
+    "NOTIFICATION_TRIGGERED_EVENT_TYPE",
     "build_ip_cp_outbox_router",
     "build_ip_dp_outbox_router",
     "create_ip_cp_outbox_publisher",

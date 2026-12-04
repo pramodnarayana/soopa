@@ -17,6 +17,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -48,6 +49,7 @@ class WorkflowRunModel(WorkflowBase):
         Index("idx_wf_runs_corr", "tenant_id", "correlation_id"),
         Index("idx_wf_runs_parent", "tenant_id", "parent_run_id"),
         Index("idx_wf_runs_orig_trace", "tenant_id", "original_trace_id"),
+        Index("idx_wf_runs_tenant_created_at", "tenant_id", text("created_at DESC")),
     )
 
     id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -56,9 +58,12 @@ class WorkflowRunModel(WorkflowBase):
     workflow_version: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     priority: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=2)
+    trigger_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resource_scope_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     concurrency_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     parent_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_step_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     parent_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -79,12 +84,11 @@ class WorkflowStepRunModel(WorkflowBase):
     __tablename__ = "workflow_step_runs"
     __table_args__ = (
         PrimaryKeyConstraint("id", "created_at"),
-        Index(
-            "uq_wf_step_run_node",
+        UniqueConstraint(
             "run_id",
             "node_key",
             "created_at",
-            unique=True,
+            name="uq_wf_step_run_node",
         ),
         Index("idx_wf_step_runs_run", "tenant_id", "run_id"),
     )
@@ -94,11 +98,22 @@ class WorkflowStepRunModel(WorkflowBase):
     run_created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     node_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    stage: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="EXECUTE", server_default=text("'EXECUTE'")
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     app_retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     internal_retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     iteration_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_children: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completed_children: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    failed_children: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -165,6 +180,7 @@ class WorkflowPayloadModel(WorkflowBase):
     location: Mapped[str] = mapped_column(String(16), nullable=False)
     inline_content: Mapped[JsonDict | None] = mapped_column(JSONB, nullable=True)
     external_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     payload_reference_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     payload_reference_created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -236,7 +252,7 @@ class WorkflowMatchConditionModel(WorkflowBase):
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     or_group_id: Mapped[str] = mapped_column(String(64), nullable=False)
     condition_kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    event_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_key: Mapped[str] = mapped_column(String(512), nullable=False)
     event_resource_hint: Mapped[str | None] = mapped_column(String(255), nullable=True)
     predicate_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     readable_data_key: Mapped[str] = mapped_column(String(128), nullable=False)

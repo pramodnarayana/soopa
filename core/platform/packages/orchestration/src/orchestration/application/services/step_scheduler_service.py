@@ -61,6 +61,26 @@ class WorkflowStepSchedulerService:
         next_strategy_ids = tuple(p.strategy_id for p in policies[1:])
         resolved_key = run.concurrency_key or first_policy.key_template
 
+        if available_at > now:
+            # Defer concurrency admission until due time so delayed steps never hoard
+            # concurrency slots early, never fire early on peer promotion, and never bleed
+            # their delay onto unrelated peer slots.
+            await uow.queue.enqueue(
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                step_run_id=step.id,
+                step_created_at=step.created_at,
+                retry_count=step.retry_count,
+                item_kind=QueueItemKind.DELAYED_SCHEDULE,
+                queue_name=node.queue_name,
+                priority=run.priority,
+                available_at=available_at,
+                concurrency_key=resolved_key,
+                rate_limit_key=rate_limit_key,
+                rate_limit_units=rate_limit_units,
+            )
+            return
+
         await uow.concurrency.insert_slot(
             tenant_id=run.tenant_id,
             strategy_id=first_policy.strategy_id,
@@ -82,7 +102,6 @@ class WorkflowStepSchedulerService:
             definition=definition,
             strategy_id=first_policy.strategy_id,
             concurrency_key=resolved_key,
-            available_at=available_at,
             now=now,
             current_run=run,
         )
@@ -95,7 +114,6 @@ class WorkflowStepSchedulerService:
         definition: WorkflowDefinition,
         strategy_id: str,
         concurrency_key: str,
-        available_at: datetime | None = None,
         now: datetime,
         current_run: WorkflowRun | None = None,
     ) -> None:
@@ -150,13 +168,11 @@ class WorkflowStepSchedulerService:
                 definition=definition,
                 strategy_id=promoted.strategy_id,
                 concurrency_key=promoted.concurrency_key,
-                available_at=available_at,
                 now=now,
                 current_run=current_run,
             )
 
-        # Enqueue slots that have satisfied all concurrency strategies
-        effective_available_at = available_at or now
+        # Enqueue slots that have satisfied all concurrency strategies (always due now).
         for ready_slot in eval_result.ready_to_enqueue:
             await uow.queue.enqueue(
                 tenant_id=ready_slot.tenant_id,
@@ -167,7 +183,7 @@ class WorkflowStepSchedulerService:
                 item_kind=QueueItemKind.EXECUTE,
                 queue_name=ready_slot.queue_name,
                 priority=ready_slot.priority,
-                available_at=effective_available_at,
+                available_at=now,
                 concurrency_key=ready_slot.concurrency_key,
                 rate_limit_key=ready_slot.rate_limit_key,
                 rate_limit_units=ready_slot.rate_limit_units,

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from observability import ObservabilityProvider
 
+from orchestration.application.services.foreach_rollup import rollup_foreach_parent_in_uow
 from orchestration.application.services.step_scheduler_service import (
     WorkflowStepSchedulerService,
 )
@@ -21,6 +22,7 @@ from orchestration.domain.constants import (
     InternalStepEventKey,
     QueueItemKind,
     RunStatus,
+    StepFailureCode,
     StepStatus,
 )
 from orchestration.domain.definition import NodeDefinition, WorkflowDefinition
@@ -28,6 +30,7 @@ from orchestration.domain.exceptions import (
     FencingTokenMismatchError,
     InvalidTransitionError,
     Result,
+    StepNotFoundError,
     WorkflowError,
 )
 from orchestration.domain.failures import ErrorPolicyDecision, RetryableFailure, StepFailure
@@ -122,7 +125,12 @@ class FailStepUseCase:
                     )
                 )
 
-            if step.status != StepStatus.RUNNING:
+            allowed_statuses = (
+                (StepStatus.RUNNING, StepStatus.WAITING)
+                if command.failure.code == StepFailureCode.DEPENDENCY_TIMEOUT
+                else (StepStatus.RUNNING,)
+            )
+            if step.status not in allowed_statuses:
                 return Result.err(
                     InvalidTransitionError.for_entity(
                         entity_type="StepRun",
@@ -134,7 +142,7 @@ class FailStepUseCase:
 
             node = definition.get_node(command.node_key)
             if node is None:
-                return Result.err(run.get_step("__missing__").unwrap_err())
+                return Result.err(StepNotFoundError.for_node(run.id, command.node_key))
 
             decision = self._error_policy.decide(
                 failure=command.failure,
@@ -196,7 +204,10 @@ class FailStepUseCase:
         is_app_error: bool,
         command: FailStepCommand,
     ) -> None:
-        await uow.runs.release_lease(step.id)
+        await uow.runs.release_lease(
+            step.id,
+            fencing_retry_count=command.fencing_retry_count,
+        )
         await uow.runs.save_attempt(
             StepAttempt(
                 id=command.attempt_id,
@@ -396,7 +407,9 @@ class FailStepUseCase:
             now=command.now,
         )
         if match_res.is_err:
+            await uow.rollback()
             return Result.err(match_res.unwrap_err())
+        match_dto = match_res.unwrap()
 
         refreshed_res = await uow.runs.get_by_id(run.tenant_id, run.id)
         final_run = refreshed_res.unwrap() if refreshed_res.is_ok else run
@@ -426,8 +439,23 @@ class FailStepUseCase:
                 workflow_id=final_run.workflow_id,
                 run_id=final_run.id,
             )
-            if final_run.parent_run_id is not None:
-                await self._match_resolver.resolve_in_uow(
+            if (
+                final_run.parent_run_id is not None
+                and final_run.parent_step_run_id is not None
+                and final_run.id not in match_dto.newly_terminated_run_ids
+            ):
+                rollup_res = await rollup_foreach_parent_in_uow(
+                    uow=uow,
+                    child_run=final_run,
+                    definition_registry=self._definition_registry,
+                    step_scheduler=self._step_scheduler,
+                    match_resolver=self._match_resolver,
+                    now=command.now,
+                )
+                if rollup_res.is_err:
+                    await uow.rollback()
+                    return Result.err(rollup_res.unwrap_err())
+                child_res = await self._match_resolver.resolve_in_uow(
                     uow=uow,
                     initial_event=MatchEvent(
                         tenant_id=final_run.tenant_id,
@@ -446,6 +474,9 @@ class FailStepUseCase:
                     ),
                     now=command.now,
                 )
+                if child_res.is_err:
+                    await uow.rollback()
+                    return Result.err(child_res.unwrap_err())
 
         await uow.commit()
 

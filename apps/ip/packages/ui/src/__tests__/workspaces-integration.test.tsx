@@ -5,19 +5,19 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ipQueryKeys } from '../application/query-keys';
+import { IpCapability } from '../domain/capabilities';
 import {
   CatalogAppCategory,
   ConnectionStatus,
   ConnectorRuntimeArchitecture,
   PipelineLayer,
 } from '../domain/enums';
-import type { IpUserRole } from '../domain/role';
 import {
   DeviceLoadCurveLineageDrawer,
-  IpCommandCenterPage,
   IpConnectionDetailPage,
   IpConnectionsPage,
   IpIntervalStreamsPage,
+  IpOverviewPage,
   IpStitchDefinitionPage,
   IpStitchesPage,
   IpStitchRunPage,
@@ -38,6 +38,7 @@ import {
   SEED_CONNECTION_ENTITY,
   SEED_CONNECTION_ID,
   SEED_DAILY_TOU_ROLLUPS,
+  SEED_DASHBOARD_SUMMARY,
   SEED_DEVICE_ID,
   SEED_DISCOVERED_CATALOG,
   SEED_FEEDER_ID,
@@ -66,6 +67,7 @@ function createHydratedQueryClient(): QueryClient {
     defaultOptions: { queries: { retry: false } },
   });
 
+  qc.setQueryData(ipQueryKeys.dashboard.summary(SEED_TENANT_ID, '24h'), ok(SEED_DASHBOARD_SUMMARY));
   qc.setQueryData(ipQueryKeys.catalog.apps(SEED_TENANT_ID, undefined), ok(SEED_CATALOG_APPS));
   qc.setQueryData(ipQueryKeys.connections.list(SEED_TENANT_ID, undefined), ok([SEED_CONNECTION]));
   qc.setQueryData(
@@ -144,6 +146,7 @@ function createHydratedQueryClient(): QueryClient {
   qc.setQueryData(
     ipQueryKeys.intervals.touRollups(SEED_TENANT_ID, {
       serviceDate: SEED_SERVICE_DATE,
+      connectionId: SEED_CONNECTION_ID,
       feederId: undefined,
     }),
     ok(SEED_DAILY_TOU_ROLLUPS),
@@ -159,7 +162,14 @@ function createHydratedQueryClient(): QueryClient {
 function renderInIpWorkspace(
   node: React.ReactNode,
   queryClient: QueryClient,
-  userRole?: IpUserRole,
+  capabilities: readonly string[] = [
+    IpCapability.RECORDS_CANONICAL_READ,
+    IpCapability.RECORDS_RAW_READ,
+    IpCapability.TRACES_READ,
+    IpCapability.SYNC_TRIGGER,
+    IpCapability.FLOWS_READ,
+    IpCapability.FLOWS_WRITE,
+  ],
 ): string {
   const harness = createInMemoryIpWorkspaceSeed();
   const logger = new RecordingLoggerFake();
@@ -173,7 +183,7 @@ function renderInIpWorkspace(
         repositories={harness.repositories}
         logger={logger}
         navigation={harness.navigation}
-        userRole={userRole ?? 'support'}
+        capabilities={capabilities}
       >
         {node}
       </IpUIProvider>
@@ -182,13 +192,14 @@ function renderInIpWorkspace(
 }
 
 describe('IP Presentation Workspaces Narrow Integration', () => {
-  it('renders IpCommandCenterPage with Solar Yellow product theme scoping', () => {
+  it('renders IpOverviewPage with Solar Yellow product theme scoping', () => {
     const qc = createHydratedQueryClient();
 
-    const commandCenterHtml = renderInIpWorkspace(<IpCommandCenterPage />, qc);
-    expect(commandCenterHtml).toContain('data-product-theme="ip"');
-    expect(commandCenterHtml).toContain('Integration Platform');
-    expect(commandCenterHtml).toContain('REC-77410');
+    const overviewHtml = renderInIpWorkspace(<IpOverviewPage />, qc);
+    expect(overviewHtml).toContain('data-product-theme="ip"');
+    expect(overviewHtml).toContain('IP Overview');
+    expect(overviewHtml).toContain('Pipeline Throughput');
+    expect(overviewHtml).toContain('REC-77410');
   });
 
   it('renders IpTracesTimelinePage with correlation filtering', () => {
@@ -373,25 +384,23 @@ describe('IP Presentation Workspaces Narrow Integration', () => {
     expect(validationBannerHtml).toContain('Expected JSON object');
   });
 
-  it('renders Connection Attention Radar for expired credentials', () => {
+  it('renders connection attention counts with stalled warning banner on IpOverviewPage', () => {
     const qc = createHydratedQueryClient();
     qc.setQueryData(
-      ipQueryKeys.connections.list(SEED_TENANT_ID, undefined),
-      ok([
-        SEED_CONNECTION,
-        {
-          ...SEED_CONNECTION,
-          id: 'conn_expired_02',
-          name: 'SAP S/4HANA Expired Vault',
-          status: ConnectionStatus.AUTH_EXPIRED,
-          lastErrorMessage: 'OAuth2 refresh token expired',
+      ipQueryKeys.dashboard.summary(SEED_TENANT_ID, '24h'),
+      ok({
+        ...SEED_DASHBOARD_SUMMARY,
+        kpis: {
+          ...SEED_DASHBOARD_SUMMARY.kpis,
+          stalledTraces: 2,
+          attentionConnections: 3,
         },
-      ]),
+      }),
     );
 
-    const radarHtml = renderInIpWorkspace(<IpCommandCenterPage />, qc);
-    expect(radarHtml).toContain('Connection Attention Radar');
-    expect(radarHtml).toContain('SAP S/4HANA Expired Vault');
+    const overviewHtml = renderInIpWorkspace(<IpOverviewPage />, qc);
+    expect(overviewHtml).toContain('stalled traces in progress');
+    expect(overviewHtml).toContain('3 needing auth/repair');
   });
 
   it('renders ConnectionOverviewTab with ConnectionEntitiesSyncTab', () => {

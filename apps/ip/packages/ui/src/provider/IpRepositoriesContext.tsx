@@ -1,9 +1,11 @@
 import type { FrontendLoggerPort } from '@soopa/ui';
 import { createContext, useContext } from 'react';
-import type { IpUserRole } from '../domain/role';
+import type { IpCapabilityValue } from '../domain/capabilities';
+import type { IpTracesSearchParams } from '../domain/search-params';
 import type { CatalogRepositoryPort } from '../ports/catalog-repository.port';
 import type { ConnectionEntityRepositoryPort } from '../ports/connection-entity-repository.port';
 import type { ConnectionRepositoryPort } from '../ports/connection-repository.port';
+import type { DashboardRepositoryPort } from '../ports/dashboard-repository.port';
 import type { IntervalRepositoryPort } from '../ports/interval-repository.port';
 import type { MappingSpecRepositoryPort } from '../ports/mapping-spec-repository.port';
 import type { RecordRepositoryPort } from '../ports/record-repository.port';
@@ -14,6 +16,7 @@ import type { TraceRepositoryPort } from '../ports/trace-repository.port';
 import type { TransformationRepositoryPort } from '../ports/transformation-repository.port';
 
 export interface IpRepositoriesBundle {
+  readonly dashboard: DashboardRepositoryPort;
   readonly catalog: CatalogRepositoryPort;
   readonly connections: ConnectionRepositoryPort;
   readonly entities: ConnectionEntityRepositoryPort;
@@ -34,9 +37,6 @@ export interface StitchMapperParams {
   readonly targetTopic?: string;
 }
 
-export type RouteStitchMapperParams = StitchMapperParams;
-export type RouteStitchWorkbenchParams = StitchMapperParams;
-
 export interface StitchDefinitionNavParams {
   readonly traceId?: string;
   readonly runId?: string;
@@ -44,20 +44,25 @@ export interface StitchDefinitionNavParams {
 }
 
 export interface IpNavigationPort {
-  readonly toCommandCenter: () => void;
-  readonly toTraces: (correlationQuery?: string) => void;
+  readonly toOverview: () => void;
+  readonly toTraces: (queryOrParams?: string | IpTracesSearchParams) => void;
   readonly toTraceDetail: (traceId: string) => void;
   readonly toConnections: () => void;
+  readonly toCreateConnection: (appId?: string) => void;
   readonly toConnectionDetail: (connectionId: string) => void;
   readonly toTransformations: (connectionId?: string) => void;
   readonly toStitches: () => void;
+  readonly toCreateStitch: () => void;
+  readonly toEditStitch: (stitchId: string) => void;
   readonly toStitchDefinition: (workflowId: string, search?: StitchDefinitionNavParams) => void;
   readonly toStitchRun: (runId: string) => void;
   readonly toTraceStitches?: (traceId: string) => void;
+  readonly toDataExplorer?: (connectionId?: string) => void;
   readonly toIntervals?: (connectionId?: string) => void;
   readonly toStitchMapper?: (params?: StitchMapperParams) => void;
-  readonly toRouteStitchMapper?: (params?: RouteStitchMapperParams) => void;
-  readonly toRouteStitchWorkbench?: (params?: RouteStitchWorkbenchParams) => void;
+  readonly getTraceHref?: (traceId: string) => string;
+  readonly getStitchRunHref?: (runId: string) => string;
+  readonly getConnectionHref?: (connectionId: string) => string;
 }
 
 export interface IpWorkspaceContextValue {
@@ -68,10 +73,16 @@ export interface IpWorkspaceContextValue {
   readonly navigation: IpNavigationPort;
   readonly logger: FrontendLoggerPort;
   readonly openCommandPalette: () => void;
-  readonly userRole: IpUserRole;
+  readonly capabilities: ReadonlySet<string>;
+  readonly isPlatformAdmin: boolean;
+  readonly hasCapability: (capability: IpCapabilityValue | string) => boolean;
 }
 
 export const IpWorkspaceContext = createContext<IpWorkspaceContextValue | null>(null);
+
+export function useOptionalIpWorkspace(): IpWorkspaceContextValue | null {
+  return useContext(IpWorkspaceContext);
+}
 
 export function useIpWorkspace(): IpWorkspaceContextValue {
   const ctx = useContext(IpWorkspaceContext);

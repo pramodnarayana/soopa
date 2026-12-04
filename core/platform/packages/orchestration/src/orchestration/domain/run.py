@@ -11,7 +11,9 @@ from seedwork.domain.types import JsonDict
 from seedwork.utils import generate_id
 
 from orchestration.domain.constants import (
+    DEFAULT_STEP_STAGE,
     AttemptStatus,
+    ForeachChildOutcome,
     IdempotencyEvictionPolicy,
     NodeKind,
     PayloadLocation,
@@ -97,6 +99,7 @@ class PayloadRecord:
     location: PayloadLocation
     inline_content: JsonDict | None = None
     external_ref: str | None = None
+    sha256: str | None = None
     payload_reference_id: str | None = None
     payload_reference_created_at: datetime | None = None
     size_bytes: int = 0
@@ -120,6 +123,31 @@ class PayloadRecord:
             payload_type=payload_type,
             location=PayloadLocation.INLINE,
             inline_content=dict(content),
+            size_bytes=size_bytes,
+        )
+
+    @classmethod
+    def create_external(
+        cls,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        owner_created_at: datetime,
+        payload_type: PayloadType,
+        external_ref: str,
+        sha256: str,
+        size_bytes: int,
+    ) -> PayloadRecord:
+        """Create a claim-check pointer for payloads exceeding the 64 KB inline ceiling."""
+        return cls(
+            tenant_id=tenant_id,
+            owner_id=owner_id,
+            owner_created_at=owner_created_at,
+            payload_type=payload_type,
+            location=PayloadLocation.EXTERNAL,
+            inline_content=None,
+            external_ref=external_ref,
+            sha256=sha256,
             size_bytes=size_bytes,
         )
 
@@ -172,10 +200,15 @@ class StepRun:
     tenant_id: str
     node_key: str
     status: StepStatus
+    stage: str = DEFAULT_STEP_STAGE
     retry_count: int = 0
     app_retry_count: int = 0
     internal_retry_count: int = 0
     iteration_count: int = 0
+    expected_children: int | None = None
+    completed_children: int = 0
+    failed_children: int = 0
+    duration_ms: int | None = None
     failure_code: str | None = None
     failure_detail: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -204,9 +237,12 @@ class WorkflowRun(AggregateRoot):
     workflow_version: int
     status: RunStatus
     priority: Priority
+    trigger_id: str | None = None
+    resource_scope_id: str | None = None
     concurrency_key: str | None = None
     idempotency_key: str
     parent_run_id: str | None = None
+    parent_step_run_id: str | None = None
     trace_id: str
     correlation_id: str | None = None
     parent_trace_id: str | None = None
@@ -234,6 +270,9 @@ class WorkflowRun(AggregateRoot):
         concurrency_key: str | None = None,
         priority: Priority | None = None,
         parent_run_id: str | None = None,
+        parent_step_run_id: str | None = None,
+        trigger_id: str | None = None,
+        resource_scope_id: str | None = None,
         now: datetime | None = None,
     ) -> WorkflowRun:
         timestamp = now or datetime.now(UTC)
@@ -276,9 +315,12 @@ class WorkflowRun(AggregateRoot):
             workflow_version=definition.version,
             status=initial_run_status,
             priority=resolved_priority,
+            trigger_id=trigger_id,
+            resource_scope_id=resource_scope_id,
             concurrency_key=concurrency_key,
             idempotency_key=idempotency_key,
             parent_run_id=parent_run_id,
+            parent_step_run_id=parent_step_run_id,
             trace_id=trace_id,
             correlation_id=correlation_id,
             parent_trace_id=parent_trace_id,
@@ -512,6 +554,245 @@ class WorkflowRun(AggregateRoot):
         self._recompute_run_status(now=timestamp)
         return Result.ok(step)
 
+    def park_step_waiting(
+        self,
+        *,
+        node_key: str,
+        fencing_retry_count: int,
+        now: datetime | None = None,
+    ) -> Result[StepRun, WorkflowError]:
+        """Park a RUNNING step into WAITING for an external dependency without burning retries."""
+        step_res = self.get_step(node_key)
+        if step_res.is_err:
+            return step_res
+        step = step_res.unwrap()
+
+        if step.retry_count != fencing_retry_count:
+            return Result.err(
+                FencingTokenMismatchError.for_step(
+                    step_run_id=step.id,
+                    expected_retry_count=step.retry_count,
+                    actual_retry_count=fencing_retry_count,
+                )
+            )
+        if step.status != StepStatus.RUNNING:
+            return Result.err(
+                InvalidTransitionError.for_entity(
+                    entity_type="StepRun",
+                    entity_id=step.id,
+                    current_status=step.status.value,
+                    attempted_action="park_step_waiting",
+                )
+            )
+
+        timestamp = now or datetime.now(UTC)
+        step.status = StepStatus.WAITING
+        # Monotonically bump fencing token without consuming app/internal retry budgets.
+        step.retry_count += 1
+        self.add_domain_event(
+            WorkflowStepWaitingEvent(
+                run_id=self.id,
+                step_run_id=step.id,
+                tenant_id=self.tenant_id,
+                node_key=step.node_key,
+                trace_id=self.trace_id,
+                correlation_id=self.correlation_id,
+            )
+        )
+        self._recompute_run_status(now=timestamp)
+        return Result.ok(step)
+
+    def requeue_ready_from_running(
+        self,
+        *,
+        node_key: str,
+        fencing_retry_count: int,
+        now: datetime | None = None,
+    ) -> Result[StepRun, WorkflowError]:
+        """Transition a RUNNING step back to READY (bumping fencing token, preserving retry budgets)
+        when an under-lock dependency re-check finds the waited dependency already available."""
+        step_res = self.get_step(node_key)
+        if step_res.is_err:
+            return step_res
+        step = step_res.unwrap()
+
+        if step.retry_count != fencing_retry_count:
+            return Result.err(
+                FencingTokenMismatchError.for_step(
+                    step_run_id=step.id,
+                    expected_retry_count=step.retry_count,
+                    actual_retry_count=fencing_retry_count,
+                )
+            )
+        if step.status != StepStatus.RUNNING:
+            return Result.err(
+                InvalidTransitionError.for_entity(
+                    entity_type="StepRun",
+                    entity_id=step.id,
+                    current_status=step.status.value,
+                    attempted_action="requeue_ready_from_running",
+                )
+            )
+
+        timestamp = now or datetime.now(UTC)
+        step.status = StepStatus.READY
+        step.retry_count += 1
+        self.add_domain_event(
+            WorkflowStepReadyEvent(
+                run_id=self.id,
+                step_run_id=step.id,
+                tenant_id=self.tenant_id,
+                node_key=step.node_key,
+                retry_count=step.retry_count,
+                trace_id=self.trace_id,
+                correlation_id=self.correlation_id,
+            )
+        )
+        self._recompute_run_status(now=timestamp)
+        return Result.ok(step)
+
+    def skip_step_from_running(
+        self,
+        *,
+        node_key: str,
+        fencing_retry_count: int,
+        duration_ms: int | None = None,
+        now: datetime | None = None,
+    ) -> Result[StepRun, WorkflowError]:
+        """Transition a RUNNING step to SKIPPED when a handler returns HandlerSkipped."""
+        step_res = self.get_step(node_key)
+        if step_res.is_err:
+            return step_res
+        step = step_res.unwrap()
+
+        if step.retry_count != fencing_retry_count:
+            return Result.err(
+                FencingTokenMismatchError.for_step(
+                    step_run_id=step.id,
+                    expected_retry_count=step.retry_count,
+                    actual_retry_count=fencing_retry_count,
+                )
+            )
+        if step.status != StepStatus.RUNNING:
+            return Result.err(
+                InvalidTransitionError.for_entity(
+                    entity_type="StepRun",
+                    entity_id=step.id,
+                    current_status=step.status.value,
+                    attempted_action="skip_step_from_running",
+                )
+            )
+
+        timestamp = now or datetime.now(UTC)
+        step.status = StepStatus.SKIPPED
+        step.finished_at = timestamp
+        if duration_ms is not None:
+            step.duration_ms = duration_ms
+        self.add_domain_event(
+            WorkflowStepSkippedEvent(
+                run_id=self.id,
+                step_run_id=step.id,
+                tenant_id=self.tenant_id,
+                node_key=step.node_key,
+                trace_id=self.trace_id,
+                correlation_id=self.correlation_id,
+            )
+        )
+        self._recompute_run_status(now=timestamp)
+        return Result.ok(step)
+
+    def start_foreach_wait(
+        self,
+        *,
+        node_key: str,
+        fencing_retry_count: int,
+        expected_children: int,
+        now: datetime | None = None,
+    ) -> Result[StepRun, WorkflowError]:
+        """Park a fan-out step in WAITING with WAIT_ALL child rollup counters initialized."""
+        if expected_children <= 0:
+            return Result.err(
+                InvalidTransitionError.for_entity(
+                    entity_type="StepRun",
+                    entity_id=node_key,
+                    current_status="RUNNING",
+                    attempted_action="start_foreach_wait(expected_children<=0)",
+                )
+            )
+        park_res = self.park_step_waiting(
+            node_key=node_key,
+            fencing_retry_count=fencing_retry_count,
+            now=now,
+        )
+        if park_res.is_err:
+            return park_res
+        step = park_res.unwrap()
+        step.expected_children = expected_children
+        step.completed_children = 0
+        step.failed_children = 0
+        return Result.ok(step)
+
+    def record_foreach_child_outcome(
+        self,
+        *,
+        node_key: str,
+        outcome: ForeachChildOutcome,
+        now: datetime | None = None,
+    ) -> Result[bool, WorkflowError]:
+        """Increment fan-out child counters; returns True once all expected children settle."""
+        step_res = self.get_step(node_key)
+        if step_res.is_err:
+            return Result.err(step_res.unwrap_err())
+        step = step_res.unwrap()
+        if step.status != StepStatus.WAITING or step.expected_children is None:
+            return Result.ok(False)
+
+        if outcome == ForeachChildOutcome.SUCCEEDED:
+            step.completed_children += 1
+        else:
+            step.failed_children += 1
+
+        if step.completed_children + step.failed_children < step.expected_children:
+            return Result.ok(False)
+
+        timestamp = now or datetime.now(UTC)
+        step.finished_at = timestamp
+        if step.failed_children == 0:
+            step.status = StepStatus.SUCCEEDED
+            self.add_domain_event(
+                WorkflowStepSucceededEvent(
+                    run_id=self.id,
+                    step_run_id=step.id,
+                    tenant_id=self.tenant_id,
+                    node_key=step.node_key,
+                    retry_count=step.retry_count,
+                    trace_id=self.trace_id,
+                    correlation_id=self.correlation_id,
+                )
+            )
+        else:
+            step.status = StepStatus.FAILED
+            step.failure_code = StepFailureCode.VALIDATION_REJECTED.value
+            step.failure_detail = (
+                f"ForEachStep '{node_key}' settled with "
+                f"{step.failed_children}/{step.expected_children} failed child runs."
+            )
+            self.add_domain_event(
+                WorkflowStepFailedEvent(
+                    run_id=self.id,
+                    step_run_id=step.id,
+                    tenant_id=self.tenant_id,
+                    node_key=step.node_key,
+                    retry_count=step.retry_count,
+                    failure_code=step.failure_code,
+                    failure_detail=step.failure_detail,
+                    trace_id=self.trace_id,
+                    correlation_id=self.correlation_id,
+                )
+            )
+        self._recompute_run_status(now=timestamp)
+        return Result.ok(True)
+
     def schedule_step_retry(
         self,
         *,
@@ -604,7 +885,7 @@ class WorkflowRun(AggregateRoot):
                 )
             )
 
-        if step.status != StepStatus.RUNNING:
+        if step.status not in (StepStatus.RUNNING, StepStatus.WAITING):
             return Result.err(
                 InvalidTransitionError.for_entity(
                     entity_type="StepRun",
@@ -639,6 +920,8 @@ class WorkflowRun(AggregateRoot):
         self,
         *,
         node_key: str,
+        failure_code: StepFailureCode = StepFailureCode.TIMEOUT,
+        failure_detail: str = "Step wait or execution timed out.",
         now: datetime | None = None,
     ) -> Result[StepRun, WorkflowError]:
         """Transition a WAITING or RUNNING step to TIMED_OUT."""
@@ -659,8 +942,8 @@ class WorkflowRun(AggregateRoot):
 
         timestamp = now or datetime.now(UTC)
         step.status = StepStatus.TIMED_OUT
-        step.failure_code = StepFailureCode.TIMEOUT.value
-        step.failure_detail = "Step wait or execution timed out."
+        step.failure_code = failure_code.value
+        step.failure_detail = failure_detail
         step.finished_at = timestamp
 
         self.add_domain_event(

@@ -5,6 +5,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ipQueryKeys } from '../application/query-keys';
+import { IpCapability } from '../domain/capabilities';
 import { ConnectionEntitiesSyncTab } from '../presentation/connections/ConnectionEntitiesSyncTab';
 import { DestinationSchemaMonacoEditor } from '../presentation/stitch-mapper/DestinationSchemaMonacoEditor';
 import { IpStitchFieldMapperPage } from '../presentation/stitch-mapper/IpStitchFieldMapperPage';
@@ -51,6 +52,12 @@ function createHydratedQueryClient(): QueryClient {
   return qc;
 }
 
+const MAPPER_WRITE_CAPABILITIES = [
+  IpCapability.FLOWS_READ,
+  IpCapability.FLOWS_WRITE,
+  IpCapability.SYNC_TRIGGER,
+];
+
 describe('Stitch Field Mapper Page', () => {
   it('renders IpStitchFieldMapperPage as a single cohesive workspace when source plus destination are fully selected', () => {
     const harness = createInMemoryIpWorkspaceSeed();
@@ -65,6 +72,7 @@ describe('Stitch Field Mapper Page', () => {
           tenantId={SEED_TENANT_ID}
           tenantSlug="test-tenant"
           logger={new RecordingLoggerFake()}
+          capabilities={MAPPER_WRITE_CAPABILITIES}
         >
           <IpStitchFieldMapperPage
             initialSourceConnectionId={SEED_CONNECTION_ID}
@@ -107,6 +115,7 @@ describe('Stitch Field Mapper Page', () => {
           tenantId={SEED_TENANT_ID}
           tenantSlug="test-tenant"
           logger={new RecordingLoggerFake()}
+          capabilities={MAPPER_WRITE_CAPABILITIES}
         >
           <IpStitchFieldMapperPage />
         </IpUIProvider>
@@ -134,6 +143,7 @@ describe('Stitch Field Mapper Page', () => {
           tenantId={SEED_TENANT_ID}
           tenantSlug="test-tenant"
           logger={new RecordingLoggerFake()}
+          capabilities={MAPPER_WRITE_CAPABILITIES}
         >
           <IpStitchFieldMapperPage
             initialSourceConnectionId={SEED_CONNECTION_ID}
@@ -164,6 +174,7 @@ describe('Stitch Field Mapper Page', () => {
           tenantId={SEED_TENANT_ID}
           tenantSlug="test-tenant"
           logger={new RecordingLoggerFake()}
+          capabilities={MAPPER_WRITE_CAPABILITIES}
         >
           <ConnectionEntitiesSyncTab
             connectionId={SEED_CONNECTION_ID}
@@ -257,9 +268,7 @@ describe('Stitch Field Mapper Page', () => {
       name: 'Alpha Wire Stitch',
       mappingSpecId: spec.id,
       workflowId: 'stitch.records_alpha',
-      workflowVersion: 1,
       canonicalEventType: 'canonical.records_alpha',
-      isTrigger: true,
       idempotencyKeyField: 'record_id',
       isActive: true,
     });

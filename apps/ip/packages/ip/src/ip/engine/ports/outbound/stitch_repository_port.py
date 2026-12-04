@@ -31,12 +31,28 @@ class StitchRepositoryPort(Protocol):
         """Retrieves a Stitch by ID across all tenants for cross-tenant collision detection."""
         ...
 
+    async def list_owned_by_tenant(
+        self,
+        *,
+        tenant_id: str,
+    ) -> list[Stitch]:
+        """Lists strictly tenant-owned Stitches (excludes platform-shared blueprints)."""
+        ...
+
     async def list_by_tenant(
         self,
         *,
         tenant_id: str,
     ) -> list[Stitch]:
         """Lists all Stitches visible to a tenant (tenant-specific and platform-shared)."""
+        ...
+
+    async def count_active_by_tenant(
+        self,
+        *,
+        tenant_id: str,
+    ) -> int:
+        """Counts active Stitches visible to a tenant after applying tenant overrides."""
         ...
 
     async def list_for_event(

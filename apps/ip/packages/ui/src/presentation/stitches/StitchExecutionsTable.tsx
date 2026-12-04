@@ -3,7 +3,6 @@ import {
   CopyableIdPill,
   Input,
   StatusBadge,
-  StatusTone,
   Table,
   TableBody,
   TableCell,
@@ -21,6 +20,8 @@ import {
   Search,
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
+import { isNonTerminalRunStatus } from '../../application/use-stitch-queries';
+import { StitchRunStatus } from '../../domain/enums';
 import type { StitchRun } from '../../domain/stitch';
 import { formatRelativeTimestamp, mapStitchRunStatusTone } from '../shared/status-mapping';
 
@@ -40,13 +41,13 @@ function matchesStatusCategory(status: string, filter: ExecutionStatusFilter): b
   if (filter === 'ALL') return true;
   const upper = status.toUpperCase();
   if (filter === 'COMPLETED') {
-    return upper === 'SUCCEEDED' || upper === 'COMPLETED';
+    return upper === StitchRunStatus.SUCCEEDED || upper === 'COMPLETED';
   }
   if (filter === 'FAILED') {
-    return upper === 'FAILED' || upper === 'CANCELLED';
+    return upper === StitchRunStatus.FAILED || upper === StitchRunStatus.CANCELLED;
   }
   if (filter === 'RUNNING') {
-    return upper === 'RUNNING' || upper === 'PENDING' || upper === 'WAITING';
+    return isNonTerminalRunStatus(upper);
   }
   return false;
 }
@@ -125,7 +126,7 @@ export function StitchExecutionsTable({
               variant={statusFilter === 'COMPLETED' ? 'default' : 'ghost'}
               size="xs"
               onClick={() => setStatusFilter('COMPLETED')}
-              className="h-7 text-xs text-emerald-600 dark:text-emerald-400"
+              className={`h-7 text-xs ${statusFilter === 'COMPLETED' ? '' : 'text-status-healthy-fg'}`}
             >
               Completed ({completedCount})
             </Button>
@@ -134,7 +135,7 @@ export function StitchExecutionsTable({
               variant={statusFilter === 'FAILED' ? 'default' : 'ghost'}
               size="xs"
               onClick={() => setStatusFilter('FAILED')}
-              className="h-7 text-xs text-destructive"
+              className={`h-7 text-xs ${statusFilter === 'FAILED' ? '' : 'text-status-critical-fg'}`}
             >
               Failed ({failedCount})
             </Button>
@@ -143,7 +144,7 @@ export function StitchExecutionsTable({
               variant={statusFilter === 'RUNNING' ? 'default' : 'ghost'}
               size="xs"
               onClick={() => setStatusFilter('RUNNING')}
-              className="h-7 text-xs text-brand-ink"
+              className={`h-7 text-xs ${statusFilter === 'RUNNING' ? '' : 'text-brand-ink'}`}
             >
               Running ({runningCount})
             </Button>
@@ -152,7 +153,7 @@ export function StitchExecutionsTable({
 
         {activeRunId && (
           <div className="flex items-center gap-2 text-xs bg-primary/10 border border-primary/20 px-3 py-1.5 rounded-lg">
-            <span className="font-semibold text-primary">Active on DAG:</span>
+            <span className="font-semibold text-brand-ink">Active on DAG:</span>
             <span className="font-mono text-foreground font-bold">{activeRunId}</span>
             <Button
               type="button"
@@ -194,8 +195,8 @@ export function StitchExecutionsTable({
                   <PlayCircle className="h-8 w-8 text-muted-foreground/40 mx-auto mb-2" />
                   <p className="font-medium text-foreground">No workflow executions found</p>
                   <p className="text-muted-foreground text-[11px] mt-0.5">
-                    {searchFilter
-                      ? 'No runs match the current search filter.'
+                    {searchFilter || statusFilter !== 'ALL'
+                      ? 'No runs match the current search or status filter.'
                       : 'This stitch has not executed any runs yet.'}
                   </p>
                 </TableCell>
@@ -209,10 +210,20 @@ export function StitchExecutionsTable({
                 return (
                   <TableRow
                     key={run.runId}
-                    className={`hover:bg-muted/50 cursor-pointer text-xs transition-colors ${
+                    tabIndex={0}
+                    className={`hover:bg-muted/50 cursor-pointer text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
                       isActive ? 'bg-primary/10 border-l-2 border-l-primary font-medium' : ''
                     }`}
                     onClick={() => onSelectRunId?.(isActive ? null : run.runId)}
+                    onKeyDown={(event) => {
+                      if (
+                        event.target === event.currentTarget &&
+                        (event.key === 'Enter' || event.key === ' ')
+                      ) {
+                        event.preventDefault();
+                        onSelectRunId?.(isActive ? null : run.runId);
+                      }
+                    }}
                   >
                     <TableCell className="py-2.5 font-medium">
                       <StatusBadge label={run.status} tone={mapStitchRunStatusTone(run.status)} />
@@ -231,7 +242,7 @@ export function StitchExecutionsTable({
                         {hasFailures ? (
                           <AlertTriangle className="h-3 w-3 text-destructive shrink-0" />
                         ) : (
-                          <CheckCircle2 className="h-3 w-3 text-emerald-500 shrink-0" />
+                          <CheckCircle2 className="h-3 w-3 text-[var(--status-healthy-fg)] shrink-0" />
                         )}
                         <span>
                           {completedSteps} / {run.steps.length} steps
@@ -287,11 +298,12 @@ export function StitchExecutionsTable({
                             type="button"
                             size="xs"
                             variant="ghost"
+                            aria-label={`Open waterfall trace ${run.traceId}`}
                             onClick={() => onOpenTrace(run.traceId)}
                             className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
                             title="Open Waterfall Trace"
                           >
-                            <ExternalLink className="h-3.5 w-3.5" />
+                            <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
                           </Button>
                         )}
                       </div>

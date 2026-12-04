@@ -8,7 +8,6 @@ from seedwork.domain.types import JsonDict
 
 from ip.engine.domain.normalization.dtos import TransformationContext
 from ip.sdk import (
-    TransformerSpec,
     map_enum,
     parse_iso_datetime,
     safe_float,
@@ -26,7 +25,7 @@ LANDIS_QUALITY_FLAGS: dict[str, str] = {
 }
 
 
-def normalize_landis_meter(
+def normalize_landis_meter_reading(
     raw: JsonDict,
     ctx: TransformationContext | None = None,
 ) -> CanonicalMeterReadingDTO:
@@ -88,20 +87,7 @@ def normalize_landis_meter(
     )
 
 
-# Standard canonical normalizer name
-normalize_landis_meter_reading = normalize_landis_meter
-
-
-LANDIS_METER_READINGS_TRANSFORMER = TransformerSpec(
-    app="landis_gyr_ami",
-    entity="meter_readings",
-    fn=normalize_landis_meter_reading,
-    description="Transforms raw Landis+Gyr meter reading JSON into CanonicalMeterReadingDTO",
-)
-
 __all__ = [
-    "LANDIS_METER_READINGS_TRANSFORMER",
     "LANDIS_QUALITY_FLAGS",
-    "normalize_landis_meter",
     "normalize_landis_meter_reading",
 ]

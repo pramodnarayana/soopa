@@ -8,7 +8,6 @@ from seedwork.domain.types import JsonDict
 
 from ip.engine.domain.normalization.dtos import TransformationContext
 from ip.sdk import (
-    TransformerSpec,
     map_enum,
     parse_iso_datetime,
     safe_float,
@@ -88,20 +87,7 @@ def normalize_siemens_meter_reading(
     )
 
 
-# Alias for backward compatibility
-normalize_siemens_meter = normalize_siemens_meter_reading
-
-
-SIEMENS_METER_READINGS_TRANSFORMER = TransformerSpec(
-    app="siemens_energyip_ami",
-    entity="meter_readings",
-    fn=normalize_siemens_meter_reading,
-    description="Transforms raw Siemens EnergyIP meter reading JSON/dict into CanonicalMeterReadingDTO.",
-)
-
 __all__ = [
-    "SIEMENS_METER_READINGS_TRANSFORMER",
     "SIEMENS_QUALITY_FLAGS",
-    "normalize_siemens_meter",
     "normalize_siemens_meter_reading",
 ]
