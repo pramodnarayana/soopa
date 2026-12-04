@@ -14,7 +14,6 @@ import { useConnectionDetailQuery } from '../../application/use-connection-queri
 import { IpCapability } from '../../domain/capabilities';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
-import { IpTransformationsPage } from '../transformations/IpTransformationsPage';
 import { ConnectionEntitiesSyncTab } from './ConnectionEntitiesSyncTab';
 import { ConnectionOverviewTab } from './ConnectionOverviewTab';
 import { resolveConnectionOverviewExtension } from './connection-overview-extensions';
@@ -22,7 +21,6 @@ import { resolveConnectionOverviewExtension } from './connection-overview-extens
 export const ConnectionDetailTab = {
   CONNECTION: 'connection',
   ENTITIES: 'entities',
-  TRANSFORMATIONS: 'transformations',
 } as const;
 
 export type ConnectionDetailTabValue =
@@ -64,9 +62,7 @@ export function IpConnectionDetailPage({
     const resolved: ConnectionDetailTabValue =
       nextTab === ConnectionDetailTab.ENTITIES
         ? ConnectionDetailTab.ENTITIES
-        : nextTab === ConnectionDetailTab.TRANSFORMATIONS
-          ? ConnectionDetailTab.TRANSFORMATIONS
-          : ConnectionDetailTab.CONNECTION;
+        : ConnectionDetailTab.CONNECTION;
     setActionProblem(null);
     setActiveTab(resolved);
     onTabChange?.(resolved);
@@ -125,12 +121,6 @@ export function IpConnectionDetailPage({
             <TabsTrigger value={ConnectionDetailTab.ENTITIES} className={DETAIL_TAB_TRIGGER_CLASS}>
               Entities
             </TabsTrigger>
-            <TabsTrigger
-              value={ConnectionDetailTab.TRANSFORMATIONS}
-              className={DETAIL_TAB_TRIGGER_CLASS}
-            >
-              Transformations
-            </TabsTrigger>
           </TabsList>
 
           <TabsContent value={ConnectionDetailTab.CONNECTION} className="space-y-6 pt-4">
@@ -154,10 +144,6 @@ export function IpConnectionDetailPage({
               onOpenTrace={(traceId) => navigation.toTraceDetail(traceId)}
               onProblem={setActionProblem}
             />
-          </TabsContent>
-
-          <TabsContent value={ConnectionDetailTab.TRANSFORMATIONS} className="pt-4">
-            <IpTransformationsPage embedded initialConnectionId={connection.id} />
           </TabsContent>
         </Tabs>
       )}

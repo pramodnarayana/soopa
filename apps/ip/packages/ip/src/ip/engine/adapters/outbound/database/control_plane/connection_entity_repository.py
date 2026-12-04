@@ -4,17 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from config_sync.domain.checksum import compute_payload_checksum
+from config_sync.domain.enums import ConfigChangeAction
 from ip.engine.adapters.outbound.database.base_repository import GlobalSqlAlchemyRepository
 from ip.engine.adapters.outbound.database.models.control_plane import ConnectionEntityRecord
+from ip.engine.domain.config_payloads import connection_entity_to_config_payload
 from ip.engine.domain.connection.stream_schema import StreamField
+from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
 from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.replication.enums import EntitySyncFrom, EntitySyncSchedule, SyncMode
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
 )
 from seedwork.domain.types import JsonDict
+from seedwork.id_registry import SystemIdPrefix
+from seedwork.utils import generate_id
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from database.config_changelog import record_config_changelog_entry
 
 
 class SqlAlchemyConnectionEntityRepository(
@@ -65,6 +73,7 @@ class SqlAlchemyConnectionEntityRepository(
             tenant_id=record.tenant_id,
             connection_id=record.connection_id,
             stream_name=record.stream_name,
+            canonical_entity_type=record.canonical_entity_type,
             sync_mode=SyncMode(record.sync_mode),
             schedule=EntitySyncSchedule(record.schedule),
             sync_from=EntitySyncFrom(record.sync_from),
@@ -87,6 +96,7 @@ class SqlAlchemyConnectionEntityRepository(
             tenant_id=entity.tenant_id,
             connection_id=entity.connection_id,
             stream_name=entity.stream_name,
+            canonical_entity_type=entity.canonical_entity_type,
             sync_mode=entity.sync_mode.value,
             schedule=entity.schedule.value,
             sync_from=entity.sync_from.value,
@@ -109,6 +119,7 @@ class SqlAlchemyConnectionEntityRepository(
         entity: ConnectionEntity,
     ) -> None:
         """Strict explicit data mapper updating ORM record fields from Domain Aggregate."""
+        record.canonical_entity_type = entity.canonical_entity_type
         record.sync_mode = entity.sync_mode.value
         record.schedule = entity.schedule.value
         record.sync_from = entity.sync_from.value
@@ -160,6 +171,22 @@ class SqlAlchemyConnectionEntityRepository(
         records = result.scalars().all()
         return [self._to_domain_model(r) for r in records]
 
+    async def list_by_tenant(
+        self,
+        tenant_id: str,
+    ) -> Sequence[ConnectionEntity]:
+        stmt = (
+            select(ConnectionEntityRecord)
+            .where(ConnectionEntityRecord.tenant_id == tenant_id)
+            .order_by(
+                ConnectionEntityRecord.connection_id.asc(),
+                ConnectionEntityRecord.stream_name.asc(),
+            )
+        )
+        result = await self._session.execute(stmt)
+        records = result.scalars().all()
+        return [self._to_domain_model(r) for r in records]
+
     async def save(self, entity: ConnectionEntity) -> None:
         stmt = (
             select(ConnectionEntityRecord)
@@ -175,21 +202,50 @@ class SqlAlchemyConnectionEntityRepository(
 
         if existing is not None:
             self._update_record_from_domain(existing, entity)
+            persisted_entity = self._to_domain_model(existing)
         else:
             self._session.add(self._to_orm_model(entity))
+            persisted_entity = entity
 
         self._drain_events(entity, default_tenant_id=entity.tenant_id)
+        payload = connection_entity_to_config_payload(persisted_entity)
+        await record_config_changelog_entry(
+            self._session,
+            event_id=generate_id(SystemIdPrefix.GENERIC),
+            app_id=IP_CONFIG_APP_ID,
+            tenant_id=persisted_entity.tenant_id,
+            entity_type=IpConfigEntityType.CONNECTION_ENTITY.value,
+            entity_id=persisted_entity.id,
+            action=ConfigChangeAction.UPSERT.value,
+            checksum=compute_payload_checksum(payload),
+            payload=dict(payload),
+        )
         await self._session.flush()
 
     async def delete(self, entity: ConnectionEntity) -> None:
         self._drain_events(entity, default_tenant_id=entity.tenant_id)
-        await self._session.execute(
-            delete(ConnectionEntityRecord).where(
+        deleted_res = await self._session.execute(
+            delete(ConnectionEntityRecord)
+            .where(
                 ConnectionEntityRecord.tenant_id == entity.tenant_id,
                 ConnectionEntityRecord.connection_id == entity.connection_id,
                 ConnectionEntityRecord.stream_name == entity.stream_name,
             )
+            .returning(ConnectionEntityRecord.id)
         )
+        deleted_id = deleted_res.scalar_one_or_none()
+        if deleted_id is not None:
+            await record_config_changelog_entry(
+                self._session,
+                event_id=generate_id(SystemIdPrefix.GENERIC),
+                app_id=IP_CONFIG_APP_ID,
+                tenant_id=entity.tenant_id,
+                entity_type=IpConfigEntityType.CONNECTION_ENTITY.value,
+                entity_id=str(deleted_id),
+                action=ConfigChangeAction.DELETE.value,
+                checksum=compute_payload_checksum({}),
+                payload={},
+            )
         await self._session.flush()
 
 

@@ -12,6 +12,7 @@ from ip.engine.domain.connection.http_spec import (
     PaginationConfig,
 )
 from ip.engine.domain.connection.property_schema import ConnectorProperty, ConnectorPropertySchema
+from ip.engine.domain.constants import build_connector_icon_url
 
 STRIPE_PROPERTY_SCHEMA = ConnectorPropertySchema(
     app_id="stripe",
@@ -65,4 +66,5 @@ STRIPE_MANIFEST = DeclarativeManifest(
     write_actions={
         "customers": HttpActionSpec(path="/customers", method="POST"),
     },
+    icon_url=build_connector_icon_url("stripe"),
 )

@@ -47,7 +47,7 @@ from outbox.domain.constants import OutboxStatus
 from seedwork.events import EventEnvelope
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from strace.ports import TraceRepositoryPort
@@ -188,6 +188,13 @@ class SqlAlchemyIpDataPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpDataPlaneUnitO
             .on_conflict_do_nothing(index_elements=[IpDataPlaneOutboxRecord.idempotency_key])
         )
         await self.tenant_session.execute(stmt)
+
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        """Acquires a 64-bit transaction-scoped PostgreSQL advisory lock on `lock_key`."""
+        await self.tenant_session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": lock_key},
+        )
 
 
 __all__ = ["SqlAlchemyIpDataPlaneUnitOfWork", "build_ip_outbox_record_from_envelope"]

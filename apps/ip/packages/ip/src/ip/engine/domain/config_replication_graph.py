@@ -24,17 +24,23 @@ IP_REPLICATION_GRAPH: tuple[ConfigReplicationNode, ...] = (
         depends_on=(),
         include_shared=False,
     ),
+    # Layer 1: FK-dependent config entities (depend on CONNECTION)
     ConfigReplicationNode(
-        entity_type=IpConfigEntityType.MAPPING_SPEC,
-        depends_on=(),
+        entity_type=IpConfigEntityType.CONNECTION_ENTITY,
+        depends_on=(IpConfigEntityType.CONNECTION,),
         include_shared=False,
     ),
-    # Layer 1: FK-dependent config entities
     ConfigReplicationNode(
         entity_type=IpConfigEntityType.CONNECTION_POLICY,
         depends_on=(IpConfigEntityType.CONNECTION,),
         include_shared=False,
     ),
+    ConfigReplicationNode(
+        entity_type=IpConfigEntityType.MAPPING_SPEC,
+        depends_on=(IpConfigEntityType.CONNECTION,),
+        include_shared=False,
+    ),
+    # Layer 2: Stitches depend on CONNECTION and MAPPING_SPEC
     ConfigReplicationNode(
         entity_type=IpConfigEntityType.STITCH,
         depends_on=(IpConfigEntityType.CONNECTION, IpConfigEntityType.MAPPING_SPEC),

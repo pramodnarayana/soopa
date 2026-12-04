@@ -235,22 +235,20 @@ def build_workflow_trace_stage_spec(
         ),
         else_=IpTraceStatus.UNKNOWN.value,
     )
-    correlation_col = getattr(workflow_run_model_cls, "correlation_id", None)
-    corr_cols = (correlation_col,) if correlation_col is not None else ()
     return WorkflowTraceStageSpec(
         model_cls=workflow_run_model_cls,
         timestamp_col=workflow_run_model_cls.created_at,
         status_col=status_col,
-        correlation_cols=corr_cols,
+        correlation_cols=(workflow_run_model_cls.correlation_id,),
         to_attempt_row=lambda wf: TraceStageAttemptRow(
             trace_id=wf.trace_id,
-            correlation_id=getattr(wf, "correlation_id", None),
+            correlation_id=wf.correlation_id,
             status=map_workflow_status_to_trace_status(wf.status),
             primary_layer=PipelineStage.HYDRATE,
             created_at=wf.created_at,
-            replay_count=getattr(wf, "replay_count", 0),
-            parent_trace_id=getattr(wf, "parent_trace_id", None),
-            original_trace_id=getattr(wf, "original_trace_id", None),
+            replay_count=wf.replay_count,
+            parent_trace_id=wf.parent_trace_id,
+            original_trace_id=wf.original_trace_id,
         ),
     )
 

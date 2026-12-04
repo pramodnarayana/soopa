@@ -13,7 +13,11 @@ import {
 import { type ColumnDef, getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import { MoreHorizontal, Pause, Pencil, Play, Send, Trash2, Workflow } from 'lucide-react';
 import React, { useMemo } from 'react';
+import type { CatalogAppSummary } from '../../domain/catalog';
+import type { Connection } from '../../domain/connection';
 import { formatStitchConditionSummary, type Stitch, type StitchRun } from '../../domain/stitch';
+import { ConnectorIcon } from '../shared/ConnectorIcon';
+import { IpEmptyStateIllustration } from '../shared/IpEmptyStateIllustration';
 import { formatRelativeTimestamp, mapStitchRunStatusTone } from '../shared/status-mapping';
 
 export function ActiveStitchesTable({
@@ -22,6 +26,8 @@ export function ActiveStitchesTable({
   canWriteFlows = false,
   togglingStitchId = null,
   connectionNameById,
+  connectionsById,
+  catalogAppsById,
   onOpenDefinition,
   onEditStitch,
   onDeleteStitch,
@@ -33,6 +39,8 @@ export function ActiveStitchesTable({
   readonly canWriteFlows?: boolean;
   readonly togglingStitchId?: string | null;
   readonly connectionNameById?: ReadonlyMap<string, string>;
+  readonly connectionsById?: ReadonlyMap<string, Connection>;
+  readonly catalogAppsById?: ReadonlyMap<string, CatalogAppSummary>;
   readonly onOpenDefinition: (workflowId: string) => void;
   readonly onEditStitch: (stitch: Stitch) => void;
   readonly onDeleteStitch: (stitch: Stitch) => void;
@@ -90,13 +98,29 @@ export function ActiveStitchesTable({
           if (!targetId) {
             return <span className="text-muted-foreground text-xs">Dynamic</span>;
           }
-          const displayName = connectionNameById?.get(targetId);
+          const targetConn = connectionsById?.get(targetId);
+          const catalogApp = targetConn ? catalogAppsById?.get(targetConn.appId) : undefined;
+          const displayName = targetConn?.name ?? connectionNameById?.get(targetId);
           return (
-            <div className="flex flex-col gap-0.5">
-              {displayName ? (
-                <span className="text-xs font-medium text-foreground">{displayName}</span>
+            <div className="flex items-center gap-2">
+              {targetConn ? (
+                <ConnectorIcon
+                  appId={targetConn.appId}
+                  displayName={targetConn.name}
+                  iconUrl={catalogApp?.iconUrl}
+                  category={catalogApp?.category}
+                  runtimeArchitecture={catalogApp?.runtimeArchitecture}
+                  size="xs"
+                />
               ) : null}
-              <CopyableIdPill value={targetId} truncateLength={16} />
+              <div className="flex flex-col gap-0.5 min-w-0">
+                {displayName ? (
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {displayName}
+                  </span>
+                ) : null}
+                <CopyableIdPill value={targetId} truncateLength={16} />
+              </div>
             </div>
           );
         },
@@ -226,7 +250,9 @@ export function ActiveStitchesTable({
     ];
   }, [
     canWriteFlows,
+    catalogAppsById,
     connectionNameById,
+    connectionsById,
     togglingStitchId,
     onDeleteStitch,
     onDispatchEvent,
@@ -247,7 +273,7 @@ export function ActiveStitchesTable({
       isLoading={isLoading}
       dataLength={rows.length}
       ariaLabel="Active Stitches"
-      emptyIcon={<Workflow className="h-6 w-6" />}
+      emptyIcon={<IpEmptyStateIllustration variant="stitches" />}
       emptyTitle="No Stitches Match Filter"
       emptyDescription="No stitches match the current filter selection."
       onRowClick={(row) => onOpenDefinition(row.original.workflowId)}

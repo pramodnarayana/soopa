@@ -9,15 +9,16 @@ from database.router import DatabaseRouterPort
 from dependency_injector import errors as di_errors
 from dependency_injector import providers
 from fastapi import FastAPI
-from orchestration.domain.handler import HandlerExecutionScope
 from pubsub.ports.message_consumer_port import MessageConsumerPort
-from seedwork.domain.types import JsonDict
 from shttp import HttpRequestAuthenticator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ip.engine.adapters.outbound.connectors.catalog_registry import ConnectorCatalogRegistry
 from ip.engine.adapters.outbound.database.data_plane.uow import (
     SqlAlchemyIpDataPlaneUnitOfWork,
+)
+from ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter import (
+    ManagedHandlerPortsFactory,
 )
 from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
     InMemoryStitchCatalogRegistry,
@@ -40,7 +41,6 @@ from ip.engine.domain.normalization.registries import (
 from ip.engine.ports.outbound.auth_resolver_port import AuthStrategyResolverPort
 from ip.engine.ports.outbound.canonical_reader_port import CanonicalReaderPort
 from ip.engine.ports.outbound.canonical_writer_port import CanonicalWriterPort
-from ip.engine.ports.outbound.handler_ports import HandlerPorts, HandlerPortsFactory
 from ip.engine.ports.outbound.tiered_storage_port import TieredStoragePort
 from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkPort
 from ip.engine.settings import IpEngineSettings
@@ -76,7 +76,7 @@ from ip.solutions.registry_loader import (
     create_solution_handler_registry,
     register_default_stitches,
 )
-from ip.solutions.transformers.registry_loader import create_default_transformer_registry
+from ip.solutions.transformers.registry_loader import create_default_normalizer_registry
 
 SOLUTION_DOMAIN_REPOSITORY_FACTORIES: Mapping[str, DomainRepositoryFactory] = {
     ENERGY_DOMAIN_REPOSITORY_KEY.name: SqlAlchemyEnergyDomainRepository,
@@ -201,9 +201,7 @@ def configure_solution_container(container: Container) -> Container:
             entity_reader=providers.Object(entity_reader),
         )
     )
-    container.transformer_registry.override(
-        providers.Singleton(create_default_transformer_registry)
-    )
+    container.normalizer_registry.override(providers.Singleton(create_default_normalizer_registry))
     container.writer_registry.override(
         providers.Singleton(create_solution_canonical_writer_registry)
     )
@@ -211,34 +209,33 @@ def configure_solution_container(container: Container) -> Container:
         providers.Singleton(create_solution_canonical_reader_registry)
     )
     wf_def_registry = create_empty_workflow_definition_registry()
-    cached_runtime_factory: HandlerPortsFactory | None = None
-
-    def _lazy_runtime_ports_factory(
-        scope: HandlerExecutionScope, payload: JsonDict
-    ) -> HandlerPorts:
-        nonlocal cached_runtime_factory
-        if cached_runtime_factory is None:
-            cached_runtime_factory = create_ip_runtime_handler_ports_factory(
-                db_router=container.db_router(),
-                dp_uow_provider=container.dp_uow_provider(),
-                definition_registry=wf_def_registry,
-                cipher=container.cipher(),
-                payload_storage=container.payload_storage(),
-                runtime_config_registry=container.runtime_config_registry(),
-                auth_resolver=container.auth_resolver(),
-                token_refresh_lock=container.token_refresh_lock(),
-                token_refresher=container.oauth2_token_refresher(),
-                allow_private_ips=bool(container.config.allow_private_ips()),
-            )
-        return cached_runtime_factory(scope, payload)
+    managed_runtime_ports_factory = ManagedHandlerPortsFactory(
+        lazy_builder=lambda: create_ip_runtime_handler_ports_factory(
+            db_router=container.db_router(),
+            dp_uow_provider=container.dp_uow_provider(),
+            definition_registry=wf_def_registry,
+            cipher=container.cipher(),
+            payload_storage=container.payload_storage(),
+            tiered_storage=container.tiered_storage(),
+            ledger=container.outbound_delivery_ledger(),
+            runtime_config_registry=container.runtime_config_registry(),
+            auth_resolver=container.auth_resolver(),
+            token_refresh_lock=container.token_refresh_lock(),
+            token_refresher=container.oauth2_token_refresher(),
+            allow_private_ips=bool(container.config.allow_private_ips()),
+        )
+    )
 
     solution_handler_registry = create_solution_handler_registry(
         definition_registry=wf_def_registry,
-        ports_factory=_lazy_runtime_ports_factory,
+        ports_factory=managed_runtime_ports_factory,
     )
 
     container.stitch_catalog.override(providers.Singleton(create_solution_stitch_catalog))
     container.workflow_definition_registry.override(providers.Object(wf_def_registry))
+    container.runtime_handler_ports_factory.override(
+        providers.Object(managed_runtime_ports_factory)
+    )
     container.job_handler_registry.override(providers.Object(solution_handler_registry))
     return container
 
@@ -265,7 +262,7 @@ def create_solution_api_provider(
             allow_private_ips=allow_private_ips,
             entity_reader=entity_reader,
         ),
-        transformer_registry_factory=create_default_transformer_registry,
+        normalizer_registry_factory=create_default_normalizer_registry,
         reader_registry_factory=create_solution_canonical_reader_registry,
         stitch_catalog_factory=create_solution_stitch_catalog,
         workflow_definition_registry_factory=lambda: wf_def_registry,

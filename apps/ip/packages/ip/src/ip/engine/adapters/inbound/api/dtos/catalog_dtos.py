@@ -65,3 +65,4 @@ class AppSpecHttpResponse(BaseModel):
         default_factory=list, description="Dynamic form property schemas"
     )
     description: str | None = Field(None, description="Connector description")
+    icon_url: str | None = Field(None, description="Static icon asset URL")

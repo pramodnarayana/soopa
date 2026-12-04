@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from seedwork.domain.types import JsonDict
 
@@ -13,6 +14,7 @@ from ip.engine.domain.constants import (
     MAX_RETRY_AFTER_SECONDS,
     REDACTED_SECRET_VALUE,
     SENSITIVE_HTTP_HEADERS,
+    SENSITIVE_QUERY_PARAMS,
 )
 from ip.engine.domain.dispatch.enums import (
     FailureDisposition,
@@ -179,4 +181,27 @@ def classify_outbound_http_outcome(
         failure_category=OutboundFailureCategory.TERMINAL,
         disposition=FailureDisposition.FAIL,
         retry_after_seconds=None,
+    )
+
+
+def redact_sensitive_query_params(
+    url: str,
+    params: Mapping[str, str] | None = None,
+) -> str:
+    """Merges query parameters onto a URL and masks sensitive query parameter values for auditing."""
+    parts = urlsplit(url)
+    pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+    if params:
+        pairs.extend((str(k), str(v)) for k, v in params.items())
+    if not pairs:
+        return url
+    sanitized: list[tuple[str, str]] = [
+        (
+            key,
+            REDACTED_SECRET_VALUE if key.strip().lower() in SENSITIVE_QUERY_PARAMS else val,
+        )
+        for key, val in pairs
+    ]
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(sanitized), parts.fragment)
     )

@@ -11,6 +11,8 @@ import {
   FormMessage,
   FormSection,
   Input,
+  StatusBadge,
+  StatusTone,
 } from '@soopa/ui';
 import { CheckCircle2, PlugZap } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
@@ -27,6 +29,7 @@ import type { ConnectionCheckResult } from '../../domain/connection';
 import { AuthType, ConnectorPropertyKey, UNIVERSAL_SIMULATOR_APP_ID } from '../../domain/enums';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
+import { ConnectorIcon } from '../shared/ConnectorIcon';
 import { buildFailedCheckProblem, isConnectionSnapshotVerified } from './connection-preflight';
 import {
   isPropertyVisible,
@@ -65,6 +68,7 @@ type CreateConnectionFormValues = {
 
 export interface CreateConnectionSpecStepProps {
   readonly spec: AppSpec;
+  readonly iconUrl?: string | null;
   readonly defaultName: string;
   readonly onChangeConnector?: () => void;
   readonly onCancel: () => void;
@@ -73,6 +77,7 @@ export interface CreateConnectionSpecStepProps {
 
 export function CreateConnectionSpecStep({
   spec,
+  iconUrl,
   defaultName,
   onChangeConnector,
   onCancel,
@@ -297,6 +302,28 @@ export function CreateConnectionSpecStep({
             </>
           }
         >
+          <div className="flex items-center gap-3.5 rounded-xl border border-border/80 bg-muted/30 px-4 py-3">
+            <ConnectorIcon
+              appId={spec.appId}
+              displayName={spec.displayName}
+              iconUrl={spec.iconUrl ?? iconUrl}
+              category={spec.category}
+              size="lg"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-sm text-foreground">{spec.displayName}</span>
+                <StatusBadge label={spec.authType} tone={StatusTone.NEUTRAL} />
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {spec.category} · {spec.appId}
+                </span>
+              </div>
+              {spec.description ? (
+                <p className="mt-1 text-xs text-muted-foreground">{spec.description}</p>
+              ) : null}
+            </div>
+          </div>
+
           <FormField
             control={form.control}
             name="connectionName"

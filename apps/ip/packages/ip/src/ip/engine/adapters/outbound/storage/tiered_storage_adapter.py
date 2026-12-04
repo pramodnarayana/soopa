@@ -52,6 +52,9 @@ class TieredStorageAdapter(TieredStoragePort):
         )
         self._threshold_bytes = threshold_bytes
 
+    def should_offload(self, size_bytes: int) -> bool:
+        return size_bytes >= self._threshold_bytes
+
     async def store(
         self,
         tenant_id: str,

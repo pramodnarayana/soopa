@@ -26,6 +26,7 @@ export function mapConnectionEntityFromWire(wire: ConnectionEntityWire): Connect
     })),
     cursorField: wire.cursor_field,
     cursorValue: wire.cursor_value,
+    canonicalEntityType: wire.canonical_entity_type,
     recordsSyncedCount: wire.records_synced_count,
     lastSyncedAt: wire.last_synced_at,
     createdAt: wire.created_at,
@@ -51,6 +52,7 @@ export function mapAddConnectionEntityToWire(
       description: field.description,
     })),
     cursor_field: input.cursorField ?? null,
+    canonical_entity_type: input.canonicalEntityType ?? null,
   };
 }
 
@@ -72,6 +74,9 @@ export function mapUpdateConnectionEntityToWire(
   }
   if (input.isEnabled !== undefined) {
     payload.is_enabled = input.isEnabled;
+  }
+  if (input.canonicalEntityType !== undefined) {
+    payload.canonical_entity_type = input.canonicalEntityType;
   }
   return payload;
 }

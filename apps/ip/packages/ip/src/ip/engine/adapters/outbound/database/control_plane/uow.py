@@ -14,9 +14,6 @@ from ip.engine.ports.outbound.mapping_spec_repository_port import (
 )
 from ip.engine.ports.outbound.stitch_repository_port import StitchRepositoryPort
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
-from ip.engine.ports.outbound.transformation_repository_port import (
-    TransformationRepositoryPort,
-)
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 from ip.engine.ports.outbound.webhook_endpoint_repository_port import (
     WebhookEndpointRepositoryPort,
@@ -33,7 +30,6 @@ class SqlAlchemyIpControlPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpControlPlan
     connection_policies: ConnectionPolicyRepositoryPort
     entities: ConnectionEntityRepositoryPort
     sync_runs: SyncRunRepositoryPort
-    transformations: TransformationRepositoryPort
     mapping_specs: MappingSpecRepositoryPort
     stitches: StitchRepositoryPort
     webhook_endpoints: WebhookEndpointRepositoryPort
@@ -46,7 +42,6 @@ class SqlAlchemyIpControlPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpControlPlan
         connection_policies: ConnectionPolicyRepositoryPort,
         entities: ConnectionEntityRepositoryPort,
         sync_runs: SyncRunRepositoryPort,
-        transformations: TransformationRepositoryPort,
         mapping_specs: MappingSpecRepositoryPort,
         stitches: StitchRepositoryPort,
         webhook_endpoints: WebhookEndpointRepositoryPort,
@@ -57,7 +52,6 @@ class SqlAlchemyIpControlPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork, IpControlPlan
         self.connection_policies = connection_policies
         self.entities = entities
         self.sync_runs = sync_runs
-        self.transformations = transformations
         self.mapping_specs = mapping_specs
         self.stitches = stitches
         self.webhook_endpoints = webhook_endpoints

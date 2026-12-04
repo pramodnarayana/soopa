@@ -20,7 +20,6 @@ ENGINE_CORE = DomainMigrationModule(
         "normalized_records",
         "normalization_ledger",
         "normalization_rejections",
-        "normalization_shadow_diffs",
         "pending_references",
         "global_entity_map",
         "outbound_records",

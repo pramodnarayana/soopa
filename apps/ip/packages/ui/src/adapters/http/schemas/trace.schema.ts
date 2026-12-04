@@ -91,8 +91,7 @@ export const NormalizationRejectionWireSchema = z.object({
   tenant_id: z.string(),
   replica_record_id: z.string(),
   stream: z.string(),
-  transformation_id: z.string(),
-  transformation_version: z.number(),
+  normalizer_id: z.string(),
   reason_code: z.string(),
   field_path: z.string().nullable().optional().default(null),
   detail: z.string(),
@@ -115,7 +114,10 @@ export const GlobalEntityMapWireSchema = z.object({
   source_entity_id: z.string(),
   dest_connection_id: z.string().nullable().optional().default(null),
   dest_entity_id: z.string().nullable().optional().default(null),
+  natural_key: z.string().nullable().optional().default(null),
+  match_status: z.string().optional().default('AUTO_MATCHED'),
   created_at: z.string(),
+  updated_at: z.string().nullable().optional().default(null),
 });
 
 export const OutboundRecordWireSchema = z.object({

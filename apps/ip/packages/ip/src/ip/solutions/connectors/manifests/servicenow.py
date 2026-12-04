@@ -12,6 +12,7 @@ from ip.engine.domain.connection.http_spec import (
     PaginationConfig,
 )
 from ip.engine.domain.connection.property_schema import ConnectorProperty, ConnectorPropertySchema
+from ip.engine.domain.constants import build_connector_icon_url
 
 SERVICENOW_PROPERTY_SCHEMA = ConnectorPropertySchema(
     app_id="servicenow",
@@ -65,4 +66,5 @@ SERVICENOW_MANIFEST = DeclarativeManifest(
     write_actions={
         "incidents": HttpActionSpec(path="/table/incident", method="POST"),
     },
+    icon_url=build_connector_icon_url("servicenow"),
 )

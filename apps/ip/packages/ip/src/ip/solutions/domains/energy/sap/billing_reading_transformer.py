@@ -11,7 +11,7 @@ from ip.engine.domain.normalization.dtos import (
     TransformationResult,
 )
 from ip.engine.domain.normalization.enums import NormalizationRejectionReason
-from ip.engine.ports.outbound.transformer_port import TransformerPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerPort
 from ip.solutions.domains.energy.building_blocks.common import is_valid_iso_timestamp
 from ip.solutions.domains.energy.canonical import (
     EnergyEntityType,
@@ -23,22 +23,18 @@ from ip.solutions.domains.numeric import (
 )
 
 
-class SapBillingReadingTransformer(TransformerPort):
-    """Dedicated pure transformer for SAP IS-U / HANA billing determinants and readings."""
+class SapBillingReadingNormalizer(StreamNormalizerPort):
+    """Unversioned pure normalizer for SAP IS-U / HANA billing determinants and readings."""
 
     @property
-    def transformation_id(self) -> str:
+    def normalizer_id(self) -> str:
         return "energy.sap_billing_reading"
-
-    @property
-    def transformation_version(self) -> int:
-        return 1
 
     @property
     def target_types(self) -> tuple[str, ...]:
         return (EnergyEntityType.MDM_BILLING_READING.value,)
 
-    def transform(
+    def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
         payload = replica.data
@@ -148,4 +144,4 @@ class SapBillingReadingTransformer(TransformerPort):
         )
 
 
-__all__ = ["SapBillingReadingTransformer"]
+__all__ = ["SapBillingReadingNormalizer"]

@@ -17,6 +17,7 @@ from ip.engine.domain.connection.enums import (
     EngineConnectorId,
     PropertyType,
 )
+from ip.engine.domain.constants import build_connector_icon_url
 from ip.engine.domain.dispatch.enums import FailureDisposition
 from ip.engine.domain.exceptions import (
     ConnectionCheckError,
@@ -71,6 +72,7 @@ class KafkaConnector(BaseConnector):
             auth_type=AuthType.NO_AUTH,
             description="Enterprise distributed streaming message broker connector for high-throughput event streaming.",
             connector_type=ConnectorArchitectureType.NATIVE_PROTOCOL,
+            icon_url=build_connector_icon_url(EngineConnectorId.KAFKA.value),
         )
 
     def __init__(
@@ -95,6 +97,7 @@ class KafkaConnector(BaseConnector):
             auth_type=AuthType.NO_AUTH.value,
             category=CatalogCategory.MESSAGING.value,
             description="Enterprise distributed event streaming connector for Apache Kafka and Confluent Platform.",
+            icon_url=build_connector_icon_url(EngineConnectorId.KAFKA.value),
             properties=(
                 ConnectorPropertyDTO(
                     name="bootstrap_servers",

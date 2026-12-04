@@ -94,6 +94,8 @@ async def _resolve_or_create_canonical_id(
             source_entity_id=existing.source_entity_id,
             dest_connection_id=existing.dest_connection_id,
             dest_entity_id=existing.dest_entity_id,
+            natural_key=existing.natural_key,
+            match_status=existing.match_status,
             created_at=existing.created_at,
         )
         await uow.entity_maps.save(updated_gem)
@@ -110,6 +112,18 @@ async def _resolve_or_create_canonical_id(
     )
     await uow.entity_maps.save(gem)
     return gem.canonical_id
+
+
+def _parse_quality_flag(raw: object) -> str:
+    if isinstance(raw, bool):
+        return (
+            MeterReadingQualityFlag.ESTIMATED.value
+            if raw
+            else MeterReadingQualityFlag.VALIDATED.value
+        )
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return MeterReadingQualityFlag.VALIDATED.value
 
 
 class SqlAlchemyMeterReadingCanonicalWriter(CanonicalWriterPort):
@@ -132,8 +146,7 @@ class SqlAlchemyMeterReadingCanonicalWriter(CanonicalWriterPort):
         fields: JsonDict,
         extensions: JsonDict,
         trace_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         replica_id: str,
         replica_version: int,
         correlation_id: str | None = None,
@@ -163,8 +176,8 @@ class SqlAlchemyMeterReadingCanonicalWriter(CanonicalWriterPort):
                 replay_count=replay_count,
                 source_connection_id=connection_id,
                 source_replica_id=replica_id,
-                transformation_id=transformation_id,
-                transformation_version=transformation_version,
+                normalizer_id=normalizer_id,
+                source_id=source_id,
                 meter_serial_number=str(fields.get("meter_serial_number") or source_id),
                 service_point_id=_parse_optional_str(fields.get("service_point_id")),
                 reading_timestamp=_parse_iso_datetime(fields.get("reading_timestamp")),
@@ -172,9 +185,7 @@ class SqlAlchemyMeterReadingCanonicalWriter(CanonicalWriterPort):
                 kwh_delivered=_parse_float(fields.get("kwh_delivered"), 0.0),
                 kwh_received=_parse_float(fields.get("kwh_received"), 0.0),
                 voltage_avg=_parse_optional_float(fields.get("voltage_avg")),
-                quality_flag=str(
-                    fields.get("quality_flag") or MeterReadingQualityFlag.VALIDATED.value
-                ),
+                quality_flag=_parse_quality_flag(fields.get("quality_flag")),
                 recorded_at=datetime.now(UTC),
             )
             await repo.save_meter_reading(reading_dto)
@@ -185,8 +196,7 @@ class SqlAlchemyMeterReadingCanonicalWriter(CanonicalWriterPort):
             connection_id=connection_id,
             canonical_id=canonical_id,
             source_id=source_id,
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
+            normalizer_id=normalizer_id,
             trace_id=trace_id,
         )
 
@@ -303,8 +313,7 @@ class SqlAlchemyServicePointCanonicalWriter(CanonicalWriterPort):
         fields: JsonDict,
         extensions: JsonDict,
         trace_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         replica_id: str,
         replica_version: int,
         correlation_id: str | None = None,
@@ -334,8 +343,7 @@ class SqlAlchemyServicePointCanonicalWriter(CanonicalWriterPort):
                 replay_count=replay_count,
                 source_connection_id=connection_id,
                 source_replica_id=replica_id,
-                transformation_id=transformation_id,
-                transformation_version=transformation_version,
+                normalizer_id=normalizer_id,
                 service_point_external_id=str(fields.get("service_point_external_id") or source_id),
                 meter_serial_number=_parse_optional_str(fields.get("meter_serial_number")),
                 customer_external_id=_parse_optional_str(fields.get("customer_external_id")),
@@ -352,8 +360,7 @@ class SqlAlchemyServicePointCanonicalWriter(CanonicalWriterPort):
             connection_id=connection_id,
             canonical_id=canonical_id,
             source_id=source_id,
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
+            normalizer_id=normalizer_id,
             trace_id=trace_id,
         )
 
@@ -451,8 +458,7 @@ class SqlAlchemyBillingReadingCanonicalWriter(CanonicalWriterPort):
         fields: JsonDict,
         extensions: JsonDict,
         trace_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         replica_id: str,
         replica_version: int,
         correlation_id: str | None = None,
@@ -486,16 +492,13 @@ class SqlAlchemyBillingReadingCanonicalWriter(CanonicalWriterPort):
                 replay_count=replay_count,
                 source_connection_id=connection_id,
                 source_replica_id=replica_id,
-                transformation_id=transformation_id,
-                transformation_version=transformation_version,
+                normalizer_id=normalizer_id,
                 reading_id=reading_id,
                 meter_serial_number=meter_serial,
                 service_point_id=_parse_optional_str(fields.get("service_point_id")),
                 reading_timestamp=_parse_iso_datetime(fields.get("reading_timestamp")),
                 kwh_delivered=_parse_float(fields.get("kwh_delivered"), 0.0),
-                quality_flag=str(
-                    fields.get("quality_flag") or MeterReadingQualityFlag.VALIDATED.value
-                ),
+                quality_flag=_parse_quality_flag(fields.get("quality_flag")),
                 recorded_at=datetime.now(UTC),
             )
             await repo.save_billing_reading(billing_dto)
@@ -506,8 +509,7 @@ class SqlAlchemyBillingReadingCanonicalWriter(CanonicalWriterPort):
             connection_id=connection_id,
             canonical_id=canonical_id,
             source_id=source_id,
-            transformation_id=transformation_id,
-            transformation_version=transformation_version,
+            normalizer_id=normalizer_id,
             trace_id=trace_id,
         )
 

@@ -12,7 +12,13 @@ from seedwork.domain.types import JsonDict
 from seedwork.utils import generate_id
 from strace.domain import TracedAggregateRoot, TraceReplayMetadata
 
-from ip.engine.domain.constants import IpIdPrefix
+from ip.engine.domain.constants import (
+    MAX_OUTBOUND_HTTP_METHOD_LENGTH,
+    MAX_OUTBOUND_IDEMPOTENCY_KEY_LENGTH,
+    MAX_OUTBOUND_STREAM_NAME_LENGTH,
+    MAX_OUTBOUND_TARGET_URL_LENGTH,
+    IpIdPrefix,
+)
 from ip.engine.domain.dispatch.classifier import redact_sensitive_headers
 from ip.engine.domain.dispatch.enums import (
     HttpWriteOperation,
@@ -112,7 +118,7 @@ class OutboundRecord(TracedAggregateRoot):
             app_id=app_id,
             stream_name=stream_name,
             operation=operation,
-            idempotency_key=idempotency_key,
+            idempotency_key=idempotency_key or record_id,
             external_record_id=external_record_id,
             target_url=target_url,
             http_method=http_method,
@@ -140,6 +146,9 @@ class OutboundRecord(TracedAggregateRoot):
             )
         )
 
+        sanitized_dispatch = redact_sensitive_headers(
+            dispatch_headers if dispatch_headers is not None else request_headers
+        )
         record.add_domain_event(
             OutboundRecordCreatedEvent(
                 record_id=record_id,
@@ -154,12 +163,96 @@ class OutboundRecord(TracedAggregateRoot):
                 stream_name=stream_name,
                 status=str(status),
                 response_status_code=None,
-                dispatch_headers=(
-                    {str(k): str(v) for k, v in dispatch_headers.items()}
-                    if dispatch_headers is not None
-                    else {str(k): str(v) for k, v in (request_headers or {}).items()}
-                ),
+                dispatch_headers={str(k): str(v) for k, v in sanitized_dispatch.items()},
                 conflict_strategy=conflict_strategy,
+            )
+        )
+        return record
+
+    @classmethod
+    def create_in_flight(
+        cls,
+        *,
+        tenant_id: str,
+        connection_id: str,
+        app_id: str,
+        stream_name: str,
+        target_url: str,
+        http_method: str,
+        payload_bytes: bytes,
+        is_inlined: bool,
+        trace_id: str,
+        operation: str = HttpWriteOperation.UPSERT.value,
+        idempotency_key: str | None = None,
+        external_record_id: str | None = None,
+        correlation_id: str | None = None,
+        parent_trace_id: str | None = None,
+        original_trace_id: str | None = None,
+        replay_count: int = 0,
+        request_headers: JsonDict | None = None,
+        request_body: JsonDict | None = None,
+        request_s3_key: str | None = None,
+        attempt_number: int = 1,
+        conflict_strategy: str = OutboundConflictStrategy.FAIL.value,
+        causation_depth: int = 0,
+        sent_at: datetime | None = None,
+    ) -> OutboundRecord:
+        """Creates an IN_FLIGHT outbound intent ledger record for direct handler delivery.
+
+        Records the DISPATCH_PENDING trace event without emitting `OutboundRecordCreatedEvent`
+        into the outbox, preventing duplicate async redelivery by `ip-delivery-worker`.
+        """
+        record_id = generate_id(cls.ID_PREFIX)
+        size_bytes = len(payload_bytes)
+        sha256_hash = compute_request_sha256(payload_bytes)
+        bounded_stream = stream_name[:MAX_OUTBOUND_STREAM_NAME_LENGTH]
+        bounded_target_url = target_url[:MAX_OUTBOUND_TARGET_URL_LENGTH]
+        bounded_http_method = http_method[:MAX_OUTBOUND_HTTP_METHOD_LENGTH]
+        bounded_idempotency_key = (
+            idempotency_key[:MAX_OUTBOUND_IDEMPOTENCY_KEY_LENGTH]
+            if idempotency_key is not None
+            else None
+        )
+
+        record = cls(
+            id=record_id,
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            correlation_id=correlation_id,
+            parent_trace_id=parent_trace_id,
+            original_trace_id=original_trace_id,
+            replay_count=replay_count,
+            connection_id=connection_id,
+            app_id=app_id,
+            stream_name=bounded_stream,
+            operation=operation,
+            idempotency_key=bounded_idempotency_key,
+            external_record_id=external_record_id,
+            target_url=bounded_target_url,
+            http_method=bounded_http_method,
+            request_headers=redact_sensitive_headers(request_headers),
+            request_body=request_body if is_inlined else None,
+            request_s3_key=request_s3_key if not is_inlined else None,
+            request_size_bytes=size_bytes,
+            request_sha256=sha256_hash,
+            attempt_number=attempt_number,
+            conflict_strategy=conflict_strategy,
+            causation_depth=causation_depth,
+            status=OutboundDispatchStatus.IN_FLIGHT,
+            sent_at=sent_at or datetime.now(UTC),
+        )
+
+        record.add_trace_event(
+            IpTraceEvent.create(
+                tenant_id=tenant_id,
+                trace_id=trace_id,
+                correlation_id=correlation_id,
+                event_type=IpTraceEventType.DISPATCH_PENDING.value,
+                stage=PipelineStage.DELIVER,
+                status=TraceEventStatus.SUCCESS,
+                summary_message=(
+                    f"Initiating outbound delivery to {bounded_http_method} {bounded_target_url}."
+                ),
             )
         )
         return record
@@ -173,9 +266,9 @@ class OutboundRecord(TracedAggregateRoot):
     ) -> None:
         """Updates wire-level request metadata resolved by the destination connector."""
         if target_url:
-            self.target_url = target_url
+            self.target_url = target_url[:MAX_OUTBOUND_TARGET_URL_LENGTH]
         if http_method:
-            self.http_method = http_method
+            self.http_method = http_method[:MAX_OUTBOUND_HTTP_METHOD_LENGTH]
         if request_headers is not None:
             self.request_headers = redact_sensitive_headers(request_headers)
 

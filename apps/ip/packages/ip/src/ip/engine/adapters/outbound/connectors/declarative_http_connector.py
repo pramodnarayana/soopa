@@ -103,7 +103,10 @@ class DeclarativeHttpConnector(BaseConnector):
         return self._manifest.app_id
 
     def spec(self) -> AppSpecDTO:
-        return schema_to_app_spec_dto(self._manifest.property_schema)
+        return schema_to_app_spec_dto(
+            self._manifest.property_schema,
+            icon_url=self._manifest.icon_url,
+        )
 
     def _validate_url(
         self, url: str

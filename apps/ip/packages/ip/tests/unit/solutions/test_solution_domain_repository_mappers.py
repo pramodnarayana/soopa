@@ -45,7 +45,7 @@ def test_ip_solution_domain_repositories_have_explicit_bidirectional_mappers() -
     trace_id = generate_id(IpIdPrefix.TRACE.value)
     connection_id = generate_id(IpIdPrefix.CONNECTION.value)
     replica_id = generate_id(IpIdPrefix.REPLICA.value)
-    tx_id = generate_id(IpIdPrefix.TRANSFORMATION.value)
+    norm_id = "energy.ami_meter_reading"
     sp_id = generate_id(EnergyIdPrefix.MDM_SERVICE_POINT.value)
     mr_id = generate_id(EnergyIdPrefix.MDM_READING.value)
     load_id = generate_id(TmsIdPrefix.TMS_LOAD.value)
@@ -61,8 +61,7 @@ def test_ip_solution_domain_repositories_have_explicit_bidirectional_mappers() -
         replay_count=0,
         source_connection_id=connection_id,
         source_replica_id=replica_id,
-        transformation_id=tx_id,
-        transformation_version=1,
+        normalizer_id=norm_id,
         meter_serial_number="MTR-100",
         service_point_id=sp_id,
         reading_timestamp=now,
@@ -86,8 +85,7 @@ def test_ip_solution_domain_repositories_have_explicit_bidirectional_mappers() -
         replay_count=0,
         source_connection_id=connection_id,
         source_replica_id=replica_id,
-        transformation_id=tx_id,
-        transformation_version=1,
+        normalizer_id="energy.ami_service_point",
         service_point_external_id="SP-EXT-1",
         meter_serial_number="MTR-100",
         customer_external_id="CUST-1",
@@ -117,8 +115,7 @@ def test_ip_solution_domain_repositories_have_explicit_bidirectional_mappers() -
         kwh_delivered=14.5,
         quality_flag="VALIDATED",
         recorded_at=now,
-        transformation_id=tx_id,
-        transformation_version=1,
+        normalizer_id="energy.sap_billing_reading",
     )
     br_orm = SqlAlchemyEnergyDomainRepository._to_billing_reading_orm(billing_dto)
     assert SqlAlchemyEnergyDomainRepository._to_billing_reading_dto(br_orm) == billing_dto
@@ -199,8 +196,7 @@ async def test_ip_solution_domain_repositories_round_trip_persistence() -> None:
                 replay_count=2,
                 source_connection_id="ip_conn_itron",
                 source_replica_id="ip_rep_sp_1",
-                transformation_id="energy.ami_service_point",
-                transformation_version=1,
+                normalizer_id="energy.ami_service_point",
                 service_point_external_id="SP-EXT-RT-1",
                 meter_serial_number="MTR-RT-1",
                 customer_external_id="CUST-RT-1",
@@ -221,8 +217,7 @@ async def test_ip_solution_domain_repositories_round_trip_persistence() -> None:
                 replay_count=1,
                 source_connection_id="ip_conn_itron",
                 source_replica_id="ip_rep_mr_1",
-                transformation_id="energy.ami_meter_reading",
-                transformation_version=2,
+                normalizer_id="energy.ami_meter_reading",
                 meter_serial_number="MTR-RT-1",
                 service_point_id="SP-EXT-RT-1",
                 reading_timestamp=reading_ts,
@@ -259,7 +254,7 @@ async def test_ip_solution_domain_repositories_round_trip_persistence() -> None:
             assert persisted_mr.kwh_received == 0.5
             assert persisted_mr.voltage_avg == 241.0
             assert persisted_mr.quality_flag == "VALIDATED"
-            assert persisted_mr.transformation_version == 2
+            assert persisted_mr.normalizer_id == "energy.ami_meter_reading"
             assert persisted_mr.replay_count == 1
 
             billing_dto = CanonicalBillingReadingDTO(
@@ -272,8 +267,7 @@ async def test_ip_solution_domain_repositories_round_trip_persistence() -> None:
                 replay_count=1,
                 source_connection_id="ip_conn_sap",
                 source_replica_id="ip_rep_br_1",
-                transformation_id="energy.sap_billing_reading",
-                transformation_version=1,
+                normalizer_id="energy.sap_billing_reading",
                 reading_id="BILL-RT-1",
                 meter_serial_number="MTR-RT-1",
                 service_point_id=None,

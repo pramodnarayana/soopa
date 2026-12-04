@@ -12,10 +12,13 @@ from seedwork.utils import generate_id
 from structlog.typing import FilteringBoundLogger
 
 from ip.engine.application.use_cases.stitch.responses import StitchSummaryDTO, to_stitch_dto
-from ip.engine.domain.connection.enums import ConnectionStatus
+from ip.engine.application.use_cases.stitch.validation import (
+    validate_built_in_mapped_delivery_requirements,
+    validate_mapping_spec_in_uow,
+    validate_target_connection_in_uow,
+)
 from ip.engine.domain.enums import IpIdPrefix
 from ip.engine.domain.exceptions import (
-    ConnectionNotFoundError,
     HandlerNotFoundError,
     InvalidConnectionConfigError,
     IpError,
@@ -82,42 +85,36 @@ class RegisterStitchUseCase:
         uow: IpControlPlaneUnitOfWorkPort,
         *,
         tenant_id: str,
+        canonical_event_type: str,
+        target_workflow_id: str,
         target_connection_id: str | None,
         mapping_spec_id: str | None,
     ) -> Result[None, IpError]:
+        built_in_res = validate_built_in_mapped_delivery_requirements(
+            target_workflow_id=target_workflow_id,
+            target_connection_id=target_connection_id,
+            mapping_spec_id=mapping_spec_id,
+        )
+        if built_in_res.is_err:
+            return built_in_res
         if target_connection_id is not None:
-            conn = await uow.connections.get_by_id(target_connection_id)
-            if conn is None or conn.tenant_id != tenant_id:
-                return Result.err(ConnectionNotFoundError.for_id(target_connection_id))
-            if conn.status != ConnectionStatus.ACTIVE:
-                return Result.err(
-                    IpError(
-                        code=IpErrorCode.VALIDATION_FAILED,
-                        message=(
-                            f"Target connection '{target_connection_id}' is not ACTIVE "
-                            f"(current status: {conn.status.value})."
-                        ),
-                        http_status=422,
-                        details={
-                            "target_connection_id": target_connection_id,
-                            "status": conn.status.value,
-                        },
-                    )
-                )
+            conn_res = await validate_target_connection_in_uow(
+                uow,
+                tenant_id=tenant_id,
+                target_connection_id=target_connection_id,
+            )
+            if conn_res.is_err:
+                return conn_res
         if mapping_spec_id is not None:
-            spec = await uow.mapping_specs.get_by_id(
+            spec_res = await validate_mapping_spec_in_uow(
+                uow,
                 tenant_id=tenant_id,
                 mapping_spec_id=mapping_spec_id,
+                canonical_event_type=canonical_event_type,
+                target_connection_id=target_connection_id,
             )
-            if spec is None:
-                return Result.err(
-                    IpError(
-                        code=IpErrorCode.VALIDATION_FAILED,
-                        message=f"MappingSpec '{mapping_spec_id}' not found for tenant.",
-                        http_status=404,
-                        details={"mapping_spec_id": mapping_spec_id, "tenant_id": tenant_id},
-                    )
-                )
+            if spec_res.is_err:
+                return spec_res
         return Result.ok(None)
 
     @staticmethod
@@ -197,6 +194,8 @@ class RegisterStitchUseCase:
                 ref_res = await self._validate_references_in_uow(
                     self._uow,
                     tenant_id=stitch.tenant_id,
+                    canonical_event_type=stitch.canonical_event_type,
+                    target_workflow_id=stitch.target_workflow_id,
                     target_connection_id=stitch.target_connection_id,
                     mapping_spec_id=stitch.mapping_spec_id,
                 )
@@ -206,6 +205,13 @@ class RegisterStitchUseCase:
                 await self._uow.stitches.save(stitch)
                 await self._uow.commit()
             return Result.ok(None)
+        built_in_res = validate_built_in_mapped_delivery_requirements(
+            target_workflow_id=stitch.target_workflow_id,
+            target_connection_id=stitch.target_connection_id,
+            mapping_spec_id=stitch.mapping_spec_id,
+        )
+        if built_in_res.is_err:
+            return built_in_res
         if explicit_stitch_id is not None:
             return self._check_collision_in_catalog(
                 stitch_id=stitch.id,

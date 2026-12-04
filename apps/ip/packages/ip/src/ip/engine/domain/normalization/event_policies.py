@@ -53,12 +53,46 @@ class FusedInMemoryEventPolicy:
         return captured
 
 
+class VersionMonotonicIdempotencyPolicy:
+    """Skips already-processed replica versions on live ingest while allowing explicit replays."""
+
+    def should_skip(
+        self,
+        *,
+        latest_version: int | None,
+        replica_version: int,
+        replay_count: int,
+    ) -> bool:
+        if replay_count > 0:
+            return False
+        return latest_version is not None and latest_version >= replica_version
+
+
+class ReprocessIdempotencyPolicy:
+    """Always executes L3 normalization (used by explicit stream backfills)."""
+
+    def should_skip(
+        self,
+        *,
+        latest_version: int | None,
+        replica_version: int,
+        replay_count: int,
+    ) -> bool:
+        return False
+
+
 STANDALONE_OUTBOX_EVENT_POLICY = StandaloneOutboxEventPolicy()
 FUSED_IN_MEMORY_EVENT_POLICY = FusedInMemoryEventPolicy()
+VERSION_MONOTONIC_IDEMPOTENCY_POLICY = VersionMonotonicIdempotencyPolicy()
+REPROCESS_IDEMPOTENCY_POLICY = ReprocessIdempotencyPolicy()
 
 __all__ = [
     "FUSED_IN_MEMORY_EVENT_POLICY",
+    "REPROCESS_IDEMPOTENCY_POLICY",
     "STANDALONE_OUTBOX_EVENT_POLICY",
+    "VERSION_MONOTONIC_IDEMPOTENCY_POLICY",
     "FusedInMemoryEventPolicy",
+    "ReprocessIdempotencyPolicy",
     "StandaloneOutboxEventPolicy",
+    "VersionMonotonicIdempotencyPolicy",
 ]

@@ -52,6 +52,7 @@ class CanonicalMeterReadingDTO:
     trace_id: str = field(default_factory=lambda: generate_id("trace"))
     source_connection_id: str = "conn_default"
     source_replica_id: str = "rep_default"
+    source_id: str = ""
     meter_serial_number: str = ""
     service_point_id: str | None = None
     reading_timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -61,8 +62,7 @@ class CanonicalMeterReadingDTO:
     voltage_avg: float | None = None
     quality_flag: str = MeterReadingQualityFlag.VALIDATED.value
     recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    transformation_id: str = "energy.ami_meter_reading"
-    transformation_version: int = 1
+    normalizer_id: str = "energy.ami_meter_reading"
     correlation_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
@@ -76,6 +76,7 @@ class CanonicalMeterReadingDTO:
         source_connection_id: str = "conn_default",
         source_replica_id: str = "rep_default",
         meter_serial_number: str = "",
+        source_id: str | None = None,
         service_point_id: str | None = None,
         reading_timestamp: datetime | None = None,
         interval_minutes: int = 15,
@@ -84,8 +85,7 @@ class CanonicalMeterReadingDTO:
         voltage_avg: float | None = None,
         quality_flag: str = MeterReadingQualityFlag.VALIDATED.value,
         recorded_at: datetime | None = None,
-        transformation_id: str = "energy.ami_meter_reading",
-        transformation_version: int = 1,
+        normalizer_id: str = "energy.ami_meter_reading",
         correlation_id: str | None = None,
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
@@ -106,6 +106,7 @@ class CanonicalMeterReadingDTO:
         object.__setattr__(self, "trace_id", effective_trace)
         object.__setattr__(self, "source_connection_id", source_connection_id)
         object.__setattr__(self, "source_replica_id", source_replica_id)
+        object.__setattr__(self, "source_id", source_id if source_id else meter_serial_number)
         object.__setattr__(self, "meter_serial_number", meter_serial_number)
         object.__setattr__(self, "service_point_id", service_point_id)
         object.__setattr__(self, "reading_timestamp", effective_ts)
@@ -115,8 +116,7 @@ class CanonicalMeterReadingDTO:
         object.__setattr__(self, "voltage_avg", voltage_avg)
         object.__setattr__(self, "quality_flag", effective_quality)
         object.__setattr__(self, "recorded_at", recorded_at or datetime.now(UTC))
-        object.__setattr__(self, "transformation_id", transformation_id)
-        object.__setattr__(self, "transformation_version", transformation_version)
+        object.__setattr__(self, "normalizer_id", normalizer_id)
         object.__setattr__(self, "correlation_id", correlation_id)
         object.__setattr__(self, "parent_trace_id", parent_trace_id)
         object.__setattr__(self, "original_trace_id", original_trace_id)
@@ -152,8 +152,7 @@ class CanonicalServicePointDTO:
     grid_region: str | None
     status: str
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    transformation_id: str = "energy.ami_service_point"
-    transformation_version: int = 1
+    normalizer_id: str = "energy.ami_service_point"
     correlation_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
@@ -176,8 +175,7 @@ class CanonicalBillingReadingDTO:
     recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     service_point_id: str | None = None
     quality_flag: str = MeterReadingQualityFlag.VALIDATED.value
-    transformation_id: str = "energy.sap_billing_reading"
-    transformation_version: int = 1
+    normalizer_id: str = "energy.sap_billing_reading"
     correlation_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
@@ -200,8 +198,7 @@ class CanonicalOutageEventDTO:
     affected_customers: int
     recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     service_point_id: str | None = None
-    transformation_id: str = "energy.outage_event"
-    transformation_version: int = 1
+    normalizer_id: str = "energy.outage_event"
     correlation_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None

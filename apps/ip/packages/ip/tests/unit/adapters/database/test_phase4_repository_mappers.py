@@ -114,8 +114,8 @@ def test_global_entity_map_repository_bidirectional_mapper() -> None:
         dest_entity_id="DST_02",
         created_at=now,
     )
-    SqlAlchemyGlobalEntityMapRepository._update_record_from_domain(gem_orm, updated_gem)
-    updated_gem_round_trip = SqlAlchemyGlobalEntityMapRepository._to_domain_model(gem_orm)
+    updated_orm = SqlAlchemyGlobalEntityMapRepository._to_orm_model(updated_gem)
+    updated_gem_round_trip = SqlAlchemyGlobalEntityMapRepository._to_domain_model(updated_orm)
     assert updated_gem_round_trip.canonical_id == updated_canonical_id
     assert updated_gem_round_trip.trace_id == updated_trace_id
     assert updated_gem_round_trip.parent_trace_id == trace_id

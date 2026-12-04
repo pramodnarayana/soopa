@@ -126,6 +126,7 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=64), nullable=False),
         sa.Column("connection_id", sa.String(length=64), nullable=False),
         sa.Column("stream_name", sa.String(length=128), nullable=False),
+        sa.Column("canonical_entity_type", sa.String(length=128), nullable=True),
         sa.Column(
             "sync_mode",
             sa.String(length=32),
@@ -269,47 +270,6 @@ def upgrade() -> None:
     )
 
     op.create_table(
-        "transformations",
-        sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
-        sa.Column("connection_id", sa.String(length=64), nullable=False),
-        sa.Column("stream", sa.String(length=128), nullable=False),
-        sa.Column("transformation_id", sa.String(length=128), nullable=False),
-        sa.Column(
-            "transformation_version",
-            sa.Integer(),
-            server_default=sa.text("1"),
-            nullable=False,
-        ),
-        sa.Column("shadow_transformation_version", sa.Integer(), nullable=True),
-        sa.Column(
-            "mode",
-            sa.String(length=32),
-            server_default="ACTIVE",
-            nullable=False,
-        ),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["connection_id"],
-            ["ip.connections.id"],
-            ondelete="CASCADE",
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "tenant_id", "connection_id", "stream", name="uq_ip_transformation_stream"
-        ),
-        schema="ip",
-    )
-    op.create_index(
-        "ix_ip_transformations_conn",
-        "transformations",
-        ["connection_id"],
-        unique=False,
-        schema="ip",
-    )
-
-    op.create_table(
         "mapping_specs",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=64), nullable=False),
@@ -318,12 +278,6 @@ def upgrade() -> None:
         sa.Column("source_type", sa.String(length=128), nullable=False),
         sa.Column("target_connection_id", sa.String(length=64), nullable=False),
         sa.Column("target_entity_name", sa.String(length=128), nullable=False),
-        sa.Column(
-            "version",
-            sa.Integer(),
-            server_default=sa.text("1"),
-            nullable=False,
-        ),
         sa.Column(
             "rules",
             postgresql.JSONB(astext_type=sa.Text()),
@@ -346,10 +300,10 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
             "tenant_id",
+            "source_type",
             "target_connection_id",
             "target_entity_name",
-            "version",
-            name="uq_ip_mapping_specs_tenant_target_version",
+            name="uq_ip_mapping_specs_tenant_target",
         ),
         schema="ip",
     )
@@ -666,13 +620,6 @@ def downgrade() -> None:
         if_exists=True,
     )
     op.drop_table("mapping_specs", schema="ip", if_exists=True)
-    op.drop_index(
-        "ix_ip_transformations_conn",
-        table_name="transformations",
-        schema="ip",
-        if_exists=True,
-    )
-    op.drop_table("transformations", schema="ip", if_exists=True)
     op.drop_index(
         "idx_ip_sync_runs_status",
         table_name="sync_runs",

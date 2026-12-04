@@ -2,22 +2,17 @@
  * Domain types for declarative Field Mapping Specs connecting canonical events to wire schemas.
  */
 
-export const MappingSpecRuleType = {
-  DIRECT: 'DIRECT',
-  CONSTANT: 'CONSTANT',
-  EXPRESSION: 'EXPRESSION',
-  IGNORE: 'IGNORE',
-} as const;
+import { MappingRuleType, type MappingRuleTypeValue } from './field-mapping';
 
-export type MappingSpecRuleTypeValue =
-  (typeof MappingSpecRuleType)[keyof typeof MappingSpecRuleType];
+export const MappingSpecRuleType = MappingRuleType;
+export type MappingSpecRuleTypeValue = MappingRuleTypeValue;
 
 export interface MappingSpecRule {
   readonly targetField: string;
   readonly ruleType: MappingSpecRuleTypeValue;
   readonly sourceField?: string | null;
   readonly constantValue?: string | number | boolean | null;
-  readonly expression?: string | null;
+  readonly gemEntityDomain?: string | null;
 }
 
 export interface MappingSpec {
@@ -28,7 +23,6 @@ export interface MappingSpec {
   readonly sourceType: string;
   readonly targetConnectionId: string;
   readonly targetEntityName: string;
-  readonly version: number;
   readonly rules: readonly MappingSpecRule[];
   readonly isActive: boolean;
 }
@@ -47,4 +41,23 @@ export interface SaveMappingSpecInput {
 export interface ListMappingSpecsFilter {
   readonly sourceType?: string;
   readonly targetConnectionId?: string;
+}
+
+export interface PreviewMappingSpecInput {
+  readonly rules: readonly MappingSpecRule[];
+  readonly samplePayload: Record<string, unknown>;
+  readonly gemSampleOverrides?: Readonly<Record<string, string>>;
+  readonly sourceConnectionId?: string | null;
+  readonly targetConnectionId?: string | null;
+}
+
+export interface UnresolvedGemField {
+  readonly targetField: string;
+  readonly entityDomain: string;
+  readonly sourceValue: string;
+}
+
+export interface PreviewMappingSpecResult {
+  readonly projectedPayload: Record<string, unknown>;
+  readonly unresolvedGemFields: readonly UnresolvedGemField[];
 }

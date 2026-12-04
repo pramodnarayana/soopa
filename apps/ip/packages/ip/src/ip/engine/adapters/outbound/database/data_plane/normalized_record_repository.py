@@ -17,7 +17,7 @@ from ip.engine.ports.outbound.normalized_record_repository_port import (
     NormalizedRecordRepositoryPort,
 )
 from seedwork.domain.types import JsonValue
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -124,7 +124,130 @@ class SqlAlchemyNormalizedRecordRepository(
             .order_by(NormalizedRecordModel.normalized_at.desc())
         )
         result = await self._session.execute(stmt)
+        records = [self._to_domain_model(orm) for orm in result.scalars().all()]
+        if self._reader_registry is None:
+            return records
+
+        reader = self._reader_registry.get(canonical_type)
+        if reader is None:
+            return records
+        domain_recs = await reader.list_by_source(
+            self._session,
+            tenant_id=tenant_id,
+            source_id=source_id,
+            connection_id=connection_id,
+        )
+        if not domain_recs:
+            return records
+        seen_ids = {r.id for r in records}
+        merged = list(records)
+        for rec in domain_recs:
+            if rec.id not in seen_ids:
+                seen_ids.add(rec.id)
+                merged.append(rec)
+        epoch_min = datetime.min.replace(tzinfo=UTC)
+        merged.sort(key=lambda r: (r.normalized_at or epoch_min, r.id), reverse=True)
+        return merged
+
+    async def list_latest_by_connection_chunk(
+        self,
+        tenant_id: str,
+        *,
+        connection_id: str,
+        canonical_type: str,
+        after_source_id: str | None = None,
+        limit: int = 200,
+    ) -> Sequence[NormalizedRecord]:
+        if self._reader_registry is not None:
+            reader = self._reader_registry.get(canonical_type)
+            if reader is not None:
+                reader_recs = await reader.list_latest_by_connection_chunk(
+                    self._session,
+                    tenant_id=tenant_id,
+                    connection_id=connection_id,
+                    after_source_id=after_source_id,
+                    limit=limit,
+                )
+                if reader_recs:
+                    return reader_recs
+
+        conditions = [
+            NormalizedRecordModel.tenant_id == tenant_id,
+            NormalizedRecordModel.connection_id == connection_id,
+            NormalizedRecordModel.canonical_type == str(canonical_type),
+        ]
+        if after_source_id is not None:
+            conditions.append(NormalizedRecordModel.source_id > after_source_id)
+
+        stmt = (
+            select(NormalizedRecordModel)
+            .distinct(NormalizedRecordModel.source_id)
+            .where(*conditions)
+            .order_by(
+                NormalizedRecordModel.source_id.asc(),
+                NormalizedRecordModel.normalized_at.desc(),
+                NormalizedRecordModel.id.asc(),
+            )
+            .limit(limit)
+        )
+        result = await self._session.execute(stmt)
         return [self._to_domain_model(orm) for orm in result.scalars().all()]
+
+    async def find_dest_ids_by_natural_keys(
+        self,
+        tenant_id: str,
+        *,
+        connection_id: str,
+        canonical_type: str,
+        natural_key_field: str,
+        natural_keys: Sequence[str],
+    ) -> dict[str, str]:
+        cleaned_keys = tuple({k.strip() for k in natural_keys if k and k.strip()})
+        if not cleaned_keys:
+            return {}
+
+        if self._reader_registry is not None:
+            reader = self._reader_registry.get(canonical_type)
+            if reader is not None:
+                reader_matches = await reader.find_dest_ids_by_natural_keys(
+                    self._session,
+                    tenant_id=tenant_id,
+                    connection_id=connection_id,
+                    natural_key_field=natural_key_field,
+                    natural_keys=cleaned_keys,
+                )
+                if reader_matches:
+                    return reader_matches
+
+        segments = [seg.strip() for seg in natural_key_field.split(".") if seg.strip()]
+        if not segments:
+            return {}
+        if len(segments) == 1:
+            raw_expr = NormalizedRecordModel.canonical_data[segments[0]].astext
+        else:
+            raw_expr = NormalizedRecordModel.canonical_data[segments].astext
+        key_expr = func.btrim(raw_expr)
+        stmt = (
+            select(key_expr.label("natural_key"), NormalizedRecordModel.source_id)
+            .distinct(key_expr)
+            .where(
+                NormalizedRecordModel.tenant_id == tenant_id,
+                NormalizedRecordModel.connection_id == connection_id,
+                NormalizedRecordModel.canonical_type == str(canonical_type),
+                key_expr.in_(cleaned_keys),
+            )
+            .order_by(
+                key_expr.asc(),
+                NormalizedRecordModel.normalized_at.desc(),
+                NormalizedRecordModel.id.asc(),
+            )
+        )
+        result = await self._session.execute(stmt)
+        matches: dict[str, str] = {}
+        for row_key, row_source_id in result.all():
+            if isinstance(row_key, str) and row_key.strip() and isinstance(row_source_id, str):
+                matches[row_key.strip()] = row_source_id
+        return matches
 
     async def _fetch_from_readers(
         self,

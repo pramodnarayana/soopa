@@ -10,6 +10,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   ListMappingSpecsFilter,
   MappingSpec,
+  PreviewMappingSpecInput,
   SaveMappingSpecInput,
 } from '../domain/mapping-spec';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
@@ -67,5 +68,14 @@ export function useSaveMappingSpecMutation() {
         });
       }
     },
+  });
+}
+
+export function usePreviewMappingSpecMutation() {
+  const { tenantId, repositories } = useIpWorkspace();
+
+  return useMutation({
+    mutationFn: (input: PreviewMappingSpecInput) =>
+      repositories.mappingSpecs.previewMappingSpec(tenantId, input),
   });
 }

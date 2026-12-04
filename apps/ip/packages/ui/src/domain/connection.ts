@@ -44,8 +44,8 @@ export interface StreamSchema {
   readonly primaryKey: readonly string[];
   readonly cursorField: string | null;
   readonly supportedSyncModes: readonly string[];
-  readonly defaultTransformationId?: string | null;
-  readonly defaultTransformationVersion?: number;
+  readonly normalizerId?: string | null;
+  readonly canonicalEntityType?: string | null;
 }
 
 export interface DiscoveredCatalog {

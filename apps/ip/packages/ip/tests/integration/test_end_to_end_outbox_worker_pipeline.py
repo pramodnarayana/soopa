@@ -49,10 +49,6 @@ from ip.engine.application.use_cases.ingestion.run_sync_use_case import (
 from ip.engine.application.use_cases.normalization.backfill_stream_normalization_use_case import (
     BackfillStreamNormalizationUseCase,
 )
-from ip.engine.application.use_cases.normalization.bind_stream_transformation_use_case import (
-    BindStreamTransformationCommand,
-    BindStreamTransformationUseCase,
-)
 from ip.engine.application.use_cases.normalization.normalize_replica_record_use_case import (
     NormalizeReplicaRecordCommand,
     NormalizeReplicaRecordResultDTO,
@@ -91,14 +87,13 @@ from ip.engine.domain.normalization.dtos import (
     TransformationContext,
     TransformationResult,
 )
-from ip.engine.domain.normalization.enums import TransformationMode
 from ip.engine.domain.normalization.policies import (
     DefaultNormalizationErrorPolicy,
 )
 from ip.engine.domain.normalization.registries import (
     CanonicalEntityRegistry,
     CanonicalWriterRegistry,
-    TransformerRegistry,
+    StreamNormalizerRegistry,
 )
 from ip.engine.domain.replication.enums import (
     CursorKind,
@@ -114,7 +109,7 @@ from ip.engine.domain.replication.inbound_record import (
 from ip.engine.domain.replication.stream_definition import StreamDefinition
 from ip.engine.domain.trace.enums import IpTraceEventType
 from ip.engine.ports.outbound.canonical_writer_port import CanonicalWriterPort
-from ip.engine.ports.outbound.transformer_port import TransformerPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerPort
 from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkPort
 from orchestration.domain.exceptions import Result as WorkflowResult
 from orchestration.domain.exceptions import WorkflowError
@@ -151,22 +146,18 @@ class _InMemoryQueueBridgePublisher(OutboxPublisherPort):
         return [e.id for e in events]
 
 
-class _PipelineRecordTransformer(TransformerPort):
-    """Pure L3 Transformer transforming records_alpha replica snapshots into canonical.record_alpha.v1 drafts."""
+class _PipelineRecordNormalizer(StreamNormalizerPort):
+    """Pure L3 Normalizer projecting records_alpha replica snapshots into canonical.record_alpha drafts."""
 
     @property
-    def transformation_id(self) -> str:
+    def normalizer_id(self) -> str:
         return "acme_record_to_canonical_alpha"
 
     @property
-    def transformation_version(self) -> int:
-        return 1
-
-    @property
     def target_types(self) -> tuple[str, ...]:
-        return ("canonical.record_alpha.v1",)
+        return ("canonical.record_alpha",)
 
-    def transform(
+    def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
         _ = context
@@ -176,7 +167,7 @@ class _PipelineRecordTransformer(TransformerPort):
         return TransformationResult(
             drafts=(
                 CanonicalDraft(
-                    canonical_type="canonical.record_alpha.v1",
+                    canonical_type="canonical.record_alpha",
                     source_id=record_id,
                     fields={
                         "external_id": record_id,
@@ -196,7 +187,7 @@ class _PipelineCanonicalWriter(CanonicalWriterPort):
 
     @property
     def canonical_type(self) -> str:
-        return "canonical.record_alpha.v1"
+        return "canonical.record_alpha"
 
     async def upsert(
         self,
@@ -208,8 +199,7 @@ class _PipelineCanonicalWriter(CanonicalWriterPort):
         fields: JsonDict,
         extensions: JsonDict,
         trace_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         replica_id: str,
         replica_version: int,
         correlation_id: str | None = None,
@@ -301,6 +291,14 @@ class _PipelineStitchDispatcher(IpStitchCanonicalDispatcherPort):
         self, command: DispatchCanonicalEventToStitchesCommand
     ) -> WorkflowResult[DispatchCanonicalEventResultDTO, WorkflowError]:
         self.dispatched_commands.append(command)
+        if command.canonical_event_type != "canonical.record_alpha":
+            return WorkflowResult.ok(
+                DispatchCanonicalEventResultDTO(
+                    started_run_ids=(),
+                    deduplicated_run_ids=(),
+                    signalled_step_ids=(),
+                )
+            )
         shard_res = await self._dp_uow_provider.resolve_shard_info(command.tenant_id)
         shard_id, shard_dsn = shard_res.unwrap()
         body: JsonDict = dict(command.payload)
@@ -484,42 +482,28 @@ async def test_end_to_end_pipeline_across_all_5_layers_across_lanes(
     entity_registry = CanonicalEntityRegistry()
     entity_registry.register(
         CanonicalEntityDefinition(
-            canonical_type="canonical.record_alpha.v1",
+            canonical_type="canonical.record_alpha",
             schema_version=1,
         )
     )
-    transformer_registry = TransformerRegistry()
-    transformer_registry.register(_PipelineRecordTransformer())
+    normalizer_registry = StreamNormalizerRegistry()
+    normalizer_registry.register(
+        _PipelineRecordNormalizer(),
+        app_streams=(("acme_source", "records_alpha"),),
+        default_streams=("records_alpha",),
+    )
     canonical_writer = _PipelineCanonicalWriter()
     writer_registry: CanonicalWriterRegistry[CanonicalWriterPort] = CanonicalWriterRegistry()
     writer_registry.register(canonical_writer)
 
-    bind_uc = BindStreamTransformationUseCase(
-        control_plane_uow=cp_uow,
-        transformer_registry=transformer_registry,
-    )
-    bind_res = await bind_uc.execute(
-        BindStreamTransformationCommand(
-            tenant_id=seeded_ip_tenant,
-            connection_id=connection.id,
-            stream="records_alpha",
-            transformation_id="acme_record_to_canonical_alpha",
-            transformation_version=1,
-            mode=TransformationMode.ACTIVE,
-        )
-    )
-    assert bind_res.is_ok
-
     normalize_uc = NormalizeReplicaRecordUseCase(
-        control_plane_uow=cp_uow,
         data_plane_uow_provider=dp_uow_provider,
-        transformer_registry=transformer_registry,
+        normalizer_registry=normalizer_registry,
         writer_registry=writer_registry,
         entity_registry=entity_registry,
         error_policy=DefaultNormalizationErrorPolicy(),
     )
     range_uc = ProcessInboundRangeUseCase(
-        control_plane_uow=cp_uow,
         data_plane_uow_provider=dp_uow_provider,
         normalize_use_case=normalize_uc,
     )

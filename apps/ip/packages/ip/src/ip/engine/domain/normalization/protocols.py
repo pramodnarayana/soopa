@@ -26,24 +26,21 @@ class QualityRule(Protocol):
     def evaluate(self, fields: JsonDict) -> str | None: ...
 
 
-class DomainTransformerProtocol(Protocol):
-    """Pure domain protocol for deterministic Layer 3 normalization transformers."""
+class StreamNormalizerProtocol(Protocol):
+    """Pure unversioned domain protocol for deterministic Layer 3 stream normalizers."""
 
     @property
-    def transformation_id(self) -> str: ...
-
-    @property
-    def transformation_version(self) -> int: ...
+    def normalizer_id(self) -> str: ...
 
     @property
     def target_types(self) -> tuple[str, ...]: ...
 
-    def transform(
+    def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult: ...
 
 
 __all__ = [
-    "DomainTransformerProtocol",
     "QualityRule",
+    "StreamNormalizerProtocol",
 ]

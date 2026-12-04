@@ -47,17 +47,6 @@ from ip.engine.application.use_cases.ingestion.sync_run_control_plane_use_cases 
     TriggerSyncRunCommand,
     TriggerSyncRunUseCase,
 )
-from ip.engine.application.use_cases.normalization.get_transformations_use_case import (
-    GetStreamTransformationQuery,
-    GetStreamTransformationUseCase,
-    ListConnectionTransformationsQuery,
-    ListConnectionTransformationsUseCase,
-    ListRegisteredTransformersUseCase,
-)
-from ip.engine.application.use_cases.normalization.preview_stream_transformation_use_case import (
-    PreviewStreamTransformationCommand,
-    PreviewStreamTransformationUseCase,
-)
 from ip.engine.application.use_cases.stitch import (
     DispatchCanonicalEventToStitchesCommand,
     DispatchCanonicalEventToStitchesUseCase,
@@ -89,19 +78,6 @@ from ip.engine.domain.exceptions import (
     StitchRunNotFoundError,
     TenantShardNotFoundError,
 )
-from ip.engine.domain.normalization.dtos import (
-    CanonicalDraft,
-    ReplicaSnapshot,
-    TransformationContext,
-    TransformationRejection,
-    TransformationResult,
-)
-from ip.engine.domain.normalization.enums import (
-    NormalizationRejectionReason,
-    TransformationMode,
-)
-from ip.engine.domain.normalization.registries import TransformerRegistry
-from ip.engine.domain.normalization.transformation import Transformation
 from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.replication.enums import (
     EntitySyncFrom,
@@ -158,10 +134,6 @@ from ip.engine.ports.outbound.tiered_storage_port import (
     TieredStoragePort,
     TieredStorageResultDTO,
 )
-from ip.engine.ports.outbound.transformation_repository_port import (
-    TransformationRepositoryPort,
-)
-from ip.engine.ports.outbound.transformer_port import TransformerPort
 from ip.engine.ports.outbound.uow import (
     IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkPort,
@@ -188,115 +160,6 @@ from security.ports.cipher_port import CipherPort
 from seedwork.domain.types import JsonDict, JsonValue
 from seedwork.events import EventEnvelope
 from strace.ports import TraceRepositoryPort
-
-
-class _SyntheticAlphaTransformerV1(TransformerPort):
-    @property
-    def transformation_id(self) -> str:
-        return "synthetic.record_alpha"
-
-    @property
-    def transformation_version(self) -> int:
-        return 1
-
-    @property
-    def target_types(self) -> tuple[str, ...]:
-        return ("canonical.record_alpha.v1",)
-
-    def transform(
-        self, replica: ReplicaSnapshot, context: TransformationContext
-    ) -> TransformationResult:
-        _ = context
-        rec_id = str(replica.data.get("record_id") or replica.record_key)
-        if not rec_id:
-            return TransformationResult(
-                rejections=(
-                    TransformationRejection(
-                        reason=NormalizationRejectionReason.MISSING_REQUIRED_FIELD,
-                        field_path="record_id",
-                        detail="Missing record_id",
-                    ),
-                )
-            )
-        raw_amount = replica.data.get("amount", 0.0)
-        amount = float(raw_amount) if isinstance(raw_amount, (int, float)) else 0.0
-        return TransformationResult(
-            drafts=(
-                CanonicalDraft(
-                    canonical_type="canonical.record_alpha.v1",
-                    source_id=rec_id,
-                    fields={"external_id": rec_id, "amount": amount, "tier": "STANDARD"},
-                ),
-            )
-        )
-
-
-class _SyntheticAlphaTransformerV2(TransformerPort):
-    @property
-    def transformation_id(self) -> str:
-        return "synthetic.record_alpha"
-
-    @property
-    def transformation_version(self) -> int:
-        return 2
-
-    @property
-    def target_types(self) -> tuple[str, ...]:
-        return ("canonical.record_alpha.v1",)
-
-    def transform(
-        self, replica: ReplicaSnapshot, context: TransformationContext
-    ) -> TransformationResult:
-        _ = context
-        rec_id = str(replica.data.get("record_id") or replica.record_key)
-        raw_amount = replica.data.get("amount", 0.0)
-        amount = float(raw_amount) if isinstance(raw_amount, (int, float)) else 0.0
-        return TransformationResult(
-            drafts=(
-                CanonicalDraft(
-                    canonical_type="canonical.record_alpha.v1",
-                    source_id=rec_id,
-                    fields={"external_id": rec_id, "amount": amount, "tier": "ENRICHED_V2"},
-                ),
-            )
-        )
-
-
-class _SyntheticBetaTransformer(TransformerPort):
-    @property
-    def transformation_id(self) -> str:
-        return "synthetic.record_beta"
-
-    @property
-    def transformation_version(self) -> int:
-        return 1
-
-    @property
-    def target_types(self) -> tuple[str, ...]:
-        return ("canonical.record_beta.v1",)
-
-    def transform(
-        self, replica: ReplicaSnapshot, context: TransformationContext
-    ) -> TransformationResult:
-        _ = context
-        rec_id = str(replica.data.get("beta_id") or replica.record_key)
-        return TransformationResult(
-            drafts=(
-                CanonicalDraft(
-                    canonical_type="canonical.record_beta.v1",
-                    source_id=rec_id,
-                    fields={"external_id": rec_id, "label": str(replica.data.get("label", ""))},
-                ),
-            )
-        )
-
-
-def _create_synthetic_transformer_registry() -> TransformerRegistry:
-    registry = TransformerRegistry()
-    registry.register(_SyntheticAlphaTransformerV1())
-    registry.register(_SyntheticAlphaTransformerV2())
-    registry.register(_SyntheticBetaTransformer())
-    return registry
 
 
 def _create_synthetic_workflow_registry() -> InMemoryWorkflowDefinitionRegistry:
@@ -428,6 +291,9 @@ class _InMemoryConnectionEntityRepo(ConnectionEntityRepositoryPort):
             if e.tenant_id == tenant_id and e.connection_id == connection_id
         ]
 
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[ConnectionEntity]:
+        return [e for e in self.items.values() if e.tenant_id == tenant_id]
+
     async def delete(self, entity: ConnectionEntity) -> None:
         self.items.pop((entity.tenant_id, entity.connection_id, entity.stream_name), None)
 
@@ -480,30 +346,6 @@ class _InMemorySyncRunRepo(SyncRunRepositoryPort):
             for r in self.items.values()
             if r.tenant_id == tenant_id and r.connection_id == connection_id
         ][:limit]
-
-
-class _InMemoryTransformationRepo(TransformationRepositoryPort):
-    def __init__(self) -> None:
-        self.items: dict[tuple[str, str, str], Transformation] = {}
-
-    async def get_by_stream(
-        self, *, tenant_id: str, connection_id: str, stream: str
-    ) -> Transformation | None:
-        return self.items.get((tenant_id, connection_id, stream))
-
-    async def save(self, transformation: Transformation) -> None:
-        self.items[
-            (transformation.tenant_id, transformation.connection_id, transformation.stream)
-        ] = transformation
-
-    async def list_by_connection(
-        self, *, tenant_id: str, connection_id: str
-    ) -> list[Transformation]:
-        return [
-            b
-            for b in self.items.values()
-            if b.tenant_id == tenant_id and b.connection_id == connection_id
-        ]
 
 
 class _InMemoryStitchRepo(StitchRepositoryPort):
@@ -562,14 +404,12 @@ class _InMemoryControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
     connections: ConnectionRepositoryPort
     entities: ConnectionEntityRepositoryPort
     sync_runs: SyncRunRepositoryPort
-    transformations: TransformationRepositoryPort
     stitches: StitchRepositoryPort
 
     def __init__(self) -> None:
         self.connections = _InMemoryConnectionRepo()
         self.entities = _InMemoryConnectionEntityRepo()
         self.sync_runs = _InMemorySyncRunRepo()
-        self.transformations = _InMemoryTransformationRepo()
         self.stitches = _InMemoryStitchRepo()
         self.committed = False
 
@@ -872,143 +712,6 @@ class _InMemoryStitchShardGateway(StitchShardGatewayPort):
             limit=limit,
         )
         return Result.ok(tuple(runs))
-
-
-@pytest.mark.asyncio
-async def test_transformation_preview_use_case_with_shadow_diff_comparison() -> None:
-    registry = _create_synthetic_transformer_registry()
-    list_transformers_uc = ListRegisteredTransformersUseCase(transformer_registry=registry)
-    transformers = list_transformers_uc.execute()
-    assert len(transformers) == 3
-    transformer_keys = {(m.transformation_id, m.transformation_version) for m in transformers}
-    assert ("synthetic.record_alpha", 1) in transformer_keys
-    assert ("synthetic.record_alpha", 2) in transformer_keys
-    assert ("synthetic.record_beta", 1) in transformer_keys
-
-    preview_uc = PreviewStreamTransformationUseCase(transformer_registry=registry)
-    alpha_preview = preview_uc.execute(
-        PreviewStreamTransformationCommand(
-            tenant_id="ten_01",
-            connection_id="conn_01",
-            stream="records_alpha",
-            transformation_id="synthetic.record_alpha",
-            transformation_version=1,
-            record_key="REC-100",
-            sample_payload={
-                "record_id": "REC-100",
-                "amount": 120.5,
-                "timestamp": "2026-10-27T10:00:00Z",
-            },
-            shadow_transformation_version=2,
-        )
-    )
-    assert alpha_preview.is_ok
-    dto = alpha_preview.unwrap()
-    assert len(dto.drafts) == 1
-    assert dto.drafts[0].source_id == "REC-100"
-    assert dto.shadow_transformation_version == 2
-    assert len(dto.shadow_diffs) >= 1
-
-    beta_preview = preview_uc.execute(
-        PreviewStreamTransformationCommand(
-            tenant_id="ten_01",
-            connection_id="conn_01",
-            stream="records_beta",
-            transformation_id="synthetic.record_beta",
-            transformation_version=1,
-            record_key="BETA-01",
-            sample_payload={"beta_id": "BETA-01", "label": "Primary Sink"},
-        )
-    )
-    assert beta_preview.is_ok
-    assert len(beta_preview.unwrap().drafts) == 1
-
-    rejected_preview = preview_uc.execute(
-        PreviewStreamTransformationCommand(
-            tenant_id="ten_01",
-            connection_id="conn_01",
-            stream="records_alpha",
-            transformation_id="synthetic.record_alpha",
-            transformation_version=1,
-            record_key="",
-            sample_payload={"amount": 10.0},
-        )
-    )
-    assert rejected_preview.is_ok
-    assert len(rejected_preview.unwrap().rejections) == 1
-
-    missing_transformer = preview_uc.execute(
-        PreviewStreamTransformationCommand(
-            tenant_id="ten_01",
-            connection_id="conn_01",
-            stream="records_alpha",
-            transformation_id="unknown.transformer",
-            transformation_version=99,
-            record_key="REC-100",
-            sample_payload={},
-        )
-    )
-    assert missing_transformer.is_err
-    assert missing_transformer.unwrap_err().code == IpErrorCode.TRANSFORMER_NOT_FOUND
-
-
-@pytest.mark.asyncio
-async def test_connection_transformation_query_use_cases() -> None:
-    uow = _InMemoryControlPlaneUoW()
-    conn = Connection(
-        id="conn_01",
-        tenant_id="ten_01",
-        app_id="acme_source",
-        name="Acme Source Connection",
-        auth_type=AuthType.API_KEY,
-        connection_fingerprint="fp_01",
-        status=ConnectionStatus.ACTIVE,
-    )
-    await uow.connections.save(conn)
-    transformation = Transformation.create(
-        tenant_id="ten_01",
-        connection_id="conn_01",
-        stream="records_alpha",
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
-        mode=TransformationMode.ACTIVE,
-        shadow_transformation_version=2,
-    )
-    await uow.transformations.save(transformation)
-
-    list_transformations_uc = ListConnectionTransformationsUseCase(control_plane_uow=uow)
-    transformations_res = await list_transformations_uc.execute(
-        ListConnectionTransformationsQuery(tenant_id="ten_01", connection_id="conn_01")
-    )
-    assert transformations_res.is_ok
-    assert len(transformations_res.unwrap()) == 1
-
-    missing_conn_res = await list_transformations_uc.execute(
-        ListConnectionTransformationsQuery(tenant_id="ten_01", connection_id="conn_missing")
-    )
-    assert missing_conn_res.is_err
-    assert missing_conn_res.unwrap_err().code == IpErrorCode.CONNECTION_NOT_FOUND
-
-    get_transformation_uc = GetStreamTransformationUseCase(control_plane_uow=uow)
-    get_res = await get_transformation_uc.execute(
-        GetStreamTransformationQuery(
-            tenant_id="ten_01",
-            connection_id="conn_01",
-            stream="records_alpha",
-        )
-    )
-    assert get_res.is_ok
-    assert get_res.unwrap().id == transformation.id
-
-    missing_stream_res = await get_transformation_uc.execute(
-        GetStreamTransformationQuery(
-            tenant_id="ten_01",
-            connection_id="conn_01",
-            stream="unmapped_stream",
-        )
-    )
-    assert missing_stream_res.is_err
-    assert missing_stream_res.unwrap_err().code == IpErrorCode.TRANSFORMATION_NOT_FOUND
 
 
 @pytest.mark.asyncio

@@ -13,7 +13,6 @@ from ip.engine.domain.exceptions import Result, TenantShardNotFoundError
 from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
-    NormalizationShadowDiffEntry,
     PendingReferenceEntry,
 )
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
@@ -387,6 +386,16 @@ class DummyEntityMapRepo(GlobalEntityMapRepositoryPort):
     ) -> Sequence[GlobalEntityMap]:
         return ()
 
+    async def list_by_source_ids(
+        self,
+        tenant_id: str,
+        *,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_ids: Sequence[str],
+    ) -> Sequence[GlobalEntityMap]:
+        return ()
+
     async def get_by_trace_id(
         self,
         trace_id: str,
@@ -401,8 +410,7 @@ class DummyLedgerRepo(NormalizationLedgerRepositoryPort):
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
     ) -> int | None:
         return None
 
@@ -411,17 +419,7 @@ class DummyLedgerRepo(NormalizationLedgerRepositoryPort):
         *,
         tenant_id: str,
         replica_record_id: str,
-        transformation_id: str,
-        transformation_version: int,
-    ) -> tuple[tuple[str, str], ...]:
-        return ()
-
-    async def get_latest_produced_refs(
-        self,
-        *,
-        tenant_id: str,
-        replica_record_id: str,
-        transformation_id: str,
+        normalizer_id: str,
     ) -> tuple[tuple[str, str], ...]:
         return ()
 
@@ -431,9 +429,6 @@ class DummyLedgerRepo(NormalizationLedgerRepositoryPort):
 
 class DummyNormRejectionRepo(NormalizationRejectionRepositoryPort):
     async def record_rejection(self, rejection: NormalizationRejectionEntry) -> None:
-        pass
-
-    async def record_shadow_diff(self, diff: NormalizationShadowDiffEntry) -> None:
         pass
 
 

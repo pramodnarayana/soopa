@@ -15,6 +15,7 @@ from ip.engine.domain.connection.enums import (
     ConnectorArchitectureType,
     EngineConnectorId,
 )
+from ip.engine.domain.constants import build_connector_icon_url
 from ip.engine.domain.exceptions import (
     EndpointSecurityViolationError,
     PayloadNotFoundError,
@@ -56,6 +57,7 @@ class SftpConnector(BaseConnector):
             auth_type="BASIC",
             description="Batch file ingress and delivery over secure SFTP protocol",
             connector_type=ConnectorArchitectureType.NATIVE_PROTOCOL,
+            icon_url=build_connector_icon_url(EngineConnectorId.SFTP.value),
         )
 
     def __init__(self, timeout_seconds: float = 15.0, allow_local: bool = False) -> None:
@@ -100,6 +102,7 @@ class SftpConnector(BaseConnector):
             auth_type="BASIC",
             category="STORAGE",
             description="Secure File Transfer Protocol connector for batch file ingress and delivery",
+            icon_url=build_connector_icon_url(EngineConnectorId.SFTP.value),
             properties=(
                 ConnectorPropertyDTO(
                     name="host",

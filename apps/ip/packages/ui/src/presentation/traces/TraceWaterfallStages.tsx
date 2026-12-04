@@ -200,9 +200,7 @@ function BusinessRecordsStagePanel({
           <CardHeader>
             <CardTitle className="flex flex-wrap items-center gap-2 text-status-critical-fg">
               <StatusBadge label={rej.reasonCode} tone={StatusTone.CRITICAL} />
-              <span className="font-mono text-sm">
-                {rej.transformationId} (v{rej.transformationVersion})
-              </span>
+              <span className="font-mono text-sm">{rej.normalizerId}</span>
               {rej.fieldPath ? <CopyableIdPill value={rej.fieldPath} prefixLabel="Field" /> : null}
             </CardTitle>
             <CardDescription className="text-status-critical-fg">{rej.detail}</CardDescription>

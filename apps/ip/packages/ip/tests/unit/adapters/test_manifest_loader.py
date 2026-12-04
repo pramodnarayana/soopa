@@ -307,3 +307,40 @@ def test_parse_pagination_rejects_invalid_page_size() -> None:
     assert res2.is_err is True
     assert isinstance(res2.error, ManifestParseFailureError)
     assert "Invalid page_size" in res2.error.message
+
+
+def test_load_manifest_from_dict_parses_icon_url() -> None:
+    raw: dict[str, object] = {
+        "app_id": "custom_billing",
+        "display_name": "Custom Billing",
+        "base_url_template": "https://api.billing.example.com",
+        "icon_url": "/assets/connectors/custom_billing.svg",
+    }
+    res = load_manifest_from_dict(raw)
+    assert res.is_ok is True
+    assert res.value is not None
+    assert res.value.icon_url == "/assets/connectors/custom_billing.svg"
+
+
+def test_load_manifest_from_dict_rejects_unsafe_icon_urls() -> None:
+    unsafe_urls = (
+        "https://attacker.example/pixel.svg",
+        "http://attacker.example/pixel.png",
+        "//attacker.example/icon.svg",
+        "javascript:alert(1)",
+        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        "/assets/connectors/../../secret.svg",
+        "/assets/connectors/custom.svg?token=abc",
+        "/assets/connectors/custom.html",
+    )
+    for bad_url in unsafe_urls:
+        raw: dict[str, object] = {
+            "app_id": "custom_billing",
+            "display_name": "Custom Billing",
+            "base_url_template": "https://api.billing.example.com",
+            "icon_url": bad_url,
+        }
+        res = load_manifest_from_dict(raw)
+        assert res.is_err is True, f"Expected manifest loader to reject {bad_url}"
+        assert isinstance(res.error, ManifestParseFailureError)
+        assert res.error.field_name == "icon_url"

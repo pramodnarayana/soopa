@@ -47,6 +47,7 @@ export interface AppSpec {
   readonly category: string;
   readonly properties: readonly ConnectorPropertySpec[];
   readonly description: string | null;
+  readonly iconUrl?: string | null;
   readonly role?: ConnectorRoleValue;
 }
 

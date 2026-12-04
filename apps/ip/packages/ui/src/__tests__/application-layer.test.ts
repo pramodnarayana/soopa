@@ -15,27 +15,26 @@ import { describe, expect, it } from 'vitest';
 import {
   ipQueryKeys,
   useAddConnectionEntityMutation,
-  useBindStreamTransformationMutation,
   useBulkReplayMutation,
   useCatalogAppSpecQuery,
   useCatalogAppsQuery,
   useCheckConnectionMutation,
+  useConfirmGemMatchMutation,
   useConnectionDetailQuery,
   useConnectionEntitiesQuery,
   useConnectionsQuery,
-  useConnectionTransformationsQuery,
   useCreateConnectionMutation,
   useDeactivateConnectionMutation,
   useDeleteConnectionMutation,
   useDiscoverCatalogMutation,
   useDispatchStitchEventMutation,
+  useGemEntriesQuery,
   useIpTraceLineageQuery,
   useIpTraceQuery,
   useModifyAndReplayMutation,
-  usePreviewTransformationMutation,
-  usePromoteShadowTransformationMutation,
+  usePreviewMappingSpecMutation,
   useRecentTracesQuery,
-  useRegisteredTransformersQuery,
+  useReconcileGemCrosswalkMutation,
   useRegisterStitchMutation,
   useRelinkConnectionMutation,
   useRemoveConnectionEntityMutation,
@@ -57,9 +56,9 @@ import {
   AuthType,
   EntitySyncFrom,
   EntitySyncSchedule,
+  GemMatchStatus,
   ReplayStage,
   SyncRunKind,
-  TransformationMode,
 } from '../domain/enums';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
 import { IpUIProvider } from '../provider/IpUIProvider';
@@ -137,24 +136,26 @@ describe('Application Layer Query Keys', () => {
       'conn_1',
       'entities',
     ]);
-    expect(ipQueryKeys.transformations.byStream('ten_1', 'conn_1', 'records_alpha')).toEqual([
-      'ip',
-      'tenant',
-      'ten_1',
-      'transformations',
-      'connection',
-      'conn_1',
-      'records_alpha',
-    ]);
+    expect(ipQueryKeys.gem.all('ten_1')).toEqual(['ip', 'tenant', 'ten_1', 'gem']);
     expect(ipQueryKeys.traces.all('ten_1')).toEqual(['ip', 'tenant', 'ten_1', 'traces']);
     expect(ipQueryKeys.records.all('ten_1')).toEqual(['ip', 'tenant', 'ten_1', 'records']);
-    expect(ipQueryKeys.transformations.byConnection('ten_1', 'conn_1')).toEqual([
+    expect(
+      ipQueryKeys.gem.list('ten_1', {
+        entityDomain: 'device',
+        matchStatus: GemMatchStatus.CONFIRMED,
+      }),
+    ).toEqual([
       'ip',
       'tenant',
       'ten_1',
-      'transformations',
-      'connection',
-      'conn_1',
+      'gem',
+      'list',
+      'device',
+      '__ALL__',
+      '__ALL__',
+      GemMatchStatus.CONFIRMED,
+      50,
+      0,
     ]);
     expect(ipQueryKeys.stitches.run('ten_1', 'run_1')).toEqual([
       'ip',
@@ -298,13 +299,6 @@ describe('Application Layer InMemory Repository Ports', () => {
     });
     expect(added.ok).toBe(true);
 
-    const unbound = await harness.transformations.getStreamTransformation(
-      SEED_TENANT_ID,
-      SEED_CONNECTION_ID,
-      'customers_delta',
-    );
-    expect(unbound.ok).toBe(false);
-
     const updated = await harness.entities.updateEntity(
       SEED_TENANT_ID,
       SEED_CONNECTION_ID,
@@ -343,27 +337,28 @@ describe('Application Layer InMemory Repository Ports', () => {
     expect('simulatePush' in harness.connections).toBe(false);
   });
 
-  it('promotes shadow transformations in InMemoryTransformationRepository', async () => {
+  it('reconciles GEM crosswalk entries before confirming destination binding in InMemoryGemRepository', async () => {
     const harness = createInMemoryIpWorkspaceSeed();
 
-    const promoted = await harness.transformations.promoteShadowVersion(
-      SEED_TENANT_ID,
-      SEED_CONNECTION_ID,
-      'records_alpha',
-    );
-    expect(promoted.ok && promoted.value.promotedVersion).toBe(2);
+    const reconciled = await harness.gem.reconcileGemCrosswalk(SEED_TENANT_ID, {
+      entityDomain: 'device',
+      sourceConnectionId: SEED_CONNECTION_ID,
+      destConnectionId: 'conn_dest_01',
+      naturalKeyField: 'serial',
+    });
+    expect(reconciled.ok && reconciled.value.autoMatchedCount).toBeGreaterThanOrEqual(0);
 
-    const rebound = await harness.transformations.bindStreamTransformation(
-      SEED_TENANT_ID,
-      SEED_CONNECTION_ID,
-      'events_beta',
-      {
-        transformationId: 'acme.record_alpha.to_gem',
-        transformationVersion: 2,
-        mode: TransformationMode.ACTIVE,
-      },
-    );
-    expect(rebound.ok && rebound.value.wasCreated).toBe(true);
+    const listed = await harness.gem.listGemEntries(SEED_TENANT_ID);
+    expect(listed.ok && listed.value.length).toBeGreaterThanOrEqual(1);
+    const firstId = listed.ok ? listed.value[0]?.id : undefined;
+    expect(firstId).toBeTruthy();
+
+    const confirmed = await harness.gem.confirmGemMatch(SEED_TENANT_ID, firstId!, {
+      destEntityId: 'DEST-CONFIRMED-01',
+      destConnectionId: 'conn_dest_01',
+    });
+    expect(confirmed.ok && confirmed.value.matchStatus).toBe(GemMatchStatus.CONFIRMED);
+    expect(confirmed.ok && confirmed.value.destEntityId).toBe('DEST-CONFIRMED-01');
   });
 
   it('dispatches stitches across InMemoryStitchRepository', async () => {
@@ -418,9 +413,9 @@ describe('Application Layer TanStack Hooks', () => {
       resetCheckpoint: ReturnType<typeof useResetConnectionEntityCheckpointMutation>;
       simulatePush: ReturnType<typeof useSimulatePushMutation>;
       triggerSync: ReturnType<typeof useTriggerSyncRunMutation>;
-      bindTransform: ReturnType<typeof useBindStreamTransformationMutation>;
-      promoteShadow: ReturnType<typeof usePromoteShadowTransformationMutation>;
-      previewTransform: ReturnType<typeof usePreviewTransformationMutation>;
+      reconcileGem: ReturnType<typeof useReconcileGemCrosswalkMutation>;
+      confirmGem: ReturnType<typeof useConfirmGemMatchMutation>;
+      previewMapping: ReturnType<typeof usePreviewMappingSpecMutation>;
       registerStitch: ReturnType<typeof useRegisterStitchMutation>;
       dispatchEvent: ReturnType<typeof useDispatchStitchEventMutation>;
       replayTrace: ReturnType<typeof useReplayTransactionMutation>;
@@ -446,9 +441,9 @@ describe('Application Layer TanStack Hooks', () => {
         resetCheckpoint: useResetConnectionEntityCheckpointMutation(SEED_CONNECTION_ID),
         simulatePush: useSimulatePushMutation(SEED_CONNECTION_ID),
         triggerSync: useTriggerSyncRunMutation(SEED_CONNECTION_ID),
-        bindTransform: useBindStreamTransformationMutation(),
-        promoteShadow: usePromoteShadowTransformationMutation(),
-        previewTransform: usePreviewTransformationMutation(),
+        reconcileGem: useReconcileGemCrosswalkMutation(),
+        confirmGem: useConfirmGemMatchMutation(),
+        previewMapping: usePreviewMappingSpecMutation(),
         registerStitch: useRegisterStitchMutation(),
         dispatchEvent: useDispatchStitchEventMutation(),
         replayTrace: useReplayTransactionMutation(),
@@ -514,27 +509,31 @@ describe('Application Layer TanStack Hooks', () => {
     });
     await api.resetCheckpoint.mutateAsync('records_alpha');
     await api.removeEntity.mutateAsync('events_beta');
-    await api.bindTransform.mutateAsync({
-      connectionId: SEED_CONNECTION_ID,
-      stream: 'records_alpha',
-      input: {
-        transformationId: 'acme.record_alpha.to_gem',
-        transformationVersion: 1,
-        mode: TransformationMode.SHADOW,
-        shadowTransformationVersion: 2,
-      },
+    await api.reconcileGem.mutateAsync({
+      entityDomain: 'device',
+      sourceConnectionId: SEED_CONNECTION_ID,
+      destConnectionId: 'conn_dest_01',
+      naturalKeyField: 'serial',
     });
-    await api.promoteShadow.mutateAsync({
-      connectionId: SEED_CONNECTION_ID,
-      stream: 'records_alpha',
-    });
-    await api.previewTransform.mutateAsync({
-      connectionId: SEED_CONNECTION_ID,
-      stream: 'records_alpha',
-      transformationId: 'acme.record_alpha.to_gem',
-      transformationVersion: 2,
-      recordKey: 'REC-77410',
-      samplePayload: { value_num: 42 },
+    const gemList = await harness.gem.listGemEntries(SEED_TENANT_ID);
+    const firstGemId = gemList.ok ? gemList.value[0]?.id : undefined;
+    if (firstGemId) {
+      await api.confirmGem.mutateAsync({
+        gemId: firstGemId,
+        input: { destEntityId: 'DEST-001', destConnectionId: 'conn_dest_01' },
+      });
+    }
+    await api.previewMapping.mutateAsync({
+      rules: [
+        {
+          targetField: 'recordId',
+          ruleType: 'DIRECT',
+          sourceField: 'record_id',
+          constantValue: null,
+          gemEntityDomain: null,
+        },
+      ],
+      samplePayload: { record_id: 'REC-77410' },
     });
     await api.registerStitch.mutateAsync({
       workflowId: SEED_WORKFLOW_ID,
@@ -586,7 +585,7 @@ describe('Application Layer TanStack Hooks', () => {
     expect(defaultProviderHtml).toContain('default-bundle');
   });
 
-  it('hydrates PlatformResultQueryView across all 17 TanStack query hooks', async () => {
+  it('hydrates PlatformResultQueryView across all 16 TanStack query hooks', async () => {
     const harness = createInMemoryIpWorkspaceSeed();
     const logger = new RecordingLoggerFake();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -600,8 +599,7 @@ describe('Application Layer TanStack Hooks', () => {
         useConnectionDetailQuery(SEED_CONNECTION_ID),
         useSyncRunsQuery(SEED_CONNECTION_ID, 20),
         useConnectionEntitiesQuery(SEED_CONNECTION_ID),
-        useRegisteredTransformersQuery(),
-        useConnectionTransformationsQuery(SEED_CONNECTION_ID),
+        useGemEntriesQuery({ entityDomain: 'device' }),
         useStitchDefinitionsQuery(),
         useStitchDefinitionQuery(SEED_WORKFLOW_ID, 1),
         useStitchesQuery(),
@@ -629,10 +627,10 @@ describe('Application Layer TanStack Hooks', () => {
     );
 
     renderToStaticMarkup(tree);
-    expect(capturedViews).toHaveLength(17);
+    expect(capturedViews).toHaveLength(16);
 
     const cachedQueries = queryClient.getQueryCache().getAll();
-    expect(cachedQueries.length).toBeGreaterThanOrEqual(17);
+    expect(cachedQueries.length).toBeGreaterThanOrEqual(16);
     await Promise.all(cachedQueries.map((query) => query.fetch()));
 
     renderToStaticMarkup(tree);
@@ -661,7 +659,7 @@ describe('Application Layer TanStack Hooks', () => {
       deactivateMissing: ReturnType<typeof useDeactivateConnectionMutation>;
       deleteMissingId: ReturnType<typeof useDeleteConnectionMutation>;
       resetMissing: ReturnType<typeof useResetConnectionEntityCheckpointMutation>;
-      promoteMissing: ReturnType<typeof usePromoteShadowTransformationMutation>;
+      confirmGemMissing: ReturnType<typeof useConfirmGemMatchMutation>;
       replayMissing: ReturnType<typeof useReplayTransactionMutation>;
       modifyMissing: ReturnType<typeof useModifyAndReplayMutation>;
     }
@@ -669,14 +667,13 @@ describe('Application Layer TanStack Hooks', () => {
 
     function FailureHooksProbe(): React.ReactElement {
       useCatalogAppSpecQuery(null);
-      useConnectionTransformationsQuery(null);
       failureApi = {
         discoverMissing: useDiscoverCatalogMutation('conn_missing'),
         relinkMissing: useRelinkConnectionMutation('conn_missing'),
         deactivateMissing: useDeactivateConnectionMutation('conn_missing'),
         deleteMissingId: useDeleteConnectionMutation(),
         resetMissing: useResetConnectionEntityCheckpointMutation('conn_missing'),
-        promoteMissing: usePromoteShadowTransformationMutation(),
+        confirmGemMissing: useConfirmGemMatchMutation(),
         replayMissing: useReplayTransactionMutation(),
         modifyMissing: useModifyAndReplayMutation(),
       };
@@ -714,9 +711,9 @@ describe('Application Layer TanStack Hooks', () => {
     expect((await api.resetMissing.mutateAsync('missing_stream')).ok).toBe(false);
     expect(
       (
-        await api.promoteMissing.mutateAsync({
-          connectionId: SEED_CONNECTION_ID,
-          stream: 'unconfigured_stream',
+        await api.confirmGemMissing.mutateAsync({
+          gemId: 'gem_missing',
+          input: { destConnectionId: 'conn_dest_01', destEntityId: 'DEST-99' },
         })
       ).ok,
     ).toBe(false);

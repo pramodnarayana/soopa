@@ -538,17 +538,17 @@ def parse_simulator_connection_config(
     )
 
 
-DEFAULT_SIMULATOR_TRANSFORMATIONS: Mapping[str, tuple[str, int]] = {
-    "meter_readings": ("energy.ami_meter_reading", 2),
-    "meter_reading": ("energy.ami_meter_reading", 2),
-    "service_points": ("energy.ami_service_point", 1),
-    "service_point": ("energy.ami_service_point", 1),
-    "billing_readings": ("energy.sap_billing_reading", 1),
-    "billing_reading": ("energy.sap_billing_reading", 1),
-    "loads": ("tms.mercury_gate_load", 2),
-    "load": ("tms.mercury_gate_load", 2),
-    "carriers": ("tms.mercury_gate_carrier", 1),
-    "carrier": ("tms.mercury_gate_carrier", 1),
+DEFAULT_SIMULATOR_NORMALIZERS: Mapping[str, str] = {
+    "meter_readings": "energy.ami_meter_reading",
+    "meter_reading": "energy.ami_meter_reading",
+    "service_points": "energy.ami_service_point",
+    "service_point": "energy.ami_service_point",
+    "billing_readings": "energy.sap_billing_reading",
+    "billing_reading": "energy.sap_billing_reading",
+    "loads": "tms.mercury_gate_load",
+    "load": "tms.mercury_gate_load",
+    "carriers": "tms.mercury_gate_carrier",
+    "carrier": "tms.mercury_gate_carrier",
 }
 
 
@@ -589,23 +589,18 @@ def extract_stream_schema_dto(spec: SimulatorStreamSpec) -> StreamSchemaDTO:
             )
         )
 
-    default_trans = DEFAULT_SIMULATOR_TRANSFORMATIONS.get(spec.stream_name)
-    default_trans_id = default_trans[0] if default_trans is not None else None
-    default_trans_ver = default_trans[1] if default_trans is not None else 1
-
     return StreamSchemaDTO(
         name=spec.stream_name,
         fields=tuple(fields),
         primary_key=(spec.primary_key_field,),
         cursor_field=spec.cursor_field,
         supported_sync_modes=("FULL_REFRESH", "INCREMENTAL"),
-        default_transformation_id=default_trans_id,
-        default_transformation_version=default_trans_ver,
+        normalizer_id=DEFAULT_SIMULATOR_NORMALIZERS.get(spec.stream_name),
     )
 
 
 __all__ = [
-    "DEFAULT_SIMULATOR_TRANSFORMATIONS",
+    "DEFAULT_SIMULATOR_NORMALIZERS",
     "ValidatedEntityBlueprint",
     "build_validated_entity_blueprint",
     "extract_stream_schema_dto",

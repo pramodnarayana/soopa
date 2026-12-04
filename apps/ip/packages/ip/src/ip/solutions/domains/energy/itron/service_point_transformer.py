@@ -10,29 +10,25 @@ from ip.engine.domain.normalization.dtos import (
     TransformationResult,
 )
 from ip.engine.domain.normalization.enums import NormalizationRejectionReason
-from ip.engine.ports.outbound.transformer_port import TransformerPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerPort
 from ip.solutions.domains.energy.canonical import (
     EnergyEntityType,
     ServicePointStatus,
 )
 
 
-class ItronServicePointTransformer(TransformerPort):
-    """Dedicated pure transformer for Itron Premise / Service Point master records."""
+class ItronServicePointNormalizer(StreamNormalizerPort):
+    """Unversioned pure normalizer for Itron Premise / Service Point master records."""
 
     @property
-    def transformation_id(self) -> str:
+    def normalizer_id(self) -> str:
         return "energy.itron_service_point"
-
-    @property
-    def transformation_version(self) -> int:
-        return 1
 
     @property
     def target_types(self) -> tuple[str, ...]:
         return (EnergyEntityType.MDM_SERVICE_POINT.value,)
 
-    def transform(
+    def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
         payload = replica.data

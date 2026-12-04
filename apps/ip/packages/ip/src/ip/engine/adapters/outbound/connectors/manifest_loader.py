@@ -25,6 +25,7 @@ from ip.engine.domain.connection.property_schema import (
     DropdownOption,
     OAuthConfig,
 )
+from ip.engine.domain.constants import is_safe_connector_icon_url
 from ip.engine.domain.exceptions import ManifestParseFailureError, Result
 
 logger = structlog.get_logger(__name__)
@@ -274,6 +275,28 @@ def _parse_action_map(
     return Result.ok(parsed)
 
 
+def _parse_icon_url(
+    raw_icon_url: object,
+) -> Result[str | None, ManifestParseFailureError]:
+    if raw_icon_url is None:
+        return Result.ok(None)
+    cleaned = str(raw_icon_url).strip()
+    if not cleaned:
+        return Result.ok(None)
+    if not is_safe_connector_icon_url(cleaned):
+        return Result.fail(
+            ManifestParseFailureError(
+                field_name="icon_url",
+                message=(
+                    "Manifest 'icon_url' must be a safe root-relative same-origin "
+                    "asset path ending in .svg, .png, or .webp"
+                ),
+                details={"field": "icon_url", "icon_url": cleaned},
+            )
+        )
+    return Result.ok(cleaned)
+
+
 def load_manifest_from_dict(
     raw: Mapping[str, object],
 ) -> Result[DeclarativeManifest, ManifestParseFailureError]:
@@ -339,6 +362,12 @@ def load_manifest_from_dict(
             write_res.error or ManifestParseFailureError(message="Invalid write_actions map")
         )
 
+    icon_res = _parse_icon_url(raw.get("icon_url"))
+    if icon_res.is_err:
+        return Result.fail(
+            icon_res.error or ManifestParseFailureError(message="Invalid manifest icon_url")
+        )
+
     return Result.ok(
         DeclarativeManifest(
             app_id=str(app_id),
@@ -350,6 +379,7 @@ def load_manifest_from_dict(
             check_action=check_action,
             streams=streams_res.value,
             write_actions=write_res.value,
+            icon_url=icon_res.value,
         )
     )
 

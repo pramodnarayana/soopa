@@ -14,6 +14,7 @@ from ip.engine.domain.connection.enums import (
     CatalogCategory,
     ConnectorArchitectureType,
 )
+from ip.engine.domain.constants import build_connector_icon_url
 from ip.engine.domain.exceptions import (
     InvalidConnectionConfigError,
     IpError,
@@ -78,6 +79,7 @@ class UniversalSchemaSimulatorConnector(BaseConnector):
             auth_type=AuthType.NO_AUTH,
             description=None,
             connector_type=ConnectorArchitectureType.NATIVE_SIMULATOR,
+            icon_url=build_connector_icon_url(cls.APP_ID),
         )
 
     @property
@@ -92,6 +94,7 @@ class UniversalSchemaSimulatorConnector(BaseConnector):
             auth_type=AuthType.NO_AUTH,
             category=CatalogCategory.SANDBOX,
             description="Domain-agnostic JSON-Schema-driven simulation sandbox.",
+            icon_url=build_connector_icon_url(self.APP_ID),
             properties=(),
         )
 

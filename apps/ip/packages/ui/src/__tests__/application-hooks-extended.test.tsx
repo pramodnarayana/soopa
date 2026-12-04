@@ -126,7 +126,7 @@ describe('Application query mutation hooks (records, mapping specs, simulator, i
             ruleType: 'DIRECT',
             sourceField: 'id',
             constantValue: null,
-            expression: null,
+            gemEntityDomain: null,
           },
         ],
       });

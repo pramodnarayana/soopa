@@ -5,12 +5,12 @@ import { toast } from 'sonner';
 import type { CatalogAppSummary } from '../../domain/catalog';
 import { buildIngressWebhookUrl, type Connection } from '../../domain/connection';
 import { ConnectorPropertyKey, EngineConnectorId } from '../../domain/enums';
+import { ConnectorIcon } from '../shared/ConnectorIcon';
 import { mapConnectionStatusTone } from '../shared/status-mapping';
 
 export interface ActiveConnectionCardProps {
   readonly connection: Connection;
   readonly catalogApp?: CatalogAppSummary;
-  readonly appIcon: React.ReactNode;
   readonly baseUrl?: string;
   readonly tenantSlug: string;
   readonly detailHref?: string;
@@ -34,7 +34,6 @@ export function shouldActivateCardOnKeyDown(event: CardKeyDownInspectionEvent): 
 export function ActiveConnectionCard({
   connection,
   catalogApp,
-  appIcon,
   baseUrl,
   tenantSlug,
   detailHref,
@@ -83,9 +82,14 @@ export function ActiveConnectionCard({
     >
       <header className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60">
-            {appIcon}
-          </div>
+          <ConnectorIcon
+            appId={connection.appId}
+            displayName={catalogApp?.displayName ?? connection.name}
+            iconUrl={catalogApp?.iconUrl}
+            category={catalogApp?.category}
+            runtimeArchitecture={catalogApp?.runtimeArchitecture}
+            size="md"
+          />
           <div className="min-w-0">
             <h3 className="truncate font-semibold text-foreground text-sm leading-tight">
               {detailHref ? (

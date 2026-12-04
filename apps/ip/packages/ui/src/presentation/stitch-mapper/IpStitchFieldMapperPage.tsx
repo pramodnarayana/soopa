@@ -7,9 +7,10 @@ import {
   CopyableIdPill,
   PageHeader,
 } from '@soopa/ui';
-import { CheckCircle2, GitFork, Sparkles, Workflow, Zap } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import { CheckCircle2, Sparkles, Workflow, Zap } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { useCatalogAppLookup } from '../../application/use-catalog-queries';
 import {
   useAddConnectionEntityMutation,
   useConnectionEntitiesQuery,
@@ -18,9 +19,11 @@ import {
   useConnectionsQuery,
   useDiscoveredStreamsQuery,
 } from '../../application/use-connection-queries';
-import { useSaveMappingSpecMutation } from '../../application/use-mapping-spec-queries';
+import {
+  usePreviewMappingSpecMutation,
+  useSaveMappingSpecMutation,
+} from '../../application/use-mapping-spec-queries';
 import { useHandlersQuery, useRegisterStitchMutation } from '../../application/use-stitch-queries';
-import { useConnectionTransformationsQuery } from '../../application/use-transformation-queries';
 import { IpCapability } from '../../domain/capabilities';
 import {
   applyFieldMappings,
@@ -30,15 +33,17 @@ import {
   MappingRuleType,
   type TargetSchemaField,
 } from '../../domain/field-mapping';
-import { type MappingSpecRule, MappingSpecRuleType } from '../../domain/mapping-spec';
+import { type MappingSpecRule, type PreviewMappingSpecResult } from '../../domain/mapping-spec';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
+import { IpEmptyStateIllustration } from '../shared/IpEmptyStateIllustration';
 import { DestinationSchemaSheet } from './DestinationSchemaSheet';
 import { MapperLivePreviewCard } from './MapperLivePreviewCard';
 import { MapperPipelineConfigCard } from './MapperPipelineConfigCard';
 import { MapperWorkspaceTabs } from './MapperWorkspaceTabs';
 import {
+  BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID,
   buildCanonicalModelFromEntityFields,
   buildTargetFieldsFromEntityFields,
   CUSTOM_SCHEMA_SENTINEL,
@@ -59,14 +64,23 @@ export function IpStitchFieldMapperPage({
   initialTargetTopic,
 }: IpStitchFieldMapperPageProps) {
   const { navigation, hasCapability } = useIpWorkspace();
+  const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
   const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
+  const canQueryFlowMetadata = canWriteFlows && canReadFlows;
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [schemaSheetProblem, setSchemaSheetProblem] = useState<ApiProblem | null>(null);
 
-  const connectionsView = useConnectionsQuery();
-  const handlersView = useHandlersQuery();
+  const connectionsView = useConnectionsQuery(undefined, canQueryFlowMetadata);
+  const catalogAppsById = useCatalogAppLookup(canQueryFlowMetadata);
+  const handlersView = useHandlersQuery(canQueryFlowMetadata);
   const registerStitchMutation = useRegisterStitchMutation();
   const saveMappingSpecMutation = useSaveMappingSpecMutation();
+  const previewMappingSpecMutation = usePreviewMappingSpecMutation();
+  const previewRequestSeqRef = useRef<number>(0);
+  const [serverPreviewResult, setServerPreviewResult] = useState<PreviewMappingSpecResult | null>(
+    null,
+  );
+  const [gemSampleOverrides, setGemSampleOverrides] = useState<Record<string, string>>({});
 
   const [sourceConnectionId, setSourceConnectionId] = useState<string>(
     initialSourceConnectionId ?? '',
@@ -101,12 +115,18 @@ export function IpStitchFieldMapperPage({
     setSourceConnectionId(initialSourceConnectionId ?? '');
     setMappingRules([]);
     setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
+    setServerPreviewResult(null);
+    setGemSampleOverrides({});
   }
   if (initialStreamName !== prevInitialStream) {
     setPrevInitialStream(initialStreamName);
     setStreamName(initialStreamName ?? '');
     setMappingRules([]);
     setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
+    setServerPreviewResult(null);
+    setGemSampleOverrides({});
   }
   if (initialTargetConnectionId !== prevInitialTargetConn) {
     setPrevInitialTargetConn(initialTargetConnectionId);
@@ -114,6 +134,9 @@ export function IpStitchFieldMapperPage({
     setCustomTargetFields(null);
     setMappingRules([]);
     setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
+    setServerPreviewResult(null);
+    setGemSampleOverrides({});
   }
   if (initialTargetTopic !== prevInitialTargetTopic) {
     setPrevInitialTargetTopic(initialTargetTopic);
@@ -121,7 +144,28 @@ export function IpStitchFieldMapperPage({
     setCustomTargetFields(null);
     setMappingRules([]);
     setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
+    setServerPreviewResult(null);
+    setGemSampleOverrides({});
   }
+
+  React.useEffect(() => {
+    previewRequestSeqRef.current += 1;
+  }, [sourceConnectionId, streamName, targetConnectionId, targetTopic]);
+
+  const invalidatePreviewState = (): void => {
+    previewRequestSeqRef.current += 1;
+    setServerPreviewResult(null);
+  };
+
+  const resetMappingDraft = (): void => {
+    previewRequestSeqRef.current += 1;
+    setMappingRules([]);
+    setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
+    setServerPreviewResult(null);
+    setGemSampleOverrides({});
+  };
 
   const addConnectionEntityMutation = useAddConnectionEntityMutation(targetConnectionId);
 
@@ -139,12 +183,12 @@ export function IpStitchFieldMapperPage({
     setStitchName(val);
     setIsNameManuallyEdited(true);
     setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
   };
 
-  const sourceEntitiesView = useConnectionEntitiesQuery(sourceConnectionId);
+  const sourceEntitiesView = useConnectionEntitiesQuery(sourceConnectionId, canQueryFlowMetadata);
   const sourceDiscoveredView = useDiscoveredStreamsQuery(sourceConnectionId);
-  const sourceTransformationsView = useConnectionTransformationsQuery(sourceConnectionId);
-  const targetEntitiesView = useConnectionEntitiesQuery(targetConnectionId);
+  const targetEntitiesView = useConnectionEntitiesQuery(targetConnectionId, canQueryFlowMetadata);
   const targetDiscoveredView = useDiscoveredStreamsQuery(targetConnectionId);
 
   const availableEntities = useMemo<
@@ -154,22 +198,20 @@ export function IpStitchFieldMapperPage({
     const list = new Map<string, { streamName: string; label: string; canonicalName: string }>();
 
     for (const e of sourceEntitiesView.data ?? []) {
-      const binding = sourceTransformationsView.data?.find((t) => t.stream === e.streamName);
-      const canonicalName = binding ? binding.transformationId : e.streamName;
+      const canonicalName = e.canonicalEntityType?.trim() || e.streamName.trim().toUpperCase();
       list.set(e.streamName, {
         streamName: e.streamName,
-        label: binding ? `${e.streamName} (${canonicalName})` : e.streamName,
+        label: e.canonicalEntityType ? `${e.streamName} (${canonicalName})` : e.streamName,
         canonicalName,
       });
     }
 
     for (const s of sourceDiscoveredView.data?.streams ?? []) {
       if (!list.has(s.name)) {
-        const binding = sourceTransformationsView.data?.find((t) => t.stream === s.name);
-        const canonicalName = binding ? binding.transformationId : s.name;
+        const canonicalName = s.canonicalEntityType?.trim() || s.name.trim().toUpperCase();
         list.set(s.name, {
           streamName: s.name,
-          label: binding ? `${s.name} (${canonicalName})` : s.name,
+          label: s.canonicalEntityType ? `${s.name} (${canonicalName})` : s.name,
           canonicalName,
         });
       }
@@ -179,18 +221,12 @@ export function IpStitchFieldMapperPage({
       list.set(initialStreamName, {
         streamName: initialStreamName,
         label: initialStreamName,
-        canonicalName: initialStreamName,
+        canonicalName: initialStreamName.trim().toUpperCase(),
       });
     }
 
     return Array.from(list.values());
-  }, [
-    sourceConnectionId,
-    sourceEntitiesView.data,
-    sourceDiscoveredView.data,
-    sourceTransformationsView.data,
-    initialStreamName,
-  ]);
+  }, [sourceConnectionId, sourceEntitiesView.data, sourceDiscoveredView.data, initialStreamName]);
 
   const availableDestinationEntities = useMemo<readonly { value: string; label: string }[]>(() => {
     if (!targetConnectionId) return [];
@@ -234,23 +270,17 @@ export function IpStitchFieldMapperPage({
     if (!streamName) return null;
     const entity = sourceEntitiesView.data?.find((e) => e.streamName === streamName);
     const discovered = sourceDiscoveredView.data?.streams.find((s) => s.name === streamName);
-    const binding = sourceTransformationsView.data?.find((t) => t.stream === streamName);
     return buildCanonicalModelFromEntityFields(
       streamName,
       entity?.fields ?? discovered?.fields ?? [],
-      binding,
+      entity?.canonicalEntityType ?? discovered?.canonicalEntityType ?? null,
+      entity?.primaryKey ?? discovered?.primaryKey ?? null,
     );
-  }, [
-    sourceEntitiesView.data,
-    sourceDiscoveredView.data,
-    sourceTransformationsView.data,
-    streamName,
-  ]);
+  }, [sourceEntitiesView.data, sourceDiscoveredView.data, streamName]);
 
   const handleApplyTargetFields = (fields: readonly TargetSchemaField[]) => {
     setCustomTargetFields(fields);
-    setMappingRules([]);
-    setDeployedMappingSpecId(null);
+    resetMappingDraft();
     setSchemaModalOpen(false);
     toast.success(`Applied ${fields.length} target fields to mapping.`);
   };
@@ -258,8 +288,7 @@ export function IpStitchFieldMapperPage({
   const handleClearCustomContract = () => {
     setCustomContractJson('');
     setCustomTargetFields([]);
-    setMappingRules([]);
-    setDeployedMappingSpecId(null);
+    resetMappingDraft();
     toast.success('Cleared custom schema.');
   };
 
@@ -269,12 +298,16 @@ export function IpStitchFieldMapperPage({
     const autoRules = autoMapFields(srcFieldNames, targetFields);
     setMappingRules(autoRules);
     setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
+    invalidatePreviewState();
     const mapped = autoRules.filter(isRuleEffectivelyMapped).length;
     toast.success(`Auto-mapped ${mapped} of ${targetFields.length} target fields.`);
   };
 
   const updateMappingRule = (targetField: string, patch: Partial<FieldMappingRule>) => {
     setDeployedMappingSpecId(null);
+    setDeployedStitchId(null);
+    invalidatePreviewState();
     setMappingRules((prev) => {
       const exists = prev.some((r) => r.targetField === targetField);
       if (exists) {
@@ -292,9 +325,79 @@ export function IpStitchFieldMapperPage({
   };
 
   const liveProjectedOutput = useMemo<Record<string, unknown>>(() => {
+    if (serverPreviewResult) return serverPreviewResult.projectedPayload;
     if (!activeCanonicalModel) return {};
     return applyFieldMappings(activeCanonicalModel.defaultSampleRecord, mappingRules);
-  }, [activeCanonicalModel, mappingRules]);
+  }, [activeCanonicalModel, mappingRules, serverPreviewResult]);
+
+  const toSpecRules = (rules: readonly FieldMappingRule[]): MappingSpecRule[] =>
+    rules.map((r) => ({
+      targetField: r.targetField,
+      ruleType: r.ruleType,
+      sourceField:
+        r.ruleType === MappingRuleType.DIRECT || r.ruleType === MappingRuleType.GEM_LOOKUP
+          ? (r.sourceField ?? null)
+          : null,
+      constantValue: r.ruleType === MappingRuleType.CONSTANT ? (r.constantValue ?? null) : null,
+      gemEntityDomain:
+        r.ruleType === MappingRuleType.GEM_LOOKUP ? (r.gemEntityDomain ?? null) : null,
+    }));
+
+  const findIncompleteGemRule = (
+    rules: readonly FieldMappingRule[],
+  ): FieldMappingRule | undefined =>
+    rules.find(
+      (r) =>
+        r.ruleType === MappingRuleType.GEM_LOOKUP &&
+        (!r.sourceField?.trim() || !r.gemEntityDomain?.trim()),
+    );
+
+  const handleServerPreviewClick = async () => {
+    if (!activeCanonicalModel) return;
+    const incompleteGemRule = findIncompleteGemRule(mappingRules);
+    if (incompleteGemRule) {
+      const validationProblem: ApiProblem = {
+        code: ApiErrorCode.VALIDATION_ERROR,
+        status: 422,
+        message: `GEM Lookup rule for "${incompleteGemRule.targetField}" requires both a Source Field and a GEM Entity Domain.`,
+      };
+      setProblem(validationProblem);
+      toast.error(validationProblem.message);
+      return;
+    }
+    setProblem(null);
+    const cleanedOverrides: Record<string, string> = {};
+    for (const [key, value] of Object.entries(gemSampleOverrides)) {
+      const trimmed = value.trim();
+      if (trimmed) {
+        cleanedOverrides[key] = trimmed;
+      }
+    }
+    const requestSeq = ++previewRequestSeqRef.current;
+    const res = await previewMappingSpecMutation.mutateAsync({
+      rules: toSpecRules(mappingRules),
+      samplePayload: activeCanonicalModel.defaultSampleRecord,
+      gemSampleOverrides: cleanedOverrides,
+      sourceConnectionId: sourceConnectionId || null,
+      targetConnectionId: targetConnectionId || null,
+    });
+    if (requestSeq !== previewRequestSeqRef.current) {
+      return;
+    }
+    if (!res.ok) {
+      setProblem(res.error);
+      toast.error(res.error.message || 'Mapping preview failed.');
+      return;
+    }
+    setServerPreviewResult(res.value);
+    if (res.value.unresolvedGemFields.length > 0) {
+      toast.warning(
+        `Preview completed with ${res.value.unresolvedGemFields.length} unresolved GEM lookup field(s).`,
+      );
+      return;
+    }
+    toast.success('Verified wire projection with backend preview.');
+  };
 
   const mappedCount = useMemo(
     () => mappingRules.filter(isRuleEffectivelyMapped).length,
@@ -328,6 +431,18 @@ export function IpStitchFieldMapperPage({
       return;
     }
 
+    const incompleteGemRule = findIncompleteGemRule(mappingRules);
+    if (incompleteGemRule) {
+      const validationProblem: ApiProblem = {
+        code: ApiErrorCode.VALIDATION_ERROR,
+        status: 422,
+        message: `GEM Lookup rule for "${incompleteGemRule.targetField}" requires both a Source Field and a GEM Entity Domain.`,
+      };
+      setProblem(validationProblem);
+      toast.error(validationProblem.message);
+      return;
+    }
+
     setIsDeployingPipeline(true);
     setProblem(null);
 
@@ -335,19 +450,12 @@ export function IpStitchFieldMapperPage({
       const workflowId =
         activeCanonicalModel.targetWorkflowId ||
         handlersView.data?.[0]?.id ||
-        'stitch.pipeline.sync';
+        BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID;
       const effectiveName = stitchName.trim() || `${streamName} ➔ ${targetTopic} Wire Stitch`;
 
       let mappingSpecId = deployedMappingSpecId;
       if (!mappingSpecId) {
-        const specRules: MappingSpecRule[] = mappingRules.map((r) => ({
-          targetField: r.targetField,
-          ruleType:
-            r.ruleType === MappingRuleType.FUNCTION ? MappingSpecRuleType.EXPRESSION : r.ruleType,
-          sourceField: r.sourceField ?? null,
-          constantValue: r.constantValue ?? null,
-          expression: r.functionExpression ?? null,
-        }));
+        const specRules = toSpecRules(mappingRules);
 
         const specRes = await saveMappingSpecMutation.mutateAsync({
           name: `${effectiveName} Field Mapping`,
@@ -445,6 +553,18 @@ export function IpStitchFieldMapperPage({
               type="button"
               variant="outline"
               size="sm"
+              disabled={
+                !canReadFlows || !isPipelineConfigured || previewMappingSpecMutation.isPending
+              }
+              onClick={() => void handleServerPreviewClick()}
+              className="gap-1.5"
+            >
+              <span>{previewMappingSpecMutation.isPending ? 'Previewing...' : 'Test Preview'}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
               disabled={!isPipelineConfigured}
               onClick={handleAutoMapClick}
               className="gap-1.5 text-brand-ink"
@@ -517,21 +637,20 @@ export function IpStitchFieldMapperPage({
         stitchName={stitchName}
         onStitchNameChange={handleStitchNameChange}
         connections={connectionsView.data ?? []}
+        catalogAppsById={catalogAppsById}
         sourceConnectionId={sourceConnectionId}
         selectedSourceConnection={selectedSourceConnection}
         onSourceConnectionChange={(val) => {
           setSourceConnectionId(val);
           setStreamName('');
-          setMappingRules([]);
-          setDeployedMappingSpecId(null);
+          resetMappingDraft();
         }}
         streamName={streamName}
         selectedEntity={selectedEntity}
         availableEntities={availableEntities}
         onStreamNameChange={(val) => {
           setStreamName(val);
-          setMappingRules([]);
-          setDeployedMappingSpecId(null);
+          resetMappingDraft();
         }}
         targetConnectionId={targetConnectionId}
         selectedTargetConnection={selectedTargetConnection}
@@ -539,16 +658,14 @@ export function IpStitchFieldMapperPage({
           setTargetConnectionId(val);
           setTargetTopic('');
           setCustomTargetFields(null);
-          setMappingRules([]);
-          setDeployedMappingSpecId(null);
+          resetMappingDraft();
         }}
         targetTopic={targetTopic}
         availableDestinationEntities={availableDestinationEntities}
         onTargetTopicChange={(val) => {
           setTargetTopic(val);
           setCustomTargetFields(null);
-          setMappingRules([]);
-          setDeployedMappingSpecId(null);
+          resetMappingDraft();
         }}
         onRequestCustomSchema={() => {
           setSchemaSheetProblem(null);
@@ -558,9 +675,9 @@ export function IpStitchFieldMapperPage({
       />
 
       {!isPipelineConfigured || !activeCanonicalModel ? (
-        <Card className="border-dashed border-2 border-border py-12">
-          <CardContent className="flex flex-col items-center justify-center text-center space-y-2">
-            <GitFork className="h-8 w-8 text-muted-foreground" />
+        <Card className="border-dashed border-2 border-border bg-muted/15 py-12">
+          <CardContent className="flex flex-col items-center justify-center text-center space-y-2.5">
+            <IpEmptyStateIllustration variant="mapper" />
             <p className="text-sm font-semibold text-foreground">
               {!isSourceSelected && !isDestinationSelected
                 ? 'Configure Source and Destination'
@@ -572,7 +689,7 @@ export function IpStitchFieldMapperPage({
               {!isSourceSelected && !isDestinationSelected
                 ? 'Select a Source Connection & Entity on the left, and a Destination Connection & Topic/Entity on the right to configure field mapping.'
                 : !isSourceSelected
-                  ? 'Select a Source Connection and Entity on the left to resolve the normalized CIM schema.'
+                  ? 'Select a Source Connection and Entity on the left to resolve the normalized canonical schema.'
                   : 'Select a Destination Connection and enter the Destination Topic, Entity, or Directory on the right to proceed.'}
             </p>
           </CardContent>
@@ -599,6 +716,13 @@ export function IpStitchFieldMapperPage({
             mappedCount={mappedCount}
             requiredUnmappedCount={requiredUnmappedCount}
             liveProjectedOutput={liveProjectedOutput}
+            isServerVerified={serverPreviewResult !== null}
+            unresolvedGemFields={serverPreviewResult?.unresolvedGemFields ?? []}
+            gemSampleOverrides={gemSampleOverrides}
+            onGemSampleOverrideChange={(overrideKey, value) => {
+              invalidatePreviewState();
+              setGemSampleOverrides((prev) => ({ ...prev, [overrideKey]: value }));
+            }}
           />
         </>
       )}
@@ -655,8 +779,7 @@ export function IpStitchFieldMapperPage({
 
           setTargetTopic(topicToSet);
           setCustomTargetFields(res.fields);
-          setMappingRules([]);
-          setDeployedMappingSpecId(null);
+          resetMappingDraft();
           setSchemaModalOpen(false);
           toast.success(
             `Configured destination "${topicToSet}" with ${res.fields.length} wire fields.`,

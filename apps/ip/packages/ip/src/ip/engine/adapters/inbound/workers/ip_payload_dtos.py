@@ -279,8 +279,7 @@ class IpCanonicalRecordChunkPayloadDTO:
     canonical_type: str
     record_ids: tuple[str, ...]
     action: str
-    transformation_id: str
-    transformation_version: int
+    normalizer_id: str
     replica_id: str
     replica_version: int
     trace_id: str
@@ -313,8 +312,7 @@ class IpCanonicalRecordChunkPayloadDTO:
                 canonical_type=canonical_type,
                 record_ids=record_ids,
                 action=_extract_non_empty_str(p, "action", CanonicalAction.UPSERT.value),
-                transformation_id=_extract_non_empty_str(p, "transformation_id", "default"),
-                transformation_version=max(1, _extract_int(p, "transformation_version", 1)),
+                normalizer_id=_extract_non_empty_str(p, "normalizer_id", "default"),
                 replica_id=_extract_non_empty_str(p, "replica_id"),
                 replica_version=max(1, _extract_int(p, "replica_version", 1)),
                 trace_id=trace_id,
@@ -328,53 +326,13 @@ class IpCanonicalRecordChunkPayloadDTO:
 
 
 @dataclass(frozen=True)
-class IpConnectionEntitySubscribedPayloadDTO:
-    """Typed payload for `ip.connection_entity.subscribed`."""
-
-    tenant_id: str
-    connection_id: str
-    entity_id: str
-    stream_name: str
-    trace_id: str
-
-    @classmethod
-    def from_envelope(
-        cls, envelope: EventEnvelope
-    ) -> Result[IpConnectionEntitySubscribedPayloadDTO, IpError]:
-        p = envelope.payload
-        tenant_id = envelope.tenant_id or _extract_non_empty_str(p, "tenant_id")
-        connection_id = _extract_non_empty_str(p, "connection_id")
-        entity_id = _extract_non_empty_str(p, "entity_id")
-        stream_name = _extract_non_empty_str(p, "stream_name") or _extract_non_empty_str(
-            p, "stream"
-        )
-        trace_id = envelope.trace_id or _extract_non_empty_str(p, "trace_id") or envelope.id
-        if not tenant_id or not connection_id or not stream_name:
-            return Result.err(
-                _validation_error(
-                    "Invalid ip.connection_entity.subscribed payload: missing tenant_id, connection_id, or stream_name.",
-                    {"event_id": envelope.id},
-                )
-            )
-        return Result.ok(
-            cls(
-                tenant_id=tenant_id,
-                connection_id=connection_id,
-                entity_id=entity_id,
-                stream_name=stream_name,
-                trace_id=trace_id,
-            )
-        )
-
-
-@dataclass(frozen=True)
 class IpStreamBackfillPayloadDTO:
-    """Typed payload for `ip.transformation.changed` and `ip.transformation_version.promoted`."""
+    """Typed payload for stream normalization backfill requests."""
 
     tenant_id: str
     connection_id: str
     stream: str
-    transformation_id: str
+    normalizer_id: str
     trace_id: str
 
     @classmethod
@@ -383,12 +341,12 @@ class IpStreamBackfillPayloadDTO:
         tenant_id = envelope.tenant_id or _extract_non_empty_str(p, "tenant_id")
         connection_id = _extract_non_empty_str(p, "connection_id")
         stream = _extract_non_empty_str(p, "stream")
-        transformation_id = _extract_non_empty_str(p, "transformation_id")
+        normalizer_id = _extract_non_empty_str(p, "normalizer_id")
         trace_id = envelope.trace_id or _extract_non_empty_str(p, "trace_id") or envelope.id
         if not tenant_id or not connection_id or not stream:
             return Result.err(
                 _validation_error(
-                    "Invalid transformation binding/promotion payload: missing tenant_id, connection_id, or stream.",
+                    "Invalid stream backfill payload: missing tenant_id, connection_id, or stream.",
                     {"event_id": envelope.id},
                 )
             )
@@ -397,7 +355,7 @@ class IpStreamBackfillPayloadDTO:
                 tenant_id=tenant_id,
                 connection_id=connection_id,
                 stream=stream,
-                transformation_id=transformation_id,
+                normalizer_id=normalizer_id,
                 trace_id=trace_id,
             )
         )
@@ -712,11 +670,74 @@ class IpFeederOutageDetectedPayloadDTO:
         )
 
 
+@dataclass(frozen=True)
+class IpGemMappingResolvedPayloadDTO:
+    """Typed payload for `ip.gem.mapping_resolved` waking parked `WaitForGem` Stitch runs."""
+
+    tenant_id: str
+    gem_id: str
+    entity_domain: str
+    source_connection_id: str
+    source_entity_id: str
+    dest_connection_id: str
+    dest_entity_id: str
+    match_status: str
+    trace_id: str
+    correlation_id: str | None = None
+
+    @classmethod
+    def from_envelope(
+        cls, envelope: EventEnvelope
+    ) -> Result[IpGemMappingResolvedPayloadDTO, IpError]:
+        p = envelope.payload
+        tenant_id = envelope.tenant_id or _extract_non_empty_str(p, "tenant_id")
+        gem_id = _extract_non_empty_str(p, "gem_id")
+        entity_domain = _extract_non_empty_str(p, "entity_domain")
+        source_connection_id = _extract_non_empty_str(p, "source_connection_id")
+        source_entity_id = _extract_non_empty_str(p, "source_entity_id")
+        dest_connection_id = _extract_non_empty_str(p, "dest_connection_id")
+        dest_entity_id = _extract_non_empty_str(p, "dest_entity_id")
+        match_status = _extract_non_empty_str(p, "match_status")
+        trace_id = envelope.trace_id or _extract_non_empty_str(p, "trace_id") or envelope.id
+        if (
+            not tenant_id
+            or not entity_domain
+            or not source_connection_id
+            or not source_entity_id
+            or not dest_connection_id
+            or not dest_entity_id
+        ):
+            return Result.err(
+                _validation_error(
+                    (
+                        "Invalid ip.gem.mapping_resolved payload: missing tenant_id, entity_domain, "
+                        "source_connection_id, source_entity_id, dest_connection_id, or dest_entity_id."
+                    ),
+                    {"event_id": envelope.id},
+                )
+            )
+        return Result.ok(
+            cls(
+                tenant_id=tenant_id,
+                gem_id=gem_id or envelope.id,
+                entity_domain=entity_domain,
+                source_connection_id=source_connection_id,
+                source_entity_id=source_entity_id,
+                dest_connection_id=dest_connection_id,
+                dest_entity_id=dest_entity_id,
+                match_status=match_status,
+                trace_id=trace_id,
+                correlation_id=envelope.correlation_id
+                or _extract_optional_str(p, "correlation_id"),
+            )
+        )
+
+
 __all__ = [
     "IpCanonicalRecordChunkPayloadDTO",
-    "IpConnectionEntitySubscribedPayloadDTO",
     "IpFeederOutageDetectedPayloadDTO",
     "IpFetchRecordChunkPayloadDTO",
+    "IpGemMappingResolvedPayloadDTO",
     "IpGenerationCompletedPayloadDTO",
     "IpInboundRecordChunkPayloadDTO",
     "IpIntervalBatchIngestedPayloadDTO",

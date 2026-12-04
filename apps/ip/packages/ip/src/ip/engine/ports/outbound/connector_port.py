@@ -59,8 +59,8 @@ class StreamSchemaDTO:
     primary_key: Sequence[str]
     cursor_field: str | None = None
     supported_sync_modes: Sequence[str] = ("FULL_REFRESH", "INCREMENTAL")
-    default_transformation_id: str | None = None
-    default_transformation_version: int = 1
+    normalizer_id: str | None = None
+    canonical_entity_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +211,7 @@ class AppSpecDTO:
     category: str
     properties: Sequence[ConnectorPropertyDTO] = ()
     description: str | None = None
+    icon_url: str | None = None
     role: str = ConnectorRole.OUTBOUND_CLIENT.value
 
 

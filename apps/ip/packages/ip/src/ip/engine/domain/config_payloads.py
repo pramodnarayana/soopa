@@ -7,6 +7,7 @@ from seedwork.domain.types import JsonDict, JsonValue
 from ip.engine.domain.connection.connection import Connection
 from ip.engine.domain.connection.connection_policy import ConnectionPolicy
 from ip.engine.domain.mapping.mapping_spec import MappingSpec
+from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.stitch.stitch import Stitch
 
 
@@ -73,7 +74,7 @@ def mapping_spec_to_config_payload(spec: MappingSpec) -> JsonDict:
             "rule_type": r.rule_type.value,
             "source_field": r.source_field,
             "constant_value": r.constant_value,
-            "expression": r.expression,
+            "gem_entity_domain": r.gem_entity_domain,
         }
         for r in spec.rules
     ]
@@ -85,13 +86,39 @@ def mapping_spec_to_config_payload(spec: MappingSpec) -> JsonDict:
         "source_type": spec.source_type,
         "target_connection_id": spec.target_connection_id,
         "target_entity_name": spec.target_entity_name,
-        "version": spec.version,
         "rules": rules_value,
         "is_active": spec.is_active,
     }
 
 
+def connection_entity_to_config_payload(entity: ConnectionEntity) -> JsonDict:
+    """Explicit Data Mapper from `ConnectionEntity` aggregate to canonical Dynamic Watch payload."""
+    pk_values: list[JsonValue] = list(entity.primary_key)
+    fields_value: list[JsonValue] = [
+        {
+            "name": f.name,
+            "data_type": f.data_type,
+            "nullable": f.nullable,
+            "description": f.description,
+        }
+        for f in entity.fields
+    ]
+    return {
+        "id": entity.id,
+        "tenant_id": entity.tenant_id,
+        "connection_id": entity.connection_id,
+        "stream_name": entity.stream_name,
+        "canonical_entity_type": entity.canonical_entity_type,
+        "sync_mode": entity.sync_mode.value,
+        "primary_key": pk_values,
+        "fields": fields_value,
+        "cursor_field": entity.cursor_field,
+        "is_enabled": entity.is_enabled,
+    }
+
+
 __all__ = [
+    "connection_entity_to_config_payload",
     "connection_policy_to_config_payload",
     "connection_to_config_payload",
     "mapping_spec_to_config_payload",

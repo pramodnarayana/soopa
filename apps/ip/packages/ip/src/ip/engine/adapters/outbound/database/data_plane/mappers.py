@@ -17,6 +17,7 @@ from ip.engine.domain.dispatch.classifier import redact_sensitive_headers
 from ip.engine.domain.dispatch.enums import OutboundDispatchStatus
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.dispatch.quarantine_record import QuarantineRecord
+from ip.engine.domain.normalization.enums import GemMatchStatus
 from ip.engine.domain.normalization.ledger import NormalizationRejectionEntry
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
 from ip.engine.domain.replication.enums import IngestionMode
@@ -148,8 +149,7 @@ def normalization_rejection_to_domain(
         tenant_id=orm.tenant_id,
         replica_record_id=orm.replica_record_id,
         stream=orm.stream,
-        transformation_id=orm.transformation_id,
-        transformation_version=orm.transformation_version,
+        normalizer_id=orm.normalizer_id,
         reason_code=orm.reason_code,
         field_path=orm.field_path,
         detail=orm.detail,
@@ -161,6 +161,10 @@ def normalization_rejection_to_domain(
 
 def entity_map_to_domain(orm: GlobalEntityMapModel) -> GlobalEntityMap:
     """Maps a GlobalEntityMapModel ORM row to a GlobalEntityMap domain aggregate."""
+    try:
+        resolved_status = GemMatchStatus(orm.match_status)
+    except ValueError:
+        resolved_status = GemMatchStatus.AUTO_MATCHED
     return GlobalEntityMap(
         id=orm.id,
         tenant_id=orm.tenant_id,
@@ -175,7 +179,10 @@ def entity_map_to_domain(orm: GlobalEntityMapModel) -> GlobalEntityMap:
         source_entity_id=orm.source_entity_id,
         dest_connection_id=orm.dest_connection_id,
         dest_entity_id=orm.dest_entity_id,
+        natural_key=orm.natural_key,
+        match_status=resolved_status,
         created_at=orm.created_at,
+        updated_at=orm.updated_at,
     )
 
 

@@ -42,9 +42,10 @@ async def startup(
     app.state.ip_container = container
     app.state.payload_storage = container.payload_storage()
     app.state.ip_tiered_storage = container.tiered_storage()
-    app.state.ip_transformer_registry = container.transformer_registry()
+    app.state.ip_normalizer_registry = container.normalizer_registry()
     app.state.ip_stitch_catalog = container.stitch_catalog()
     app.state.ip_workflow_definitions = container.workflow_definition_registry()
+    app.state.ip_handler_registry = container.job_handler_registry()
     app.state.ip_token_refresh_lock = container.token_refresh_lock()
     app.state.ip_token_refresher = container.oauth2_token_refresher()
     logger.info("ip_startup_completed")
@@ -58,9 +59,10 @@ async def shutdown(app: FastAPI | None = None) -> None:
         app.state.payload_storage = None
         app.state.ip_tenant_resolver = None
         app.state.ip_tiered_storage = None
-        app.state.ip_transformer_registry = None
+        app.state.ip_normalizer_registry = None
         app.state.ip_stitch_catalog = None
         app.state.ip_workflow_definitions = None
+        app.state.ip_handler_registry = None
         app.state.ip_token_refresh_lock = None
         app.state.ip_token_refresher = None
     logger.info("ip_shutdown_completed")

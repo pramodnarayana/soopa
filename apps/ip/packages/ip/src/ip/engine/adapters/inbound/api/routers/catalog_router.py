@@ -135,4 +135,5 @@ async def get_catalog_app_spec(
         category=spec.category,
         properties=properties,
         description=spec.description,
+        icon_url=spec.icon_url,
     )

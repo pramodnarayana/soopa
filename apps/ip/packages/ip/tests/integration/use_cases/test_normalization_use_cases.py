@@ -19,20 +19,11 @@ from ip.engine.application.use_cases.normalization.backfill_stream_normalization
     BackfillStreamNormalizationCommand,
     BackfillStreamNormalizationUseCase,
 )
-from ip.engine.application.use_cases.normalization.bind_stream_transformation_use_case import (
-    BindStreamTransformationCommand,
-    BindStreamTransformationUseCase,
-)
 from ip.engine.application.use_cases.normalization.normalize_replica_record_use_case import (
     NormalizeReplicaRecordCommand,
     NormalizeReplicaRecordUseCase,
 )
-from ip.engine.application.use_cases.normalization.promote_transformation_version_use_case import (
-    PromoteTransformationVersionCommand,
-    PromoteTransformationVersionUseCase,
-)
 from ip.engine.bootstrap.container import (
-    create_ip_control_plane_uow,
     create_ip_tenant_uow_provider,
 )
 from ip.engine.domain.connection.connection import Connection
@@ -44,21 +35,18 @@ from ip.engine.domain.normalization.dtos import (
     TransformationContext,
     TransformationResult,
 )
-from ip.engine.domain.normalization.enums import (
-    NormalizationOutcome,
-    TransformationMode,
-)
+from ip.engine.domain.normalization.enums import NormalizationOutcome
 from ip.engine.domain.normalization.policies import (
     DefaultNormalizationErrorPolicy,
 )
 from ip.engine.domain.normalization.registries import (
     CanonicalEntityRegistry,
     CanonicalWriterRegistry,
-    TransformerRegistry,
+    StreamNormalizerRegistry,
 )
 from ip.engine.domain.replication.replica_record import ReplicaRecord
 from ip.engine.ports.outbound.canonical_writer_port import CanonicalWriterPort
-from ip.engine.ports.outbound.transformer_port import TransformerPort
+from ip.engine.ports.outbound.transformer_port import StreamNormalizerPort
 from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkPort
 from seedwork.domain.types import JsonDict
 
@@ -87,8 +75,7 @@ class _RecordingCanonicalWriter(CanonicalWriterPort):
         fields: JsonDict,
         extensions: JsonDict,
         trace_id: str,
-        transformation_id: str,
-        transformation_version: int,
+        normalizer_id: str,
         replica_id: str,
         replica_version: int,
         correlation_id: str | None = None,
@@ -141,28 +128,24 @@ class _RecordingCanonicalWriter(CanonicalWriterPort):
             self.rows_by_source_id[source_id][field_name] = target_id
 
 
-class _SampleOrderTransformer(TransformerPort):
-    """Pure transformer transforming replica snapshots into canonical drafts."""
+class _SampleOrderNormalizer(StreamNormalizerPort):
+    """Pure normalizer projecting replica snapshots into canonical drafts."""
 
-    def __init__(self, version: int = 1, multiplier: float = 1.0) -> None:
-        self._version = version
+    def __init__(self, multiplier: float = 1.0) -> None:
         self._multiplier = multiplier
 
     @property
-    def transformation_id(self) -> str:
+    def normalizer_id(self) -> str:
         return "commerce.order_mapper"
-
-    @property
-    def transformation_version(self) -> int:
-        return self._version
 
     @property
     def target_types(self) -> tuple[str, ...]:
         return ("commerce.order",)
 
-    def transform(
+    def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
+        _ = context
         raw_amount = replica.data.get("amount", 0.0)
         amount = float(raw_amount) if isinstance(raw_amount, (int, float)) else 0.0
         return TransformationResult(
@@ -213,16 +196,18 @@ async def test_normalization_use_cases_end_to_end_with_postgres(
         replicas.append(rep)
     await tenant_session.flush()
 
-    # 3. Assemble registries & UoWs backed by SAVEPOINT sessions
-    cp_uow = create_ip_control_plane_uow(global_session)
+    # 3. Assemble registries & Data Plane UoW backed by SAVEPOINT sessions
     resolver = SqlAlchemyIpTenantResolver(db_router=transactional_router)
     dp_uow_provider = create_ip_tenant_uow_provider(
         resolver=resolver, db_router=transactional_router
     )
 
-    transformer_registry = TransformerRegistry()
-    transformer_registry.register(_SampleOrderTransformer(version=1, multiplier=1.0))
-    transformer_registry.register(_SampleOrderTransformer(version=2, multiplier=2.0))
+    normalizer_registry = StreamNormalizerRegistry()
+    normalizer_registry.register(
+        _SampleOrderNormalizer(multiplier=2.0),
+        app_streams=(("erp_app", "orders"),),
+        default_streams=("orders",),
+    )
 
     writer = _RecordingCanonicalWriter("commerce.order")
     writer_registry: CanonicalWriterRegistry[CanonicalWriterPort] = CanonicalWriterRegistry()
@@ -236,15 +221,9 @@ async def test_normalization_use_cases_end_to_end_with_postgres(
         )
     )
 
-    bind_uc = BindStreamTransformationUseCase(
-        control_plane_uow=cp_uow,
-        transformer_registry=transformer_registry,
-    )
-    promote_uc = PromoteTransformationVersionUseCase(control_plane_uow=cp_uow)
     normalize_uc = NormalizeReplicaRecordUseCase(
-        control_plane_uow=cp_uow,
         data_plane_uow_provider=dp_uow_provider,
-        transformer_registry=transformer_registry,
+        normalizer_registry=normalizer_registry,
         writer_registry=writer_registry,
         entity_registry=entity_registry,
         error_policy=DefaultNormalizationErrorPolicy(),
@@ -254,24 +233,7 @@ async def test_normalization_use_cases_end_to_end_with_postgres(
         normalize_use_case=normalize_uc,
     )
 
-    # 4. Bind stream transformation (v1 active, v2 shadow)
-    bind_res = await bind_uc.execute(
-        BindStreamTransformationCommand(
-            tenant_id=seeded_ip_tenant,
-            connection_id=conn.id,
-            stream="orders",
-            transformation_id="commerce.order_mapper",
-            transformation_version=1,
-            mode=TransformationMode.ACTIVE,
-            shadow_transformation_version=2,
-        )
-    )
-    assert bind_res.is_ok
-    binding_dto = bind_res.unwrap()
-    assert binding_dto.transformation_version == 1
-    assert binding_dto.shadow_transformation_version == 2
-
-    # 5. Normalize first replica record (verifies active write + shadow diff + ledger persistence)
+    # 4. Normalize first replica record (verifies canonical write + ledger persistence with zero CP queries)
     norm_res = await normalize_uc.execute(
         NormalizeReplicaRecordCommand(
             tenant_id=seeded_ip_tenant,
@@ -280,34 +242,22 @@ async def test_normalization_use_cases_end_to_end_with_postgres(
             replica_record_id=replicas[0].id,
             replica_version=replicas[0].version,
             trace_id="trc_norm_1",
+            app_id="erp_app",
         )
     )
     assert norm_res.is_ok
     assert norm_res.unwrap().outcome == NormalizationOutcome.NORMALIZED
-    assert writer.rows_by_source_id["ORD-1"] == {"amount": 10.0}
+    assert writer.rows_by_source_id["ORD-1"] == {"amount": 20.0}
 
     ledger_repo = SqlAlchemyNormalizationLedgerRepository(tenant_session)
     v_recorded = await ledger_repo.get_latest_version(
         tenant_id=seeded_ip_tenant,
         replica_record_id=replicas[0].id,
-        transformation_id="commerce.order_mapper",
-        transformation_version=1,
+        normalizer_id="commerce.order_mapper",
     )
     assert v_recorded == 1
 
-    # 6. Promote shadow version 2 to active
-    promote_res = await promote_uc.execute(
-        PromoteTransformationVersionCommand(
-            tenant_id=seeded_ip_tenant,
-            connection_id=conn.id,
-            stream="orders",
-        )
-    )
-    assert promote_res.is_ok
-    assert promote_res.unwrap().promoted_version == 2
-    assert promote_res.unwrap().previous_version == 1
-
-    # 7. Backfill stream in chunks (re-normalizes all 3 records under v2)
+    # 5. Backfill stream in chunks (re-normalizes all records explicitly via ReprocessIdempotencyPolicy)
     backfill_res = await backfill_uc.execute(
         BackfillStreamNormalizationCommand(
             tenant_id=seeded_ip_tenant,
@@ -321,6 +271,7 @@ async def test_normalization_use_cases_end_to_end_with_postgres(
     summary = backfill_res.unwrap()
     assert summary.processed_count == 3
     assert summary.normalized_count == 3
+    assert summary.skipped_count == 0
     assert summary.chunks_processed == 2
     assert writer.rows_by_source_id["ORD-1"] == {"amount": 20.0}
     assert writer.rows_by_source_id["ORD-2"] == {"amount": 40.0}

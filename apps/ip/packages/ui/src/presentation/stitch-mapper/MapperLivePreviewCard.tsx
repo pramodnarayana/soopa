@@ -1,7 +1,8 @@
-import { Card, CardContent, CardHeader, MonacoCodeViewer } from '@soopa/ui';
-import { CheckCircle2, Code2 } from 'lucide-react';
+import { Card, CardContent, CardHeader, Input, Label, MonacoCodeViewer } from '@soopa/ui';
+import { AlertTriangle, CheckCircle2, Code2 } from 'lucide-react';
 import React from 'react';
 import type { CanonicalModelDef } from '../../domain/field-mapping';
+import type { UnresolvedGemField } from '../../domain/mapping-spec';
 import { stringifyJsonPretty } from '../shared/status-mapping';
 
 export interface MapperLivePreviewCardProps {
@@ -10,6 +11,10 @@ export interface MapperLivePreviewCardProps {
   readonly mappedCount: number;
   readonly requiredUnmappedCount: number;
   readonly liveProjectedOutput: unknown;
+  readonly isServerVerified?: boolean;
+  readonly unresolvedGemFields?: readonly UnresolvedGemField[];
+  readonly gemSampleOverrides?: Readonly<Record<string, string>>;
+  readonly onGemSampleOverrideChange?: (overrideKey: string, value: string) => void;
 }
 
 export function MapperLivePreviewCard({
@@ -18,6 +23,10 @@ export function MapperLivePreviewCard({
   mappedCount,
   requiredUnmappedCount,
   liveProjectedOutput,
+  isServerVerified = false,
+  unresolvedGemFields = [],
+  gemSampleOverrides = {},
+  onGemSampleOverrideChange,
 }: MapperLivePreviewCardProps): React.JSX.Element {
   return (
     <Card className="border-border">
@@ -25,6 +34,11 @@ export function MapperLivePreviewCard({
         <div className="flex items-center gap-2">
           <Code2 className="h-4 w-4 text-brand-ink" />
           <span className="text-sm font-semibold">Live Preview</span>
+          {isServerVerified ? (
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+              Backend Verified
+            </span>
+          ) : null}
         </div>
         {requiredUnmappedCount === 0 ? (
           <span className="flex items-center gap-1.5 text-[var(--status-healthy-fg)] text-xs font-medium">
@@ -37,7 +51,55 @@ export function MapperLivePreviewCard({
           </span>
         )}
       </CardHeader>
-      <CardContent className="px-4 pb-4">
+      <CardContent className="px-4 pb-4 space-y-4">
+        {unresolvedGemFields.length > 0 ? (
+          <div
+            role="status"
+            className="rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3 space-y-2.5"
+          >
+            <div className="flex items-start gap-2 text-xs text-[var(--status-warning-fg)]">
+              <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-semibold">
+                  {unresolvedGemFields.length} GEM lookup field(s) unresolved in live preview
+                </p>
+                <p className="text-muted-foreground">
+                  No crosswalk match was found for these sample IDs. Enter sample destination IDs
+                  below and click Test Preview again, or confirm matches in Identity Crosswalk
+                  (GEM).
+                </p>
+              </div>
+            </div>
+            {onGemSampleOverrideChange ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                {unresolvedGemFields.map((item) => {
+                  const overrideKey = `${item.entityDomain}:${item.sourceValue}`;
+                  return (
+                    <div
+                      key={`${item.targetField}:${overrideKey}`}
+                      className="space-y-1 rounded-md border border-border bg-background p-2"
+                    >
+                      <Label
+                        htmlFor={`gem-override-${item.targetField}`}
+                        className="text-[11px] font-mono text-foreground"
+                      >
+                        {item.targetField} ({item.entityDomain} ← {item.sourceValue})
+                      </Label>
+                      <Input
+                        id={`gem-override-${item.targetField}`}
+                        value={gemSampleOverrides[overrideKey] ?? ''}
+                        onChange={(e) => onGemSampleOverrideChange(overrideKey, e.target.value)}
+                        placeholder="Sample destination ID..."
+                        className="h-7 text-xs font-mono"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">

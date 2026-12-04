@@ -142,8 +142,8 @@ def test_engine_container_defaults_remain_domain_agnostic() -> None:
     app_ids = {summary.app_id for summary in catalog.list_apps()}
     assert app_ids == expected_protocol_connectors
 
-    transformer_reg = container.transformer_registry()
-    assert transformer_reg.list_transformers() == ()
+    normalizer_reg = container.normalizer_registry()
+    assert normalizer_reg.list_normalizers() == ()
 
     stitch_cat = container.stitch_catalog()
     assert stitch_cat.list_stitches(tenant_id="ten_1") == ()
@@ -152,7 +152,7 @@ def test_engine_container_defaults_remain_domain_agnostic() -> None:
     assert {
         s.app_id for s in provider.get_catalog_registry().list_apps()
     } == expected_protocol_connectors
-    assert provider.create_transformer_registry().list_transformers() == ()
+    assert provider.create_normalizer_registry().list_normalizers() == ()
 
 
 def test_lifespan_delegates_to_composition_root_without_iac_mutation_or_raw_env() -> None:

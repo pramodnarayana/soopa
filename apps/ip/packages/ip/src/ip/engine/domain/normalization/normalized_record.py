@@ -11,7 +11,11 @@ from strace.domain import TracedAggregateRoot, TraceReplayMetadata
 
 from ip.engine.domain.constants import IpIdPrefix
 from ip.engine.domain.normalization.dtos import CanonicalDataDict
-from ip.engine.domain.normalization.events import NormalizedRecordCreatedEvent
+from ip.engine.domain.normalization.enums import GemMatchStatus
+from ip.engine.domain.normalization.events import (
+    GemMappingResolvedEvent,
+    NormalizedRecordCreatedEvent,
+)
 from ip.engine.domain.trace.enums import IpTraceEventType, PipelineStage, TraceEventStatus
 from ip.engine.domain.trace.trace_event import IpTraceEvent
 
@@ -31,7 +35,10 @@ class GlobalEntityMap(TracedAggregateRoot):
     source_entity_id: str
     dest_connection_id: str | None = None
     dest_entity_id: str | None = None
+    natural_key: str | None = None
+    match_status: GemMatchStatus = GemMatchStatus.UNMATCHED
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @classmethod
     def create(
@@ -45,12 +52,24 @@ class GlobalEntityMap(TracedAggregateRoot):
         source_entity_id: str,
         dest_connection_id: str | None = None,
         dest_entity_id: str | None = None,
+        natural_key: str | None = None,
+        match_status: GemMatchStatus | None = None,
         correlation_id: str | None = None,
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
     ) -> GlobalEntityMap:
-        return cls(
+        now = datetime.now(UTC)
+        resolved_status = (
+            match_status
+            if match_status is not None
+            else (
+                GemMatchStatus.AUTO_MATCHED
+                if dest_connection_id and dest_entity_id
+                else GemMatchStatus.UNMATCHED
+            )
+        )
+        entry = cls(
             id=generate_id(cls.ID_PREFIX),
             tenant_id=tenant_id,
             trace_id=trace_id,
@@ -64,13 +83,123 @@ class GlobalEntityMap(TracedAggregateRoot):
             source_entity_id=source_entity_id,
             dest_connection_id=dest_connection_id,
             dest_entity_id=dest_entity_id,
-            created_at=datetime.now(UTC),
+            natural_key=natural_key.strip() if natural_key and natural_key.strip() else None,
+            match_status=resolved_status,
+            created_at=now,
+            updated_at=now,
         )
+        if dest_connection_id and dest_entity_id:
+            entry.add_domain_event(
+                GemMappingResolvedEvent(
+                    gem_id=entry.id,
+                    tenant_id=entry.tenant_id,
+                    entity_domain=entry.entity_domain,
+                    source_connection_id=entry.source_connection_id,
+                    source_entity_id=entry.source_entity_id,
+                    dest_connection_id=dest_connection_id,
+                    dest_entity_id=dest_entity_id,
+                    match_status=entry.match_status.value,
+                    trace_id=entry.trace_id,
+                    correlation_id=entry.correlation_id,
+                )
+            )
+        return entry
+
+    def update_natural_key(self, natural_key: str | None) -> None:
+        """Updates the stored natural key when a non-empty value is supplied."""
+        if natural_key is None:
+            return
+        cleaned = natural_key.strip()
+        if cleaned and cleaned != self.natural_key:
+            self.natural_key = cleaned
+            self.updated_at = datetime.now(UTC)
 
     def bind_destination(self, dest_connection_id: str, dest_entity_id: str) -> None:
-        """Binds the destination connection and external ID once synced."""
+        """Binds the destination connection and external ID once synced or auto-matched.
+
+        Never downgrades or overwrites an explicitly CONFIRMED binding, and stays idempotent
+        when an AUTO_MATCHED binding is already identical.
+        """
+        if self.match_status is GemMatchStatus.CONFIRMED:
+            return
+        if (
+            self.match_status is GemMatchStatus.AUTO_MATCHED
+            and self.dest_connection_id == dest_connection_id
+            and self.dest_entity_id == dest_entity_id
+        ):
+            return
         self.dest_connection_id = dest_connection_id
         self.dest_entity_id = dest_entity_id
+        self.match_status = GemMatchStatus.AUTO_MATCHED
+        self.updated_at = datetime.now(UTC)
+        self.add_domain_event(
+            GemMappingResolvedEvent(
+                gem_id=self.id,
+                tenant_id=self.tenant_id,
+                entity_domain=self.entity_domain,
+                source_connection_id=self.source_connection_id,
+                source_entity_id=self.source_entity_id,
+                dest_connection_id=dest_connection_id,
+                dest_entity_id=dest_entity_id,
+                match_status=self.match_status.value,
+                trace_id=self.trace_id,
+                correlation_id=self.correlation_id,
+            )
+        )
+
+    def confirm_destination(
+        self,
+        dest_connection_id: str,
+        dest_entity_id: str,
+        *,
+        actor: str = "",
+    ) -> None:
+        """Explicitly confirms a destination crosswalk binding via Customer Support / Admin review."""
+        self.dest_connection_id = dest_connection_id
+        self.dest_entity_id = dest_entity_id
+        self.match_status = GemMatchStatus.CONFIRMED
+        self.updated_at = datetime.now(UTC)
+        self.add_trace_event(
+            IpTraceEvent.create(
+                tenant_id=self.tenant_id,
+                trace_id=self.trace_id,
+                correlation_id=self.correlation_id,
+                event_type=IpTraceEventType.GEM_CONFIRMED.value,
+                stage=PipelineStage.NORMALIZE,
+                status=TraceEventStatus.SUCCESS,
+                summary_message=(
+                    f"Confirmed GEM crosswalk for {self.entity_domain} "
+                    f"'{self.source_entity_id}' -> '{dest_entity_id}'."
+                ),
+                actor=actor or "SYSTEM",
+            )
+        )
+        self.add_domain_event(
+            GemMappingResolvedEvent(
+                gem_id=self.id,
+                tenant_id=self.tenant_id,
+                entity_domain=self.entity_domain,
+                source_connection_id=self.source_connection_id,
+                source_entity_id=self.source_entity_id,
+                dest_connection_id=dest_connection_id,
+                dest_entity_id=dest_entity_id,
+                match_status=self.match_status.value,
+                actor=actor,
+                trace_id=self.trace_id,
+                correlation_id=self.correlation_id,
+            )
+        )
+
+    def mark_unmatched(self, *, natural_key: str | None = None) -> None:
+        """Marks an unconfirmed entry as UNMATCHED while clearing stale destination fields."""
+        if self.match_status is GemMatchStatus.CONFIRMED:
+            return
+        self.dest_connection_id = None
+        self.dest_entity_id = None
+        if natural_key is not None and natural_key.strip():
+            self.natural_key = natural_key.strip()
+        self.match_status = GemMatchStatus.UNMATCHED
+        self.updated_at = datetime.now(UTC)
 
 
 @dataclass(kw_only=True, eq=False)

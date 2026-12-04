@@ -6,9 +6,9 @@ Exercises the complete Layer 1 to Layer 3 pipeline for Energy Smart Grid MDM:
    - `service_points` (sample premise/meter blueprint)
    - `meter_readings` (sample interval meter reading blueprint)
 3. Schema inference & catalog discovery (`POST /discover`) -> entity subscription in `ConnectionEntity`.
-4. Pure L3 canonical transformation bindings:
-   - `service_points` -> `energy.ami_service_point` (v1) in ACTIVE mode
-   - `meter_readings` -> `energy.ami_meter_reading` (v2) in ACTIVE mode
+4. Automatic internal L3 normalization via `StreamNormalizerRegistry`:
+   - `service_points` -> `energy.ami_service_point`
+   - `meter_readings` -> `energy.ami_meter_reading`
 5. Pull Sync Pipeline (`RunSyncUseCase`):
    - Generates deterministic records from `ip.simulator_entities`.
    - Persists raw payloads to Layer 1 (`inbound_records`) with mode `PULL_INITIAL`.
@@ -34,15 +34,20 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 
 import pytest
+from config_sync.adapters.outbound.sqlalchemy_config_changelog_repository import (
+    SqlAlchemyConfigChangelogRepository,
+)
+from config_sync.provider import ConfigSyncProvider
 from database.testing import TransactionalTestRouter
 from database.types import GlobalSession, TenantSession
 from dependency_injector import providers
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from identity.domain.authorization import StandardRole
-from identity.domain.identity_context import IdentityContext
+from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from ip.engine.adapters.inbound.api.dependencies import (
     get_cipher,
     get_ip_global_session,
@@ -55,6 +60,10 @@ from ip.engine.adapters.inbound.workers import (
     IpOrchestratorRouteRegistry,
     IpProcessInboundRangeExecutorPort,
 )
+from ip.engine.adapters.outbound.config_sync.ip_config_catalog_provider import (
+    IpConfigCatalogProvider,
+)
+from ip.engine.adapters.outbound.config_sync.ip_stitch_catalog_sink import IpStitchCatalogSink
 from ip.engine.adapters.outbound.database.data_plane.normalized_record_repository import (
     SqlAlchemyNormalizedRecordRepository,
 )
@@ -94,14 +103,12 @@ from ip.engine.application.use_cases.normalization.process_inbound_range_use_cas
 from ip.engine.bootstrap.container import Container, create_ip_control_plane_uow
 from ip.engine.bootstrap.publisher_factory import build_ip_dp_outbox_router
 from ip.engine.domain.connection.stream_schema import StreamField
-from ip.engine.domain.enums import IpOutboxSource
+from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpOutboxSource
 from ip.engine.domain.exceptions import IpError, Result
-from ip.engine.domain.replication.connection_entity import (
-    ConnectionEntity,
+from ip.engine.domain.replication.connection_entity import ConnectionEntity
+from ip.engine.domain.replication.enums import (
     EntitySyncFrom,
     EntitySyncSchedule,
-)
-from ip.engine.domain.replication.enums import (
     IngestionMode,
     SyncMode,
 )
@@ -229,13 +236,12 @@ def _build_outbox_drain_pipeline(
     container: Container,
     global_session: GlobalSession,
     transactional_router: TransactionalTestRouter,
+    tenant_id: str,
 ) -> tuple[MultiShardOutboxDrainRelay, _InMemoryQueueBridgePublisher, ProcessInboundRangeUseCase]:
-    cp_uow = create_ip_control_plane_uow(global_session)
     dp_uow_provider = container.dp_uow_provider()
 
-    normalize_uc = container.normalize_replica_record_use_case(control_plane_uow=cp_uow)
+    normalize_uc = container.normalize_replica_record_use_case()
     range_uc = container.process_inbound_range_use_case(
-        control_plane_uow=cp_uow,
         normalize_use_case=normalize_uc,
     )
     backfill_uc = BackfillStreamNormalizationUseCase(
@@ -249,7 +255,7 @@ def _build_outbox_drain_pipeline(
         normalize_use_case=_PipelineNormalizeExecutor(normalize_uc),
         backfill_use_case=_PipelineBackfillExecutor(backfill_uc),
         process_inbound_range_use_case=_PipelineRangeExecutor(range_uc),
-        stream_definition_resolver=None,  # Resolves dynamically from subscribed ConnectionEntity!
+        stream_definition_resolver=None,  # Resolves dynamically from synced ConnectionEntity!
         max_chunk_concurrency=4,
     )
     orch_registry.register_routes(orch_dispatcher)
@@ -276,12 +282,56 @@ def _build_outbox_drain_pipeline(
         publisher=dp_router,
         batch_size=100,
     )
+    _ = (global_session, tenant_id)
     return drain_relay, orch_bridge, range_uc
 
 
-async def _drain_outbox_fully(
-    drain_relay: MultiShardOutboxDrainRelay, max_iterations: int = 6
+async def _sync_cp_config_to_runtime_registry(
+    *,
+    global_session: GlobalSession,
+    container: Container,
+    tenant_id: str,
 ) -> None:
+    @asynccontextmanager
+    async def _cp_scope() -> AsyncGenerator[GlobalSession]:
+        yield global_session
+
+    changelog_repo = SqlAlchemyConfigChangelogRepository(
+        _cp_scope,
+        shared_tenant_ids=(PLATFORM_TENANT_ID,),
+    )
+    provider = IpConfigCatalogProvider(
+        session_factory=_cp_scope,
+        changelog_repo=changelog_repo,
+        cp_uow_factory=create_ip_control_plane_uow,
+    )
+    snapshot = await provider.get_tenant_snapshot(tenant_id=tenant_id)
+    backing_sink = ConfigSyncProvider.create_in_memory_sink(
+        app_id=IP_CONFIG_APP_ID,
+        tenant_id=tenant_id,
+    )
+    sink = IpStitchCatalogSink(
+        stitch_catalog=container.stitch_catalog(),
+        backing_sink=backing_sink,
+        tenant_id=tenant_id,
+        runtime_config_registry=container.runtime_config_registry(),
+    )
+    await sink.apply_snapshot(snapshot)
+
+
+async def _drain_outbox_fully(
+    drain_relay: MultiShardOutboxDrainRelay,
+    *,
+    global_session: GlobalSession,
+    container: Container,
+    tenant_id: str,
+    max_iterations: int = 6,
+) -> None:
+    await _sync_cp_config_to_runtime_registry(
+        global_session=global_session,
+        container=container,
+        tenant_id=tenant_id,
+    )
     for _ in range(max_iterations):
         drained = await drain_relay.drain_all_shards_once()
         if drained == 0:
@@ -299,16 +349,14 @@ def _assert_sp_replica_rows(rep_sp_rows: Sequence[ReplicaRecordModel]) -> None:
 def _assert_canonical_sp_rows(canonical_sp_rows: Sequence[MdmServicePointRecord]) -> None:
     assert len(canonical_sp_rows) == 5
     for sp in canonical_sp_rows:
-        assert sp.transformation_id == "energy.ami_service_point"
-        assert sp.transformation_version == 1
+        assert sp.normalizer_id == "energy.ami_service_point"
         assert sp.status in {"ACTIVE", "CREATED", "APPROVED", "IN_TRANSIT", "COMPLETED", "SETTLED"}
 
 
 def _assert_canonical_mr_rows(canonical_mr_rows: Sequence[MdmMeterReadingRecord]) -> None:
     assert len(canonical_mr_rows) == 5
     for mr in canonical_mr_rows:
-        assert mr.transformation_id == "energy.ami_meter_reading"
-        assert mr.transformation_version == 2
+        assert mr.normalizer_id == "energy.ami_meter_reading"
         assert mr.voltage_avg is not None
         assert mr.kwh_delivered >= 0.0
 
@@ -341,6 +389,7 @@ async def test_energy_l1_to_l3_simulator_pull_sync_pipeline(
         container=container,
         global_session=global_session,
         transactional_router=transactional_router,
+        tenant_id=seeded_ip_tenant,
     )
 
     transport = ASGITransport(app=app)
@@ -475,30 +524,7 @@ async def test_energy_l1_to_l3_simulator_pull_sync_pipeline(
         await cp_uow.entities.save(mr_entity)
         await cp_uow.commit()
 
-        # 5. Bind Stream Transformations:
-        # `service_points` -> `energy.ami_service_point` (v1)
-        # `meter_readings` -> `energy.ami_meter_reading` (v2)
-        bind_sp_resp = await client.put(
-            f"/api/v1/tenants/{seeded_ip_tenant}/ip/transformations/connections/{connection_id}/streams/service_points",
-            json={
-                "transformation_id": "energy.ami_service_point",
-                "transformation_version": 1,
-                "mode": "ACTIVE",
-            },
-        )
-        assert bind_sp_resp.status_code == 200
-
-        bind_mr_resp = await client.put(
-            f"/api/v1/tenants/{seeded_ip_tenant}/ip/transformations/connections/{connection_id}/streams/meter_readings",
-            json={
-                "transformation_id": "energy.ami_meter_reading",
-                "transformation_version": 2,
-                "mode": "ACTIVE",
-            },
-        )
-        assert bind_mr_resp.status_code == 200
-
-    # 6. Execute Pull Sync for `service_points` (5 records)
+    # 5. Execute Pull Sync for `service_points` (5 records)
     token_mgr = TokenManagerService(control_plane_uow=cp_uow, cipher=container.cipher())
     run_sync_uc = RunSyncUseCase(
         control_plane_uow=cp_uow,
@@ -538,7 +564,12 @@ async def test_energy_l1_to_l3_simulator_pull_sync_pipeline(
     assert inb_sp_rows[0].request_size_bytes > 0
 
     # Drain Outbox -> Runs fused L2 Replica extraction + L3 Normalization
-    await _drain_outbox_fully(drain_relay)
+    await _drain_outbox_fully(
+        drain_relay,
+        global_session=global_session,
+        container=container,
+        tenant_id=seeded_ip_tenant,
+    )
     tenant_session.expire_all()
 
     # Verify L2 `replica_records` has 5 rows
@@ -611,7 +642,12 @@ async def test_energy_l1_to_l3_simulator_pull_sync_pipeline(
     assert sync_mr_dto.records_synced == 5
 
     # Drain Outbox -> Runs fused L2 Replica extraction + L3 Normalization
-    await _drain_outbox_fully(drain_relay)
+    await _drain_outbox_fully(
+        drain_relay,
+        global_session=global_session,
+        container=container,
+        tenant_id=seeded_ip_tenant,
+    )
     tenant_session.expire_all()
 
     # Verify L2 `replica_records` has 5 rows for `meter_readings`
@@ -656,7 +692,12 @@ async def test_energy_l1_to_l3_simulator_pull_sync_pipeline(
     )
     assert sync_sp_repeat.status == "SUCCEEDED"
 
-    await _drain_outbox_fully(drain_relay)
+    await _drain_outbox_fully(
+        drain_relay,
+        global_session=global_session,
+        container=container,
+        tenant_id=seeded_ip_tenant,
+    )
     tenant_session.expire_all()
 
     # Replica versions must remain 1 (no spurious updates or duplicate inserts)
@@ -721,6 +762,7 @@ async def test_energy_l1_to_l3_push_webhook_out_of_order_reference_resolution(
         container=container,
         global_session=global_session,
         transactional_router=transactional_router,
+        tenant_id=seeded_ip_tenant,
     )
 
     transport = ASGITransport(app=app)
@@ -789,25 +831,7 @@ async def test_energy_l1_to_l3_push_webhook_out_of_order_reference_resolution(
         await cp_uow.entities.save(sp_entity)
         await cp_uow.commit()
 
-        # 3. Bind transformations
-        await client.put(
-            f"/api/v1/tenants/{seeded_ip_tenant}/ip/transformations/connections/{connection_id}/streams/meter_readings",
-            json={
-                "transformation_id": "energy.ami_meter_reading",
-                "transformation_version": 2,
-                "mode": "ACTIVE",
-            },
-        )
-        await client.put(
-            f"/api/v1/tenants/{seeded_ip_tenant}/ip/transformations/connections/{connection_id}/streams/service_points",
-            json={
-                "transformation_id": "energy.ami_service_point",
-                "transformation_version": 1,
-                "mode": "ACTIVE",
-            },
-        )
-
-    # 4. Ingest an out-of-order meter reading (references premise 'SP-LATE-888' which does NOT exist yet)
+    # 3. Ingest an out-of-order meter reading (references premise 'SP-LATE-888' which does NOT exist yet)
     dp_uow_provider = container.dp_uow_provider()
     shard_res = await dp_uow_provider.resolve_shard_info(seeded_ip_tenant)
     shard_id, shard_dsn = shard_res.unwrap()
@@ -840,7 +864,12 @@ async def test_energy_l1_to_l3_push_webhook_out_of_order_reference_resolution(
         await uow.commit()
 
     # Drain outbox to process meter reading
-    await _drain_outbox_fully(drain_relay)
+    await _drain_outbox_fully(
+        drain_relay,
+        global_session=global_session,
+        container=container,
+        tenant_id=seeded_ip_tenant,
+    )
     tenant_session.expire_all()
 
     # Verify: reading is persisted in `mdm_meter_readings` with raw external ID
@@ -896,7 +925,12 @@ async def test_energy_l1_to_l3_push_webhook_out_of_order_reference_resolution(
         await uow.commit()
 
     # Drain outbox to process service point AND trigger late reference resolution
-    await _drain_outbox_fully(drain_relay)
+    await _drain_outbox_fully(
+        drain_relay,
+        global_session=global_session,
+        container=container,
+        tenant_id=seeded_ip_tenant,
+    )
     tenant_session.expire_all()
 
     # Verify: service point is saved in `mdm_service_points`

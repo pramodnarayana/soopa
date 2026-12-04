@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from types import TracebackType
 
+from ip.engine.application.use_cases.delivery.outbound_delivery_ledger_service import (
+    OutboundDeliveryLedgerService,
+)
 from ip.engine.domain.connection.connection import Connection
 from ip.engine.domain.connection.enums import AuthType, ConnectionStatus
 from ip.engine.domain.constants import DEFAULT_INLINE_THRESHOLD_BYTES
@@ -18,8 +22,8 @@ from ip.engine.domain.exceptions import (
     IpError,
     PayloadNotFoundError,
     Result,
+    TenantShardNotFoundError,
 )
-from ip.engine.domain.normalization.transformation import Transformation
 from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.sync_run import SyncRun
@@ -63,13 +67,11 @@ from ip.engine.ports.outbound.token_refresh_lock_port import (
     OAuth2TokenRefresherPort,
     RefreshedOAuth2TokensDTO,
 )
-from ip.engine.ports.outbound.transformation_repository_port import (
-    TransformationRepositoryPort,
-)
 from ip.engine.ports.outbound.uow import (
     DomainRepositoryKey,
     IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkPort,
+    IpDataPlaneUnitOfWorkProviderPort,
     TDomainRepo,
 )
 from security.ports.cipher_port import CipherPort
@@ -301,6 +303,10 @@ class DummyConnectionEntityRepo(ConnectionEntityRepositoryPort):
         _ = (tenant_id, connection_id)
         return ()
 
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[ConnectionEntity]:
+        _ = tenant_id
+        return ()
+
     async def save(self, entity: ConnectionEntity) -> None:
         _ = entity
 
@@ -339,23 +345,6 @@ class DummySyncRunRepo(SyncRunRepositoryPort):
         _ = run
 
 
-class DummyTransformationRepo(TransformationRepositoryPort):
-    async def get_by_stream(
-        self, *, tenant_id: str, connection_id: str, stream: str
-    ) -> Transformation | None:
-        _ = (tenant_id, connection_id, stream)
-        return None
-
-    async def save(self, transformation: Transformation) -> None:
-        _ = transformation
-
-    async def list_by_connection(
-        self, *, tenant_id: str, connection_id: str
-    ) -> list[Transformation]:
-        _ = (tenant_id, connection_id)
-        return []
-
-
 class DummyStitchRepo(StitchRepositoryPort):
     async def save(self, stitch: Stitch) -> None:
         _ = stitch
@@ -387,7 +376,6 @@ class FakeControlPlaneUnitOfWork(IpControlPlaneUnitOfWorkPort):
         self.connections = FakeConnectionRepository()
         self.entities: ConnectionEntityRepositoryPort = DummyConnectionEntityRepo()
         self.sync_runs: SyncRunRepositoryPort = DummySyncRunRepo()
-        self.transformations: TransformationRepositoryPort = DummyTransformationRepo()
         self.stitches: StitchRepositoryPort = DummyStitchRepo()
         self.commits = 0
 
@@ -469,10 +457,48 @@ class FakeDataPlaneUnitOfWork(IpDataPlaneUnitOfWorkPort):
         return None
 
 
+class FakeDataPlaneUnitOfWorkProvider(IpDataPlaneUnitOfWorkProviderPort):
+    """In-memory IpDataPlaneUnitOfWorkProviderPort wrapping a single FakeDataPlaneUnitOfWork."""
+
+    def __init__(self, uow: FakeDataPlaneUnitOfWork) -> None:
+        self._uow = uow
+
+    async def resolve_shard_info(
+        self, tenant_id: str
+    ) -> Result[tuple[str, str], TenantShardNotFoundError]:
+        _ = tenant_id
+        return Result.ok(("shard_test", "postgresql://fake"))
+
+    @contextlib.asynccontextmanager
+    async def get_data_plane_uow(
+        self,
+        tenant_id: str,
+        shard_id: str,
+        shard_dsn: str,
+    ) -> AsyncIterator[IpDataPlaneUnitOfWorkPort]:
+        _ = (tenant_id, shard_id, shard_dsn)
+        async with self._uow as uow:
+            yield uow
+
+
+def build_test_delivery_ledger(
+    dp_uow: FakeDataPlaneUnitOfWork,
+    storage: TieredStoragePort | None = None,
+) -> OutboundDeliveryLedgerService:
+    """Assembles an OutboundDeliveryLedgerService backed by FakeDataPlaneUnitOfWork."""
+    return OutboundDeliveryLedgerService(
+        dp_uow_provider=FakeDataPlaneUnitOfWorkProvider(dp_uow),
+        tiered_storage=storage if storage is not None else FakeTieredStorage(),
+    )
+
+
 class FakeTieredStorage(TieredStoragePort):
     def __init__(self, threshold_bytes: int = DEFAULT_INLINE_THRESHOLD_BYTES) -> None:
         self._threshold = threshold_bytes
         self.s3_blobs: dict[str, bytes] = {}
+
+    def should_offload(self, size_bytes: int) -> bool:
+        return size_bytes >= self._threshold
 
     async def store(
         self,

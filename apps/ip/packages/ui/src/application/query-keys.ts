@@ -1,5 +1,6 @@
 import type { CatalogAppsFilter } from '../domain/catalog';
 import type { IpDashboardWindow } from '../domain/dashboard';
+import type { ListGemEntriesFilter } from '../domain/gem';
 import type { ListMappingSpecsFilter } from '../domain/mapping-spec';
 import type { ListStitchRunsFilter } from '../domain/stitch';
 import type { ListRecentTracesFilter } from '../domain/trace';
@@ -67,13 +68,22 @@ export const ipQueryKeys = {
         runId,
       ] as const,
   },
-  transformations: {
-    transformers: (tenantId: string) =>
-      ['ip', 'tenant', tenantId, 'transformations', 'transformers'] as const,
-    byConnection: (tenantId: string, connectionId: string) =>
-      ['ip', 'tenant', tenantId, 'transformations', 'connection', connectionId] as const,
-    byStream: (tenantId: string, connectionId: string, stream: string) =>
-      ['ip', 'tenant', tenantId, 'transformations', 'connection', connectionId, stream] as const,
+  gem: {
+    all: (tenantId: string) => ['ip', 'tenant', tenantId, 'gem'] as const,
+    list: (tenantId: string, filter?: ListGemEntriesFilter) =>
+      [
+        'ip',
+        'tenant',
+        tenantId,
+        'gem',
+        'list',
+        filter?.entityDomain ?? '__ALL__',
+        filter?.sourceConnectionId ?? '__ALL__',
+        filter?.destConnectionId ?? '__ALL__',
+        filter?.matchStatus ?? '__ALL__',
+        filter?.limit ?? 50,
+        filter?.offset ?? 0,
+      ] as const,
   },
   stitches: {
     handlers: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'handlers'] as const,

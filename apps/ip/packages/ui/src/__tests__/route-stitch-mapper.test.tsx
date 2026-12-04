@@ -19,8 +19,6 @@ import {
   SEED_DISCOVERED_CATALOG,
   SEED_STITCH_DEFINITION,
   SEED_TENANT_ID,
-  SEED_TRANSFORMATION,
-  SEED_TRANSFORMERS,
 } from '../testing';
 
 function createHydratedQueryClient(): QueryClient {
@@ -42,11 +40,6 @@ function createHydratedQueryClient(): QueryClient {
     ipQueryKeys.connections.entities(SEED_TENANT_ID, SEED_CONNECTION_ID),
     ok([SEED_CONNECTION_ENTITY]),
   );
-  qc.setQueryData(
-    ipQueryKeys.transformations.byConnection(SEED_TENANT_ID, SEED_CONNECTION_ID),
-    ok([SEED_TRANSFORMATION]),
-  );
-  qc.setQueryData(ipQueryKeys.transformations.transformers(SEED_TENANT_ID), ok(SEED_TRANSFORMERS));
   qc.setQueryData(ipQueryKeys.stitches.definitions(SEED_TENANT_ID), ok([SEED_STITCH_DEFINITION]));
 
   return qc;
@@ -186,7 +179,7 @@ describe('Stitch Field Mapper Page', () => {
       </QueryClientProvider>,
     );
 
-    expect(html).toContain('Normalization');
+    expect(html).not.toContain('Normalization');
     expect(html).toContain('Stitch');
   });
 

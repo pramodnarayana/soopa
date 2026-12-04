@@ -18,6 +18,7 @@ from ip.engine.adapters.inbound.api.routers.connection_policies_router import (
 )
 from ip.engine.adapters.inbound.api.routers.connections_router import router as connections_router
 from ip.engine.adapters.inbound.api.routers.dashboard_router import router as dashboard_router
+from ip.engine.adapters.inbound.api.routers.gem_router import router as gem_router
 from ip.engine.adapters.inbound.api.routers.handlers_router import router as handlers_router
 from ip.engine.adapters.inbound.api.routers.ingress_router import router as ingress_router
 from ip.engine.adapters.inbound.api.routers.interval_streams_router import (
@@ -31,9 +32,6 @@ from ip.engine.adapters.inbound.api.routers.replay_router import router as repla
 from ip.engine.adapters.inbound.api.routers.stitches_router import router as stitches_router
 from ip.engine.adapters.inbound.api.routers.sync_runs_router import router as sync_runs_router
 from ip.engine.adapters.inbound.api.routers.trace_router import router as trace_router
-from ip.engine.adapters.inbound.api.routers.transformations_router import (
-    router as transformations_router,
-)
 from ip.engine.adapters.inbound.api.routers.universal_ingress_router import (
     router as universal_ingress_router,
 )
@@ -76,7 +74,6 @@ class IpApiModule:
         app.include_router(catalog_router)
         app.include_router(ingress_router)
         app.include_router(universal_ingress_router)
-        app.include_router(transformations_router)
         app.include_router(sync_runs_router)
         app.include_router(stitches_router)
         app.include_router(handlers_router)
@@ -86,6 +83,7 @@ class IpApiModule:
         app.include_router(replay_router)
         app.include_router(universal_replay_router)
         app.include_router(records_router)
+        app.include_router(gem_router)
         app.include_router(interval_streams_router)
         logger.info("ip_api_module_routes_registered")
 

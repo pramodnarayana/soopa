@@ -17,6 +17,7 @@ from ip.engine.domain.connection.enums import (
     PropertyType,
     WebhookModality,
 )
+from ip.engine.domain.constants import build_connector_icon_url
 from ip.engine.domain.exceptions import InvalidConnectionConfigError
 from ip.engine.ports.outbound.catalog_registry_port import CatalogAppSummaryDTO
 from ip.engine.ports.outbound.connector_port import (
@@ -48,6 +49,7 @@ class WebhookConnector(BaseConnector):
             auth_type=AuthType.CUSTOM,
             description="Passive HTTP ingress gateway receiving external push events and webhooks.",
             connector_type=ConnectorArchitectureType.DECLARATIVE_HTTP,
+            icon_url=build_connector_icon_url(EngineConnectorId.WEBHOOK.value),
             role=ConnectorRole.INBOUND_GATEWAY.value,
         )
 
@@ -62,6 +64,7 @@ class WebhookConnector(BaseConnector):
             auth_type=AuthType.CUSTOM.value,
             category=CatalogCategory.API.value,
             description="Passive HTTP ingress gateway receiving external push events and webhooks into the Integration Platform.",
+            icon_url=build_connector_icon_url(EngineConnectorId.WEBHOOK.value),
             role=ConnectorRole.INBOUND_GATEWAY.value,
             properties=(
                 ConnectorPropertyDTO(

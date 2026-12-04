@@ -30,10 +30,6 @@ from ip.engine.application.use_cases.intervals.process_interval_batch_use_case i
     ProcessIntervalBatchCommand,
     ProcessIntervalBatchResponse,
 )
-from ip.engine.application.use_cases.normalization.auto_bind_default_transformation_use_case import (
-    AutoBindDefaultTransformationCommand,
-    AutoBindDefaultTransformationResultDTO,
-)
 from ip.engine.application.use_cases.normalization.backfill_stream_normalization_use_case import (
     BackfillStreamNormalizationCommand,
     BackfillStreamNormalizationResultDTO,
@@ -102,14 +98,6 @@ class IpBackfillStreamNormalizationExecutorPort(Protocol):
     ) -> Result[BackfillStreamNormalizationResultDTO, IpError]: ...
 
 
-class IpAutoBindDefaultTransformationExecutorPort(Protocol):
-    """Port for auto-binding connector-recommended default L3 transformations upon entity subscription."""
-
-    async def execute(
-        self, command: AutoBindDefaultTransformationCommand
-    ) -> Result[AutoBindDefaultTransformationResultDTO, IpError]: ...
-
-
 class IpStitchCanonicalDispatcherPort(Protocol):
     """Port for routing Layer-3 canonical events to Layer-4 Stitch runs and waiting steps."""
 
@@ -154,11 +142,41 @@ class IpProcessIntervalBatchExecutorPort(Protocol):
     ) -> Result[ProcessIntervalBatchResponse, IpError]: ...
 
 
+@dataclass(frozen=True, kw_only=True)
+class WakeGemWaitersCommand:
+    """Command waking parked `WaitForGem` Stitch steps when a GEM crosswalk is resolved."""
+
+    tenant_id: str
+    gem_id: str
+    entity_domain: str
+    source_connection_id: str
+    source_entity_id: str
+    dest_connection_id: str
+    dest_entity_id: str
+    now: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True, kw_only=True)
+class WakeGemWaitersResultDTO:
+    """Summary of parked Stitch steps woken for a resolved GEM crosswalk key."""
+
+    wait_key: str
+    woken_step_ids: tuple[str, ...]
+
+
+class IpGemWakeupExecutorPort(Protocol):
+    """Port waking parked `WaitForGem` Stitch steps under a per-key advisory lock."""
+
+    async def wake_waiters(
+        self, command: WakeGemWaitersCommand
+    ) -> WorkflowResult[WakeGemWaitersResultDTO, WorkflowError]: ...
+
+
 __all__ = [
     "ExecuteStitchWorkerTickCommand",
-    "IpAutoBindDefaultTransformationExecutorPort",
     "IpBackfillStreamNormalizationExecutorPort",
     "IpFetchRecordExecutorPort",
+    "IpGemWakeupExecutorPort",
     "IpNormalizeReplicaExecutorPort",
     "IpOutboundDeliveryExecutorPort",
     "IpProcessInboundRangeExecutorPort",
@@ -168,4 +186,6 @@ __all__ = [
     "IpStitchWorkerTickExecutorPort",
     "IpStreamDefinitionResolver",
     "StitchWorkerTickResultDTO",
+    "WakeGemWaitersCommand",
+    "WakeGemWaitersResultDTO",
 ]

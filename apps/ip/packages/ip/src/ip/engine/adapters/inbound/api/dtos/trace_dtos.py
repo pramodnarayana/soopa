@@ -9,6 +9,7 @@ from ip.engine.application.responses import (
     IpTraceDTO,
     IpTraceLineageItemDTO,
 )
+from ip.engine.application.use_cases.gem.gem_crosswalk_use_cases import GemEntryDTO
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.normalization.dtos import CanonicalDataDict
 from ip.engine.domain.normalization.ledger import NormalizationRejectionEntry
@@ -143,8 +144,7 @@ class NormalizationRejectionHttpResponse(BaseModel):
     tenant_id: str
     replica_record_id: str
     stream: str
-    transformation_id: str
-    transformation_version: int
+    normalizer_id: str
     reason_code: str
     field_path: str | None = None
     detail: str
@@ -169,7 +169,10 @@ class GlobalEntityMapHttpResponse(BaseModel):
     source_entity_id: str
     dest_connection_id: str | None = None
     dest_entity_id: str | None = None
+    natural_key: str | None = None
+    match_status: str = "AUTO_MATCHED"
     created_at: str
+    updated_at: str | None = None
 
 
 class OutboundRecordHttpResponse(BaseModel):
@@ -370,14 +373,35 @@ def map_normalization_rejection_to_http(
         tenant_id=rejection.tenant_id,
         replica_record_id=rejection.replica_record_id,
         stream=rejection.stream,
-        transformation_id=rejection.transformation_id,
-        transformation_version=rejection.transformation_version,
+        normalizer_id=rejection.normalizer_id,
         reason_code=rejection.reason_code,
         field_path=rejection.field_path,
         detail=rejection.detail,
         trace_id=rejection.trace_id,
         correlation_id=rejection.correlation_id,
         created_at=rejection.created_at.isoformat(),
+    )
+
+
+def map_gem_dto_to_http(dto: GemEntryDTO) -> GlobalEntityMapHttpResponse:
+    return GlobalEntityMapHttpResponse(
+        id=dto.id,
+        tenant_id=dto.tenant_id,
+        trace_id=dto.trace_id,
+        correlation_id=dto.correlation_id,
+        parent_trace_id=dto.parent_trace_id,
+        original_trace_id=dto.original_trace_id,
+        replay_count=dto.replay_count,
+        entity_domain=dto.entity_domain,
+        canonical_id=dto.canonical_id,
+        source_connection_id=dto.source_connection_id,
+        source_entity_id=dto.source_entity_id,
+        dest_connection_id=dto.dest_connection_id,
+        dest_entity_id=dto.dest_entity_id,
+        natural_key=dto.natural_key,
+        match_status=dto.match_status,
+        created_at=dto.created_at,
+        updated_at=dto.updated_at,
     )
 
 
@@ -396,7 +420,10 @@ def map_entity_mapping_to_http(mapping: GlobalEntityMap) -> GlobalEntityMapHttpR
         source_entity_id=mapping.source_entity_id,
         dest_connection_id=mapping.dest_connection_id,
         dest_entity_id=mapping.dest_entity_id,
+        natural_key=mapping.natural_key,
+        match_status=mapping.match_status.value,
         created_at=mapping.created_at.isoformat(),
+        updated_at=mapping.updated_at.isoformat(),
     )
 
 
@@ -522,6 +549,7 @@ __all__ = [
     "ReplicaRejectionHttpResponse",
     "StitchRoutingDecisionHttpResponse",
     "TraceEventHttpResponse",
+    "map_gem_dto_to_http",
     "map_inbound_record_to_http",
     "map_ip_trace_dto_to_http",
     "map_lineage_item_to_http",

@@ -12,6 +12,8 @@ from orchestration.domain.exceptions import DagValidationError, Result
 from orchestration.domain.handler import HandlerExecutionScope, HandlerPriority, HandlerSpec
 from seedwork.domain.types import JsonDict
 
+from ip.engine.domain.mapping.mapping_spec import MappingSpec
+
 
 class HandlerPortErrorCode(StrEnum):
     """Typed error codes returned or raised by synchronous Integration Handler outbound ports."""
@@ -211,6 +213,12 @@ class NotificationSender(Protocol):
     def emit(self, *, event_type: str, payload: JsonDict) -> None: ...
 
 
+class MappingSpecReader(Protocol):
+    """Synchronous tenant-scoped reader for locally replicated declarative MappingSpecs."""
+
+    def get_active_spec(self, mapping_spec_id: str) -> MappingSpec | None: ...
+
+
 @dataclass(frozen=True)
 class HandlerPorts:
     """Internal Composition-Root bundle unpacking individual sync tools into developer handlers."""
@@ -223,6 +231,7 @@ class HandlerPorts:
     jobs: JobSpawner
     replicas: ReplicaReader
     notify: NotificationSender
+    mapping_specs: MappingSpecReader | None = None
 
 
 IpHandlerBinding = Callable[[JsonDict, HandlerPorts], HandlerReturnValue]
@@ -261,6 +270,7 @@ __all__ = [
     "IpHandlerRegistrarPort",
     "JobSpawner",
     "KafkaProducer",
+    "MappingSpecReader",
     "NotificationSender",
     "ReplicaReader",
     "RetryLater",

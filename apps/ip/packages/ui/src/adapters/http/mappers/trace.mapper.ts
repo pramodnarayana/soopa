@@ -111,7 +111,10 @@ export function mapGlobalEntityMapFromWire(wire: GlobalEntityMapWire): GlobalEnt
     sourceEntityId: wire.source_entity_id,
     destConnectionId: wire.dest_connection_id,
     destEntityId: wire.dest_entity_id,
+    naturalKey: wire.natural_key,
+    matchStatus: wire.match_status,
     createdAt: wire.created_at,
+    updatedAt: wire.updated_at,
   };
 }
 
@@ -180,8 +183,7 @@ export function mapIpTraceFromWire(wire: IpTraceWire): IpTrace {
       tenantId: rej.tenant_id,
       replicaRecordId: rej.replica_record_id,
       stream: rej.stream,
-      transformationId: rej.transformation_id,
-      transformationVersion: rej.transformation_version,
+      normalizerId: rej.normalizer_id,
       reasonCode: rej.reason_code,
       fieldPath: rej.field_path,
       detail: rej.detail,

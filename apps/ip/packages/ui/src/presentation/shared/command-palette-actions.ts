@@ -28,6 +28,9 @@ export function isCommandPaletteShortcutEvent(event: CommandPaletteShortcutLike)
 
 export interface CommandPaletteFilterOptions {
   readonly canReadTraces?: boolean;
+  readonly canReadCanonical?: boolean;
+  readonly canReadFlows?: boolean;
+  readonly canWriteFlows?: boolean;
 }
 
 export function buildCommandPaletteInstantCommands(
@@ -79,6 +82,7 @@ export const CommandPaletteWorkspaceId = {
   STITCHES: 'STITCHES',
   STITCH_MAPPER: 'STITCH_MAPPER',
   DATA_EXPLORER: 'DATA_EXPLORER',
+  GEM_CROSSWALK: 'GEM_CROSSWALK',
 } as const;
 
 export type CommandPaletteWorkspaceIdValue =
@@ -93,8 +97,12 @@ export interface CommandPaletteWorkspaceCommand {
 
 export function buildCommandPaletteWorkspaceItems(
   navigation: IpNavigationPort,
-  _options: CommandPaletteFilterOptions = {},
+  options: CommandPaletteFilterOptions = {},
 ): readonly CommandPaletteWorkspaceCommand[] {
+  const canReadCanonical = options.canReadCanonical ?? true;
+  const canReadFlows = options.canReadFlows ?? true;
+  const canWriteFlows = options.canWriteFlows ?? true;
+
   const items: CommandPaletteWorkspaceCommand[] = [
     {
       id: CommandPaletteWorkspaceId.OVERVIEW,
@@ -102,21 +110,26 @@ export function buildCommandPaletteWorkspaceItems(
       label: 'IP Overview',
       execute: () => navigation.toOverview(),
     },
-    {
-      id: CommandPaletteWorkspaceId.CONNECTIONS,
-      value: 'workspace connections catalog pull sync transformations',
-      label: 'Connections',
-      execute: () => navigation.toConnections(),
-    },
-    {
-      id: CommandPaletteWorkspaceId.STITCHES,
-      value: 'workspace stitches handlers routing dag runs',
-      label: 'Stitches',
-      execute: () => navigation.toStitches(),
-    },
   ];
 
-  if (navigation.toDataExplorer) {
+  if (canReadFlows) {
+    items.push(
+      {
+        id: CommandPaletteWorkspaceId.CONNECTIONS,
+        value: 'workspace connections catalog pull sync entities',
+        label: 'Connections',
+        execute: () => navigation.toConnections(),
+      },
+      {
+        id: CommandPaletteWorkspaceId.STITCHES,
+        value: 'workspace stitches handlers routing dag runs',
+        label: 'Stitches',
+        execute: () => navigation.toStitches(),
+      },
+    );
+  }
+
+  if (navigation.toDataExplorer && canReadCanonical) {
     const openDataExplorer = navigation.toDataExplorer;
     items.push({
       id: CommandPaletteWorkspaceId.DATA_EXPLORER,
@@ -124,9 +137,15 @@ export function buildCommandPaletteWorkspaceItems(
       label: 'Data Explorer',
       execute: () => openDataExplorer(),
     });
+    items.push({
+      id: CommandPaletteWorkspaceId.GEM_CROSSWALK,
+      value: 'workspace gem identity crosswalk entity map reconcile confirm',
+      label: 'Identity Crosswalk (GEM)',
+      execute: () => openDataExplorer({ tab: 'gem' }),
+    });
   }
 
-  if (navigation.toStitchMapper) {
+  if (navigation.toStitchMapper && canWriteFlows) {
     const openStitchMapper = navigation.toStitchMapper;
     items.push({
       id: CommandPaletteWorkspaceId.STITCH_MAPPER,

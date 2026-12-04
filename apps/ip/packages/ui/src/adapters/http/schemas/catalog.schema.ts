@@ -42,6 +42,7 @@ export const AppSpecWireSchema = z.object({
   category: z.string(),
   properties: z.array(ConnectorPropertyWireSchema).default([]),
   description: z.string().nullable().optional().default(null),
+  icon_url: z.string().nullable().optional().default(null),
 });
 
 export type CatalogAppSummaryWire = z.infer<typeof CatalogAppSummaryWireSchema>;

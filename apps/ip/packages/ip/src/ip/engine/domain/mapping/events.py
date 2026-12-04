@@ -19,7 +19,6 @@ class MappingSpecSavedEvent(DomainEvent):
     source_type: str
     target_connection_id: str
     target_entity_name: str
-    version: int
     is_active: bool
 
     @property

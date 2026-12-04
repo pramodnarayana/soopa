@@ -13,8 +13,8 @@ from ip.engine.adapters.inbound.workers.ip_disposition import (
 )
 from ip.engine.adapters.inbound.workers.ip_payload_dtos import (
     IpCanonicalRecordChunkPayloadDTO,
-    IpConnectionEntitySubscribedPayloadDTO,
     IpFeederOutageDetectedPayloadDTO,
+    IpGemMappingResolvedPayloadDTO,
     IpGenerationCompletedPayloadDTO,
     IpInboundRecordChunkPayloadDTO,
     IpIntervalBatchIngestedPayloadDTO,
@@ -24,9 +24,6 @@ from ip.engine.adapters.inbound.workers.ip_payload_dtos import (
 )
 from ip.engine.application.use_cases.intervals.process_interval_batch_use_case import (
     ProcessIntervalBatchCommand,
-)
-from ip.engine.application.use_cases.normalization.auto_bind_default_transformation_use_case import (
-    AutoBindDefaultTransformationCommand,
 )
 from ip.engine.application.use_cases.normalization.backfill_stream_normalization_use_case import (
     BackfillStreamNormalizationCommand,
@@ -55,14 +52,15 @@ from ip.engine.application.use_cases.stitch.dispatch_canonical_event_to_stitches
 )
 from ip.engine.application.worker_ports import (
     ExecuteStitchWorkerTickCommand,
-    IpAutoBindDefaultTransformationExecutorPort,
     IpBackfillStreamNormalizationExecutorPort,
+    IpGemWakeupExecutorPort,
     IpNormalizeReplicaExecutorPort,
     IpProcessInboundRangeExecutorPort,
     IpProcessIntervalBatchExecutorPort,
     IpStitchCanonicalDispatcherPort,
     IpStitchWorkerTickExecutorPort,
     IpStreamDefinitionResolver,
+    WakeGemWaitersCommand,
 )
 from ip.engine.domain.constants import DEFAULT_MAX_CAUSATION_DEPTH
 from ip.engine.domain.dispatch.enums import FailureDisposition
@@ -76,6 +74,7 @@ from ip.engine.ports.outbound.tiered_storage_port import (
     TieredStorageResultDTO,
 )
 from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkProviderPort
+from orchestration.domain.constants import WorkflowErrorCode
 from orchestration.domain.exceptions import WorkflowError
 from pubsub.enums import ConsumerAction
 from pubsub.envelope_dispatcher import EventEnvelopeDispatcher
@@ -95,12 +94,27 @@ def _sanitize_json_dict(raw: Mapping[str, JsonValue | Decimal]) -> JsonDict:
     return sanitized
 
 
+_TERMINAL_WORKFLOW_ERROR_CODES: frozenset[WorkflowErrorCode] = frozenset(
+    {
+        WorkflowErrorCode.DAG_VALIDATION_FAILED,
+        WorkflowErrorCode.STEP_HANDLER_NOT_FOUND,
+        WorkflowErrorCode.VERSION_UNAVAILABLE,
+        WorkflowErrorCode.CODEC_ERROR,
+    }
+)
+
+
 def _workflow_error_to_ip_error(err: WorkflowError) -> IpError:
+    disposition = (
+        FailureDisposition.FAIL
+        if err.code in _TERMINAL_WORKFLOW_ERROR_CODES
+        else FailureDisposition.RETRY
+    )
     return IpError(
         code=IpErrorCode.INTERNAL_ERROR,
         message=err.message,
         details=dict(err.details),
-        disposition=FailureDisposition.FAIL,
+        disposition=disposition,
     )
 
 
@@ -119,14 +133,13 @@ class IpOrchestratorRouteRegistry:
         dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
         normalize_use_case: IpNormalizeReplicaExecutorPort,
         backfill_use_case: IpBackfillStreamNormalizationExecutorPort,
-        auto_bind_transformation_use_case: IpAutoBindDefaultTransformationExecutorPort
-        | None = None,
         process_inbound_range_use_case: IpProcessInboundRangeExecutorPort | None = None,
         process_interval_batch_use_case: IpProcessIntervalBatchExecutorPort | None = None,
         extractor_registry: RecordExtractorRegistry | None = None,
         tiered_storage: TieredStoragePort | None = None,
         stitch_dispatcher: IpStitchCanonicalDispatcherPort | None = None,
         stitch_worker_tick: IpStitchWorkerTickExecutorPort | None = None,
+        gem_wakeup_executor: IpGemWakeupExecutorPort | None = None,
         wake_stitch_tick: Callable[[], None] | None = None,
         stream_definition_resolver: IpStreamDefinitionResolver | None = None,
         max_chunk_concurrency: int = 20,
@@ -136,13 +149,13 @@ class IpOrchestratorRouteRegistry:
         self._dp_uow_provider = dp_uow_provider
         self._normalize_use_case = normalize_use_case
         self._backfill_use_case = backfill_use_case
-        self._auto_bind_transformation_use_case = auto_bind_transformation_use_case
         self._process_inbound_range_use_case = process_inbound_range_use_case
         self._process_interval_batch_use_case = process_interval_batch_use_case
         self._extractor_registry = extractor_registry or RecordExtractorRegistry()
         self._tiered_storage = tiered_storage
         self._stitch_dispatcher = stitch_dispatcher
         self._stitch_worker_tick = stitch_worker_tick
+        self._gem_wakeup_executor = gem_wakeup_executor
         self._wake_stitch_tick = wake_stitch_tick
         self._stream_definition_resolver = stream_definition_resolver
         self._max_chunk_concurrency = max(1, max_chunk_concurrency)
@@ -168,18 +181,6 @@ class IpOrchestratorRouteRegistry:
             self.handle_normalized_record_created,
         )
         dispatcher.subscribe(
-            IpEventType.CONNECTION_ENTITY_SUBSCRIBED.value,
-            self.handle_connection_entity_subscribed,
-        )
-        dispatcher.subscribe(
-            IpEventType.TRANSFORMATION_CHANGED.value,
-            self.handle_stream_backfill_requested,
-        )
-        dispatcher.subscribe(
-            IpEventType.TRANSFORMATION_VERSION_PROMOTED.value,
-            self.handle_stream_backfill_requested,
-        )
-        dispatcher.subscribe(
             IpEventType.GENERATION_COMPLETED.value,
             self.handle_generation_completed,
         )
@@ -190,6 +191,14 @@ class IpOrchestratorRouteRegistry:
         dispatcher.subscribe(
             IpEventType.FEEDER_OUTAGE_DETECTED.value,
             self.handle_feeder_outage_detected,
+        )
+        dispatcher.subscribe(
+            IpEventType.GEM_MAPPING_RESOLVED.value,
+            self.handle_gem_mapping_resolved,
+        )
+        dispatcher.subscribe(
+            IpEventType.STREAM_BACKFILL_REQUESTED.value,
+            self.handle_stream_backfill_requested,
         )
 
     async def _run_with_idempotency(
@@ -412,17 +421,6 @@ class IpOrchestratorRouteRegistry:
         if self._is_command_stream(dto.stream_name, stream_def):
             return await self._execute_command_inbound_stream(envelope, dto, shard_id, shard_dsn)
 
-        if self._auto_bind_transformation_use_case is not None:
-            auto_bind_res = await self._auto_bind_transformation_use_case.execute(
-                AutoBindDefaultTransformationCommand(
-                    tenant_id=dto.tenant_id,
-                    connection_id=dto.connection_id,
-                    stream_name=dto.stream_name,
-                )
-            )
-            if auto_bind_res.is_err and auto_bind_res.unwrap_err().is_retryable:
-                return IpWorkerResultDispositionHandler.to_consumer_action(envelope, auto_bind_res)
-
         if self._process_inbound_range_use_case is not None:
             range_res = await self._process_inbound_range_use_case.execute(
                 ProcessInboundRangeCommand(
@@ -524,6 +522,9 @@ class IpOrchestratorRouteRegistry:
                 payload_data.setdefault("source_id", change.source_id)
                 payload_data.setdefault("canonical_type", change.canonical_type)
                 payload_data.setdefault("action", change.action)
+                if change.connection_id:
+                    payload_data.setdefault("connection_id", change.connection_id)
+                    payload_data.setdefault("source_connection_id", change.connection_id)
                 payload_data["causation_depth"] = causation_depth
                 res = await dispatcher.execute(
                     DispatchCanonicalEventToStitchesCommand(
@@ -712,46 +713,24 @@ class IpOrchestratorRouteRegistry:
 
         return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_chunk)
 
-    async def handle_connection_entity_subscribed(self, envelope: EventEnvelope) -> ConsumerAction:
-        parsed_res = IpConnectionEntitySubscribedPayloadDTO.from_envelope(envelope)
-        if parsed_res.is_err:
-            return IpWorkerResultDispositionHandler.to_consumer_action(envelope, parsed_res)
-        dto = parsed_res.unwrap()
-
-        if self._auto_bind_transformation_use_case is None:
-            logger.info(
-                "ip_orchestrator_entity_subscribed_acknowledged_no_auto_binder",
-                event_id=envelope.id,
-                tenant_id=dto.tenant_id,
-                connection_id=dto.connection_id,
-                stream_name=dto.stream_name,
-            )
-            return ConsumerAction.ACK
-
-        res = await self._auto_bind_transformation_use_case.execute(
-            AutoBindDefaultTransformationCommand(
-                tenant_id=dto.tenant_id,
-                connection_id=dto.connection_id,
-                stream_name=dto.stream_name,
-            )
-        )
-        return IpWorkerResultDispositionHandler.to_consumer_action(envelope, res)
-
     async def handle_stream_backfill_requested(self, envelope: EventEnvelope) -> ConsumerAction:
         parsed_res = IpStreamBackfillPayloadDTO.from_envelope(envelope)
         if parsed_res.is_err:
             return IpWorkerResultDispositionHandler.to_consumer_action(envelope, parsed_res)
         dto = parsed_res.unwrap()
 
-        res = await self._backfill_use_case.execute(
-            BackfillStreamNormalizationCommand(
-                tenant_id=dto.tenant_id,
-                connection_id=dto.connection_id,
-                stream=dto.stream,
-                trace_id=dto.trace_id,
+        async def _execute_backfill(_shard_id: str, _shard_dsn: str) -> ConsumerAction:
+            res = await self._backfill_use_case.execute(
+                BackfillStreamNormalizationCommand(
+                    tenant_id=dto.tenant_id,
+                    connection_id=dto.connection_id,
+                    stream=dto.stream,
+                    trace_id=dto.trace_id,
+                )
             )
-        )
-        return IpWorkerResultDispositionHandler.to_consumer_action(envelope, res)
+            return IpWorkerResultDispositionHandler.to_consumer_action(envelope, res)
+
+        return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_backfill)
 
     async def handle_generation_completed(self, envelope: EventEnvelope) -> ConsumerAction:
         parsed_res = IpGenerationCompletedPayloadDTO.from_envelope(envelope)
@@ -858,6 +837,49 @@ class IpOrchestratorRouteRegistry:
 
         return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_outage_stitch)
 
+    async def handle_gem_mapping_resolved(self, envelope: EventEnvelope) -> ConsumerAction:
+        """Handles `ip.gem.mapping_resolved` by waking parked `WaitForGem` Stitch runs."""
+        parsed_res = IpGemMappingResolvedPayloadDTO.from_envelope(envelope)
+        if parsed_res.is_err:
+            return IpWorkerResultDispositionHandler.to_consumer_action(envelope, parsed_res)
+        dto = parsed_res.unwrap()
+
+        if self._gem_wakeup_executor is None:
+            logger.info(
+                "ip_orchestrator_gem_wakeup_skipped_no_executor",
+                event_id=envelope.id,
+                tenant_id=dto.tenant_id,
+                gem_id=dto.gem_id,
+                entity_domain=dto.entity_domain,
+            )
+            return ConsumerAction.ACK
+
+        wakeup_executor = self._gem_wakeup_executor
+
+        async def _execute_wakeup(_shard_id: str, _shard_dsn: str) -> ConsumerAction:
+            res = await wakeup_executor.wake_waiters(
+                WakeGemWaitersCommand(
+                    tenant_id=dto.tenant_id,
+                    gem_id=dto.gem_id,
+                    entity_domain=dto.entity_domain,
+                    source_connection_id=dto.source_connection_id,
+                    source_entity_id=dto.source_entity_id,
+                    dest_connection_id=dto.dest_connection_id,
+                    dest_entity_id=dto.dest_entity_id,
+                )
+            )
+            if res.is_err:
+                return IpWorkerResultDispositionHandler.to_consumer_action(
+                    envelope,
+                    Result.err(_workflow_error_to_ip_error(res.unwrap_err())),
+                )
+            woken = res.unwrap()
+            if woken.woken_step_ids:
+                await self._trigger_stitch_tick()
+            return ConsumerAction.ACK
+
+        return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_wakeup)
+
     async def _load_canonical_payload_by_source(
         self,
         *,
@@ -934,8 +956,8 @@ class IpOrchestratorRouteRegistry:
 
 
 __all__ = [
-    "IpAutoBindDefaultTransformationExecutorPort",
     "IpBackfillStreamNormalizationExecutorPort",
+    "IpGemWakeupExecutorPort",
     "IpNormalizeReplicaExecutorPort",
     "IpOrchestratorRouteRegistry",
     "IpProcessInboundRangeExecutorPort",

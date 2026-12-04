@@ -29,8 +29,6 @@ class IpEventType(StrEnum):
     REPLICA_RECORD_CHANGED = "ip.replica_record.changed"
     NORMALIZED_RECORD_CREATED = "ip.normalized_record.created"
     CANONICAL_RECORD_CHANGED = "ip.canonical_record.changed"
-    TRANSFORMATION_CHANGED = "ip.transformation.changed"
-    TRANSFORMATION_VERSION_PROMOTED = "ip.transformation_version.promoted"
     STITCH_REGISTERED = "ip.stitch.registered"
     STITCH_UPDATED = "ip.stitch.updated"
     STITCH_DELETED = "ip.stitch.deleted"
@@ -48,6 +46,8 @@ class IpEventType(StrEnum):
     INTERVAL_BATCH_PROCESSED = "ip.interval_batch.processed"
     FEEDER_OUTAGE_DETECTED = "ip.feeder_outage.detected"
     GEM_MAPPING_CREATED = "ip.gem.mapping_created"
+    GEM_MAPPING_RESOLVED = "ip.gem.mapping_resolved"
+    STREAM_BACKFILL_REQUESTED = "ip.stream_backfill.requested"
 
 
 class IpIdPrefix(StrEnum):
@@ -75,14 +75,12 @@ class IpIdPrefix(StrEnum):
     OUTBOX = "ip_obx"
     GEM = "ip_gem"
     SYNC_RUN = "ip_sync"
-    TRANSFORMATION = "ip_xfrm"
     STITCH = "ip_stch"
     STITCH_ROUTING_DECISION = "ip_srd"
     STITCH_TASK_CONFIG = "ip_stc"
     MAPPING_SPEC = "ip_fmap"
     NORMALIZATION_LEDGER = "ip_nlg"
     NORMALIZATION_REJECTION = "ip_nrj"
-    SHADOW_DIFF = "ip_sdiff"
     PENDING_REFERENCE = "ip_pref"
 
 
@@ -117,6 +115,7 @@ class IpConfigEntityType(StrEnum):
     """Canonical entity types streamed over IP Dynamic Watch in REPLICATION_GRAPH order."""
 
     CONNECTION = "CONNECTION"
+    CONNECTION_ENTITY = "CONNECTION_ENTITY"
     MAPPING_SPEC = "MAPPING_SPEC"
     CONNECTION_POLICY = "CONNECTION_POLICY"
     STITCH = "STITCH"

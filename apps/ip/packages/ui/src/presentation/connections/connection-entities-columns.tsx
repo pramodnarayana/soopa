@@ -27,7 +27,6 @@ import {
   type SyncRunKindValue,
   SyncRunStatus,
 } from '../../domain/enums';
-import type { Transformation } from '../../domain/transformation';
 import {
   type EntityRow,
   EntityRowLocalStatus,
@@ -40,7 +39,6 @@ export type PendingEntityAction =
   | { readonly kind: 'remove'; readonly streamName: string };
 
 export interface BuildConnectionEntitiesColumnsOptions {
-  readonly transformations: readonly Transformation[];
   readonly isAuthPending: boolean;
   readonly canWriteFlows: boolean;
   readonly canTriggerSync: boolean;
@@ -64,7 +62,6 @@ export interface BuildConnectionEntitiesColumnsOptions {
 }
 
 export function buildConnectionEntitiesColumns({
-  transformations,
   isAuthPending,
   canWriteFlows,
   canTriggerSync,
@@ -211,22 +208,6 @@ export function buildConnectionEntitiesColumns({
               ))}
             </SelectContent>
           </Select>
-        );
-      },
-    },
-    {
-      id: 'normalization',
-      header: 'Normalization',
-      cell: ({ row }) => {
-        const binding = transformations.find((t) => t.stream === row.original.streamName);
-        if (!binding) {
-          return <span className="text-xs text-muted-foreground font-mono">—</span>;
-        }
-        return (
-          <StatusBadge
-            label={`${binding.transformationId} v${binding.transformationVersion}`}
-            tone={StatusTone.HEALTHY}
-          />
         );
       },
     },

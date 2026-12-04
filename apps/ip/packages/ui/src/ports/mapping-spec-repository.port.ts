@@ -2,6 +2,8 @@ import type { ApiProblem, Result } from '@soopa/ui';
 import type {
   ListMappingSpecsFilter,
   MappingSpec,
+  PreviewMappingSpecInput,
+  PreviewMappingSpecResult,
   SaveMappingSpecInput,
 } from '../domain/mapping-spec';
 
@@ -25,4 +27,10 @@ export interface MappingSpecRepositoryPort {
   ): Promise<Result<readonly MappingSpec[], ApiProblem>>;
 
   deleteMappingSpec(tenantId: string, mappingSpecId: string): Promise<Result<void, ApiProblem>>;
+
+  previewMappingSpec(
+    tenantId: string,
+    input: PreviewMappingSpecInput,
+    signal?: AbortSignal,
+  ): Promise<Result<PreviewMappingSpecResult, ApiProblem>>;
 }

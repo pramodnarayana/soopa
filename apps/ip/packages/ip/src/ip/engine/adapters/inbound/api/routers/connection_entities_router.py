@@ -84,6 +84,7 @@ def _to_entity_response(dto: ConnectionEntitySummaryDTO) -> ConnectionEntityHttp
         tenant_id=dto.tenant_id,
         connection_id=dto.connection_id,
         stream_name=dto.stream_name,
+        canonical_entity_type=dto.canonical_entity_type,
         sync_mode=dto.sync_mode.value,
         schedule=dto.schedule.value,
         sync_from=dto.sync_from.value,
@@ -180,6 +181,7 @@ async def add_connection_entity(
             tenant_id=effective_tenant_id,
             connection_id=connection_id,
             stream_name=body.stream_name,
+            canonical_entity_type=body.canonical_entity_type,
             sync_mode=_SYNC_MODE_MAP[body.sync_mode],
             schedule=_SCHEDULE_MAP[body.schedule],
             sync_from=_SYNC_FROM_MAP[body.sync_from],
@@ -253,6 +255,7 @@ async def update_connection_entity(
             sync_from=_SYNC_FROM_MAP[body.sync_from] if body.sync_from is not None else None,
             sync_from_at=body.sync_from_at,
             is_enabled=body.is_enabled,
+            canonical_entity_type=body.canonical_entity_type,
         )
     )
     if res.is_err:

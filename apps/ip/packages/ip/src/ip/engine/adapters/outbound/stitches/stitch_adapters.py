@@ -24,12 +24,17 @@ from ip.engine.application.use_cases.stitch.gem_dependency_coordinator import (
     EntityMapRepoFromUowFactory,
     GemDependencyCoordinator,
     GemWorkflowTransactionScope,
+    format_gem_lock_key,
+    format_gem_wait_key,
 )
 from ip.engine.application.worker_ports import (
     ExecuteStitchWorkerTickCommand,
+    IpGemWakeupExecutorPort,
     IpStitchCanonicalDispatcherPort,
     IpStitchWorkerTickExecutorPort,
     StitchWorkerTickResultDTO,
+    WakeGemWaitersCommand,
+    WakeGemWaitersResultDTO,
 )
 from ip.engine.domain.enums import IP_CONFIG_APP_ID
 from ip.engine.domain.exceptions import (
@@ -63,8 +68,9 @@ from orchestration.application.use_cases import (
     ResolveMatchConditionsUseCase,
     StartRunUseCase,
 )
-from orchestration.domain.constants import RunStatus, WorkflowErrorCode
+from orchestration.domain.constants import ConditionKind, RunStatus, WorkflowErrorCode
 from orchestration.domain.exceptions import Result, WorkflowError
+from orchestration.domain.matching import MatchEvent
 from orchestration.domain.run import WorkflowRun
 from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
@@ -854,7 +860,108 @@ class IpStitchWorkerTickAdapter(IpStitchWorkerTickExecutorPort):
         )
 
 
+class IpGemWakeupExecutorAdapter(IpGemWakeupExecutorPort):
+    """Wakes parked `WaitForGem` Stitch steps under a per-key PostgreSQL advisory lock."""
+
+    def __init__(
+        self,
+        *,
+        db_router: DatabaseRouterPort,
+        dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
+        definition_registry: WorkflowDefinitionRegistryPort,
+        workflow_uow_factory: Callable[[AsyncSession], WorkflowUnitOfWorkPort],
+    ) -> None:
+        self._db_router = db_router
+        self._dp_uow_provider = dp_uow_provider
+        self._definition_registry = definition_registry
+        self._workflow_uow_factory = workflow_uow_factory
+        self._scheduler = WorkflowStepSchedulerService()
+
+    async def wake_waiters(
+        self, command: WakeGemWaitersCommand
+    ) -> Result[WakeGemWaitersResultDTO, WorkflowError]:
+        shard_res = await self._dp_uow_provider.resolve_shard_info(command.tenant_id)
+        if shard_res.is_err:
+            err = shard_res.unwrap_err()
+            return Result.err(
+                WorkflowError(
+                    code=WorkflowErrorCode.RUN_NOT_FOUND,
+                    message=err.message,
+                    details={"tenant_id": command.tenant_id},
+                )
+            )
+        shard_id, shard_dsn = shard_res.unwrap()
+
+        def _uow_factory() -> WorkflowUnitOfWorkPort:
+            return PerPhaseTenantWorkflowUow(
+                db_router=self._db_router,
+                tenant_id=command.tenant_id,
+                shard_id=shard_id,
+                shard_dsn=shard_dsn,
+                workflow_uow_factory=self._workflow_uow_factory,
+            )
+
+        wait_key = format_gem_wait_key(
+            command.entity_domain,
+            command.source_connection_id,
+            command.source_entity_id,
+            command.dest_connection_id,
+        )
+        lock_key = format_gem_lock_key(
+            command.tenant_id,
+            command.entity_domain,
+            command.source_connection_id,
+            command.source_entity_id,
+            command.dest_connection_id,
+        )
+        match_resolver = ResolveMatchConditionsUseCase(
+            uow_factory=_uow_factory,
+            definition_registry=self._definition_registry,
+            step_scheduler=self._scheduler,
+        )
+        async with _uow_factory() as uow:
+            await uow.acquire_advisory_xact_lock(lock_key)
+            resolve_res = await match_resolver.resolve_in_uow(
+                uow=uow,
+                initial_event=MatchEvent(
+                    tenant_id=command.tenant_id,
+                    condition_kind=ConditionKind.CANONICAL_EVENT,
+                    event_key=wait_key,
+                    resource_hint=None,
+                    payload={
+                        "gem_id": command.gem_id,
+                        "entity_domain": command.entity_domain,
+                        "source_connection_id": command.source_connection_id,
+                        "source_entity_id": command.source_entity_id,
+                        "dest_connection_id": command.dest_connection_id,
+                        "dest_entity_id": command.dest_entity_id,
+                    },
+                    occurred_at=command.now,
+                ),
+                now=command.now,
+            )
+            if resolve_res.is_err:
+                return Result.err(resolve_res.unwrap_err())
+            await uow.commit()
+            woken_step_ids = resolve_res.unwrap().queued_step_ids
+
+        logger.info(
+            "ip_gem_wakeup_completed",
+            tenant_id=command.tenant_id,
+            gem_id=command.gem_id,
+            wait_key=wait_key,
+            woken_count=len(woken_step_ids),
+        )
+        return Result.ok(
+            WakeGemWaitersResultDTO(
+                wait_key=wait_key,
+                woken_step_ids=woken_step_ids,
+            )
+        )
+
+
 __all__ = [
+    "IpGemWakeupExecutorAdapter",
     "IpStitchCanonicalDispatcherAdapter",
     "IpStitchWorkerTickAdapter",
     "PerPhaseTenantWorkflowUow",

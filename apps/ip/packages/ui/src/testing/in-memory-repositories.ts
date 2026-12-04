@@ -32,18 +32,27 @@ import {
   UNIVERSAL_SIMULATOR_APP_ID,
 } from '../domain/enums';
 import type {
+  ConfirmGemMatchInput,
+  ListGemEntriesFilter,
+  ReconcileGemCrosswalkInput,
+  ReconcileGemCrosswalkResult,
+} from '../domain/gem';
+import type {
   BatchManifestSummary,
   BatchReconciliationOverview,
   DailyTouRollup,
   IntervalLineageTrace,
   IntervalWindowCompleteness,
 } from '../domain/intervals';
-import type {
-  ListMappingSpecsFilter,
-  MappingSpec,
-  SaveMappingSpecInput,
+import {
+  type ListMappingSpecsFilter,
+  type MappingSpec,
+  MappingSpecRuleType,
+  type PreviewMappingSpecInput,
+  type PreviewMappingSpecResult,
+  type SaveMappingSpecInput,
 } from '../domain/mapping-spec';
-import type { IpTracesSearchParams } from '../domain/search-params';
+import type { IpDataExplorerSearchParams, IpTracesSearchParams } from '../domain/search-params';
 import {
   type CreateSimulatorEntityInput,
   PushCadenceMode,
@@ -78,18 +87,11 @@ import type {
   ReplayTransactionResult,
   ReplicaRecord,
 } from '../domain/trace';
-import type {
-  BindStreamTransformationInput,
-  PreviewStreamTransformationInput,
-  PromoteTransformationResult,
-  RegisteredTransformer,
-  Transformation,
-  TransformationPreviewResult,
-} from '../domain/transformation';
 import type { CatalogRepositoryPort } from '../ports/catalog-repository.port';
 import type { ConnectionEntityRepositoryPort } from '../ports/connection-entity-repository.port';
 import type { ConnectionRepositoryPort } from '../ports/connection-repository.port';
 import type { DashboardRepositoryPort } from '../ports/dashboard-repository.port';
+import type { GemRepositoryPort } from '../ports/gem-repository.port';
 import type {
   GetCompletenessParams,
   GetDailyTouRollupsParams,
@@ -109,7 +111,6 @@ import type { SimulatorRepositoryPort } from '../ports/simulator-repository.port
 import type { StitchRepositoryPort } from '../ports/stitch-repository.port';
 import type { SyncRunRepositoryPort } from '../ports/sync-run-repository.port';
 import type { TraceRepositoryPort } from '../ports/trace-repository.port';
-import type { TransformationRepositoryPort } from '../ports/transformation-repository.port';
 import type {
   IpNavigationPort,
   IpRepositoriesBundle,
@@ -136,8 +137,6 @@ import {
   SEED_SYNC_RUN,
   SEED_TRACE,
   SEED_TRACE_LINEAGE,
-  SEED_TRANSFORMATION,
-  SEED_TRANSFORMERS,
 } from './seed-fixtures';
 
 function notFoundProblem(message: string): ApiProblem {
@@ -679,6 +678,10 @@ export class InMemoryConnectionEntityRepository implements ConnectionEntityRepos
           input.primaryKey && input.primaryKey.length > 0 ? input.primaryKey : existing.primaryKey,
         fields: input.fields && input.fields.length > 0 ? input.fields : existing.fields,
         cursorField: input.cursorField !== undefined ? input.cursorField : existing.cursorField,
+        canonicalEntityType:
+          input.canonicalEntityType !== undefined
+            ? input.canonicalEntityType
+            : existing.canonicalEntityType,
         syncMode: input.syncMode ?? existing.syncMode,
         updatedAt: '2026-11-12T10:00:00Z',
       };
@@ -699,6 +702,7 @@ export class InMemoryConnectionEntityRepository implements ConnectionEntityRepos
         fields: input.fields ?? [],
         cursorField: input.cursorField ?? null,
         cursorValue: null,
+        canonicalEntityType: input.canonicalEntityType ?? null,
         recordsSyncedCount: 0,
         lastSyncedAt: null,
         createdAt: '2026-11-12T10:00:00Z',
@@ -851,126 +855,66 @@ export class InMemorySyncRunRepository implements SyncRunRepositoryPort {
   }
 }
 
-export class InMemoryTransformationRepository implements TransformationRepositoryPort {
-  private readonly transformers: RegisteredTransformer[];
-  public readonly bindings: Transformation[];
+export class InMemoryGemRepository implements GemRepositoryPort {
+  public readonly entries: GlobalEntityMapEntry[];
 
-  constructor(
-    transformers: readonly RegisteredTransformer[] = SEED_TRANSFORMERS,
-    bindings: readonly Transformation[] = [SEED_TRANSFORMATION],
-  ) {
-    this.transformers = [...transformers];
-    this.bindings = [...bindings];
+  constructor(entries: readonly GlobalEntityMapEntry[] = [...SEED_TRACE.entityMappings]) {
+    this.entries = [...entries];
   }
 
-  public async listRegisteredTransformers(): Promise<
-    Result<readonly RegisteredTransformer[], ApiProblem>
-  > {
-    return ok(this.transformers);
-  }
-
-  public async listConnectionTransformations(
+  public async listGemEntries(
     tenantId: string,
-    connectionId: string,
-  ): Promise<Result<readonly Transformation[], ApiProblem>> {
-    return ok(
-      this.bindings.filter((b) => b.tenantId === tenantId && b.connectionId === connectionId),
+    filter?: ListGemEntriesFilter,
+  ): Promise<Result<readonly GlobalEntityMapEntry[], ApiProblem>> {
+    const filtered = this.entries.filter(
+      (item) =>
+        item.tenantId === tenantId &&
+        (!filter?.entityDomain || item.entityDomain === filter.entityDomain) &&
+        (!filter?.sourceConnectionId || item.sourceConnectionId === filter.sourceConnectionId) &&
+        (!filter?.destConnectionId || item.destConnectionId === filter.destConnectionId) &&
+        (!filter?.matchStatus || (item.matchStatus ?? 'AUTO_MATCHED') === filter.matchStatus),
     );
+    const offset = filter?.offset ?? 0;
+    const limit = filter?.limit ?? 50;
+    return ok(filtered.slice(offset, offset + limit));
   }
 
-  public async getStreamTransformation(
-    tenantId: string,
-    connectionId: string,
-    stream: string,
-  ): Promise<Result<Transformation, ApiProblem>> {
-    const found = this.bindings.find(
-      (b) => b.tenantId === tenantId && b.connectionId === connectionId && b.stream === stream,
-    );
-    return found ? ok(found) : err(notFoundProblem(`Transformation for ${stream} not found`));
-  }
-
-  private nextBindingIndex = 1;
-
-  public async bindStreamTransformation(
-    tenantId: string,
-    connectionId: string,
-    stream: string,
-    input: BindStreamTransformationInput,
-  ): Promise<Result<Transformation, ApiProblem>> {
-    const idx = this.bindings.findIndex(
-      (b) => b.tenantId === tenantId && b.connectionId === connectionId && b.stream === stream,
-    );
-    const existing = this.bindings[idx];
-    const next: Transformation = {
-      id: existing?.id ?? `trn_bound_${this.nextBindingIndex++}`,
-      tenantId,
-      connectionId,
-      stream,
-      transformationId: input.transformationId,
-      transformationVersion: input.transformationVersion,
-      mode: input.mode,
-      shadowTransformationVersion: input.shadowTransformationVersion ?? null,
-      wasCreated: !existing,
-    };
-    if (idx >= 0) {
-      this.bindings[idx] = next;
-    } else {
-      this.bindings.push(next);
-    }
-    return ok(next);
-  }
-
-  public async promoteShadowVersion(
-    tenantId: string,
-    connectionId: string,
-    stream: string,
-  ): Promise<Result<PromoteTransformationResult, ApiProblem>> {
-    const idx = this.bindings.findIndex(
-      (b) => b.tenantId === tenantId && b.connectionId === connectionId && b.stream === stream,
-    );
-    const existing = this.bindings[idx];
-    if (idx < 0 || !existing || existing.shadowTransformationVersion === null) {
-      return err(notFoundProblem(`No shadow version bound on ${stream}`));
-    }
-    const previousVersion = existing.transformationVersion;
-    const promotedVersion = existing.shadowTransformationVersion;
-    this.bindings[idx] = {
-      ...existing,
-      transformationVersion: promotedVersion,
-      shadowTransformationVersion: null,
-    };
-    return ok({
-      id: existing.id,
-      connectionId,
-      stream,
-      transformationId: existing.transformationId,
-      promotedVersion,
-      previousVersion,
-    });
-  }
-
-  public async previewTransformation(
+  public async reconcileGemCrosswalk(
     _tenantId: string,
-    input: PreviewStreamTransformationInput,
-  ): Promise<Result<TransformationPreviewResult, ApiProblem>> {
-    const shadowDiffs: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
-      input.shadowTransformationVersion ? { unit: { active: 'COUNT', shadow: 'count' } } : {};
+    input: ReconcileGemCrosswalkInput,
+  ): Promise<Result<ReconcileGemCrosswalkResult, ApiProblem>> {
     return ok({
-      transformationId: input.transformationId,
-      transformationVersion: input.transformationVersion,
-      drafts: [
-        {
-          canonicalType: 'canonical.record_alpha.v1',
-          sourceId: input.recordKey,
-          fields: input.samplePayload,
-          extensions: {},
-          references: [],
-        },
-      ],
-      rejections: [],
-      shadowTransformationVersion: input.shadowTransformationVersion ?? null,
-      shadowDiffs,
+      entityDomain: input.entityDomain,
+      sourceConnectionId: input.sourceConnectionId,
+      destConnectionId: input.destConnectionId,
+      naturalKeyField: input.naturalKeyField,
+      scannedSourceCount: this.entries.length,
+      indexedDestCount: this.entries.filter((e) => Boolean(e.destEntityId)).length,
+      autoMatchedCount: this.entries.filter((e) => Boolean(e.destEntityId)).length,
+      unmatchedCount: this.entries.filter((e) => !e.destEntityId).length,
+      alreadyConfirmedCount: this.entries.filter((e) => e.matchStatus === 'CONFIRMED').length,
     });
+  }
+
+  public async confirmGemMatch(
+    tenantId: string,
+    gemId: string,
+    input: ConfirmGemMatchInput,
+  ): Promise<Result<GlobalEntityMapEntry, ApiProblem>> {
+    const idx = this.entries.findIndex((e) => e.id === gemId && e.tenantId === tenantId);
+    if (idx < 0) {
+      return err(notFoundProblem(`GEM entry '${gemId}' not found.`));
+    }
+    const existing = this.entries[idx];
+    const updated: GlobalEntityMapEntry = {
+      ...existing,
+      destConnectionId: input.destConnectionId,
+      destEntityId: input.destEntityId,
+      matchStatus: 'CONFIRMED',
+      updatedAt: new Date().toISOString(),
+    };
+    this.entries[idx] = updated;
+    return ok(updated);
   }
 }
 
@@ -993,7 +937,6 @@ export class InMemoryMappingSpecRepository implements MappingSpecRepositoryPort 
       : -1;
 
     const id = input.mappingSpecId ?? `ip_fmap_${this.nextSpecIndex++}`;
-    const version = existingIdx >= 0 ? this.specs[existingIdx].version : 1;
     const spec: MappingSpec = {
       id,
       tenantId,
@@ -1002,7 +945,6 @@ export class InMemoryMappingSpecRepository implements MappingSpecRepositoryPort 
       sourceType: input.sourceType,
       targetConnectionId: input.targetConnectionId,
       targetEntityName: input.targetEntityName,
-      version,
       rules: input.rules,
       isActive: input.isActive ?? true,
     };
@@ -1050,6 +992,41 @@ export class InMemoryMappingSpecRepository implements MappingSpecRepositoryPort 
     }
     this.specs.splice(idx, 1);
     return ok(undefined);
+  }
+
+  public async previewMappingSpec(
+    _tenantId: string,
+    input: PreviewMappingSpecInput,
+  ): Promise<Result<PreviewMappingSpecResult, ApiProblem>> {
+    const projected: Record<string, unknown> = {};
+    const unresolved: { targetField: string; entityDomain: string; sourceValue: string }[] = [];
+    for (const rule of input.rules) {
+      if (rule.ruleType === MappingSpecRuleType.IGNORE) continue;
+      if (rule.ruleType === MappingSpecRuleType.CONSTANT) {
+        projected[rule.targetField] = rule.constantValue ?? null;
+        continue;
+      }
+      const key = rule.sourceField || rule.targetField;
+      const raw = input.samplePayload[key];
+      if (rule.ruleType === MappingSpecRuleType.GEM_LOOKUP) {
+        const domain = rule.gemEntityDomain ?? '';
+        const src = raw === undefined || raw === null ? '' : String(raw);
+        const override =
+          input.gemSampleOverrides?.[`${domain}:${src}`] ?? input.gemSampleOverrides?.[src];
+        if (override) {
+          projected[rule.targetField] = override;
+        } else if (src) {
+          unresolved.push({
+            targetField: rule.targetField,
+            entityDomain: domain,
+            sourceValue: src,
+          });
+        }
+        continue;
+      }
+      projected[rule.targetField] = raw ?? null;
+    }
+    return ok({ projectedPayload: projected, unresolvedGemFields: unresolved });
   }
 }
 
@@ -1665,14 +1642,6 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     this.visited.push(`/tenant/ip/connections/${connectionId}`);
   };
 
-  public readonly toTransformations = (connectionId?: string): void => {
-    this.visited.push(
-      connectionId
-        ? `/tenant/ip/transformations?connectionId=${connectionId}`
-        : '/tenant/ip/transformations',
-    );
-  };
-
   public readonly toStitches = (): void => {
     this.visited.push('/tenant/ip/stitches');
   };
@@ -1709,12 +1678,21 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     this.visited.push(`/tenant/ip/traces/${traceId}/stitches`);
   };
 
-  public readonly toDataExplorer = (connectionId?: string): void => {
-    this.visited.push(
-      connectionId
-        ? `/tenant/ip/data-explorer?connectionId=${connectionId}`
-        : '/tenant/ip/data-explorer',
-    );
+  public readonly toDataExplorer = (
+    connectionIdOrParams?: string | IpDataExplorerSearchParams,
+  ): void => {
+    const query = new URLSearchParams();
+    if (typeof connectionIdOrParams === 'string') {
+      if (connectionIdOrParams) query.set('connectionId', connectionIdOrParams);
+    } else if (connectionIdOrParams) {
+      if (connectionIdOrParams.connectionId) {
+        query.set('connectionId', connectionIdOrParams.connectionId);
+      }
+      if (connectionIdOrParams.entity) query.set('entity', connectionIdOrParams.entity);
+      if (connectionIdOrParams.tab) query.set('tab', connectionIdOrParams.tab);
+    }
+    const qs = query.toString();
+    this.visited.push(qs ? `/tenant/ip/data-explorer?${qs}` : '/tenant/ip/data-explorer');
   };
 
   public readonly toIntervals = (connectionId?: string): void => {
@@ -1750,7 +1728,7 @@ export interface InMemoryIpWorkspaceHarness {
   readonly connections: InMemoryConnectionRepository;
   readonly entities: InMemoryConnectionEntityRepository;
   readonly syncRuns: InMemorySyncRunRepository;
-  readonly transformations: InMemoryTransformationRepository;
+  readonly gem: InMemoryGemRepository;
   readonly mappingSpecs: InMemoryMappingSpecRepository;
   readonly stitches: InMemoryStitchRepository;
   readonly traces: InMemoryTraceRepository;
@@ -1818,7 +1796,7 @@ export function createInMemoryIpWorkspaceSeed(): InMemoryIpWorkspaceHarness {
     [SEED_DISCOVERED_CATALOG],
     plugins,
   );
-  const transformations = new InMemoryTransformationRepository();
+  const gem = new InMemoryGemRepository();
   const mappingSpecs = new InMemoryMappingSpecRepository();
   const entities = new InMemoryConnectionEntityRepository([SEED_CONNECTION_ENTITY], connections);
   const syncRuns = new InMemorySyncRunRepository();
@@ -1835,7 +1813,7 @@ export function createInMemoryIpWorkspaceSeed(): InMemoryIpWorkspaceHarness {
       connections,
       entities,
       syncRuns,
-      transformations,
+      gem,
       mappingSpecs,
       stitches,
       traces,
@@ -1848,7 +1826,7 @@ export function createInMemoryIpWorkspaceSeed(): InMemoryIpWorkspaceHarness {
     connections,
     entities,
     syncRuns,
-    transformations,
+    gem,
     mappingSpecs,
     stitches,
     traces,

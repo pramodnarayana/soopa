@@ -13,6 +13,7 @@ from helpers.delivery_fakes import (
     FakeDataPlaneUnitOfWork,
     FakeOAuth2TokenRefresher,
     FakeTieredStorage,
+    build_test_delivery_ledger,
     seed_oauth2_connection,
 )
 from ip.engine.adapters.outbound.auth.token_refresh_lock import InMemoryTokenRefreshLockAdapter
@@ -32,7 +33,7 @@ from ip.engine.domain.dispatch.response_envelope import ResponseEventEnvelope
 from ip.engine.domain.exceptions import UpstreamHttpError
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.events import InboundRecordCreatedEvent
-from ip.engine.ports.outbound.connector_port import WriteResultDTO
+from ip.engine.ports.outbound.connector_port import WriteRecordCommand, WriteResultDTO
 from orchestration.ports.inbound.step_handler_port import StepContext
 from seedwork.domain.types import JsonDict
 
@@ -115,8 +116,7 @@ async def test_l5_delivery_recovers_from_reactive_401_with_s3_payload_offload() 
     ]
 
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=storage,
+        ledger=build_test_delivery_ledger(dp_uow, storage),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
     )
@@ -170,8 +170,7 @@ async def test_l5_delivery_deduplicates_repeated_idempotency_key_without_network
     )
     connector = FakeBidirectionalConnector(app_id="globex_dest")
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
     )
@@ -234,8 +233,7 @@ async def test_l5_batch_delivery_skips_already_delivered_items_on_retry() -> Non
     ]
 
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
     )
@@ -319,8 +317,7 @@ async def test_deliver_outbound_record_preserves_retry_after_on_429_rate_limit()
         )
     ]
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
     )
@@ -367,8 +364,7 @@ async def test_deliver_outbound_record_marks_422_validation_error_as_terminal() 
         )
     ]
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
     )
@@ -413,8 +409,7 @@ async def test_deliver_outbound_record_quarantines_exhausted_5xx_retries() -> No
         )
     ]
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
         max_delivery_attempts=3,
@@ -452,8 +447,7 @@ async def test_deliver_outbound_record_redacts_caller_supplied_headers_in_ledger
     )
     connector = FakeBidirectionalConnector(app_id="globex_dest")
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
     )
@@ -521,8 +515,7 @@ async def test_deliver_outbound_record_emits_return_leg_inbound_record_for_desti
         )
     ]
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
         max_causation_depth=3,
@@ -606,8 +599,7 @@ async def test_deliver_outbound_record_suppresses_return_leg_at_max_causation_de
         )
     ]
     use_case = DeliverOutboundRecordUseCase(
-        data_plane_uow=dp_uow,
-        tiered_storage=FakeTieredStorage(),
+        ledger=build_test_delivery_ledger(dp_uow),
         token_manager=token_manager,
         connectors={"globex_dest": connector},
         max_causation_depth=3,
@@ -629,3 +621,143 @@ async def test_deliver_outbound_record_suppresses_return_leg_at_max_causation_de
     assert outcome.status is OutboundDispatchStatus.DELIVERED
     assert outcome.return_leg_inbound_record_id is None
     assert len(dp_uow.inbound_records.records) == 0
+
+
+class _CrashingOnceConnector(FakeBidirectionalConnector):
+    def __init__(self, app_id: str) -> None:
+        super().__init__(app_id=app_id)
+        self.attempts = 0
+
+    async def write_record(
+        self,
+        stream_name: str,
+        command: WriteRecordCommand,
+        public_config: JsonDict,
+        credentials: JsonDict,
+        *,
+        tenant_id: str = "",
+        connection_id: str = "",
+    ) -> WriteResultDTO:
+        self.attempts += 1
+        if self.attempts == 1:
+            raise TimeoutError("transient socket timeout")
+        return await super().write_record(
+            stream_name=stream_name,
+            command=command,
+            public_config=public_config,
+            credentials=credentials,
+            tenant_id=tenant_id,
+            connection_id=connection_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_transient_connector_exception_schedules_retry_without_poisoning_idempotency() -> (
+    None
+):
+    cp_uow = FakeControlPlaneUnitOfWork()
+    dp_uow = FakeDataPlaneUnitOfWork()
+    cipher = FakeCipher()
+    conn = seed_oauth2_connection(cp_uow, cipher, expires_offset_seconds=3600.0)
+    token_manager = TokenManagerService(
+        control_plane_uow=cp_uow,
+        cipher=cipher,
+        lock_port=InMemoryTokenRefreshLockAdapter(),
+        token_refresher=FakeOAuth2TokenRefresher(),
+    )
+    connector = _CrashingOnceConnector(app_id="globex_dest")
+    connector.queued_write_results = [
+        WriteResultDTO(
+            success=True,
+            record_id="REC-RETRY-1",
+            destination_id="ERP-RETRY-1",
+            response_status_code=201,
+            response_body={"id": "ERP-RETRY-1"},
+        )
+    ]
+    use_case = DeliverOutboundRecordUseCase(
+        ledger=build_test_delivery_ledger(dp_uow),
+        token_manager=token_manager,
+        connectors={"globex_dest": connector},
+        max_delivery_attempts=3,
+    )
+    cmd = DeliverOutboundRecordCommand(
+        tenant_id="ten_alpha_1",
+        connection_id=conn.id,
+        stream_name="records_alpha",
+        operation="CREATE",
+        payload={"record_id": "REC-RETRY-1"},
+        record_id="REC-RETRY-1",
+        idempotency_key="idem_transient_retry_1",
+        attempt_number=1,
+    )
+
+    with pytest.raises(TimeoutError):
+        await use_case.execute(cmd)
+
+    persisted = next(iter(dp_uow.outbound_records.records.values()))
+    assert persisted.status is OutboundDispatchStatus.RETRY_SCHEDULED
+    assert persisted.attempt_number == 2
+
+    retry_res = await use_case.execute(
+        DeliverOutboundRecordCommand(
+            tenant_id="ten_alpha_1",
+            connection_id=conn.id,
+            stream_name="records_alpha",
+            operation="CREATE",
+            payload={"record_id": "REC-RETRY-1"},
+            record_id="REC-RETRY-1",
+            idempotency_key="idem_transient_retry_1",
+            attempt_number=2,
+        )
+    )
+    assert retry_res.is_ok
+    outcome = retry_res.unwrap()
+    assert outcome.status is OutboundDispatchStatus.DELIVERED
+    assert outcome.was_deduplicated is False
+    assert outcome.destination_id == "ERP-RETRY-1"
+
+
+@pytest.mark.asyncio
+async def test_http_200_application_error_does_not_mark_delivered() -> None:
+    cp_uow = FakeControlPlaneUnitOfWork()
+    dp_uow = FakeDataPlaneUnitOfWork()
+    cipher = FakeCipher()
+    conn = seed_oauth2_connection(cp_uow, cipher, expires_offset_seconds=3600.0)
+    token_manager = TokenManagerService(
+        control_plane_uow=cp_uow,
+        cipher=cipher,
+        lock_port=InMemoryTokenRefreshLockAdapter(),
+        token_refresher=FakeOAuth2TokenRefresher(),
+    )
+    connector = FakeBidirectionalConnector(app_id="globex_dest")
+    connector.queued_write_results = [
+        WriteResultDTO(
+            success=False,
+            record_id="REC-SOAP-FAULT",
+            response_status_code=200,
+            response_body={"errors": [{"message": "SOAP fault"}]},
+            error_code="SOAP_FAULT",
+            error_message="SOAP fault in HTTP 200 envelope",
+        )
+    ]
+    use_case = DeliverOutboundRecordUseCase(
+        ledger=build_test_delivery_ledger(dp_uow),
+        token_manager=token_manager,
+        connectors={"globex_dest": connector},
+    )
+
+    res = await use_case.execute(
+        DeliverOutboundRecordCommand(
+            tenant_id="ten_alpha_1",
+            connection_id=conn.id,
+            stream_name="records_alpha",
+            operation="CREATE",
+            payload={"record_id": "REC-SOAP-FAULT"},
+            record_id="REC-SOAP-FAULT",
+        )
+    )
+    assert res.is_ok
+    outcome = res.unwrap()
+    assert outcome.status is OutboundDispatchStatus.FAILED
+    assert outcome.was_quarantined is True

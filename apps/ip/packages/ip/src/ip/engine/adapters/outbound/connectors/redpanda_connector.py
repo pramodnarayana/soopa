@@ -10,6 +10,7 @@ from ip.engine.domain.connection.enums import (
     EngineConnectorId,
     PropertyType,
 )
+from ip.engine.domain.constants import build_connector_icon_url
 from ip.engine.ports.outbound.catalog_registry_port import CatalogAppSummaryDTO
 from ip.engine.ports.outbound.connector_port import (
     AppSpecDTO,
@@ -33,6 +34,7 @@ class RedpandaConnector(KafkaConnector):
             auth_type=AuthType.NO_AUTH,
             description="High-performance, C++ Kafka API-compatible distributed streaming data platform.",
             connector_type=ConnectorArchitectureType.NATIVE_PROTOCOL,
+            icon_url=build_connector_icon_url(EngineConnectorId.REDPANDA.value),
         )
 
     def __init__(
@@ -68,6 +70,7 @@ class RedpandaConnector(KafkaConnector):
             auth_type=AuthType.NO_AUTH.value,
             category=CatalogCategory.MESSAGING.value,
             description="High-performance, C++ Kafka API-compatible event streaming platform.",
+            icon_url=build_connector_icon_url(EngineConnectorId.REDPANDA.value),
             properties=(*base_spec.properties, schema_registry_prop),
         )
 

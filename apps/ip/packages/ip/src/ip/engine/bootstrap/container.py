@@ -12,6 +12,7 @@ from orchestration.application.services import (
     InMemoryWorkflowDefinitionRegistry,
 )
 from orchestration.bootstrap import WorkflowRunModel, create_workflow_uow
+from orchestration.domain.handler import HandlerExecutionScope
 from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
 from orchestration.ports.inbound.step_handler_port import WorkflowDefinitionRegistryPort
 from orchestration.ports.outbound import WorkflowUnitOfWorkPort
@@ -79,9 +80,6 @@ from ip.engine.adapters.outbound.database.control_plane.sync_run_repository impo
 from ip.engine.adapters.outbound.database.control_plane.tenant_repository import (
     SessionScopedTenantRepository,
     SqlAlchemyTenantRepository,
-)
-from ip.engine.adapters.outbound.database.control_plane.transformation_repository import (
-    SqlAlchemyTransformationRepository,
 )
 from ip.engine.adapters.outbound.database.control_plane.uow import (
     SqlAlchemyIpControlPlaneUnitOfWork,
@@ -163,10 +161,18 @@ from ip.engine.adapters.outbound.intervals.interval_rollup_repository import (
     ColumnarIntervalRollupRepositoryAdapter,
 )
 from ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter import (
+    ManagedHandlerPortsFactory,
     create_ip_handler_ports_factory,
 )
-from ip.engine.adapters.outbound.stitches.ip_handler_registry import HandlerPortsFactory
+from ip.engine.adapters.outbound.stitches.ip_handler_registry import (
+    HandlerPortsFactory,
+    IpHandlerRegistry,
+)
+from ip.engine.adapters.outbound.stitches.mapped_delivery_handler import (
+    register_engine_built_in_handlers,
+)
 from ip.engine.adapters.outbound.stitches.stitch_adapters import (
+    IpGemWakeupExecutorAdapter,
     IpStitchCanonicalDispatcherAdapter,
     IpStitchWorkerTickAdapter,
     PerPhaseTenantWorkflowUow,
@@ -191,6 +197,9 @@ from ip.engine.application.use_cases.delivery.deliver_outbound_record_use_case i
     DeliverOutboundRecordCommand,
     DeliverOutboundRecordResponse,
     DeliverOutboundRecordUseCase,
+)
+from ip.engine.application.use_cases.delivery.outbound_delivery_ledger_service import (
+    OutboundDeliveryLedgerService,
 )
 from ip.engine.application.use_cases.delivery.replay_deliver_stage import (
     DeliverStageReplayProcessor,
@@ -220,17 +229,11 @@ from ip.engine.application.use_cases.intervals.process_interval_batch_use_case i
 from ip.engine.application.use_cases.normalization.backfill_stream_normalization_use_case import (
     BackfillStreamNormalizationUseCase,
 )
-from ip.engine.application.use_cases.normalization.bind_stream_transformation_use_case import (
-    BindStreamTransformationUseCase,
-)
 from ip.engine.application.use_cases.normalization.normalize_replica_record_use_case import (
     NormalizeReplicaRecordUseCase,
 )
 from ip.engine.application.use_cases.normalization.process_inbound_range_use_case import (
     ProcessInboundRangeUseCase,
-)
-from ip.engine.application.use_cases.normalization.promote_transformation_version_use_case import (
-    PromoteTransformationVersionUseCase,
 )
 from ip.engine.application.use_cases.normalization.replay_normalize_stage import (
     NormalizeStageReplayProcessor,
@@ -261,6 +264,7 @@ from ip.engine.application.use_cases.trace.get_ip_trace_use_case import (
     GetIpTraceUseCase,
 )
 from ip.engine.application.worker_ports import (
+    IpGemWakeupExecutorPort,
     IpOutboundDeliveryExecutorPort,
     IpStitchWorkerTickExecutorPort,
 )
@@ -277,6 +281,7 @@ from ip.engine.domain.connection.enums import (
 from ip.engine.domain.constants import (
     DEFAULT_MAX_CAUSATION_DEPTH,
     DEFAULT_MAX_DELIVERY_ATTEMPTS,
+    build_connector_icon_url,
 )
 from ip.engine.domain.enums import IpOutboxSource, PipelineStage
 from ip.engine.domain.exceptions import IpError, Result
@@ -287,7 +292,7 @@ from ip.engine.domain.normalization.registries import (
     CanonicalEntityRegistry,
     CanonicalReaderRegistry,
     CanonicalWriterRegistry,
-    TransformerRegistry,
+    StreamNormalizerRegistry,
 )
 from ip.engine.ports.outbound.auth_resolver_port import AuthStrategyResolverPort
 from ip.engine.ports.outbound.canonical_reader_port import (
@@ -301,6 +306,7 @@ from ip.engine.ports.outbound.catalog_registry_port import (
 )
 from ip.engine.ports.outbound.columnar_batch_processor_port import ColumnarBatchProcessorPort
 from ip.engine.ports.outbound.connector_port import ConnectorPort, DestinationConnectorPort
+from ip.engine.ports.outbound.handler_ports import HandlerPorts
 from ip.engine.ports.outbound.inbound_ack_port import InboundAckPort
 from ip.engine.ports.outbound.inbound_payload_decoder_port import InboundPayloadDecoderPort
 from ip.engine.ports.outbound.inbound_verifier_port import InboundVerifierPort
@@ -348,6 +354,7 @@ def create_engine_catalog_registry(
             auth_type=AuthType.BEARER_TOKEN,
             description="Universal HTTP / REST API connector for SaaS and custom web endpoints.",
             connector_type=ConnectorArchitectureType.GENERIC_HTTP,
+            icon_url=build_connector_icon_url(EngineConnectorId.HTTP.value),
         ),
     )
     sftp = SftpConnector(allow_local=allow_private_ips)
@@ -362,9 +369,9 @@ def create_engine_catalog_registry(
     return registry
 
 
-def create_empty_transformer_registry() -> TransformerRegistry:
-    """Creates an empty domain-agnostic L3 TransformerRegistry."""
-    return TransformerRegistry()
+def create_empty_normalizer_registry() -> StreamNormalizerRegistry:
+    """Creates an empty domain-agnostic L3 StreamNormalizerRegistry."""
+    return StreamNormalizerRegistry()
 
 
 def create_empty_canonical_writer_registry() -> CanonicalWriterRegistry[CanonicalWriterPort]:
@@ -392,7 +399,6 @@ def create_ip_control_plane_uow(
         connection_policies=SqlAlchemyConnectionPolicyRepository(global_session),
         entities=SqlAlchemyConnectionEntityRepository(global_session),
         sync_runs=SqlAlchemySyncRunRepository(global_session),
-        transformations=SqlAlchemyTransformationRepository(global_session),
         mapping_specs=SqlAlchemyMappingSpecRepository(global_session),
         stitches=SqlAlchemyStitchRepository(global_session),
         webhook_endpoints=SqlAlchemyWebhookEndpointRepository(global_session),
@@ -540,12 +546,29 @@ def create_ip_workflow_uow(session: AsyncSession) -> WorkflowUnitOfWorkPort:
     )
 
 
+def _unconfigured_engine_ports_factory(
+    scope: HandlerExecutionScope,
+    payload: Mapping[str, object],
+) -> HandlerPorts:
+    _ = payload
+    raise RuntimeError(
+        f"HandlerPortsFactory is not bound on this registry (handler='{scope.handler_id}')."
+    )
+
+
 def create_ip_job_handler_registry(
     *,
     definition_registry: WorkflowDefinitionRegistryPort,
+    ports_factory: HandlerPortsFactory | None = None,
 ) -> HandlerRegistryPort:
-    """Composition root factory assembling InMemoryHandlerRegistry synchronized with definition_registry."""
-    return InMemoryHandlerRegistry(definition_registry=definition_registry)
+    """Composition root factory assembling InMemoryHandlerRegistry with engine built-in handlers."""
+    base_registry = InMemoryHandlerRegistry(definition_registry=definition_registry)
+    ip_registry = IpHandlerRegistry(
+        registry=base_registry,
+        ports_factory=ports_factory or _unconfigured_engine_ports_factory,
+    )
+    register_engine_built_in_handlers(ip_registry)
+    return base_registry
 
 
 def create_ip_workflow_payload_blob_store(
@@ -602,6 +625,21 @@ def create_ip_stitch_worker_tick(
     )
 
 
+def create_ip_gem_wakeup_executor(
+    *,
+    db_router: DatabaseRouterPort,
+    dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
+    definition_registry: WorkflowDefinitionRegistryPort,
+) -> IpGemWakeupExecutorPort:
+    """Composition root factory assembling IpGemWakeupExecutorAdapter."""
+    return IpGemWakeupExecutorAdapter(
+        db_router=db_router,
+        dp_uow_provider=dp_uow_provider,
+        definition_registry=definition_registry,
+        workflow_uow_factory=create_ip_workflow_uow,
+    )
+
+
 def create_ip_tenant_workflow_uow_resolver(
     *,
     db_router: DatabaseRouterPort,
@@ -639,12 +677,14 @@ def create_ip_runtime_handler_ports_factory(
     definition_registry: WorkflowDefinitionRegistryPort,
     cipher: CipherPort,
     payload_storage: PayloadStoragePort,
+    tiered_storage: TieredStoragePort | None = None,
+    ledger: OutboundDeliveryLedgerService | None = None,
     runtime_config_registry: IpRuntimeConfigRegistryPort | None = None,
     auth_resolver: AuthStrategyResolverPort[HttpRequestAuthenticator] | None = None,
     token_refresh_lock: TokenRefreshLockPort | None = None,
     token_refresher: OAuth2TokenRefresherPort | None = None,
     allow_private_ips: bool = False,
-) -> HandlerPortsFactory:
+) -> ManagedHandlerPortsFactory:
     """Assembles the live Composition-Root HandlerPortsFactory for plain sync Python handlers."""
     return create_ip_handler_ports_factory(
         definition_registry=definition_registry,
@@ -668,6 +708,8 @@ def create_ip_runtime_handler_ports_factory(
         sftp_connector=SftpConnector(allow_local=allow_private_ips),
         payload_storage=payload_storage,
         payload_blob_store=create_ip_workflow_payload_blob_store(storage_client=payload_storage),
+        tiered_storage=tiered_storage,
+        ledger=ledger,
         allow_private_ips=allow_private_ips,
     )
 
@@ -778,9 +820,8 @@ class SessionScopedOutboundDeliveryExecutor(IpOutboundDeliveryExecutorPort):
         self,
         *,
         db_router: DatabaseRouterPort,
-        dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
+        ledger: OutboundDeliveryLedgerService,
         connectors: Mapping[str, DestinationConnectorPort],
-        tiered_storage: TieredStoragePort,
         cipher: CipherPort,
         token_refresher: OAuth2TokenRefresherPort,
         lock_port: TokenRefreshLockPort,
@@ -788,9 +829,8 @@ class SessionScopedOutboundDeliveryExecutor(IpOutboundDeliveryExecutorPort):
         max_causation_depth: int = DEFAULT_MAX_CAUSATION_DEPTH,
     ) -> None:
         self._db_router = db_router
-        self._dp_uow_provider = dp_uow_provider
+        self._ledger = ledger
         self._connectors = connectors
-        self._tiered_storage = tiered_storage
         self._cipher = cipher
         self._token_refresher = token_refresher
         self._lock_port = lock_port
@@ -810,9 +850,8 @@ class SessionScopedOutboundDeliveryExecutor(IpOutboundDeliveryExecutorPort):
                 lock_port=self._lock_port,
             )
             use_case = DeliverOutboundRecordUseCase(
-                data_plane_uow_provider=self._dp_uow_provider,
+                ledger=self._ledger,
                 connectors=self._connectors,
-                tiered_storage=self._tiered_storage,
                 token_manager=token_mgr,
                 max_delivery_attempts=self._max_delivery_attempts,
                 max_causation_depth=self._max_causation_depth,
@@ -912,36 +951,30 @@ class Container(containers.DeclarativeContainer):
     # -----------------------------------------------------------------------
     # Normalization Registries & Use Cases (Layer 3)
     # -----------------------------------------------------------------------
-    transformer_registry = providers.Singleton(create_empty_transformer_registry)
+    runtime_config_registry: providers.Singleton[IpRuntimeConfigRegistryPort] = providers.Singleton(
+        InMemoryIpRuntimeConfigRegistry
+    )
+    normalizer_registry = providers.Singleton(create_empty_normalizer_registry)
     writer_registry: providers.Singleton[CanonicalWriterRegistry[CanonicalWriterPort]] = (
         providers.Singleton(create_empty_canonical_writer_registry)
     )
     entity_registry = providers.Singleton(CanonicalEntityRegistry)
     normalization_error_policy = providers.Singleton(DefaultNormalizationErrorPolicy)
 
-    bind_stream_transformation_use_case = providers.Factory(
-        BindStreamTransformationUseCase,
-        control_plane_uow=cp_uow,
-        transformer_registry=transformer_registry,
-    )
-    promote_transformation_version_use_case = providers.Factory(
-        PromoteTransformationVersionUseCase,
-        control_plane_uow=cp_uow,
-    )
     normalize_replica_record_use_case = providers.Factory(
         NormalizeReplicaRecordUseCase,
-        control_plane_uow=cp_uow,
         data_plane_uow_provider=dp_uow_provider,
-        transformer_registry=transformer_registry,
+        normalizer_registry=normalizer_registry,
         writer_registry=writer_registry,
         entity_registry=entity_registry,
         error_policy=normalization_error_policy,
+        runtime_config_registry=runtime_config_registry,
     )
     process_inbound_range_use_case = providers.Factory(
         ProcessInboundRangeUseCase,
-        control_plane_uow=cp_uow,
         data_plane_uow_provider=dp_uow_provider,
         normalize_use_case=normalize_replica_record_use_case,
+        runtime_config_registry=runtime_config_registry,
         extractor_registry=extractor_registry,
         tiered_storage=tiered_storage,
     )
@@ -975,6 +1008,7 @@ class Container(containers.DeclarativeContainer):
         cipher=cipher,
         connectors=connector_mapping,
         token_manager=token_manager,
+        normalizer_registry=normalizer_registry,
     )
     fetch_record_use_case = providers.Factory(
         FetchRecordUseCase,
@@ -994,19 +1028,22 @@ class Container(containers.DeclarativeContainer):
         connectors=connector_mapping,
         token_manager=token_manager,
     )
+    outbound_delivery_ledger = providers.Singleton(
+        OutboundDeliveryLedgerService,
+        dp_uow_provider=dp_uow_provider,
+        tiered_storage=tiered_storage,
+    )
     deliver_outbound_record_use_case = providers.Factory(
         DeliverOutboundRecordUseCase,
-        data_plane_uow_provider=dp_uow_provider,
+        ledger=outbound_delivery_ledger,
         connectors=connector_mapping,
-        tiered_storage=tiered_storage,
         token_manager=token_manager,
     )
     session_scoped_outbound_delivery = providers.Factory(
         SessionScopedOutboundDeliveryExecutor,
         db_router=db_router,
-        dp_uow_provider=dp_uow_provider,
+        ledger=outbound_delivery_ledger,
         connectors=connector_mapping,
-        tiered_storage=tiered_storage,
         cipher=cipher,
         token_refresher=oauth2_token_refresher,
         lock_port=token_refresh_lock,
@@ -1018,13 +1055,44 @@ class Container(containers.DeclarativeContainer):
     # Stitch / Durable Workflow Registries (Layer 4)
     # -----------------------------------------------------------------------
     stitch_catalog = providers.Singleton(create_default_stitch_catalog)
-    runtime_config_registry: providers.Singleton[IpRuntimeConfigRegistryPort] = providers.Singleton(
-        InMemoryIpRuntimeConfigRegistry
-    )
     workflow_definition_registry = providers.Singleton(create_empty_workflow_definition_registry)
+    runtime_handler_ports_factory = providers.Singleton(
+        ManagedHandlerPortsFactory,
+        lazy_builder=providers.Callable(
+            lambda db_router_p, dp_uow_p, wf_defs_p, cipher_p, payload_storage_p, tiered_storage_p, ledger_p, runtime_cfg_p, auth_resolver_p, token_lock_p, token_refresher_p, allow_private_p: (
+                lambda: create_ip_runtime_handler_ports_factory(
+                    db_router=db_router_p(),
+                    dp_uow_provider=dp_uow_p(),
+                    definition_registry=wf_defs_p(),
+                    cipher=cipher_p(),
+                    payload_storage=payload_storage_p(),
+                    tiered_storage=tiered_storage_p(),
+                    ledger=ledger_p(),
+                    runtime_config_registry=runtime_cfg_p(),
+                    auth_resolver=auth_resolver_p(),
+                    token_refresh_lock=token_lock_p(),
+                    token_refresher=token_refresher_p(),
+                    allow_private_ips=bool(allow_private_p()),
+                )
+            ),
+            db_router.provider,
+            dp_uow_provider.provider,
+            workflow_definition_registry.provider,
+            cipher.provider,
+            payload_storage.provider,
+            tiered_storage.provider,
+            outbound_delivery_ledger.provider,
+            runtime_config_registry.provider,
+            auth_resolver.provider,
+            token_refresh_lock.provider,
+            oauth2_token_refresher.provider,
+            config.allow_private_ips.provider,
+        ),
+    )
     job_handler_registry = providers.Singleton(
         create_ip_job_handler_registry,
         definition_registry=workflow_definition_registry,
+        ports_factory=runtime_handler_ports_factory,
     )
 
     # -----------------------------------------------------------------------
@@ -1106,7 +1174,7 @@ __all__ = [
     "create_default_stitch_catalog",
     "create_empty_canonical_reader_registry",
     "create_empty_canonical_writer_registry",
-    "create_empty_transformer_registry",
+    "create_empty_normalizer_registry",
     "create_empty_workflow_definition_registry",
     "create_engine_catalog_registry",
     "create_ip_columnar_batch_processor",
@@ -1117,6 +1185,7 @@ __all__ = [
     "create_ip_dp_filtered_outbox_drain_repo",
     "create_ip_dp_outbox_components",
     "create_ip_dp_outbox_relay",
+    "create_ip_gem_wakeup_executor",
     "create_ip_inbound_ack",
     "create_ip_inbound_decoder",
     "create_ip_inbound_verifier",

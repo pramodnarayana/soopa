@@ -19,7 +19,6 @@ import {
   SyncRunStatus,
   TariffBucket,
   TraceStatus,
-  TransformationMode,
   UNIVERSAL_SIMULATOR_APP_ID,
 } from '../domain/enums';
 import type {
@@ -33,7 +32,6 @@ import { PushCadenceMode, type SimulatorEntity, SimulatorVelocityMode } from '..
 import type { HandlerSpecSummary, Stitch, StitchDefinition, StitchRun } from '../domain/stitch';
 import type { SyncRun } from '../domain/sync-run';
 import type { IpTrace, IpTraceLineageItem } from '../domain/trace';
-import type { RegisteredTransformer, Transformation } from '../domain/transformation';
 
 export const SEED_TENANT_ID = 'ten_9f8e7d6c5b4a3f2e1d0c9b8a';
 export const SEED_CONNECTION_ID = 'conn_4a3b2c1d0e9f8a7b6c5d4e3f';
@@ -254,31 +252,6 @@ export const SEED_CONNECTION_ENTITY: ConnectionEntity = {
   lastSyncedAt: '2026-10-29T08:00:09Z',
   createdAt: '2026-10-20T10:05:00Z',
   updatedAt: '2026-10-29T08:00:09Z',
-};
-
-export const SEED_TRANSFORMERS: readonly RegisteredTransformer[] = [
-  {
-    transformationId: 'acme.record_alpha.to_gem',
-    transformationVersion: 1,
-    targetTypes: ['canonical.record_alpha.v1'],
-  },
-  {
-    transformationId: 'acme.record_alpha.to_gem',
-    transformationVersion: 2,
-    targetTypes: ['canonical.record_alpha.v1'],
-  },
-];
-
-export const SEED_TRANSFORMATION: Transformation = {
-  id: 'trn_11223344556677889900aabb',
-  tenantId: SEED_TENANT_ID,
-  connectionId: SEED_CONNECTION_ID,
-  stream: 'records_alpha',
-  transformationId: 'acme.record_alpha.to_gem',
-  transformationVersion: 1,
-  mode: TransformationMode.ACTIVE,
-  shadowTransformationVersion: 2,
-  wasCreated: false,
 };
 
 export const SEED_HANDLERS: readonly HandlerSpecSummary[] = [

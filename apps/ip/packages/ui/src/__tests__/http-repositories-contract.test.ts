@@ -11,20 +11,20 @@ import {
   HttpCatalogRepository,
   HttpConnectionEntityRepository,
   HttpConnectionRepository,
+  HttpGemRepository,
   HttpIntervalRepository,
   HttpSimulatorRepository,
   HttpStitchRepository,
   HttpSyncRunRepository,
   HttpTraceRepository,
-  HttpTransformationRepository,
 } from '../adapters/http';
 import {
   AuthType,
   EntitySyncFrom,
   EntitySyncSchedule,
+  GemMatchStatus,
   ReplayStage,
   SyncRunKind,
-  TransformationMode,
 } from '../domain/enums';
 import { SimulatorVelocityMode } from '../domain/simulator';
 
@@ -121,16 +121,20 @@ const WIRE_CONNECTION_ENTITY = {
   updated_at: '2026-10-29T08:00:05Z',
 };
 
-const WIRE_TRANSFORMATION = {
-  id: 'trn_01',
+const WIRE_GEM_ENTRY = {
+  id: 'gem_01',
   tenant_id: 'ten_01',
-  connection_id: 'conn_01',
-  stream: 'records_alpha',
-  transformation_id: 'acme.record_alpha.to_gem',
-  transformation_version: 1,
-  mode: 'SHADOW',
-  shadow_transformation_version: 2,
-  was_created: true,
+  trace_id: 'trc_01',
+  entity_domain: 'device',
+  canonical_id: 'can_dev_01',
+  source_connection_id: 'conn_01',
+  source_entity_id: 'DEV-01',
+  dest_connection_id: 'conn_dest_01',
+  dest_entity_id: 'SAP-EQ-01',
+  natural_key: 'SN-1001',
+  match_status: 'CONFIRMED',
+  created_at: '2026-10-29T08:00:00Z',
+  updated_at: '2026-10-29T08:05:00Z',
 };
 
 const WIRE_STITCH_DEFINITION = {
@@ -185,6 +189,7 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
           display_name: 'Acme Source API',
           category: 'api',
           auth_type: 'OAUTH2',
+          icon_url: '/assets/connectors/acme_source.svg',
         },
       ],
       'GET /api/v1/tenants/ten_01/ip/catalog/apps/acme_source/spec': {
@@ -192,6 +197,7 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
         display_name: 'Acme Source API',
         auth_type: 'OAUTH2',
         category: 'api',
+        icon_url: '/assets/connectors/acme_source.svg',
         properties: [
           {
             name: 'region',
@@ -225,8 +231,10 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
       await catalogRepo.listApps('ten_01', { category: 'api', search: 'acme' }),
     );
     expect(apps[0]?.appId).toBe('acme_source');
+    expect(apps[0]?.iconUrl).toBe('/assets/connectors/acme_source.svg');
 
     const spec = expectOk(await catalogRepo.getAppSpec('ten_01', 'acme_source'));
+    expect(spec.iconUrl).toBe('/assets/connectors/acme_source.svg');
     expect(spec.properties[0]?.oauthConfig?.scopes).toEqual(['records:read']);
     expect(calls).toHaveLength(2);
   });
@@ -415,51 +423,22 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
     expect('default_transformation_version' in addBody).toBe(false);
   });
 
-  it('maps HttpTransformationRepository wire responses across all 6 methods', async () => {
+  it('maps HttpGemRepository wire responses across all 3 crosswalk methods', async () => {
     const logger = new RecordingLoggerFake();
     const { fetchImpl, calls } = createRouteFetch({
-      'GET /api/v1/tenants/ten_01/ip/transformations/transformers': [
-        {
-          transformation_id: 'acme.record_alpha.to_gem',
-          transformation_version: 2,
-          target_types: ['canonical.record_alpha.v1'],
-        },
-      ],
-      'GET /api/v1/tenants/ten_01/ip/transformations/connections/conn_01': [WIRE_TRANSFORMATION],
-      'GET /api/v1/tenants/ten_01/ip/transformations/connections/conn_01/streams/records_alpha':
-        WIRE_TRANSFORMATION,
-      'PUT /api/v1/tenants/ten_01/ip/transformations/connections/conn_01/streams/records_alpha':
-        WIRE_TRANSFORMATION,
-      'POST /api/v1/tenants/ten_01/ip/transformations/connections/conn_01/streams/records_alpha/promote':
-        {
-          id: 'trn_01',
-          connection_id: 'conn_01',
-          stream: 'records_alpha',
-          transformation_id: 'acme.record_alpha.to_gem',
-          promoted_version: 2,
-          previous_version: 1,
-        },
-      'POST /api/v1/tenants/ten_01/ip/transformations/preview': {
-        transformation_id: 'acme.record_alpha.to_gem',
-        transformation_version: 1,
-        drafts: [
-          {
-            canonical_type: 'canonical.record_alpha.v1',
-            source_id: 'REC-01',
-            fields: { value_num: 12.5 },
-            references: [
-              {
-                field_name: 'parent_entity',
-                target_canonical_type: 'canonical.parent_entity.v1',
-                target_source_id: 'PE-01',
-              },
-            ],
-          },
-        ],
-        rejections: [{ reason: 'WARN_OPTIONAL', field_path: '$.score', detail: 'Missing' }],
-        shadow_transformation_version: 2,
-        shadow_diffs: { value_num: { active: 12.5, shadow: 12.5 } },
+      'GET /api/v1/tenants/ten_01/ip/gem': [WIRE_GEM_ENTRY],
+      'POST /api/v1/tenants/ten_01/ip/gem/reconcile': {
+        entity_domain: 'device',
+        source_connection_id: 'conn_01',
+        dest_connection_id: 'conn_dest_01',
+        natural_key_field: 'serial',
+        scanned_source_count: 6,
+        indexed_dest_count: 5,
+        auto_matched_count: 3,
+        unmatched_count: 1,
+        already_confirmed_count: 2,
       },
+      'PUT /api/v1/tenants/ten_01/ip/gem/gem_01/confirm': WIRE_GEM_ENTRY,
     });
 
     const client = new FetchHttpClientAdapter({
@@ -467,55 +446,38 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
       fetchImpl,
       logger,
     });
-    const transRepo = new HttpTransformationRepository(client, logger);
+    const gemRepo = new HttpGemRepository(client, logger);
 
-    const transformers = expectOk(await transRepo.listRegisteredTransformers('ten_01'));
-    expect(transformers[0]?.transformationVersion).toBe(2);
-
-    const connTrans = expectOk(await transRepo.listConnectionTransformations('ten_01', 'conn_01'));
-    expect(connTrans[0]?.shadowTransformationVersion).toBe(2);
-
-    const streamTrans = expectOk(
-      await transRepo.getStreamTransformation('ten_01', 'conn_01', 'records_alpha'),
-    );
-    expect(streamTrans.wasCreated).toBe(true);
-
-    const bound = expectOk(
-      await transRepo.bindStreamTransformation('ten_01', 'conn_01', 'records_alpha', {
-        transformationId: 'acme.record_alpha.to_gem',
-        transformationVersion: 1,
-        mode: TransformationMode.SHADOW,
-        shadowTransformationVersion: 2,
+    const listed = expectOk(
+      await gemRepo.listGemEntries('ten_01', {
+        entityDomain: 'device',
+        matchStatus: GemMatchStatus.CONFIRMED,
       }),
     );
-    expect(bound.id).toBe('trn_01');
+    expect(listed[0]?.id).toBe('gem_01');
+    expect(listed[0]?.naturalKey).toBe('SN-1001');
+    expect(listed[0]?.matchStatus).toBe(GemMatchStatus.CONFIRMED);
 
-    const boundActive = expectOk(
-      await transRepo.bindStreamTransformation('ten_01', 'conn_01', 'records_alpha', {
-        transformationId: 'acme.record_alpha.to_gem',
-        transformationVersion: 2,
-        mode: TransformationMode.ACTIVE,
+    const reconciled = expectOk(
+      await gemRepo.reconcileGemCrosswalk('ten_01', {
+        entityDomain: 'device',
+        sourceConnectionId: 'conn_01',
+        destConnectionId: 'conn_dest_01',
+        naturalKeyField: 'serial',
       }),
     );
-    expect(boundActive.id).toBe('trn_01');
+    expect(reconciled.autoMatchedCount).toBe(3);
+    expect(reconciled.unmatchedCount).toBe(1);
+    expect(reconciled.alreadyConfirmedCount).toBe(2);
 
-    const promoted = expectOk(
-      await transRepo.promoteShadowVersion('ten_01', 'conn_01', 'records_alpha'),
-    );
-    expect(promoted.promotedVersion).toBe(2);
-
-    const preview = expectOk(
-      await transRepo.previewTransformation('ten_01', {
-        connectionId: 'conn_01',
-        stream: 'records_alpha',
-        transformationId: 'acme.record_alpha.to_gem',
-        transformationVersion: 1,
-        recordKey: 'REC-01',
-        samplePayload: { value_num: 12.5 },
+    const confirmed = expectOk(
+      await gemRepo.confirmGemMatch('ten_01', 'gem_01', {
+        destEntityId: 'SAP-EQ-01',
+        destConnectionId: 'conn_dest_01',
       }),
     );
-    expect(preview.drafts[0]?.references[0]?.targetSourceId).toBe('PE-01');
-    expect(calls).toHaveLength(7);
+    expect(confirmed.destEntityId).toBe('SAP-EQ-01');
+    expect(calls).toHaveLength(3);
   });
 
   it('maps HttpStitchRepository wire responses across all 11 methods', async () => {
@@ -762,8 +724,7 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
             tenant_id: 'ten_01',
             replica_record_id: 'rep_01',
             stream: 'records_alpha',
-            transformation_id: 'acme.record_alpha.to_gem',
-            transformation_version: 1,
+            normalizer_id: 'acme.record_alpha',
             reason_code: 'SCHEMA_MISMATCH',
             field_path: '$.value_num',
             detail: 'Expected numeric value_num',

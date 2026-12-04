@@ -166,8 +166,7 @@ def test_data_plane_mappers_redact_secret_headers() -> None:
         tenant_id="ten_01",
         replica_record_id="ip_rep_01",
         stream="records_alpha",
-        transformation_id="synthetic.record_alpha",
-        transformation_version=1,
+        normalizer_id="synthetic.record_alpha",
         reason_code="SCHEMA_VALIDATION_FAILED",
         field_path="amount",
         detail="Must be non-negative",
@@ -192,7 +191,9 @@ def test_data_plane_mappers_redact_secret_headers() -> None:
         source_entity_id="REC-100",
         dest_connection_id="conn_dest_01",
         dest_entity_id="DST-INV-100",
+        match_status="AUTO_MATCHED",
         created_at=now,
+        updated_at=now,
     )
     gem = entity_map_to_domain(gem_orm)
     assert gem.canonical_id == "ip_canon_01"

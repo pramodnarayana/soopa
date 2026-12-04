@@ -1,4 +1,9 @@
-import { type IpNavigationPort, type IpTracesSearchParams, IpUIProvider } from '@soopa/ip-ui';
+import {
+  type IpDataExplorerSearchParams,
+  type IpNavigationPort,
+  type IpTracesSearchParams,
+  IpUIProvider,
+} from '@soopa/ip-ui';
 import { AppNotSubscribed, Button } from '@soopa/ui';
 import { createFileRoute, Outlet, useNavigate } from '@tanstack/react-router';
 import { AlertCircle, Loader2, RefreshCw } from 'lucide-react';
@@ -58,17 +63,6 @@ function IpLayout() {
           params: { connectionId },
         });
       },
-      toTransformations: (connectionId?: string) => {
-        if (connectionId) {
-          void navigate({
-            to: '/tenant/ip/connections/$connectionId',
-            params: { connectionId },
-            search: { tab: 'transformations' },
-          });
-          return;
-        }
-        void navigate({ to: '/tenant/ip/connections' });
-      },
       toStitches: () => {
         void navigate({ to: '/tenant/ip/stitches' });
       },
@@ -103,10 +97,16 @@ function IpLayout() {
           params: { traceId },
         });
       },
-      toDataExplorer: (connectionId?: string) => {
+      toDataExplorer: (connectionIdOrParams?: string | IpDataExplorerSearchParams) => {
+        const search: IpDataExplorerSearchParams =
+          typeof connectionIdOrParams === 'string'
+            ? connectionIdOrParams
+              ? { connectionId: connectionIdOrParams }
+              : {}
+            : (connectionIdOrParams ?? {});
         void navigate({
           to: '/tenant/ip/data-explorer',
-          search: connectionId ? { connectionId } : {},
+          search,
         });
       },
       toIntervals: (connectionId?: string) => {
@@ -176,6 +176,7 @@ function IpLayout() {
   return (
     <IpUIProvider
       baseUrl={config.apiOrigin}
+      assetBaseUrl={import.meta.env.BASE_URL}
       tenantId={tenantId}
       tenantSlug={tenant?.slug ?? ''}
       token={token}

@@ -2,6 +2,7 @@ import { StatusTone, type StatusToneValue, type TraceEventTimelineItem } from '@
 import { formatDistanceToNowStrict, parseISO } from 'date-fns';
 import {
   ConnectionStatus,
+  GemMatchStatus,
   PipelineLayer,
   ReplayStage,
   type ReplayStageValue,
@@ -11,7 +12,6 @@ import {
   StitchRunStatus,
   SyncRunStatus,
   TraceStatus,
-  TransformationMode,
 } from '../../domain/enums';
 import type { TraceEventEntry } from '../../domain/trace';
 
@@ -73,10 +73,10 @@ const STITCH_ROUTING_OUTCOME_TONE_MAP: Readonly<Record<string, StatusToneValue>>
   [StitchRoutingOutcome.FAILED]: StatusTone.CRITICAL,
 };
 
-const TRANSFORMATION_MODE_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
-  [TransformationMode.ACTIVE]: StatusTone.HEALTHY,
-  [TransformationMode.SHADOW]: StatusTone.SHADOW,
-  [TransformationMode.DISABLED]: StatusTone.NEUTRAL,
+const GEM_MATCH_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
+  [GemMatchStatus.CONFIRMED]: StatusTone.HEALTHY,
+  [GemMatchStatus.AUTO_MATCHED]: StatusTone.REPLAY,
+  [GemMatchStatus.UNMATCHED]: StatusTone.WARNING,
 };
 
 const STAGE_POSTURE_TONE_MAP: Readonly<Record<StagePostureValue, StatusToneValue>> = {
@@ -134,8 +134,8 @@ export function mapStitchRoutingOutcomeTone(outcome: string): StatusToneValue {
   return STITCH_ROUTING_OUTCOME_TONE_MAP[outcome] ?? StatusTone.NEUTRAL;
 }
 
-export function mapTransformationModeTone(mode: string): StatusToneValue {
-  return TRANSFORMATION_MODE_TONE_MAP[mode] ?? StatusTone.NEUTRAL;
+export function mapGemMatchStatusTone(status: string): StatusToneValue {
+  return GEM_MATCH_STATUS_TONE_MAP[status] ?? StatusTone.NEUTRAL;
 }
 
 export function mapStagePostureTone(posture: StagePostureValue): StatusToneValue {

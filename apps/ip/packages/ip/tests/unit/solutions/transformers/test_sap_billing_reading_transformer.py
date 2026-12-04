@@ -9,7 +9,7 @@ from ip.engine.domain.normalization.dtos import (
 from ip.engine.domain.normalization.enums import NormalizationRejectionReason
 from ip.solutions.domains.energy.canonical import EnergyEntityType
 from ip.solutions.domains.energy.sap.billing_reading_transformer import (
-    SapBillingReadingTransformer,
+    SapBillingReadingNormalizer,
 )
 
 
@@ -24,7 +24,7 @@ def _make_context() -> TransformationContext:
 
 
 def test_sap_transformer_transforms_valid_payload() -> None:
-    transformer = SapBillingReadingTransformer()
+    normalizer = SapBillingReadingNormalizer()
     snapshot = ReplicaSnapshot(
         id="rep_1",
         connection_id="conn_sap_1",
@@ -40,7 +40,7 @@ def test_sap_transformer_transforms_valid_payload() -> None:
         },
     )
 
-    result = transformer.transform(snapshot, _make_context())
+    result = normalizer.normalize(snapshot, _make_context())
 
     assert len(result.rejections) == 0
     assert len(result.drafts) == 1
@@ -59,7 +59,7 @@ def test_sap_transformer_transforms_valid_payload() -> None:
 
 
 def test_sap_transformer_rejects_missing_reading_id() -> None:
-    transformer = SapBillingReadingTransformer()
+    normalizer = SapBillingReadingNormalizer()
     snapshot = ReplicaSnapshot(
         id="rep_1",
         connection_id="conn_sap_1",
@@ -73,7 +73,7 @@ def test_sap_transformer_rejects_missing_reading_id() -> None:
         },
     )
 
-    result = transformer.transform(snapshot, _make_context())
+    result = normalizer.normalize(snapshot, _make_context())
     assert len(result.drafts) == 0
     assert len(result.rejections) == 1
     assert result.rejections[0].reason == NormalizationRejectionReason.MISSING_REQUIRED_FIELD
@@ -81,7 +81,7 @@ def test_sap_transformer_rejects_missing_reading_id() -> None:
 
 
 def test_sap_transformer_rejects_missing_meter_serial() -> None:
-    transformer = SapBillingReadingTransformer()
+    normalizer = SapBillingReadingNormalizer()
     snapshot = ReplicaSnapshot(
         id="rep_1",
         connection_id="conn_sap_1",
@@ -95,7 +95,7 @@ def test_sap_transformer_rejects_missing_meter_serial() -> None:
         },
     )
 
-    result = transformer.transform(snapshot, _make_context())
+    result = normalizer.normalize(snapshot, _make_context())
     assert len(result.drafts) == 0
     assert len(result.rejections) == 1
     assert result.rejections[0].reason == NormalizationRejectionReason.MISSING_REQUIRED_FIELD
@@ -103,7 +103,7 @@ def test_sap_transformer_rejects_missing_meter_serial() -> None:
 
 
 def test_sap_transformer_rejects_invalid_timestamp() -> None:
-    transformer = SapBillingReadingTransformer()
+    normalizer = SapBillingReadingNormalizer()
     snapshot = ReplicaSnapshot(
         id="rep_1",
         connection_id="conn_sap_1",
@@ -118,7 +118,7 @@ def test_sap_transformer_rejects_invalid_timestamp() -> None:
         },
     )
 
-    result = transformer.transform(snapshot, _make_context())
+    result = normalizer.normalize(snapshot, _make_context())
     assert len(result.drafts) == 0
     assert len(result.rejections) == 1
     assert result.rejections[0].reason == NormalizationRejectionReason.SCHEMA_VALIDATION_FAILED
@@ -126,7 +126,7 @@ def test_sap_transformer_rejects_invalid_timestamp() -> None:
 
 
 def test_sap_transformer_rejects_nan_kwh() -> None:
-    transformer = SapBillingReadingTransformer()
+    normalizer = SapBillingReadingNormalizer()
     snapshot = ReplicaSnapshot(
         id="rep_1",
         connection_id="conn_sap_1",
@@ -141,7 +141,7 @@ def test_sap_transformer_rejects_nan_kwh() -> None:
         },
     )
 
-    result = transformer.transform(snapshot, _make_context())
+    result = normalizer.normalize(snapshot, _make_context())
     assert len(result.drafts) == 0
     assert len(result.rejections) == 1
     assert result.rejections[0].reason == NormalizationRejectionReason.QUALITY_RULE_REJECTED
@@ -149,7 +149,7 @@ def test_sap_transformer_rejects_nan_kwh() -> None:
 
 
 def test_sap_transformer_rejects_missing_kwh() -> None:
-    transformer = SapBillingReadingTransformer()
+    normalizer = SapBillingReadingNormalizer()
     snapshot = ReplicaSnapshot(
         id="rep_1",
         connection_id="conn_sap_1",
@@ -163,7 +163,7 @@ def test_sap_transformer_rejects_missing_kwh() -> None:
         },
     )
 
-    result = transformer.transform(snapshot, _make_context())
+    result = normalizer.normalize(snapshot, _make_context())
     assert len(result.drafts) == 0
     assert len(result.rejections) == 1
     assert result.rejections[0].reason == NormalizationRejectionReason.MISSING_REQUIRED_FIELD

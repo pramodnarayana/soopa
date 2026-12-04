@@ -10,5 +10,5 @@ class MappingRuleType(StrEnum):
 
     DIRECT = "DIRECT"
     CONSTANT = "CONSTANT"
-    EXPRESSION = "EXPRESSION"
+    GEM_LOOKUP = "GEM_LOOKUP"
     IGNORE = "IGNORE"

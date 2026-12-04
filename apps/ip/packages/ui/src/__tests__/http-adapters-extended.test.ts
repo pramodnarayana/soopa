@@ -103,44 +103,55 @@ const WIRE_MAPPING_SPEC = {
   source_type: 'canonical.sensor_reading.v1',
   target_connection_id: 'conn_sink_01',
   target_entity_name: 'sensor_topic',
-  version: 2,
   rules: [
     {
       target_field: 'sensorId',
       rule_type: 'DIRECT',
       source_field: 'source_id',
       constant_value: null,
-      expression: null,
+      gem_entity_domain: null,
     },
     {
       target_field: 'sourceSystem',
       rule_type: 'constant',
       source_field: null,
       constant_value: 'SOOPA',
-      expression: null,
+      gem_entity_domain: null,
     },
     {
-      target_field: 'unitsScaled',
-      rule_type: 'EXPRESSION',
-      source_field: 'units',
+      target_field: 'targetDeviceId',
+      rule_type: 'GEM_LOOKUP',
+      source_field: 'device_id',
       constant_value: null,
-      expression: 'units * 1000',
+      gem_entity_domain: 'device',
     },
     {
       target_field: 'legacyField',
       rule_type: 'IGNORE',
       source_field: null,
       constant_value: null,
-      expression: null,
+      gem_entity_domain: null,
     },
   ],
   is_active: true,
 };
 
 describe('HttpMappingSpecRepository mapping-spec mapper', () => {
-  it('saves, fetches, lists with or without filters, deletes mapping specs', async () => {
+  it('executes full mapping spec lifecycle including preview in HttpMappingSpecRepository', async () => {
     const { client, logger, urls } = createRouteClient({
       'POST /api/v1/tenants/ten_01/ip/mapping-specs': { body: WIRE_MAPPING_SPEC },
+      'POST /api/v1/tenants/ten_01/ip/mapping-specs/preview': {
+        body: {
+          projected_payload: { sensorId: 'SRC-1', targetDeviceId: null },
+          unresolved_gem_fields: [
+            {
+              target_field: 'targetDeviceId',
+              entity_domain: 'device',
+              source_value: 'DEV-1',
+            },
+          ],
+        },
+      },
       'GET /api/v1/tenants/ten_01/ip/mapping-specs/spec_01': { body: WIRE_MAPPING_SPEC },
       'GET /api/v1/tenants/ten_01/ip/mapping-specs': { body: [WIRE_MAPPING_SPEC] },
       'DELETE /api/v1/tenants/ten_01/ip/mapping-specs/spec_01': { body: {} },
@@ -159,7 +170,7 @@ describe('HttpMappingSpecRepository mapping-spec mapper', () => {
             ruleType: 'DIRECT',
             sourceField: 'source_id',
             constantValue: null,
-            expression: null,
+            gemEntityDomain: null,
           },
         ],
       }),
@@ -169,12 +180,28 @@ describe('HttpMappingSpecRepository mapping-spec mapper', () => {
     expect(saved.rules.map((r) => r.ruleType)).toEqual([
       'DIRECT',
       'CONSTANT',
-      'EXPRESSION',
+      'GEM_LOOKUP',
       'IGNORE',
+    ]);
+    expect(saved.rules[2]?.gemEntityDomain).toBe('device');
+
+    const previewed = expectOk(
+      await repo.previewMappingSpec('ten_01', {
+        rules: saved.rules,
+        samplePayload: { source_id: 'SRC-1', device_id: 'DEV-1' },
+      }),
+    );
+    expect(previewed.projectedPayload).toEqual({ sensorId: 'SRC-1', targetDeviceId: null });
+    expect(previewed.unresolvedGemFields).toEqual([
+      {
+        targetField: 'targetDeviceId',
+        entityDomain: 'device',
+        sourceValue: 'DEV-1',
+      },
     ]);
 
     const fetched = expectOk(await repo.getMappingSpec('ten_01', 'spec_01'));
-    expect(fetched.version).toBe(2);
+    expect(fetched.targetEntityName).toBe('sensor_topic');
 
     const unfiltered = expectOk(await repo.listMappingSpecs('ten_01'));
     expect(unfiltered).toHaveLength(1);
@@ -205,7 +232,7 @@ describe('HttpMappingSpecRepository mapping-spec mapper', () => {
       rule_type: 'UNKNOWN_RULE',
       source_field: 'a',
       constant_value: null,
-      expression: null,
+      gem_entity_domain: null,
     });
     expect(mapped.ruleType).toBe('DIRECT');
 
@@ -220,15 +247,17 @@ describe('HttpMappingSpecRepository mapping-spec mapper', () => {
       rules: [
         {
           targetField: 'id',
-          ruleType: 'DIRECT',
+          ruleType: 'GEM_LOOKUP',
           sourceField: 'order_id',
-          constantValue: 'c',
-          expression: 'e',
+          constantValue: null,
+          gemEntityDomain: 'order',
         },
       ],
     });
     expect(wire.mapping_spec_id).toBe('spec_99');
     expect(wire.is_active).toBe(false);
+    const wireRules = wire.rules as ReadonlyArray<Record<string, unknown>>;
+    expect(wireRules[0]?.gem_entity_domain).toBe('order');
     expect(mapMappingSpecFromWire({ ...WIRE_MAPPING_SPEC, description: 'Full' }).description).toBe(
       'Full',
     );

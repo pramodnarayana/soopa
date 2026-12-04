@@ -8,9 +8,12 @@ import structlog
 from seedwork.domain.types import JsonDict
 
 from ip.engine.application.use_cases.stitch.responses import StitchSummaryDTO, to_stitch_dto
-from ip.engine.domain.connection.enums import ConnectionStatus
+from ip.engine.application.use_cases.stitch.validation import (
+    validate_built_in_mapped_delivery_requirements,
+    validate_mapping_spec_in_uow,
+    validate_target_connection_in_uow,
+)
 from ip.engine.domain.exceptions import (
-    ConnectionNotFoundError,
     IpError,
     IpErrorCode,
     Result,
@@ -62,42 +65,52 @@ class UpdateStitchUseCase:
         uow: IpControlPlaneUnitOfWorkPort,
         *,
         tenant_id: str,
+        stitch: Stitch,
         target_connection_id: str | None | _UnsetType,
         mapping_spec_id: str | None | _UnsetType,
+        is_activating: bool,
     ) -> Result[None, IpError]:
-        if not isinstance(target_connection_id, _UnsetType) and target_connection_id is not None:
-            conn = await uow.connections.get_by_id(target_connection_id)
-            if conn is None or conn.tenant_id != tenant_id:
-                return Result.err(ConnectionNotFoundError.for_id(target_connection_id))
-            if conn.status != ConnectionStatus.ACTIVE:
-                return Result.err(
-                    IpError(
-                        code=IpErrorCode.VALIDATION_FAILED,
-                        message=(
-                            f"Target connection '{target_connection_id}' is not ACTIVE "
-                            f"(current status: {conn.status.value})."
-                        ),
-                        http_status=422,
-                        details={
-                            "target_connection_id": target_connection_id,
-                            "status": conn.status.value,
-                        },
-                    )
-                )
-        if not isinstance(mapping_spec_id, _UnsetType) and mapping_spec_id is not None:
-            spec = await uow.mapping_specs.get_by_id(
+        effective_target_conn = (
+            stitch.target_connection_id
+            if isinstance(target_connection_id, _UnsetType)
+            else target_connection_id
+        )
+        effective_mapping_spec = (
+            stitch.mapping_spec_id if isinstance(mapping_spec_id, _UnsetType) else mapping_spec_id
+        )
+        built_in_res = validate_built_in_mapped_delivery_requirements(
+            target_workflow_id=stitch.target_workflow_id,
+            target_connection_id=effective_target_conn,
+            mapping_spec_id=effective_mapping_spec,
+        )
+        if built_in_res.is_err:
+            return built_in_res
+
+        if effective_target_conn is not None and (
+            not isinstance(target_connection_id, _UnsetType) or is_activating
+        ):
+            conn_res = await validate_target_connection_in_uow(
+                uow,
                 tenant_id=tenant_id,
-                mapping_spec_id=mapping_spec_id,
+                target_connection_id=effective_target_conn,
             )
-            if spec is None:
-                return Result.err(
-                    IpError(
-                        code=IpErrorCode.VALIDATION_FAILED,
-                        message=f"MappingSpec '{mapping_spec_id}' not found for tenant.",
-                        http_status=404,
-                        details={"mapping_spec_id": mapping_spec_id, "tenant_id": tenant_id},
-                    )
-                )
+            if conn_res.is_err:
+                return conn_res
+
+        if effective_mapping_spec is not None and (
+            not isinstance(mapping_spec_id, _UnsetType)
+            or not isinstance(target_connection_id, _UnsetType)
+            or is_activating
+        ):
+            spec_res = await validate_mapping_spec_in_uow(
+                uow,
+                tenant_id=tenant_id,
+                mapping_spec_id=effective_mapping_spec,
+                canonical_event_type=stitch.canonical_event_type,
+                target_connection_id=effective_target_conn,
+            )
+            if spec_res.is_err:
+                return spec_res
         return Result.ok(None)
 
     async def execute(self, command: UpdateStitchCommand) -> Result[StitchSummaryDTO, IpError]:
@@ -137,11 +150,14 @@ class UpdateStitchUseCase:
                     bound.error("update_stitch.not_found_or_not_owned")
                     await self._uow.rollback()
                     return Result.err(StitchNotFoundError.for_id(command.stitch_id))
+                is_activating = bool(command.is_active is True and not stitch.is_active)
                 ref_res = await self._validate_updated_references(
                     self._uow,
                     tenant_id=command.tenant_id,
+                    stitch=stitch,
                     target_connection_id=normalized_target_conn,
                     mapping_spec_id=normalized_mapping_spec,
+                    is_activating=is_activating,
                 )
                 if ref_res.is_err:
                     await self._uow.rollback()
@@ -164,6 +180,24 @@ class UpdateStitchUseCase:
             if stitch is None or stitch.tenant_id != command.tenant_id:
                 bound.error("update_stitch.not_found")
                 return Result.err(StitchNotFoundError.for_id(command.stitch_id))
+
+            effective_target_conn = (
+                stitch.target_connection_id
+                if isinstance(normalized_target_conn, _UnsetType)
+                else normalized_target_conn
+            )
+            effective_mapping_spec = (
+                stitch.mapping_spec_id
+                if isinstance(normalized_mapping_spec, _UnsetType)
+                else normalized_mapping_spec
+            )
+            built_in_res = validate_built_in_mapped_delivery_requirements(
+                target_workflow_id=stitch.target_workflow_id,
+                target_connection_id=effective_target_conn,
+                mapping_spec_id=effective_mapping_spec,
+            )
+            if built_in_res.is_err:
+                return Result.err(built_in_res.unwrap_err())
 
             stitch.update_metadata(
                 name=command.name,

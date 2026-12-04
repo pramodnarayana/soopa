@@ -186,7 +186,7 @@ describe('StructuredJsonLoggerAdapter & FetchHttpClientAdapter Telemetry', () =>
       logger,
     });
 
-    expect((await client.put('/ip/transformations', { mode: 'ACTIVE' })).ok).toBe(true);
+    expect((await client.put('/ip/mapping-specs/ms_1', { is_active: true })).ok).toBe(true);
     expect((await client.patch('/ip/connections/conn_1', { name: 'New' })).ok).toBe(true);
     expect((await client.delete('/ip/connections/conn_1')).ok).toBe(true);
     expect(logger.entries).toHaveLength(3);

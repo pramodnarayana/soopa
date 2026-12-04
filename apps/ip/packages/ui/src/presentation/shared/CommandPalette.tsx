@@ -8,7 +8,16 @@ import {
   CommandSeparator,
   StatusBadge,
 } from '@soopa/ui';
-import { Activity, Cable, Compass, Database, Search, Sparkles, Workflow } from 'lucide-react';
+import {
+  Activity,
+  Cable,
+  Compass,
+  Database,
+  Link2,
+  Search,
+  Sparkles,
+  Workflow,
+} from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchTracesByCorrelationQuery } from '../../application/use-trace-queries';
 import { IpCapability } from '../../domain/capabilities';
@@ -77,6 +86,8 @@ function renderWorkspaceIcon(id: CommandPaletteWorkspaceIdValue): React.ReactNod
       return <Cable className="h-4 w-4" />;
     case CommandPaletteWorkspaceId.DATA_EXPLORER:
       return <Database className="h-4 w-4" />;
+    case CommandPaletteWorkspaceId.GEM_CROSSWALK:
+      return <Link2 className="h-4 w-4" />;
     case CommandPaletteWorkspaceId.STITCH_MAPPER:
       return <Sparkles className="h-4 w-4" />;
     case CommandPaletteWorkspaceId.STITCHES:
@@ -99,6 +110,9 @@ function useDebounceValue<T>(value: T, delayMs = 250): T {
 export function CommandPalette({ open, onOpenChange, navigation }: CommandPaletteProps) {
   const { hasCapability } = useIpWorkspace();
   const canReadTraces = hasCapability(IpCapability.TRACES_READ);
+  const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
+  const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
+  const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
   const [query, setQuery] = useState('');
   const debouncedQuery = useDebounceValue(query, 250);
   const searchView = useSearchTracesByCorrelationQuery(debouncedQuery, 8, open && canReadTraces);
@@ -131,8 +145,14 @@ export function CommandPalette({ open, onOpenChange, navigation }: CommandPalett
     [query, navigation, canReadTraces],
   );
   const workspaceItems = useMemo(
-    () => buildCommandPaletteWorkspaceItems(navigation, { canReadTraces }),
-    [navigation, canReadTraces],
+    () =>
+      buildCommandPaletteWorkspaceItems(navigation, {
+        canReadTraces,
+        canReadCanonical,
+        canReadFlows,
+        canWriteFlows,
+      }),
+    [navigation, canReadTraces, canReadCanonical, canReadFlows, canWriteFlows],
   );
   const matches = searchView.data ?? [];
   const hasDebouncedQuery = debouncedQuery.trim().length > 0;
