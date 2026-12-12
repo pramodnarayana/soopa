@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 
 from ip.engine.adapters.inbound.workers import (
     IpBackfillStreamNormalizationExecutorPort,
@@ -141,6 +141,9 @@ from helpers.trace_fakes import (
     DummyNormRejectionRepo,
     DummyPendingRefRepo,
     InMemoryQuarantineRecordRepo,
+    InMemoryStitchRoutingDecisionRepo,
+    InMemoryStreamSyncStateRepo,
+    InMemorySyncRunRepo,
     InMemoryTraceRepo,
 )
 
@@ -267,7 +270,14 @@ class FakeInboundRecordRepo(InboundRecordRepositoryPort):
         for record in records:
             self.records[record.id] = record
 
-    async def get_by_id(self, record_id: str, tenant_id: str | None = None) -> InboundRecord | None:
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str | None = None,
+        *,
+        hydrate_payloads: bool = False,
+    ) -> InboundRecord | None:
+        _ = hydrate_payloads
         rec = self.records.get(record_id)
         if rec and (tenant_id is None or rec.tenant_id == tenant_id):
             return rec
@@ -320,11 +330,18 @@ class FakeInboundRecordRepo(InboundRecordRepositoryPort):
         return None
 
     async def get_by_trace_id(
-        self, trace_id: str, tenant_id: str, *, hydrate_payloads: bool = False
+        self,
+        trace_id: str,
+        tenant_id: str,
+        *,
+        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[InboundRecord]:
-        return [
+        _ = hydrate_payloads
+        items = [
             r for r in self.records.values() if r.tenant_id == tenant_id and r.trace_id == trace_id
         ]
+        return items[-limit:] if limit is not None else items
 
     async def list_records(
         self,
@@ -561,6 +578,18 @@ class FakeReplicaRecordRepo(ReplicaRecordRepositoryPort):
     ) -> list[ReplicaRecord]:
         return []
 
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+        *,
+        limit: int | None = None,
+    ) -> Sequence[ReplicaRecord]:
+        items = [
+            r for r in self.records.values() if r.tenant_id == tenant_id and r.trace_id == trace_id
+        ]
+        return items[:limit] if limit is not None else items
+
     async def list_records(
         self,
         tenant_id: str,
@@ -589,6 +618,16 @@ class FakeReplicaRejectionRepo(ReplicaRejectionRepositoryPort):
     async def save_batch(self, rejections: Sequence[ReplicaRejection]) -> None:
         self.rejections.extend(rejections)
 
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+        *,
+        limit: int | None = None,
+    ) -> Sequence[ReplicaRejection]:
+        items = [r for r in self.rejections if r.tenant_id == tenant_id and r.trace_id == trace_id]
+        return items[:limit] if limit is not None else items
+
 
 class FakeOutboundRecordRepo(OutboundRecordRepositoryPort):
     """In-memory OutboundRecordRepositoryPort."""
@@ -599,8 +638,31 @@ class FakeOutboundRecordRepo(OutboundRecordRepositoryPort):
     async def save(self, record: OutboundRecord) -> None:
         self.records[record.id] = record
 
+    async def save_fenced(
+        self,
+        record: OutboundRecord,
+        *,
+        expected_attempt_number: int,
+        expected_status: str = "IN_FLIGHT",
+    ) -> bool:
+        existing = self.records.get(record.id)
+        if (
+            existing is None
+            or existing.tenant_id != record.tenant_id
+            or existing.sent_at != record.sent_at
+            or existing.attempt_number != expected_attempt_number
+            or existing.status != expected_status
+        ):
+            record.clear_trace_events()
+            record.clear_domain_events()
+            return False
+        self.records[record.id] = record
+        return True
+
     async def get_by_id(
-        self, record_id: str, tenant_id: str | None = None
+        self,
+        record_id: str,
+        tenant_id: str | None = None,
     ) -> OutboundRecord | None:
         rec = self.records.get(record_id)
         if rec and (tenant_id is None or rec.tenant_id == tenant_id):
@@ -623,11 +685,18 @@ class FakeOutboundRecordRepo(OutboundRecordRepositoryPort):
         return None
 
     async def get_by_trace_id(
-        self, trace_id: str, tenant_id: str, *, hydrate_payloads: bool = False
+        self,
+        trace_id: str,
+        tenant_id: str,
+        *,
+        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[OutboundRecord]:
-        return [
+        _ = hydrate_payloads
+        items = [
             r for r in self.records.values() if r.tenant_id == tenant_id and r.trace_id == trace_id
         ]
+        return items[:limit] if limit is not None else items
 
 
 class FakeNormalizedRecordRepo(NormalizedRecordRepositoryPort):
@@ -639,11 +708,61 @@ class FakeNormalizedRecordRepo(NormalizedRecordRepositoryPort):
     async def save(self, record: NormalizedRecord) -> None:
         self.records[record.id] = record
 
-    async def get_by_id(self, record_id: str, tenant_id: str) -> NormalizedRecord | None:
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str,
+        *,
+        canonical_type: str | None = None,
+    ) -> NormalizedRecord | None:
         rec = self.records.get(record_id)
         if rec and rec.tenant_id == tenant_id:
+            if canonical_type is not None and rec.canonical_type != canonical_type:
+                return None
             return rec
         return None
+
+    async def get_by_ids(
+        self,
+        tenant_id: str,
+        *,
+        refs_by_type: Mapping[str, Sequence[str]],
+        connection_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Sequence[NormalizedRecord]:
+        items: list[NormalizedRecord] = []
+        for canonical_type, ids in refs_by_type.items():
+            target_ids = set(ids)
+            for rec in self.records.values():
+                if (
+                    rec.tenant_id == tenant_id
+                    and rec.canonical_type == canonical_type
+                    and rec.id in target_ids
+                    and (connection_id is None or rec.connection_id == connection_id)
+                ):
+                    items.append(rec)
+        items.sort(key=lambda r: (r.normalized_at, r.id), reverse=True)
+        sliced = items[offset:]
+        return sliced[:limit] if limit is not None else sliced
+
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+        *,
+        canonical_types: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> Sequence[NormalizedRecord]:
+        allowed = set(canonical_types) if canonical_types is not None else None
+        items = [
+            r
+            for r in self.records.values()
+            if r.tenant_id == tenant_id
+            and r.trace_id == trace_id
+            and (allowed is None or r.canonical_type in allowed)
+        ]
+        return items[:limit] if limit is not None else items
 
     async def list_by_source(
         self,
@@ -676,6 +795,20 @@ class InMemoryBatchManifestRepo(BatchManifestRepositoryPort):
         if m is not None and m.tenant_id == tenant_id:
             return m
         return None
+
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+        *,
+        limit: int | None = None,
+    ) -> Sequence[BatchManifest]:
+        items = [
+            m
+            for m in self.manifests.values()
+            if m.tenant_id == tenant_id and m.trace_id == trace_id
+        ]
+        return items[:limit] if limit is not None else items
 
     async def get_by_sha256(
         self, tenant_id: str, connection_id: str, payload_sha256: str
@@ -825,11 +958,22 @@ class FakeDataPlaneUoW(IpDataPlaneUnitOfWorkPort):
         self.batch_manifests = batch_manifests or InMemoryBatchManifestRepo()
         self.replay_ledger = replay_ledger or InMemoryReplayLedgerRepo()
         self.replay_audits = self.replay_ledger
+        self.routing_decisions = InMemoryStitchRoutingDecisionRepo()
+        self.sync_runs = InMemorySyncRunRepo()
+        self.stream_sync_states = InMemoryStreamSyncStateRepo()
+        self.staged_outbox_envelopes: list[EventEnvelope] = []
+        self.advisory_locks: list[str] = []
         self.committed_idempotency_keys: set[tuple[str, str]] = set()
         self._staged_idempotency_keys: set[tuple[str, str]] = set()
         self.commit_count = 0
         self.rollback_count = 0
         self.release_count = 0
+
+    async def stage_outbox_envelope(self, envelope: EventEnvelope) -> None:
+        self.staged_outbox_envelopes.append(envelope)
+
+    async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
+        self.advisory_locks.append(lock_key)
 
     async def __aenter__(self) -> FakeDataPlaneUoW:
         return self

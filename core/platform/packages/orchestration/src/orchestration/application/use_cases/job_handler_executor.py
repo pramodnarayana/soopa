@@ -310,6 +310,7 @@ class JobHandlerExecutor:
             correlation_id=claimed.context.correlation_id,
             trigger_id=claimed.trigger_id,
             resource_scope_id=claimed.resource_scope_id,
+            context_metadata=copy.deepcopy(claimed.context_metadata),
             idempotency_key=f"{claimed.context.run_id}:{spec.id}",
             retry_count=claimed.context.retry_count,
             tags=spec.tags,

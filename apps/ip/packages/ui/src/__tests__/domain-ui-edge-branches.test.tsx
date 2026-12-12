@@ -2,7 +2,7 @@
 import { ApiErrorCode } from '@soopa/ui';
 import { RecordingLoggerFake } from '@soopa/ui/testing';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import React from 'react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -21,7 +21,6 @@ import {
   ConnectorPropertyKey,
   ConnectorPropertyType,
   ConnectorRole,
-  PipelineLayer,
   PriorityLane,
 } from '../domain/enums';
 import {
@@ -40,26 +39,20 @@ import {
 } from '../presentation/connections/SpecFormRenderer';
 import { ZeroLossReconciliationBanner } from '../presentation/intervals/ZeroLossReconciliationBanner';
 import { IpVolumeChart } from '../presentation/overview/IpVolumeChart';
-import { RecordDetail } from '../presentation/records/RecordDetail';
-import { RecordsTable } from '../presentation/records/RecordsTable';
 import { ApiProblemBanner } from '../presentation/shared/ApiProblemBanner';
 import { IpAccessRestrictedCard } from '../presentation/shared/IpAccessRestrictedCard';
-import { formatCurrencySafe } from '../presentation/shared/status-mapping';
 import { DestinationSchemaMonacoEditor } from '../presentation/stitch-mapper/DestinationSchemaMonacoEditor';
-import { IpTraceStitchesPage } from '../presentation/traces/IpTraceStitchesPage';
-import { TraceWaterfallStageContent } from '../presentation/traces/TraceWaterfallStages';
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
+  SEED_BLUEPRINT,
+  SEED_BLUEPRINTS,
   SEED_CATALOG_APPS,
   SEED_CONNECTION,
   SEED_DEACTIVATED_CONNECTION,
   SEED_RECONCILIATION_OVERVIEW,
   SEED_STITCH,
-  SEED_STITCH_DEFINITION,
   SEED_TENANT_ID,
-  SEED_TRACE,
-  SEED_TRACE_ID,
 } from '../testing';
 
 beforeAll(() => {
@@ -155,21 +148,11 @@ describe('Domain pure helpers (capabilities, catalog, connection, stitch, auth, 
     expect(grouped.get(SEED_CONNECTION.appId)?.length).toBe(2);
   });
 
-  it('detects whether a Stitch uses entity mapping specs or transactional nodes', () => {
+  it('detects whether a Stitch uses entity mapping specs or transactional lane', () => {
     expect(isTransactionalStitch(null, null)).toBe(false);
-    expect(isTransactionalStitch(SEED_STITCH, SEED_STITCH_DEFINITION)).toBe(false);
+    expect(isTransactionalStitch(SEED_STITCH, SEED_BLUEPRINTS[2])).toBe(false);
     expect(isTransactionalStitch({ ...SEED_STITCH, mappingSpecId: 'spec_1' }, null)).toBe(true);
-    expect(
-      isTransactionalStitch(null, {
-        ...SEED_STITCH_DEFINITION,
-        nodes: [
-          {
-            ...SEED_STITCH_DEFINITION.nodes[0]!,
-            effectPolicy: 'TRANSACTIONAL',
-          },
-        ],
-      }),
-    ).toBe(true);
+    expect(isTransactionalStitch(null, SEED_BLUEPRINT)).toBe(true);
   });
 
   it('normalizes every supported auth type alias while rejecting unknown strings', () => {
@@ -259,9 +242,6 @@ describe('Domain pure helpers (capabilities, catalog, connection, stitch, auth, 
       gemDefaultDomain: '<GEM:entity:keep>',
       gemNullVal: null,
     });
-
-    expect(formatCurrencySafe(100, 'USD')).toContain('100');
-    expect(formatCurrencySafe(100, 'INVALID_CCY')).toContain('INVALID_CCY');
   });
 });
 
@@ -353,29 +333,6 @@ describe('UI component edge branches (SpecFormRenderer, RecordDetail, VolumeChar
     const tlsSwitch = screen.getByRole('switch', { name: /Use TLS/i });
     await user.click(tlsSwitch);
     expect(onChange).toHaveBeenCalledWith('use_tls', false);
-  });
-
-  it('switches across all 4 RecordDetail pipeline tabs when raw read capability is granted', async () => {
-    const user = userEvent.setup();
-    renderWithProvider(
-      <RecordDetail record={SEED_TRACE.normalizedRecords[0]!} entityName="Invoice" />,
-    );
-
-    const inboundBtn = await screen.findByRole('button', { name: /^Inbound$/i });
-    await user.click(inboundBtn);
-    await waitFor(() => {
-      expect(screen.getByText(/Inbound Wire Packet/i)).toBeTruthy();
-    });
-
-    await user.click(screen.getByRole('button', { name: /^Replica$/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Replica Document Snapshot/i)).toBeTruthy();
-    });
-
-    await user.click(screen.getByRole('button', { name: /^Outbound$/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Target Endpoint Delivery/i)).toBeTruthy();
-    });
   });
 
   it('switches series mode in IpVolumeChart while handling invalid JSON in DestinationSchemaMonacoEditor', async () => {
@@ -504,96 +461,6 @@ describe('UI component edge branches (SpecFormRenderer, RecordDetail, VolumeChar
     });
   });
 
-  it('triggers S3 hydration with rejection badges in TraceWaterfallStageContent', async () => {
-    const user = userEvent.setup();
-    const onHydrateS3 = vi.fn();
-
-    const traceWithRejections = {
-      ...SEED_TRACE,
-      inboundRecord: SEED_TRACE.inboundRecord
-        ? { ...SEED_TRACE.inboundRecord, requestBody: null, requestS3Key: 's3://bucket/inb.json' }
-        : null,
-      replicaRejections: [
-        {
-          id: 'rej_rep_1',
-          tenantId: SEED_TENANT_ID,
-          connectionId: 'conn_1',
-          stream: 'orders',
-          inboundRecordId: 'inb_1',
-          recordIndex: 0,
-          reason: 'MISSING_PRIMARY_KEY',
-          detail: 'id field was null',
-          traceId: SEED_TRACE.traceId,
-          createdAt: '2026-12-01T00:00:00Z',
-        },
-      ],
-      normalizationRejections: [
-        {
-          id: 'rej_norm_1',
-          tenantId: SEED_TENANT_ID,
-          replicaRecordId: 'rep_1',
-          stream: 'orders',
-          normalizerId: 'acme.orders',
-          reasonCode: 'SCHEMA_MISMATCH',
-          fieldPath: '$.amount',
-          detail: 'Expected number',
-          traceId: SEED_TRACE.traceId,
-          correlationId: 'CORR-1',
-          createdAt: '2026-12-01T00:00:00Z',
-        },
-      ],
-      outboundRecords: [],
-    };
-
-    const l1 = renderWithProvider(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L1_INGEST}
-        trace={traceWithRejections}
-        hasUnhydratedS3
-        onHydrateS3={onHydrateS3}
-        onOpenStitches={() => undefined}
-      />,
-    );
-    await user.click(screen.getByRole('button', { name: /Hydrate S3 Body/i }));
-    expect(onHydrateS3).toHaveBeenCalledTimes(1);
-    l1.unmount();
-
-    const l2 = renderWithProvider(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L2_REPLICA}
-        trace={traceWithRejections}
-        hasUnhydratedS3={false}
-        onHydrateS3={onHydrateS3}
-        onOpenStitches={() => undefined}
-      />,
-    );
-    expect(screen.getByText(/MISSING_PRIMARY_KEY/i)).toBeTruthy();
-    l2.unmount();
-
-    const l3 = renderWithProvider(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L3_NORMALIZE}
-        trace={traceWithRejections}
-        hasUnhydratedS3={false}
-        onHydrateS3={onHydrateS3}
-        onOpenStitches={() => undefined}
-      />,
-    );
-    expect(screen.getByText(/SCHEMA_MISMATCH/i)).toBeTruthy();
-    l3.unmount();
-
-    renderWithProvider(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L5_DELIVER}
-        trace={traceWithRejections}
-        hasUnhydratedS3={false}
-        onHydrateS3={onHydrateS3}
-        onOpenStitches={() => undefined}
-      />,
-    );
-    expect(screen.getByText(/No Outbound deliveries have executed/i)).toBeTruthy();
-  });
-
   it('invokes retry on ApiProblemBanner with batch inspection in ZeroLossReconciliationBanner', async () => {
     const user = userEvent.setup();
     const onInspectTrace = vi.fn();
@@ -653,84 +520,15 @@ describe('UI component edge branches (SpecFormRenderer, RecordDetail, VolumeChar
     expect(onInspectTrace).toHaveBeenCalledTimes(1);
   });
 
-  it('renders RecordsTable fan-out delivery badges with IpAccessRestrictedCard fallback', () => {
-    const baseOutbound = SEED_TRACE.outboundRecords[0]!;
-    const failedRec = {
-      ...SEED_TRACE.normalizedRecords[0]!,
-      id: 'norm_fail',
-      traceId: 'trc_fail',
-      canonicalData: {
-        invoiceNumber: 'INV-FAIL',
-        customerName: 'North Grid',
-        totalAmount: 500,
-        currency: 'EUR',
-        status: 'FAILED',
-      },
-    };
-    const pendingRec = {
-      ...SEED_TRACE.normalizedRecords[0]!,
-      id: 'norm_pend',
-      traceId: 'trc_pend',
-      canonicalData: {
-        invoiceNumber: 'INV-PEND',
-        totalAmount: 250,
-        currency: 'USD',
-        status: 'PENDING',
-      },
-    };
-
+  it('renders IpAccessRestrictedCard with required capability label', () => {
     renderWithProvider(
-      <>
-        <IpAccessRestrictedCard
-          title="Restricted"
-          description="No access."
-          requiredCapability={IpCapability.FLOWS_WRITE}
-        />
-        <RecordsTable records={[]} entityName="Invoices" isLoading />
-        <RecordsTable records={[]} entityName="Entities" />
-        <RecordsTable
-          records={[failedRec, pendingRec]}
-          entityName="Invoices"
-          outboundRecords={[
-            {
-              ...baseOutbound,
-              id: 'o1',
-              traceId: 'trc_fail',
-              status: 'FAILED',
-              responseStatusCode: 500,
-            },
-            {
-              ...baseOutbound,
-              id: 'o2',
-              traceId: 'trc_fail',
-              status: 'DELIVERED',
-              responseStatusCode: 200,
-            },
-            {
-              ...baseOutbound,
-              id: 'o3',
-              traceId: 'trc_pend',
-              status: 'PENDING',
-              responseStatusCode: null,
-            },
-          ]}
-        />
-      </>,
+      <IpAccessRestrictedCard
+        title="Restricted"
+        description="No access."
+        requiredCapability={IpCapability.FLOWS_WRITE}
+      />,
     );
-    expect(screen.getByText(/INV-FAIL/i)).toBeTruthy();
-    expect(screen.getByText(/INV-PEND/i)).toBeTruthy();
-  });
-
-  it('renders attached stitch canvas with waterfall action on IpTraceStitchesPage', async () => {
-    const user = userEvent.setup();
-    const onOpenWaterfall = vi.fn();
-
-    renderWithProvider(
-      <IpTraceStitchesPage traceId={SEED_TRACE_ID} onOpenTraceWaterfall={onOpenWaterfall} />,
-    );
-
-    await screen.findByText(/Canonical Record Alpha/i);
-    await user.click(screen.getByRole('button', { name: /Full Trace Waterfall/i }));
-    expect(onOpenWaterfall).toHaveBeenCalledWith(SEED_TRACE_ID);
+    expect(screen.getByText('Restricted')).toBeTruthy();
+    expect(screen.getByText(IpCapability.FLOWS_WRITE)).toBeTruthy();
   });
 });

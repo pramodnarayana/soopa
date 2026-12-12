@@ -179,6 +179,7 @@ class IpOrchestratorWorkerModule(LaunchableWorker):
             payload_blob_store=create_ip_workflow_payload_blob_store(
                 storage_client=container.payload_storage()
             ),
+            runtime_config_registry=container.runtime_config_registry(),
         )
         stitch_tick_adapter = create_ip_stitch_worker_tick(
             db_router=self.db_router,

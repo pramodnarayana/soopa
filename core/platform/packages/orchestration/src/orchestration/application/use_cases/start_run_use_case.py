@@ -61,6 +61,7 @@ class StartRunCommand:
     parent_step_run_id: str | None = None
     trigger_id: str | None = None
     resource_scope_id: str | None = None
+    context_metadata: JsonDict = field(default_factory=dict)
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
     replay_count: int = 0
@@ -132,6 +133,7 @@ class StartRunUseCase:
             parent_step_run_id=command.parent_step_run_id,
             trigger_id=command.trigger_id,
             resource_scope_id=command.resource_scope_id,
+            context_metadata=dict(command.context_metadata),
             parent_trace_id=command.parent_trace_id,
             original_trace_id=command.original_trace_id,
             replay_count=command.replay_count,

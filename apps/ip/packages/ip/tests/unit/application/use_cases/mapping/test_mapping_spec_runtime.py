@@ -18,7 +18,9 @@ from ip.engine.adapters.outbound.config_sync.ip_stitch_catalog_sink import IpSti
 from ip.engine.adapters.outbound.config_sync.runtime_config_registry import (
     InMemoryIpRuntimeConfigRegistry,
 )
-from ip.engine.adapters.outbound.stitches.mapped_delivery_handler import deliver_mapped_record
+from ip.engine.adapters.outbound.stitches.mapped_delivery_handler import (
+    sync_entity_to_destination,
+)
 from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
     InMemoryStitchCatalogRegistry,
 )
@@ -27,14 +29,14 @@ from ip.engine.application.use_cases.mapping.mapping_spec_use_cases import (
     PreviewMappingSpecCommand,
     PreviewMappingSpecUseCase,
 )
-from ip.engine.domain.constants import IP_MAPPING_SPEC_ID_PAYLOAD_KEY
 from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
 from ip.engine.domain.mapping.enums import MappingRuleType
 from ip.engine.domain.mapping.mapping_spec import MappingRule, MappingSpec
 from ip.engine.ports.outbound.handler_ports import (
     BlobStorage,
+    BoundConnection,
     DeliveryResult,
-    GemReader,
+    GemClient,
     HandlerPorts,
     HttpClient,
     JobSpawner,
@@ -43,6 +45,7 @@ from ip.engine.ports.outbound.handler_ports import (
     NotificationSender,
     ReplicaReader,
     SftpClient,
+    StitchBindingsView,
     WaitForGem,
 )
 from seedwork.domain.types import JsonDict
@@ -52,7 +55,14 @@ class _RecordingHttpClient(HttpClient):
     def __init__(self) -> None:
         self.upserts: list[tuple[str, JsonDict]] = []
 
-    def upsert(self, path: str, body: JsonDict) -> DeliveryResult:
+    def upsert(
+        self,
+        path: str,
+        body: JsonDict,
+        *,
+        response_id_path: str | None = None,
+    ) -> DeliveryResult:
+        _ = response_id_path
         self.upserts.append((path, dict(body)))
         return DeliveryResult(external_id="EXT-9001", status_code=200)
 
@@ -61,7 +71,7 @@ class _RecordingHttpClient(HttpClient):
         return DeliveryResult(external_id="EXT-9001", status_code=200)
 
 
-class _StubGemReader(GemReader):
+class _StubGemClient(GemClient):
     def __init__(self, mappings: dict[tuple[str, str], str]) -> None:
         self._mappings = mappings
 
@@ -71,9 +81,25 @@ class _StubGemReader(GemReader):
         source_id: str,
         *,
         source_connection_id: str = "",
+        dest_connection_id: str = "",
     ) -> str | None:
-        _ = source_connection_id
+        _ = (source_connection_id, dest_connection_id)
         return self._mappings.get((entity, source_id))
+
+    def link(
+        self,
+        entity: str,
+        source_id: str,
+        dest_id: str,
+        *,
+        source_connection_id: str = "",
+        dest_connection_id: str = "",
+        natural_key: str | None = None,
+        canonical_id: str | None = None,
+    ) -> str:
+        _ = (source_connection_id, dest_connection_id, natural_key, canonical_id)
+        self._mappings[(entity, source_id)] = dest_id
+        return f"gem_{entity}_{source_id}"
 
 
 class _StubSftp(SftpClient):
@@ -189,10 +215,22 @@ def _make_ports(
     http: HttpClient,
     gem_mappings: dict[tuple[str, str], str],
     specs: dict[str, MappingSpec],
+    mapping_spec_id: str | None = None,
+    dest_connection_id: str = "ip_conn_erp",
+    config: JsonDict | None = None,
 ) -> HandlerPorts:
+    bindings = StitchBindingsView(
+        stitch_id="ip_stch_test",
+        blueprint_id="platform.entity_destination_sync",
+        bindings={
+            "destination": (BoundConnection(connection_id=dest_connection_id, app_id="http"),)
+        },
+        config=dict(config or {}),
+        mapping_spec_id=mapping_spec_id,
+    )
     return HandlerPorts(
         http=http,
-        gem=_StubGemReader(gem_mappings),
+        gem=_StubGemClient(gem_mappings),
         sftp=_StubSftp(),
         kafka=_StubKafka(),
         blobs=_StubBlobs(),
@@ -200,6 +238,8 @@ def _make_ports(
         replicas=_StubReplicas(),
         notify=_StubNotify(),
         mapping_specs=_StubMappingSpecReader(specs),
+        bindings=bindings,
+        _http_for_fn=lambda _cid: http,
     )
 
 
@@ -326,11 +366,11 @@ def test_deliver_mapped_record_projects_via_synced_spec_to_http() -> None:
         http=http,
         gem_mappings={("canonical.customer", "CUST-1"): "ERP-C-001"},
         specs={"ip_fmap_live": spec},
+        mapping_spec_id="ip_fmap_live",
     )
 
-    outcome = deliver_mapped_record(
+    outcome = sync_entity_to_destination(
         {
-            IP_MAPPING_SPEC_ID_PAYLOAD_KEY: "ip_fmap_live",
             "customer_id": "CUST-1",
             "amount": 99.5,
         },
@@ -362,16 +402,22 @@ def test_deliver_mapped_record_returns_wait_for_gem_when_unmapped() -> None:
         ),
     )
     http = _RecordingHttpClient()
-    ports = _make_ports(http=http, gem_mappings={}, specs={"ip_fmap_wait": spec})
+    ports = _make_ports(
+        http=http,
+        gem_mappings={},
+        specs={"ip_fmap_wait": spec},
+        mapping_spec_id="ip_fmap_wait",
+    )
 
-    outcome = deliver_mapped_record(
-        {IP_MAPPING_SPEC_ID_PAYLOAD_KEY: "ip_fmap_wait", "customer_id": "CUST-UNKNOWN"},
+    outcome = sync_entity_to_destination(
+        {"customer_id": "CUST-UNKNOWN"},
         ports,
     )
 
     assert isinstance(outcome, WaitForGem)
     assert outcome.entity == "canonical.customer"
     assert outcome.source_id == "CUST-UNKNOWN"
+    assert outcome.dest_connection_id == "ip_conn_erp"
     assert http.upserts == []
 
 

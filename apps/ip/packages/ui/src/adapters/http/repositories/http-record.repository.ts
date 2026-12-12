@@ -26,8 +26,10 @@ import {
   GlobalEntityMapListWireSchema,
   InboundRecordListWireSchema,
   NormalizedRecordListWireSchema,
+  NormalizedRecordWireSchema,
   OutboundRecordListWireSchema,
   ReplicaRecordListWireSchema,
+  ReplicaRecordWireSchema,
 } from '../schemas/trace.schema';
 
 export class HttpRecordRepository implements RecordRepositoryPort {
@@ -37,6 +39,48 @@ export class HttpRecordRepository implements RecordRepositoryPort {
   constructor(httpClient: HttpClientPort, logger?: FrontendLoggerPort) {
     this.httpClient = httpClient;
     this.logger = logger;
+  }
+
+  public async getNormalizedRecord(
+    tenantId: string,
+    recordId: string,
+    canonicalType?: string,
+    signal?: AbortSignal,
+  ): Promise<Result<NormalizedRecord, ApiProblem>> {
+    const raw = await this.httpClient.get<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/records/normalized/${encodeURIComponent(recordId)}`,
+      {
+        params: {
+          canonical_type: canonicalType,
+        },
+        signal,
+      },
+    );
+    return parseAndMapResult(
+      raw,
+      NormalizedRecordWireSchema,
+      mapNormalizedFromWire,
+      `GET /ip/records/normalized/${recordId}`,
+      this.logger,
+    );
+  }
+
+  public async getReplicaRecord(
+    tenantId: string,
+    recordId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<ReplicaRecord, ApiProblem>> {
+    const raw = await this.httpClient.get<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/records/replica/${encodeURIComponent(recordId)}`,
+      { signal },
+    );
+    return parseAndMapResult(
+      raw,
+      ReplicaRecordWireSchema,
+      mapReplicaFromWire,
+      `GET /ip/records/replica/${recordId}`,
+      this.logger,
+    );
   }
 
   public async listNormalizedRecords(
@@ -50,6 +94,7 @@ export class HttpRecordRepository implements RecordRepositoryPort {
         params: {
           connection_id: filter?.connectionId,
           canonical_type: filter?.canonicalType,
+          trace_id: filter?.traceId,
           limit: filter?.limit ?? 50,
           offset: filter?.offset ?? 0,
         },

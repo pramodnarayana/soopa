@@ -23,6 +23,7 @@ from ip.engine.domain.replication.events import (
     ConnectionEntitySubscribedEvent,
     ConnectionEntityUnsubscribedEvent,
 )
+from ip.engine.domain.replication.stream_sync_state import StreamSyncState
 from seedwork.utils import generate_id
 
 
@@ -39,7 +40,6 @@ def _create_entity(
     primary_key: list[str] | None = None,
     fields: list[StreamField] | None = None,
     cursor_field: str | None = "updated_at",
-    initial_cursor: str | None = None,
 ) -> ConnectionEntity:
     res = ConnectionEntity.try_create(
         tenant_id=tenant_id or generate_id(IdentityIdPrefix.TENANT.value),
@@ -53,7 +53,6 @@ def _create_entity(
         primary_key=primary_key or ["id"],
         fields=fields or [StreamField(name="id", data_type="string", nullable=False)],
         cursor_field=cursor_field,
-        initial_cursor=initial_cursor,
     )
     assert res.is_ok and res.value is not None
     return res.value
@@ -78,9 +77,6 @@ def test_try_create_connection_entity_emits_subscribed_event() -> None:
     assert entity.primary_key == ("id",)
     assert len(entity.fields) == 1
     assert entity.cursor_field == "updated_at"
-    assert entity.cursor_value is None
-    assert entity.records_synced_count == 0
-    assert entity.last_synced_at is None
 
     events = entity.domain_events
     assert len(events) == 1
@@ -132,8 +128,6 @@ def test_try_create_rejects_invalid_identifiers_or_missing_custom_date() -> None
 def test_update_configuration_emits_domain_event() -> None:
     entity = _create_entity(stream_name="orders")
     entity.clear_domain_events()
-    entity.advance_checkpoint(new_cursor_value="2026-10-20T00:00:00Z", records_in_batch=42)
-    entity.clear_domain_events()
 
     invalid_res = entity.update_configuration(sync_from=EntitySyncFrom.CUSTOM, sync_from_at=None)
     assert invalid_res.is_err
@@ -150,8 +144,6 @@ def test_update_configuration_emits_domain_event() -> None:
     assert entity.sync_from == EntitySyncFrom.CUSTOM
     assert entity.sync_from_at == custom_dt
     assert entity.is_enabled is False
-    assert entity.cursor_value == "2026-10-20T00:00:00Z"
-    assert entity.records_synced_count == 42
     assert any(
         isinstance(ev, ConnectionEntityConfigurationUpdatedEvent) for ev in entity.domain_events
     )
@@ -162,9 +154,8 @@ def test_update_configuration_emits_domain_event() -> None:
     assert entity.sync_from_at is None
 
 
-def test_refresh_schema_updates_metadata_preserving_watermark() -> None:
+def test_refresh_schema_updates_metadata() -> None:
     entity = _create_entity(stream_name="invoices")
-    entity.advance_checkpoint(new_cursor_value="inv_10", records_in_batch=10)
     entity.refresh_schema(
         primary_key=["invoice_id"],
         fields=[StreamField(name="invoice_id", data_type="string", nullable=False)],
@@ -175,38 +166,42 @@ def test_refresh_schema_updates_metadata_preserving_watermark() -> None:
     assert entity.fields[0].name == "invoice_id"
     assert entity.cursor_field == "modified_at"
     assert entity.sync_mode == SyncMode.FULL_REFRESH
-    assert entity.records_synced_count == 10
 
 
-def test_connection_entity_watermark_lifecycle_events() -> None:
+def test_stream_sync_state_watermark_lifecycle_events() -> None:
     entity = _create_entity(
         stream_name="contacts",
         schedule=EntitySyncSchedule.DAILY,
-        initial_cursor="2026-01-01T00:00:00Z",
     )
     entity.clear_domain_events()
 
+    state = StreamSyncState.create(
+        tenant_id=entity.tenant_id,
+        connection_id=entity.connection_id,
+        stream_name=entity.stream_name,
+        initial_cursor="2026-01-01T00:00:00Z",
+    )
+
     checkpoint_time = datetime(2026, 10, 20, 12, 0, 0, tzinfo=UTC)
-    entity.advance_checkpoint(
+    state.advance_checkpoint(
         new_cursor_value="2026-10-20T12:00:00Z",
         records_in_batch=50,
         synced_at=checkpoint_time,
     )
-    assert entity.cursor_value == "2026-10-20T12:00:00Z"
-    assert entity.records_synced_count == 50
-    assert entity.last_synced_at == checkpoint_time
-    checkpointed = list(entity.domain_events)
-    entity.clear_domain_events()
+    assert state.cursor_value == "2026-10-20T12:00:00Z"
+    assert state.records_synced_count == 50
+    assert state.last_synced_at == checkpoint_time
+    checkpointed = list(state.domain_events)
+    state.clear_domain_events()
     assert len(checkpointed) == 1
     assert isinstance(checkpointed[0], ConnectionEntityCheckpointedEvent)
 
-    entity.reset_checkpoint()
-    assert entity.cursor_value is None
-    assert entity.records_synced_count == 0
-    assert entity.last_synced_at is None
-    assert entity.schedule == EntitySyncSchedule.DAILY
-    reset_events = list(entity.domain_events)
-    entity.clear_domain_events()
+    state.reset_checkpoint()
+    assert state.cursor_value is None
+    assert state.records_synced_count == 0
+    assert state.last_synced_at is None
+    reset_events = list(state.domain_events)
+    state.clear_domain_events()
     assert len(reset_events) == 1
     assert isinstance(reset_events[0], ConnectionEntityCheckpointResetEvent)
 
@@ -258,8 +253,11 @@ def test_plan_sync_execution_resolves_initial_floor_cursor() -> None:
     assert plan_full.value.start_checkpoint == custom_dt.isoformat()
     assert plan_full.value.generation_id == 2
 
-    custom_entity.advance_checkpoint(new_cursor_value="2026-10-15T00:00:00Z", records_in_batch=5)
-    plan_incremental = custom_entity.plan_sync_execution(latest_generation_id=1, now=now)
+    plan_incremental = custom_entity.plan_sync_execution(
+        latest_generation_id=1,
+        current_cursor_value="2026-10-15T00:00:00Z",
+        now=now,
+    )
     assert plan_incremental.is_ok and plan_incremental.value is not None
     assert plan_incremental.value.kind == SyncRunKind.INCREMENTAL
     assert plan_incremental.value.start_checkpoint == "2026-10-15T00:00:00Z"

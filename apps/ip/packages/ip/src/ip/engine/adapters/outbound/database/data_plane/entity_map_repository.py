@@ -444,6 +444,8 @@ class SqlAlchemyGlobalEntityMapRepository(
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        limit: int | None = None,
     ) -> Sequence[GlobalEntityMap]:
         stmt = (
             select(GlobalEntityMapModel)
@@ -453,5 +455,7 @@ class SqlAlchemyGlobalEntityMapRepository(
             )
             .order_by(GlobalEntityMapModel.created_at.asc())
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         result = await self._session.execute(stmt)
         return [self._to_domain_model(r) for r in result.scalars().all()]

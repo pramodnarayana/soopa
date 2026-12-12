@@ -12,7 +12,6 @@ import {
   GemMatchStatus,
   PipelineLayer,
   ReplayStage,
-  StagePosture,
   StitchRunStatus,
   SyncRunStatus,
   TraceStatus,
@@ -42,7 +41,6 @@ import {
   formatReplayStageLabel,
   mapConnectionStatusTone,
   mapGemMatchStatusTone,
-  mapStagePostureTone,
   mapStitchRunStatusTone,
   mapSyncRunStatusTone,
   mapTraceStatusTone,
@@ -392,7 +390,6 @@ describe('IP Presentation Helpers: Semantic Status Mappers', () => {
     expect(mapGemMatchStatusTone(GemMatchStatus.CONFIRMED)).toBe(StatusTone.HEALTHY);
     expect(mapGemMatchStatusTone(GemMatchStatus.UNMATCHED)).toBe(StatusTone.WARNING);
     expect(mapGemMatchStatusTone('UNKNOWN')).toBe(StatusTone.NEUTRAL);
-    expect(mapStagePostureTone(StagePosture.CRITICAL)).toBe(StatusTone.CRITICAL);
   });
 
   it('formats byte sizes with relative timestamps', () => {

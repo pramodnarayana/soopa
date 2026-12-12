@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from identity.domain.identity_context import PLATFORM_TENANT_ID
 from ip.engine.adapters.inbound.api.dependencies import (
+    get_blueprint_registry,
     get_catalog_registry,
     get_connectors,
     get_normalizer_registry,
@@ -48,7 +49,8 @@ def test_solution_bootstrap_injects_vertical_plugins_into_container() -> None:
     }.issubset(app_ids)
     assert len(container.normalizer_registry().list_normalizers()) >= 6
     assert len(container.workflow_definition_registry().list_definitions()) >= 3
-    assert len(container.stitch_catalog().list_stitches(tenant_id=PLATFORM_TENANT_ID)) >= 2
+    assert len(container.blueprint_registry().list_public()) >= 5
+    assert container.stitch_catalog().list_stitches(tenant_id=PLATFORM_TENANT_ID) == ()
 
 
 def test_solution_api_provider_wires_builtin_solution_registries() -> None:
@@ -73,7 +75,8 @@ def test_outer_ip_api_module_exposes_registered_solution_plugins() -> None:
     assert "http" in list(connectors)
     assert len(get_normalizer_registry(req).list_normalizers()) >= 6
     assert len(get_workflow_definition_registry(req).list_definitions()) >= 3
-    assert len(get_stitch_catalog_registry(req).list_stitches(tenant_id=PLATFORM_TENANT_ID)) >= 2
+    assert len(get_blueprint_registry(req).list_public()) >= 5
+    assert get_stitch_catalog_registry(req).list_stitches(tenant_id=PLATFORM_TENANT_ID) == ()
 
 
 def test_builtin_solution_connectors_expose_safe_icon_urls() -> None:

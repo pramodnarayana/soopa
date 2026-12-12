@@ -19,12 +19,6 @@ import {
 } from '../presentation/connections/simulator-entity-schema';
 import { IpIntervalStreamsPage } from '../presentation/intervals/IpIntervalStreamsPage';
 import { IpDataExplorerPage } from '../presentation/records/IpDataExplorerPage';
-import { RecordsTable } from '../presentation/records/RecordsTable';
-import {
-  RecordInboundStageView,
-  RecordOutboundStageView,
-  RecordReplicaStageView,
-} from '../presentation/records/RecordWireStageView';
 import { IpAccessRestrictedCard } from '../presentation/shared/IpAccessRestrictedCard';
 import { DeleteStitchDialog } from '../presentation/stitches/DeleteStitchDialog';
 import { DispatchCanonicalEventSheet } from '../presentation/stitches/DispatchCanonicalEventSheet';
@@ -34,6 +28,7 @@ import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
   SEED_CONNECTION_ID,
+  SEED_NORMALIZED_RECORDS,
   SEED_STITCH,
   SEED_STITCH_RUN,
   SEED_TENANT_ID,
@@ -303,12 +298,13 @@ describe('Simulator entity schema helpers', () => {
   });
 });
 
-describe('Data Explorer, RecordsTable, RecordWireStageView', () => {
-  it('renders IpDataExplorerPage, selects an entity, expands a normalized record row', async () => {
+describe('Data Explorer with NormalizedEntityDataTable', () => {
+  it('renders IpDataExplorerPage, selects an entity, opens record detail on row click', async () => {
     const user = userEvent.setup();
     const harness = createInMemoryIpWorkspaceSeed();
-    harness.records.normalizedRecords = [...SEED_TRACE.normalizedRecords];
+    harness.records.normalizedRecords = [...SEED_NORMALIZED_RECORDS];
     harness.records.outboundRecords = [...SEED_TRACE.outboundRecords];
+    const toRecordDetail = vi.spyOn(harness.navigation, 'toRecordDetail');
     renderWorkspace(<IpDataExplorerPage />, { harness });
 
     await screen.findByText('Data Explorer');
@@ -319,109 +315,19 @@ describe('Data Explorer, RecordsTable, RecordWireStageView', () => {
     const recordAlphaOption = await screen.findByText(/Record Alpha/i);
     await user.click(recordAlphaOption);
 
-    const expandBtns = await screen.findAllByRole('button', { name: /Show details for/i });
-    expect(expandBtns.length).toBeGreaterThan(0);
-    await user.click(expandBtns[0]!);
-    expect(await screen.findByText(/Trace ID:/i)).toBeTruthy();
-
-    await user.click(screen.getByRole('button', { name: /Refresh/i }));
-  });
-
-  it('filters then expands records in RecordsTable with outbound delivery badges', async () => {
-    const user = userEvent.setup();
-    const onOpenTraceStitches = vi.fn();
-
-    renderWorkspace(
-      <RecordsTable
-        records={SEED_TRACE.normalizedRecords}
-        outboundRecords={SEED_TRACE.outboundRecords}
-        entityName="Invoices"
-        onOpenTraceStitches={onOpenTraceStitches}
-      />,
+    const firstRecord = SEED_NORMALIZED_RECORDS[0]!;
+    const recordCell = await screen.findByText(firstRecord.sourceId);
+    await user.click(recordCell);
+    expect(toRecordDetail).toHaveBeenCalledWith(
+      firstRecord.id,
+      expect.objectContaining({
+        connectionId: firstRecord.connectionId,
+        from: 'explorer',
+        traceId: firstRecord.traceId,
+      }),
     );
 
-    const searchInput = screen.getByPlaceholderText(/Search/i);
-    await user.type(searchInput, 'nonexistent_zzz');
-    expect(screen.queryAllByRole('button', { name: /Show details for/i })).toHaveLength(0);
-    await user.clear(searchInput);
-
-    const expandBtns = screen.getAllByRole('button', { name: /Show details for/i });
-    await user.click(expandBtns[0]!);
-    expect(screen.getAllByRole('button', { name: /Hide details for/i }).length).toBe(1);
-    await user.click(screen.getAllByRole('button', { name: /Hide details for/i })[0]!);
-
-    const telemetryRecord = {
-      ...SEED_TRACE.normalizedRecords[0]!,
-      id: 'norm_tel_1',
-      canonicalData: {
-        device_id: 'DEV-99',
-        reading_value: 142.5,
-        uom: 'units',
-        interval_start: '2026-12-01T00:00:00Z',
-      },
-    };
-    const telemetryView = renderWorkspace(
-      <RecordsTable
-        records={[telemetryRecord]}
-        outboundRecords={SEED_TRACE.outboundRecords}
-        entityName="SensorReadings"
-      />,
-    );
-    expect(screen.getByText(/142.5 units/i)).toBeTruthy();
-    telemetryView.unmount();
-
-    const genericRecord = {
-      ...SEED_TRACE.normalizedRecords[0]!,
-      id: 'norm_gen_1',
-      canonicalData: {
-        customerName: 'Acme Corp',
-        tier: 'ENTERPRISE',
-        active: true,
-      },
-    };
-    renderWorkspace(
-      <RecordsTable records={[genericRecord]} outboundRecords={[]} entityName="Accounts" />,
-    );
-    expect(screen.getByText('Acme Corp')).toBeTruthy();
-  });
-
-  it('renders Inbound, Replica, multi-destination Outbound wire stage views including empty states', async () => {
-    const user = userEvent.setup();
-    const onSelectIndex = vi.fn();
-    const firstOutbound = SEED_TRACE.outboundRecords[0]!;
-    const failedOutbound = {
-      ...firstOutbound,
-      id: 'out_failed_01',
-      appId: 'sap_erp_sink',
-      status: 'FAILED',
-      responseStatusCode: 502,
-      errorMessage: 'Upstream gateway timeout',
-    };
-
-    renderWorkspace(
-      <>
-        <RecordInboundStageView inboundRecord={SEED_TRACE.inboundRecord} />
-        <RecordInboundStageView inboundRecord={null} />
-        <RecordReplicaStageView replicaRecord={SEED_TRACE.replicaRecords[0] ?? null} />
-        <RecordReplicaStageView replicaRecord={null} />
-        <RecordOutboundStageView
-          outboundRecords={[firstOutbound, failedOutbound]}
-          selectedIndex={1}
-          onSelectIndex={onSelectIndex}
-        />
-        <RecordOutboundStageView outboundRecords={[]} selectedIndex={0} onSelectIndex={() => {}} />
-      </>,
-    );
-
-    expect(
-      screen.getByText(/Inbound wire packet payload is archived or unavailable/i),
-    ).toBeTruthy();
-    expect(screen.getByText(/Replica storage record not located/i)).toBeTruthy();
-    expect(screen.getByText(/Upstream gateway timeout/i)).toBeTruthy();
-    expect(screen.getByText(/No outbound delivery record dispatched yet/i)).toBeTruthy();
-
-    await user.click(screen.getByRole('button', { name: /SAP ERP SINK/i }));
-    expect(onSelectIndex).toHaveBeenCalledWith(1);
+    await user.click(screen.getByRole('button', { name: /^Refresh$/i }));
   });
 });
 
@@ -482,7 +388,7 @@ describe('Stitch dialogs, executions table, mapping panels', () => {
       harness,
     });
 
-    const confirmBtn = await screen.findByRole('button', { name: /Delete Pipeline/i });
+    const confirmBtn = await screen.findByRole('button', { name: /Delete Stitch/i });
     await user.click(confirmBtn);
     await screen.findByText(/Active runs in flight/i);
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
@@ -494,7 +400,7 @@ describe('Stitch dialogs, executions table, mapping panels', () => {
     });
   });
 
-  it('dispatches a canonical event via DispatchCanonicalEventSheet to open the started run', async () => {
+  it('dispatches a test event via DispatchCanonicalEventSheet to open the started run', async () => {
     const user = userEvent.setup();
     const onOpenRun = vi.fn();
 
@@ -503,11 +409,11 @@ describe('Stitch dialogs, executions table, mapping panels', () => {
         open
         onOpenChange={() => {}}
         onOpenRun={onOpenRun}
-        defaultCanonicalEventType="canonical.record_alpha.v1"
+        defaultStitchId="stc_aabbccddeeff001122334455"
       />,
     );
 
-    const dispatchBtn = await screen.findByRole('button', { name: /Dispatch Canonical Event/i });
+    const dispatchBtn = await screen.findByRole('button', { name: /Dispatch Test Event/i });
     await user.click(dispatchBtn);
 
     const openRunBtn = await screen.findByRole('button', { name: /Open Run/i });

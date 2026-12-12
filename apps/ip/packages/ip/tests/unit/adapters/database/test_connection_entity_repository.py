@@ -38,9 +38,6 @@ def test_to_domain_model_mapping() -> None:
             {"name": "id", "data_type": "string", "nullable": False, "description": "Primary ID"}
         ],
         cursor_field="updated_at",
-        cursor_value="2026-10-20T12:00:00Z",
-        records_synced_count=150,
-        last_synced_at=now,
         created_at=now,
         updated_at=now,
     )
@@ -58,9 +55,6 @@ def test_to_domain_model_mapping() -> None:
     assert domain.fields[0].name == "id"
     assert domain.fields[0].nullable is False
     assert domain.cursor_field == "updated_at"
-    assert domain.cursor_value == "2026-10-20T12:00:00Z"
-    assert domain.records_synced_count == 150
-    assert domain.last_synced_at == now
 
 
 def test_update_record_from_domain() -> None:
@@ -81,9 +75,6 @@ def test_update_record_from_domain() -> None:
         primary_key=[],
         fields_schema=[],
         cursor_field="id",
-        cursor_value="10",
-        records_synced_count=10,
-        last_synced_at=now,
         created_at=now,
         updated_at=now,
     )
@@ -100,9 +91,6 @@ def test_update_record_from_domain() -> None:
         primary_key=("invoice_id",),
         fields=(StreamField(name="invoice_id", data_type="string", nullable=False),),
         cursor_field="id",
-        cursor_value="25",
-        records_synced_count=25,
-        last_synced_at=now,
         created_at=now,
         updated_at=now,
     )
@@ -114,5 +102,3 @@ def test_update_record_from_domain() -> None:
     assert record.is_enabled is False
     assert record.primary_key == ["invoice_id"]
     assert len(record.fields_schema) == 1
-    assert record.cursor_value == "25"
-    assert record.records_synced_count == 25

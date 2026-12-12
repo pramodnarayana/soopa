@@ -65,6 +65,7 @@ class SqlAlchemyStitchRoutingDecisionRepository(
         *,
         tenant_id: str,
         trace_id: str,
+        limit: int | None = None,
     ) -> Sequence[StitchRoutingDecision]:
         stmt = (
             select(StitchRoutingDecisionModel)
@@ -77,6 +78,8 @@ class SqlAlchemyStitchRoutingDecisionRepository(
                 StitchRoutingDecisionModel.id.asc(),
             )
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         rows = (await self._session.execute(stmt)).scalars().all()
         return tuple(self._to_domain_model(r) for r in rows)
 

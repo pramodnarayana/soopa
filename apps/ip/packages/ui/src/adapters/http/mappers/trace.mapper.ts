@@ -177,7 +177,16 @@ export function mapIpTraceFromWire(wire: IpTraceWire): IpTrace {
       traceId: rej.trace_id,
       createdAt: rej.created_at,
     })),
-    normalizedRecords: wire.normalized_records.map(mapNormalizedFromWire),
+    canonicalRefs: wire.canonical_refs.map((ref) => ({
+      canonicalType: ref.canonical_type,
+      recordId: ref.record_id,
+      replicaRecordId: ref.replica_record_id,
+      normalizerId: ref.normalizer_id,
+      outcome: ref.outcome,
+      traceId: ref.trace_id,
+      correlationId: ref.correlation_id,
+      createdAt: ref.created_at,
+    })),
     normalizationRejections: wire.normalization_rejections.map((rej) => ({
       id: rej.id,
       tenantId: rej.tenant_id,

@@ -29,6 +29,7 @@ from ip.engine.domain.dispatch.enums import (
     OutboundDispatchStatus,
     OutboundFailureCategory,
 )
+from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.dispatch.response_envelope import ResponseEventEnvelope
 from ip.engine.domain.exceptions import UpstreamHttpError
 from ip.engine.domain.replication.enums import IngestionMode
@@ -761,3 +762,61 @@ async def test_http_200_application_error_does_not_mark_delivered() -> None:
     outcome = res.unwrap()
     assert outcome.status is OutboundDispatchStatus.FAILED
     assert outcome.was_quarantined is True
+
+
+@pytest.mark.asyncio
+async def test_phase_c_fenced_save_prevents_stale_worker_overwriting_delivered() -> None:
+    dp_uow = FakeDataPlaneUnitOfWork()
+    ledger = build_test_delivery_ledger(dp_uow)
+
+    record = OutboundRecord.create_pending(
+        tenant_id="ten_alpha_1",
+        connection_id="conn_dest_1",
+        app_id="globex_dest",
+        stream_name="records_alpha",
+        target_url="https://dest.example/v1/records",
+        http_method="POST",
+        payload_bytes=b'{"id":"1"}',
+        is_inlined=True,
+        trace_id="trc_fence_01",
+        idempotency_key="idem_fence_01",
+        request_body={"id": "1"},
+    )
+    record.mark_in_flight_attempt(attempt_number=1)
+    assert record.in_flight_started_at is not None
+
+    # Simulate a second worker taking over attempt 2 and delivering successfully.
+    winner = OutboundRecord.create_pending(
+        tenant_id="ten_alpha_1",
+        connection_id="conn_dest_1",
+        app_id="globex_dest",
+        stream_name="records_alpha",
+        target_url="https://dest.example/v1/records",
+        http_method="POST",
+        payload_bytes=b'{"id":"1"}',
+        is_inlined=True,
+        trace_id="trc_fence_01",
+        idempotency_key="idem_fence_01",
+        request_body={"id": "1"},
+    )
+    winner.id = record.id
+    winner.sent_at = record.sent_at
+    winner.mark_in_flight_attempt(attempt_number=2)
+    winner.mark_delivered(response_status_code=201, duration_ms=12)
+    await dp_uow.outbound_records.save(winner)
+
+    # Stale worker from attempt 1 attempts to commit a failure via fenced save_and_commit.
+    record.mark_failed(error_message="stale timeout", response_status_code=504)
+    save_res = await ledger.save_and_commit(
+        record,
+        shard_info=("shard_01", "in-memory://shard-01"),
+        expected_attempt_number=1,
+    )
+    assert save_res.is_ok
+    assert save_res.unwrap() is False
+    assert record.trace_events == []
+    assert record.domain_events == []
+    persisted = await dp_uow.outbound_records.get_by_id(record.id, "ten_alpha_1")
+    assert persisted is not None
+    assert persisted.status == OutboundDispatchStatus.DELIVERED
+    assert persisted.attempt_number == 2

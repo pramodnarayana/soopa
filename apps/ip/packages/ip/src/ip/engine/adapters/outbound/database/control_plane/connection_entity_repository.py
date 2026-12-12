@@ -7,8 +7,12 @@ from collections.abc import Sequence
 from config_sync.domain.checksum import compute_payload_checksum
 from config_sync.domain.enums import ConfigChangeAction
 from ip.engine.adapters.outbound.database.base_repository import GlobalSqlAlchemyRepository
-from ip.engine.adapters.outbound.database.models.control_plane import ConnectionEntityRecord
+from ip.engine.adapters.outbound.database.models.control_plane import (
+    ConnectionEntityRecord,
+    ConnectionRecord,
+)
 from ip.engine.domain.config_payloads import connection_entity_to_config_payload
+from ip.engine.domain.connection.enums import ConnectionStatus
 from ip.engine.domain.connection.stream_schema import StreamField
 from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
 from ip.engine.domain.replication.connection_entity import ConnectionEntity
@@ -82,9 +86,6 @@ class SqlAlchemyConnectionEntityRepository(
             primary_key=tuple(pk for pk in record.primary_key if isinstance(pk, str)),
             fields=cls._deserialize_fields(record.fields_schema),
             cursor_field=record.cursor_field,
-            cursor_value=record.cursor_value,
-            records_synced_count=record.records_synced_count,
-            last_synced_at=record.last_synced_at,
             created_at=record.created_at,
             updated_at=record.updated_at,
         )
@@ -105,9 +106,6 @@ class SqlAlchemyConnectionEntityRepository(
             primary_key=list(entity.primary_key),
             fields_schema=cls._serialize_fields(entity.fields),
             cursor_field=entity.cursor_field,
-            cursor_value=entity.cursor_value,
-            records_synced_count=entity.records_synced_count,
-            last_synced_at=entity.last_synced_at,
             created_at=entity.created_at,
             updated_at=entity.updated_at,
         )
@@ -128,9 +126,6 @@ class SqlAlchemyConnectionEntityRepository(
         record.primary_key = list(entity.primary_key)
         record.fields_schema = cls._serialize_fields(entity.fields)
         record.cursor_field = entity.cursor_field
-        record.cursor_value = entity.cursor_value
-        record.records_synced_count = entity.records_synced_count
-        record.last_synced_at = entity.last_synced_at
         record.updated_at = entity.updated_at
 
     async def get_by_stream(
@@ -179,6 +174,28 @@ class SqlAlchemyConnectionEntityRepository(
             select(ConnectionEntityRecord)
             .where(ConnectionEntityRecord.tenant_id == tenant_id)
             .order_by(
+                ConnectionEntityRecord.connection_id.asc(),
+                ConnectionEntityRecord.stream_name.asc(),
+            )
+        )
+        result = await self._session.execute(stmt)
+        records = result.scalars().all()
+        return [self._to_domain_model(r) for r in records]
+
+    async def list_scheduled_enabled(self) -> Sequence[ConnectionEntity]:
+        stmt = (
+            select(ConnectionEntityRecord)
+            .join(
+                ConnectionRecord,
+                ConnectionEntityRecord.connection_id == ConnectionRecord.id,
+            )
+            .where(
+                ConnectionEntityRecord.is_enabled.is_(True),
+                ConnectionEntityRecord.schedule != EntitySyncSchedule.MANUAL.value,
+                ConnectionRecord.status != ConnectionStatus.DEACTIVATED.value,
+            )
+            .order_by(
+                ConnectionEntityRecord.tenant_id.asc(),
                 ConnectionEntityRecord.connection_id.asc(),
                 ConnectionEntityRecord.stream_name.asc(),
             )

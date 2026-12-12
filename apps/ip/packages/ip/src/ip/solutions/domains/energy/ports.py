@@ -17,7 +17,7 @@ from ip.solutions.domains.energy.canonical import (
 class EnergyDomainRepositoryPort(Protocol):
     """Abstract repository port for persisting and querying Energy MDM canonical tables."""
 
-    async def save_meter_reading(self, dto: CanonicalMeterReadingDTO) -> None: ...
+    async def save_meter_reading(self, dto: CanonicalMeterReadingDTO) -> str: ...
 
     async def list_readings_by_meter(
         self,
@@ -26,7 +26,7 @@ class EnergyDomainRepositoryPort(Protocol):
         limit: int = 100,
     ) -> Sequence[CanonicalMeterReadingDTO]: ...
 
-    async def save_service_point(self, dto: CanonicalServicePointDTO) -> None: ...
+    async def save_service_point(self, dto: CanonicalServicePointDTO) -> str: ...
 
     async def get_service_point_by_external_id(
         self,
@@ -83,7 +83,7 @@ class EnergyDomainRepositoryPort(Protocol):
         trace_id: str,
     ) -> None: ...
 
-    async def save_billing_reading(self, dto: CanonicalBillingReadingDTO) -> None: ...
+    async def save_billing_reading(self, dto: CanonicalBillingReadingDTO) -> str: ...
 
     async def get_billing_reading_by_reading_id(
         self,

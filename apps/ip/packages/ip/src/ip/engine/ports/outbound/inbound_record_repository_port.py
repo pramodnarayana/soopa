@@ -23,7 +23,11 @@ class InboundRecordRepositoryPort(Protocol):
             await self.save(record)
 
     @abstractmethod
-    async def get_by_id(self, record_id: str, tenant_id: str) -> InboundRecord | None:
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str,
+    ) -> InboundRecord | None:
         """Retrieves an inbound record by primary key scoped to tenant."""
         ...
 
@@ -46,9 +50,9 @@ class InboundRecordRepositoryPort(Protocol):
         trace_id: str,
         tenant_id: str,
         *,
-        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[InboundRecord]:
-        """Retrieves all inbound records associated with a trace ID."""
+        """Retrieves inbound records associated with a trace ID."""
         ...
 
     @abstractmethod
@@ -69,7 +73,6 @@ class InboundRecordRepositoryPort(Protocol):
         stream_name: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        hydrate_payloads: bool = False,
     ) -> Sequence[InboundRecord]:
         """Lists inbound wire records filtered by connection and/or stream name."""
         return ()

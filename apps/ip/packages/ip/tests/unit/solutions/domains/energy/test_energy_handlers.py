@@ -10,8 +10,9 @@ import pytest
 from ip.engine.adapters.outbound.stitches.ip_handler_registry import IpHandlerRegistry
 from ip.engine.ports.outbound.handler_ports import (
     BlobStorage,
+    BoundConnection,
     DeliveryResult,
-    GemReader,
+    GemClient,
     HandlerPorts,
     HttpClient,
     JobSpawner,
@@ -19,6 +20,7 @@ from ip.engine.ports.outbound.handler_ports import (
     NotificationSender,
     ReplicaReader,
     SftpClient,
+    StitchBindingsView,
 )
 from ip.solutions.domains.energy.handlers import (
     DEFAULT_MDM_KAFKA_TOPIC,
@@ -36,6 +38,7 @@ from ip.solutions.domains.energy.handlers import (
     OutageStatus,
     build_hes_extract_request,
     check_outage_escalation,
+    deliver_gear2_batch_to_mdm,
     dispatch_hes_slice,
     handle_outage_detected,
     handle_outage_restored,
@@ -79,7 +82,14 @@ class _FakeHttpClient(HttpClient):
         self.sent_requests: list[JsonDict] = []
         self.upserts: list[tuple[str, JsonDict]] = []
 
-    def upsert(self, path: str, body: JsonDict) -> DeliveryResult:
+    def upsert(
+        self,
+        path: str,
+        body: JsonDict,
+        *,
+        response_id_path: str | None = None,
+    ) -> DeliveryResult:
+        _ = response_id_path
         self.upserts.append((path, dict(body)))
         return DeliveryResult(
             external_id="erp_rec_1",
@@ -185,10 +195,32 @@ class _FakeNotificationSender(NotificationSender):
         self.emitted.append((event_type, dict(payload)))
 
 
-class _UnusedGemReader(GemReader):
+class _UnusedGemClient(GemClient):
     def get_id(self, entity: str, source_id: str, *, source_connection_id: str = "") -> str | None:
         _ = (entity, source_id, source_connection_id)
         return None
+
+    def link(
+        self,
+        entity: str,
+        source_id: str,
+        dest_id: str,
+        *,
+        source_connection_id: str = "",
+        dest_connection_id: str = "",
+        natural_key: str | None = None,
+        canonical_id: str | None = None,
+    ) -> str:
+        _ = (
+            entity,
+            source_id,
+            dest_id,
+            source_connection_id,
+            dest_connection_id,
+            natural_key,
+            canonical_id,
+        )
+        return "ip_gem_unused"
 
 
 class _UnusedSftp(SftpClient):
@@ -239,7 +271,7 @@ def _build_in_memory_executor(
         _ = (scope, payload)
         return HandlerPorts(
             http=eff_http,
-            gem=_UnusedGemReader(),
+            gem=_UnusedGemClient(),
             sftp=_UnusedSftp(),
             kafka=_FakeKafkaProducer(),
             blobs=eff_blobs,
@@ -843,3 +875,62 @@ async def test_dispatch_hes_slice_surfaces_terminal_validation_error_in_executor
     run = (await uow.runs.get_by_id("t_energy", started.unwrap().run_id)).unwrap()
     assert run.status == RunStatus.FAILED
     assert run.steps[HANDLER_NODE_KEY].failure_code == StepFailureCode.VALIDATION_REJECTED.value
+
+
+def test_deliver_gear2_batch_to_mdm_streams_bound_source_batch() -> None:
+    mdm_kafka = _FakeKafkaProducer()
+    kafka_by_conn: dict[str, _FakeKafkaProducer] = {"conn_mdm": mdm_kafka}
+    l3_uri = "s3://ip-payloads/ten_01/l3_canonical/ip_ibatch_01.json"
+    blob_bytes = json.dumps([{"source_device_id": "MTR-100", "kwh_delivered": "12.5"}]).encode(
+        "utf-8"
+    )
+
+    bindings = StitchBindingsView(
+        stitch_id="ip_stch_mdm",
+        blueprint_id="energy.mdm_hes_extract",
+        bindings={
+            "mdm": (BoundConnection(connection_id="conn_mdm", app_id="kafka"),),
+            "hes_sources": (BoundConnection(connection_id="conn_itron", app_id="itron"),),
+        },
+        config={"mdm_delivery_topic": "mdm.intervals.live"},
+    )
+    ports = HandlerPorts(
+        http=_FakeHttpClient(),
+        gem=_UnusedGemClient(),
+        sftp=_UnusedSftp(),
+        kafka=_FakeKafkaProducer(),
+        blobs=_InMemoryBlobs({l3_uri: blob_bytes}),
+        jobs=_FakeJobSpawner(),
+        replicas=_FakeReplicaReader(),
+        notify=_FakeNotificationSender(),
+        bindings=bindings,
+        _kafka_for_fn=lambda cid: kafka_by_conn[cid],
+    )
+
+    skipped = deliver_gear2_batch_to_mdm(
+        {
+            "batch_id": "ip_ibatch_other",
+            "connection_id": "conn_unrelated",
+            "valid_canonical_count": 1,
+            "l3_canonical_uri": l3_uri,
+        },
+        ports,
+    )
+    assert skipped is None
+    assert mdm_kafka.batches == []
+
+    delivered = deliver_gear2_batch_to_mdm(
+        {
+            "batch_id": "ip_ibatch_01",
+            "connection_id": "conn_itron",
+            "correlation_id": "corr_01",
+            "valid_canonical_count": 1,
+            "l3_canonical_uri": l3_uri,
+        },
+        ports,
+    )
+    assert isinstance(delivered, DeliveryResult)
+    assert len(mdm_kafka.batches) == 1
+    topic, _partition_key, records, _headers = mdm_kafka.batches[0]
+    assert topic == "mdm.intervals.live"
+    assert records[0]["meter_id"] == "MTR-100"

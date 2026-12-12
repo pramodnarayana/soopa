@@ -4,26 +4,23 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from identity.domain.identity_context import PLATFORM_TENANT_ID
 from ip.engine.adapters.outbound.database.models.base import IpGlobalBase
 from ip.engine.domain.webhook.enums import PayloadSemantic, VerificationStrategy
 from seedwork.domain.types import JsonDict
 from seedwork.utils import generate_id
 from sqlalchemy import (
-    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
     String,
     Text,
     UniqueConstraint,
-    column,
-    literal,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -37,6 +34,7 @@ class ConnectionRecord(IpGlobalBase):
 
     __tablename__ = "connections"
     __table_args__ = (
+        UniqueConstraint("id", "tenant_id", name="uq_ip_connections_id_tenant"),
         CheckConstraint(
             "NOT (auth_type = 'NO_AUTH' AND status = 'PENDING_AUTH')",
             name="ck_ip_connections_no_auth_not_pending",
@@ -53,7 +51,7 @@ class ConnectionRecord(IpGlobalBase):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     app_id: Mapped[str] = mapped_column(String(64), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     auth_type: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -80,6 +78,7 @@ class ConnectionEntityRecord(IpGlobalBase):
 
     __tablename__ = "connection_entities"
     __table_args__ = (
+        UniqueConstraint("id", "tenant_id", name="uq_ip_connection_entities_id_tenant"),
         UniqueConstraint(
             "tenant_id",
             "connection_id",
@@ -96,18 +95,30 @@ class ConnectionEntityRecord(IpGlobalBase):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     connection_id: Mapped[str] = mapped_column(
         String(64),
-        ForeignKey("ip.connections.id", ondelete="CASCADE"),
+        ForeignKey(
+            "ip.connections.id",
+            name="fk_ip_connection_entities_connection_id",
+            ondelete="CASCADE",
+        ),
         nullable=False,
     )
     stream_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    sync_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="INCREMENTAL")
-    schedule: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
-    sync_from: Mapped[str] = mapped_column(String(32), nullable=False, default="all")
+    sync_mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="INCREMENTAL", server_default="INCREMENTAL"
+    )
+    schedule: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="manual", server_default="manual"
+    )
+    sync_from: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="all", server_default="all"
+    )
     sync_from_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    is_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
     canonical_entity_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     primary_key: Mapped[list[str]] = mapped_column(
         JSONB,
@@ -122,109 +133,132 @@ class ConnectionEntityRecord(IpGlobalBase):
         server_default=text("'[]'::jsonb"),
     )
     cursor_field: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    cursor_value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    records_synced_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
-    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
-class SyncRunRecord(IpGlobalBase):
-    """Database representation of the ip.sync_runs table for pull sync tracking."""
-
-    __tablename__ = "sync_runs"
-    __table_args__ = (
-        Index(
-            "uq_ip_sync_runs_active_stream",
-            "connection_id",
-            "stream",
-            unique=True,
-            postgresql_where=text("status IN ('PENDING', 'RUNNING')"),
-        ),
-        Index("idx_ip_sync_runs_tenant_conn", "tenant_id", "connection_id"),
-        Index("idx_ip_sync_runs_status", "status", "created_at"),
-        {"schema": "ip"},
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    connection_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("ip.connections.id", ondelete="CASCADE"),
-        nullable=False,
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
-    stream: Mapped[str] = mapped_column(String(128), nullable=False)
-    kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    generation_id: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
-    start_checkpoint: Mapped[str | None] = mapped_column(Text, nullable=True)
-    end_checkpoint: Mapped[str | None] = mapped_column(Text, nullable=True)
-    pages_count: Mapped[int] = mapped_column("pages_synced", Integer, nullable=False, default=0)
-    records_count: Mapped[int] = mapped_column(
-        "records_synced", BigInteger, nullable=False, default=0
-    )
-    bytes_count: Mapped[int] = mapped_column("bytes_synced", BigInteger, nullable=False, default=0)
-    retry_count: Mapped[int] = mapped_column("retries_count", Integer, nullable=False, default=0)
-    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class StitchRecord(IpGlobalBase):
-    """Database record representation of the ip.stitches table."""
+    """Database record representation of the ip.stitches table (strictly tenant-owned)."""
 
     __tablename__ = "stitches"
     __table_args__ = (
+        UniqueConstraint("id", "tenant_id", name="uq_ip_stitches_id_tenant"),
+        CheckConstraint(
+            "status IN ('DRAFT', 'ACTIVE', 'PAUSED')",
+            name="ck_ip_stitches_status",
+        ),
+        CheckConstraint(
+            "NOT (source_connection_entity_id IS NOT NULL AND source_canonical_type IS NOT NULL)",
+            name="ck_ip_stitches_single_source_mode",
+        ),
+        ForeignKeyConstraint(
+            ["source_connection_entity_id", "tenant_id"],
+            ["ip.connection_entities.id", "ip.connection_entities.tenant_id"],
+            name="fk_ip_stitches_source_connection_entity",
+            ondelete="RESTRICT",
+        ),
         Index(
             "ix_ip_stitches_tenant_event",
             "tenant_id",
             "canonical_event_type",
         ),
-        Index("ix_ip_stitches_target_workflow", "target_workflow_id"),
-        Index("ix_ip_stitches_target_connection_id", "target_connection_id"),
-        Index(
-            "uq_ip_stitches_concrete_id",
-            "id",
-            unique=True,
-            postgresql_where=column("tenant_id") != literal(PLATFORM_TENANT_ID),
-        ),
+        Index("ix_ip_stitches_tenant_blueprint", "tenant_id", "blueprint_id"),
+        Index("ix_ip_stitches_tenant_status", "tenant_id", "status"),
         {"schema": "ip"},
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    blueprint_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    blueprint_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
     canonical_event_type: Mapped[str] = mapped_column(String(128), nullable=False)
-    target_workflow_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="DRAFT", server_default="DRAFT"
+    )
     name: Mapped[str] = mapped_column(
         String(255), nullable=False, default="", server_default=text("''")
     )
     description: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=text("''")
     )
-    target_connection_id: Mapped[str | None] = mapped_column(
-        String(64),
-        ForeignKey("ip.connections.id", ondelete="RESTRICT"),
-        nullable=True,
-    )
+    source_connection_entity_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_canonical_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     mapping_spec_id: Mapped[str | None] = mapped_column(
         String(64),
         ForeignKey("ip.mapping_specs.id", ondelete="SET NULL"),
         nullable=True,
     )
     condition: Mapped[JsonDict | None] = mapped_column(JSONB, nullable=True)
+    config: Mapped[JsonDict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    event_routes: Mapped[list[JsonDict]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
     idempotency_key_field: Mapped[str] = mapped_column(
         String(128), nullable=False, default="", server_default=text("''")
     )
     concurrency_key_field: Mapped[str] = mapped_column(
         String(128), nullable=False, default="", server_default=text("''")
     )
-    linked_stitch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    bindings: Mapped[list[StitchConnectionBindingRecord]] = relationship(
+        "StitchConnectionBindingRecord",
+        back_populates="stitch",
+        cascade="all, delete-orphan",
+        order_by="(StitchConnectionBindingRecord.slot_key, StitchConnectionBindingRecord.position)",
+    )
+
+
+class StitchConnectionBindingRecord(IpGlobalBase):
+    """Normalized child table binding Blueprint slots to tenant Connections with composite FK RESTRICT."""
+
+    __tablename__ = "stitch_connection_bindings"
+    __table_args__ = (
+        CheckConstraint("position >= 0", name="ck_ip_stitch_bindings_position_non_negative"),
+        UniqueConstraint(
+            "stitch_id",
+            "tenant_id",
+            "slot_key",
+            "position",
+            name="uq_ip_stitch_bindings_slot_position",
+        ),
+        ForeignKeyConstraint(
+            ["stitch_id", "tenant_id"],
+            ["ip.stitches.id", "ip.stitches.tenant_id"],
+            name="fk_ip_stitch_bindings_stitch",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["connection_id", "tenant_id"],
+            ["ip.connections.id", "ip.connections.tenant_id"],
+            name="fk_ip_stitch_bindings_connection",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_ip_stitch_bindings_tenant_conn", "tenant_id", "connection_id"),
+        {"schema": "ip"},
+    )
+
+    stitch_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    slot_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    connection_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+    stitch: Mapped[StitchRecord] = relationship("StitchRecord", back_populates="bindings")
 
 
 class MappingSpecRecord(IpGlobalBase):
@@ -232,6 +266,7 @@ class MappingSpecRecord(IpGlobalBase):
 
     __tablename__ = "mapping_specs"
     __table_args__ = (
+        UniqueConstraint("id", "tenant_id", name="uq_ip_mapping_specs_id_tenant"),
         UniqueConstraint(
             "tenant_id",
             "source_type",
@@ -244,7 +279,7 @@ class MappingSpecRecord(IpGlobalBase):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=text("''")
@@ -278,7 +313,7 @@ class IpOutboxRecord(IpGlobalBase, OutboxMixin):
         primary_key=True,
         default=lambda: generate_id(IpOutboxRecord.ID_PREFIX),
     )
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
 
     __table_args__ = (
         Index("ix_ip_outbox_tenant_id", "tenant_id"),
@@ -310,7 +345,7 @@ class WebhookEndpointRecord(IpGlobalBase):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     endpoint_slug: Mapped[str] = mapped_column(String(128), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -394,7 +429,7 @@ class ConnectionPolicyRecord(IpGlobalBase):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     connection_id: Mapped[str] = mapped_column(
         String(64),
         ForeignKey("ip.connections.id", ondelete="CASCADE"),
@@ -431,7 +466,6 @@ __all__ = [
     "IpOutboxRecord",
     "MappingSpecRecord",
     "StitchRecord",
-    "SyncRunRecord",
     "WebhookEndpointRecord",
     "WebhookEventRouteRecord",
 ]

@@ -7,6 +7,7 @@ import {
   CardHeader,
   CardTitle,
   CopyableIdPill,
+  DataTable,
   Input,
   Label,
   Select,
@@ -14,17 +15,11 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Skeleton,
   StatusBadge,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
 } from '@soopa/ui';
+import type { ColumnDef } from '@tanstack/react-table';
 import { CheckCircle2, ChevronLeft, ChevronRight, Link2, RefreshCw, Sparkles } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { useCatalogAppLookup } from '../../application/use-catalog-queries';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
@@ -45,6 +40,228 @@ import { mapGemMatchStatusTone } from '../shared/status-mapping';
 
 const ALL_FILTER_VALUE = '__ALL__';
 const GEM_PAGE_SIZE = 50;
+
+interface GemTableContextValue {
+  readonly confirmingEntryId: string | null;
+  readonly confirmDestConnId: string;
+  readonly confirmDestEntityId: string;
+  readonly isConfirmPending: boolean;
+  readonly canReadFlows: boolean;
+  readonly connections: readonly { readonly id: string; readonly name: string }[];
+  readonly connectionById: ReadonlyMap<
+    string,
+    { readonly id: string; readonly name: string; readonly appId: string }
+  >;
+  readonly connectionNameById: ReadonlyMap<string, string>;
+  readonly catalogAppsById: ReadonlyMap<
+    string,
+    {
+      readonly iconUrl?: string | null;
+      readonly category?: string;
+      readonly runtimeArchitecture?: string;
+    }
+  >;
+  readonly onChangeDestConnId: (val: string) => void;
+  readonly onChangeDestEntityId: (val: string) => void;
+  readonly onStartConfirm: (entry: GlobalEntityMapEntry) => void;
+  readonly onCancelConfirm: () => void;
+  readonly onSubmitConfirm: (gemId: string) => Promise<void>;
+}
+
+const GemTableContext = createContext<GemTableContextValue | null>(null);
+
+function GemSourceEntityCell({
+  entry,
+}: {
+  readonly entry: GlobalEntityMapEntry;
+}): React.JSX.Element {
+  const ctx = useContext(GemTableContext);
+  const srcConn = ctx?.connectionById.get(entry.sourceConnectionId);
+  const srcCatalogApp = srcConn ? ctx?.catalogAppsById.get(srcConn.appId) : undefined;
+  return (
+    <div className="space-y-0.5">
+      <CopyableIdPill value={entry.sourceEntityId} />
+      <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+        {srcConn ? (
+          <ConnectorIcon
+            appId={srcConn.appId}
+            displayName={srcConn.name}
+            iconUrl={srcCatalogApp?.iconUrl}
+            category={srcCatalogApp?.category}
+            runtimeArchitecture={srcCatalogApp?.runtimeArchitecture}
+            size="xs"
+          />
+        ) : null}
+        <span className="truncate">
+          {ctx?.connectionNameById.get(entry.sourceConnectionId) ?? entry.sourceConnectionId}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function GemDestEntityCell({ entry }: { readonly entry: GlobalEntityMapEntry }): React.JSX.Element {
+  const ctx = useContext(GemTableContext);
+  if (!ctx) return <span className="text-xs text-muted-foreground">—</span>;
+  const isConfirming = ctx.confirmingEntryId === entry.id;
+  if (isConfirming) {
+    return (
+      <div className="flex flex-col gap-1.5 min-w-56">
+        {ctx.canReadFlows ? (
+          <Select value={ctx.confirmDestConnId} onValueChange={ctx.onChangeDestConnId}>
+            <SelectTrigger
+              aria-label={`Destination connection for ${entry.sourceEntityId}`}
+              className="h-7 text-xs"
+            >
+              <SelectValue placeholder="Destination connection..." />
+            </SelectTrigger>
+            <SelectContent>
+              {ctx.connections.map((c) => (
+                <SelectItem key={c.id} value={c.id}>
+                  {c.name || c.id}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : (
+          <Input
+            aria-label={`Destination connection for ${entry.sourceEntityId}`}
+            value={ctx.confirmDestConnId}
+            onChange={(e) => ctx.onChangeDestConnId(e.target.value)}
+            placeholder="Destination connection ID..."
+            className="h-7 text-xs font-mono"
+          />
+        )}
+        <Input
+          aria-label={`Destination entity ID for ${entry.sourceEntityId}`}
+          value={ctx.confirmDestEntityId}
+          onChange={(e) => ctx.onChangeDestEntityId(e.target.value)}
+          placeholder="Destination external ID..."
+          className="h-7 text-xs font-mono"
+        />
+      </div>
+    );
+  }
+  if (entry.destEntityId) {
+    const destConn = entry.destConnectionId
+      ? ctx.connectionById.get(entry.destConnectionId)
+      : undefined;
+    const destCatalogApp = destConn ? ctx.catalogAppsById.get(destConn.appId) : undefined;
+    return (
+      <div className="space-y-0.5">
+        <CopyableIdPill value={entry.destEntityId} />
+        <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+          {destConn ? (
+            <ConnectorIcon
+              appId={destConn.appId}
+              displayName={destConn.name}
+              iconUrl={destCatalogApp?.iconUrl}
+              category={destCatalogApp?.category}
+              runtimeArchitecture={destCatalogApp?.runtimeArchitecture}
+              size="xs"
+            />
+          ) : null}
+          <span className="truncate">
+            {entry.destConnectionId
+              ? (ctx.connectionNameById.get(entry.destConnectionId) ?? entry.destConnectionId)
+              : '—'}
+          </span>
+        </div>
+      </div>
+    );
+  }
+  return <span className="text-xs text-muted-foreground italic">Unbound</span>;
+}
+
+function GemActionCell({
+  entry,
+}: {
+  readonly entry: GlobalEntityMapEntry;
+}): React.JSX.Element | null {
+  const ctx = useContext(GemTableContext);
+  if (!ctx) return null;
+  const isConfirming = ctx.confirmingEntryId === entry.id;
+  const statusLabel =
+    entry.matchStatus ??
+    (entry.destEntityId ? GemMatchStatus.AUTO_MATCHED : GemMatchStatus.UNMATCHED);
+  if (isConfirming) {
+    return (
+      <div className="flex justify-end gap-1.5">
+        <Button
+          type="button"
+          size="xs"
+          disabled={ctx.isConfirmPending}
+          onClick={() => void ctx.onSubmitConfirm(entry.id)}
+        >
+          Save
+        </Button>
+        <Button type="button" size="xs" variant="ghost" onClick={ctx.onCancelConfirm}>
+          Cancel
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <Button
+      type="button"
+      size="xs"
+      variant="outline"
+      onClick={() => ctx.onStartConfirm(entry)}
+      className="gap-1"
+    >
+      <CheckCircle2 aria-hidden="true" className="h-3 w-3" />
+      <span>{statusLabel === GemMatchStatus.CONFIRMED ? 'Edit' : 'Confirm'}</span>
+    </Button>
+  );
+}
+
+const BASE_GEM_COLUMNS: readonly ColumnDef<GlobalEntityMapEntry, unknown>[] = [
+  {
+    accessorKey: 'entityDomain',
+    header: 'Entity Domain',
+    cell: ({ row }) => <span className="font-mono text-xs">{row.original.entityDomain}</span>,
+  },
+  {
+    accessorKey: 'naturalKey',
+    header: 'Natural Key',
+    cell: ({ row }) => (
+      <span className="font-mono text-xs text-muted-foreground">
+        {row.original.naturalKey ?? '—'}
+      </span>
+    ),
+  },
+  {
+    id: 'sourceEntity',
+    header: 'Source Entity',
+    cell: ({ row }) => <GemSourceEntityCell entry={row.original} />,
+  },
+  {
+    id: 'destEntity',
+    header: 'Destination Entity',
+    cell: ({ row }) => <GemDestEntityCell entry={row.original} />,
+  },
+  {
+    id: 'matchStatus',
+    header: 'Match Status',
+    cell: ({ row }) => {
+      const entry = row.original;
+      const statusLabel =
+        entry.matchStatus ??
+        (entry.destEntityId ? GemMatchStatus.AUTO_MATCHED : GemMatchStatus.UNMATCHED);
+      return <StatusBadge label={statusLabel} tone={mapGemMatchStatusTone(statusLabel)} />;
+    },
+  },
+];
+
+const CONFIRM_GEM_COLUMNS: readonly ColumnDef<GlobalEntityMapEntry, unknown>[] = [
+  ...BASE_GEM_COLUMNS,
+  {
+    id: 'action',
+    header: 'Action',
+    meta: { headerClassName: 'text-right', cellClassName: 'text-right' },
+    cell: ({ row }) => <GemActionCell entry={row.original} />,
+  },
+];
 
 export interface IpGemCrosswalkPanelProps {
   readonly connectionId?: string;
@@ -179,6 +396,24 @@ export function IpGemCrosswalkPanel({ connectionId }: IpGemCrosswalkPanelProps):
     }
     setConfirmingEntryId(null);
     toast.success(`Confirmed destination ID "${res.value.destEntityId}".`);
+  };
+
+  const gemColumns = canConfirmMatch ? CONFIRM_GEM_COLUMNS : BASE_GEM_COLUMNS;
+  const gemTableContextValue: GemTableContextValue = {
+    confirmingEntryId,
+    confirmDestConnId,
+    confirmDestEntityId,
+    isConfirmPending: confirmMutation.isPending,
+    canReadFlows,
+    connections,
+    connectionById,
+    connectionNameById,
+    catalogAppsById,
+    onChangeDestConnId: setConfirmDestConnId,
+    onChangeDestEntityId: setConfirmDestEntityId,
+    onStartConfirm: handleStartConfirm,
+    onCancelConfirm: () => setConfirmingEntryId(null),
+    onSubmitConfirm: handleSubmitConfirm,
   };
 
   const handleRunReconcile = async (e: React.FormEvent): Promise<void> => {
@@ -438,196 +673,21 @@ export function IpGemCrosswalkPanel({ connectionId }: IpGemCrosswalkPanelProps):
             </span>
           </div>
 
-          {gemQuery.isLoading ? (
-            <Skeleton className="h-48 w-full rounded-lg" />
-          ) : entries.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border bg-muted/15 p-10 text-center">
-              <IpEmptyStateIllustration variant="crosswalk" />
-              <p className="mt-3 max-w-md text-xs text-muted-foreground">
-                No identity crosswalk entries found for the current filters. Sync both source and
-                target entities, then run{' '}
-                <span className="font-semibold text-foreground">Reconcile Crosswalk</span>.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <div className="rounded-lg border border-border overflow-hidden">
-                <Table className="text-xs">
-                  <TableHeader className="bg-muted/50">
-                    <TableRow>
-                      <TableHead className="py-2 px-3 font-semibold">Entity Domain</TableHead>
-                      <TableHead className="py-2 px-3 font-semibold">Natural Key</TableHead>
-                      <TableHead className="py-2 px-3 font-semibold">Source Entity</TableHead>
-                      <TableHead className="py-2 px-3 font-semibold">Destination Entity</TableHead>
-                      <TableHead className="py-2 px-3 font-semibold">Match Status</TableHead>
-                      {canConfirmMatch ? (
-                        <TableHead className="py-2 px-3 font-semibold text-right">Action</TableHead>
-                      ) : null}
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {entries.map((entry) => {
-                      const isConfirming = confirmingEntryId === entry.id;
-                      const srcConn = connectionById.get(entry.sourceConnectionId);
-                      const srcCatalogApp = srcConn
-                        ? catalogAppsById.get(srcConn.appId)
-                        : undefined;
-                      const destConn = entry.destConnectionId
-                        ? connectionById.get(entry.destConnectionId)
-                        : undefined;
-                      const destCatalogApp = destConn
-                        ? catalogAppsById.get(destConn.appId)
-                        : undefined;
-                      const statusLabel =
-                        entry.matchStatus ??
-                        (entry.destEntityId
-                          ? GemMatchStatus.AUTO_MATCHED
-                          : GemMatchStatus.UNMATCHED);
-                      return (
-                        <TableRow key={entry.id}>
-                          <TableCell className="py-2 px-3 font-mono">
-                            {entry.entityDomain}
-                          </TableCell>
-                          <TableCell className="py-2 px-3 font-mono text-muted-foreground">
-                            {entry.naturalKey ?? '—'}
-                          </TableCell>
-                          <TableCell className="py-2 px-3">
-                            <div className="space-y-0.5">
-                              <CopyableIdPill value={entry.sourceEntityId} />
-                              <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-                                {srcConn ? (
-                                  <ConnectorIcon
-                                    appId={srcConn.appId}
-                                    displayName={srcConn.name}
-                                    iconUrl={srcCatalogApp?.iconUrl}
-                                    category={srcCatalogApp?.category}
-                                    runtimeArchitecture={srcCatalogApp?.runtimeArchitecture}
-                                    size="xs"
-                                  />
-                                ) : null}
-                                <span className="truncate">
-                                  {connectionNameById.get(entry.sourceConnectionId) ??
-                                    entry.sourceConnectionId}
-                                </span>
-                              </div>
-                            </div>
-                          </TableCell>
-                          <TableCell className="py-2 px-3">
-                            {isConfirming ? (
-                              <div className="flex flex-col gap-1.5 min-w-56">
-                                {canReadFlows ? (
-                                  <Select
-                                    value={confirmDestConnId}
-                                    onValueChange={setConfirmDestConnId}
-                                  >
-                                    <SelectTrigger
-                                      aria-label={`Destination connection for ${entry.sourceEntityId}`}
-                                      className="h-7 text-xs"
-                                    >
-                                      <SelectValue placeholder="Destination connection..." />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                      {connections.map((c) => (
-                                        <SelectItem key={c.id} value={c.id}>
-                                          {c.name || c.id}
-                                        </SelectItem>
-                                      ))}
-                                    </SelectContent>
-                                  </Select>
-                                ) : (
-                                  <Input
-                                    aria-label={`Destination connection for ${entry.sourceEntityId}`}
-                                    value={confirmDestConnId}
-                                    onChange={(e) => setConfirmDestConnId(e.target.value)}
-                                    placeholder="Destination connection ID..."
-                                    className="h-7 text-xs font-mono"
-                                  />
-                                )}
-                                <Input
-                                  aria-label={`Destination entity ID for ${entry.sourceEntityId}`}
-                                  value={confirmDestEntityId}
-                                  onChange={(e) => setConfirmDestEntityId(e.target.value)}
-                                  placeholder="Destination external ID..."
-                                  className="h-7 text-xs font-mono"
-                                />
-                              </div>
-                            ) : entry.destEntityId ? (
-                              <div className="space-y-0.5">
-                                <CopyableIdPill value={entry.destEntityId} />
-                                <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-                                  {destConn ? (
-                                    <ConnectorIcon
-                                      appId={destConn.appId}
-                                      displayName={destConn.name}
-                                      iconUrl={destCatalogApp?.iconUrl}
-                                      category={destCatalogApp?.category}
-                                      runtimeArchitecture={destCatalogApp?.runtimeArchitecture}
-                                      size="xs"
-                                    />
-                                  ) : null}
-                                  <span className="truncate">
-                                    {entry.destConnectionId
-                                      ? (connectionNameById.get(entry.destConnectionId) ??
-                                        entry.destConnectionId)
-                                      : '—'}
-                                  </span>
-                                </div>
-                              </div>
-                            ) : (
-                              <span className="text-muted-foreground italic">Unbound</span>
-                            )}
-                          </TableCell>
-                          <TableCell className="py-2 px-3">
-                            <StatusBadge
-                              label={statusLabel}
-                              tone={mapGemMatchStatusTone(statusLabel)}
-                            />
-                          </TableCell>
-                          {canConfirmMatch ? (
-                            <TableCell className="py-2 px-3 text-right">
-                              {isConfirming ? (
-                                <div className="flex justify-end gap-1.5">
-                                  <Button
-                                    type="button"
-                                    size="xs"
-                                    disabled={confirmMutation.isPending}
-                                    onClick={() => void handleSubmitConfirm(entry.id)}
-                                  >
-                                    Save
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    size="xs"
-                                    variant="ghost"
-                                    onClick={() => setConfirmingEntryId(null)}
-                                  >
-                                    Cancel
-                                  </Button>
-                                </div>
-                              ) : (
-                                <Button
-                                  type="button"
-                                  size="xs"
-                                  variant="outline"
-                                  onClick={() => handleStartConfirm(entry)}
-                                  className="gap-1"
-                                >
-                                  <CheckCircle2 aria-hidden="true" className="h-3 w-3" />
-                                  <span>
-                                    {statusLabel === GemMatchStatus.CONFIRMED ? 'Edit' : 'Confirm'}
-                                  </span>
-                                </Button>
-                              )}
-                            </TableCell>
-                          ) : null}
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              </div>
-            </div>
-          )}
+          <GemTableContext.Provider value={gemTableContextValue}>
+            <DataTable
+              variant="grid"
+              maxHeight="none"
+              data={entries}
+              columns={gemColumns}
+              getRowId={(entry) => entry.id}
+              ariaLabel="Global Entity Map crosswalk entries"
+              isLoading={gemQuery.isLoading}
+              emptyIcon={<IpEmptyStateIllustration variant="crosswalk" />}
+              emptyTitle="No identity crosswalk entries found"
+              emptyDescription="Sync both source and target entities, then run Reconcile Crosswalk."
+              pageSize={GEM_PAGE_SIZE}
+            />
+          </GemTableContext.Provider>
 
           {!gemQuery.isLoading && (hasPreviousPage || hasNextPage) ? (
             <div className="flex items-center justify-between text-xs text-muted-foreground">

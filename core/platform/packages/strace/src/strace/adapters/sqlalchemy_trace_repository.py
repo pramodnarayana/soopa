@@ -86,27 +86,16 @@ class SqlAlchemyTraceRepository(
         self,
         tenant_id: str,
         trace_id: str,
-        stage_models_deepest_first: Sequence[type[TenantTraceLineageOrmModel]] | None = None,
     ) -> str:
-        """Resolves the root original_trace_id across an ordered sequence of stage ORM models."""
-        models = (
-            stage_models_deepest_first
-            if stage_models_deepest_first is not None
-            else tuple(spec.get_model_cls() for spec in reversed(self._stage_specs))
-        )
-        for model_cls in models:
-            stmt = (
-                select(model_cls)
-                .where(
-                    model_cls.tenant_id == tenant_id,
-                    model_cls.trace_id == trace_id,
-                )
-                .limit(1)
+        """Resolves the root original_trace_id across configured stage specs (deepest-first)."""
+        for spec in reversed(self._stage_specs):
+            root_id = await spec.resolve_root_trace_id(
+                self._session,
+                tenant_id=tenant_id,
+                trace_id=trace_id,
             )
-            res = await self._session.execute(stmt)
-            row = res.scalars().first()
-            if row is not None and row.original_trace_id:
-                return str(row.original_trace_id)
+            if root_id:
+                return root_id
         return trace_id
 
     async def fetch_lineage_family_rows[TOrm: TenantTraceLineageOrmModel, TCol](
@@ -140,14 +129,33 @@ class SqlAlchemyTraceRepository(
         if not self._stage_specs:
             return []
         root_trace_id = await self.resolve_root_trace_id(tenant_id, trace_id)
-        stage_batches: list[Sequence[TraceStageAttemptRow]] = []
+        family_trace_ids: set[str] = {root_trace_id}
+        first_pass: list[list[TraceStageAttemptRow] | None] = []
         for spec in self._stage_specs:
-            attempts = await spec.fetch_lineage_attempts(
-                self._session,
-                tenant_id=tenant_id,
-                root_trace_id=root_trace_id,
-            )
-            stage_batches.append(attempts)
+            if spec.supports_original_trace_lineage:
+                attempts = await spec.fetch_lineage_attempts(
+                    self._session,
+                    tenant_id=tenant_id,
+                    root_trace_id=root_trace_id,
+                )
+                family_trace_ids.update(row.trace_id for row in attempts)
+                first_pass.append(attempts)
+            else:
+                first_pass.append(None)
+
+        ordered_family_ids = sorted(family_trace_ids)
+        stage_batches: list[Sequence[TraceStageAttemptRow]] = []
+        for spec, cached_attempts in zip(self._stage_specs, first_pass, strict=True):
+            if cached_attempts is not None:
+                stage_batches.append(cached_attempts)
+            else:
+                stage_batches.append(
+                    await spec.fetch_attempts_for_trace_ids(
+                        self._session,
+                        tenant_id=tenant_id,
+                        trace_ids=ordered_family_ids,
+                    )
+                )
 
         items = aggregate_trace_lineage_attempts(
             stage_batches_in_pipeline_order=tuple(stage_batches),
@@ -167,7 +175,8 @@ class SqlAlchemyTraceRepository(
     ) -> list[TraceLineageItemDTO]:
         if not self._stage_specs:
             return []
-        stage_batches: list[Sequence[TraceStageAttemptRow]] = []
+        candidate_trace_ids: list[str] = []
+        seen_trace_ids: set[str] = set()
         for spec in self._stage_specs:
             attempts = await spec.find_correlation_attempts(
                 self._session,
@@ -175,8 +184,22 @@ class SqlAlchemyTraceRepository(
                 correlation_id=correlation_id,
                 limit=limit,
             )
-            stage_batches.append(attempts)
+            for attempt in attempts:
+                if attempt.trace_id not in seen_trace_ids:
+                    seen_trace_ids.add(attempt.trace_id)
+                    candidate_trace_ids.append(attempt.trace_id)
 
+        if not candidate_trace_ids:
+            return []
+
+        stage_batches: list[Sequence[TraceStageAttemptRow]] = [
+            await spec.fetch_attempts_for_trace_ids(
+                self._session,
+                tenant_id=tenant_id,
+                trace_ids=candidate_trace_ids,
+            )
+            for spec in self._stage_specs
+        ]
         items = aggregate_trace_lineage_attempts(
             stage_batches_in_pipeline_order=tuple(stage_batches),
         )
@@ -200,14 +223,13 @@ class SqlAlchemyTraceRepository(
         candidate_trace_ids: list[str] = []
         seen_trace_ids: set[str] = set()
         for idx, spec in enumerate(self._stage_specs):
-            downstream_models = tuple(ds.get_model_cls() for ds in self._stage_specs[idx + 1 :])
             attempts = await spec.list_recent_attempts(
                 self._session,
                 tenant_id=tenant_id,
                 limit=limit,
                 status=status,
                 min_replay_count=min_replay_count,
-                downstream_models=downstream_models,
+                downstream_specs=self._stage_specs[idx + 1 :],
             )
             for attempt in attempts:
                 if attempt.trace_id not in seen_trace_ids:
@@ -243,9 +265,6 @@ class SqlAlchemyTraceRepository(
         return sorted_items[:limit]
 
 
-BaseSqlAlchemyTraceRepository = SqlAlchemyTraceRepository
-
 __all__ = [
-    "BaseSqlAlchemyTraceRepository",
     "SqlAlchemyTraceRepository",
 ]

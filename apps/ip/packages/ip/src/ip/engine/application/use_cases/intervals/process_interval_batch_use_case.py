@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import structlog
+from seedwork.domain.types import JsonDict
+from storage.domain.exceptions import StorageError
+from storage.ports.payload_storage_port import PayloadStoragePort
 
 from ip.engine.domain.exceptions import (
     IntervalBatchNotFoundError,
@@ -16,7 +20,7 @@ from ip.engine.domain.exceptions import (
     IpError,
     Result,
 )
-from ip.engine.domain.intervals.enums import BatchManifestStatus
+from ip.engine.domain.intervals.enums import BatchManifestStatus, CimQualityStatus
 from ip.engine.domain.intervals.models import (
     BatchManifest,
     BatchReconciliationCounts,
@@ -110,11 +114,58 @@ class ProcessIntervalBatchUseCase:
         storage: TieredStoragePort,
         columnar_processor: ColumnarBatchProcessorPort,
         rollup_repository: IntervalRollupRepositoryPort,
+        payload_storage: PayloadStoragePort | None = None,
     ) -> None:
         self._dp_uow_provider = dp_uow_provider
         self._storage = storage
         self._columnar_processor = columnar_processor
         self._rollup_repository = rollup_repository
+        self._payload_storage = payload_storage
+
+    async def _upload_l3_canonical_artifact(
+        self,
+        *,
+        manifest: BatchManifest,
+        normalized: ColumnarNormalizedBatchDTO,
+        bound_log: structlog.stdlib.BoundLogger,
+    ) -> str:
+        fallback_uri = f"columnar://l3_canonical/{manifest.tenant_id}/{manifest.id}.columnar"
+        if self._payload_storage is None:
+            return fallback_uri
+        valid_records: list[JsonDict] = [
+            {
+                "source_device_id": r.source_meter_id,
+                "gem_device_id": r.gem_device_id,
+                "endpoint_location_id": r.endpoint_location_id,
+                "feeder_id": r.feeder_id,
+                "substation_id": r.substation_id,
+                "tariff_bucket": r.tariff_bucket.value,
+                "quality_status": r.quality_status.value,
+                "interval_end_utc": r.interval_end_utc.isoformat(),
+                "kwh_delivered": str(r.scaled_kwh_delivered),
+                "kwh_received": str(r.scaled_kwh_received),
+                "reactive_kvarh": str(r.reactive_kvarh),
+                "voltage_v": r.voltage_v,
+                "source_batch_id": r.source_batch_id,
+            }
+            for r in normalized.canonical_readings
+            if r.quality_status is not CimQualityStatus.QUARANTINED_SPIKE
+        ]
+        encoded = json.dumps(valid_records, separators=(",", ":")).encode("utf-8")
+        storage_key = f"{manifest.tenant_id}/l3_canonical/{manifest.id}.json"
+        try:
+            return await self._payload_storage.upload_key(
+                key=storage_key,
+                payload=encoded,
+                content_type="application/json",
+            )
+        except (StorageError, OSError) as exc:
+            bound_log.exception(
+                "interval_l3_artifact_upload_failed",
+                storage_key=storage_key,
+                error=str(exc),
+            )
+            return fallback_uri
 
     async def _load_gem_crosswalk(
         self,
@@ -322,7 +373,11 @@ class ProcessIntervalBatchUseCase:
 
             normalized = norm_res.unwrap()
             l2_uri = f"columnar://l2_replica/{manifest.tenant_id}/{manifest.id}.columnar"
-            l3_uri = f"columnar://l3_canonical/{manifest.tenant_id}/{manifest.id}.columnar"
+            l3_uri = await self._upload_l3_canonical_artifact(
+                manifest=manifest,
+                normalized=normalized,
+                bound_log=bound_log,
+            )
 
             # Enforce Zero-Loss Accounting Equation before staging into rollups or marking COMPLETED
             reconcile_res = manifest.complete_reconciled(

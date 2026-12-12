@@ -15,6 +15,8 @@ import { describe, expect, it } from 'vitest';
 import {
   ipQueryKeys,
   useAddConnectionEntityMutation,
+  useBlueprintQuery,
+  useBlueprintsQuery,
   useBulkReplayMutation,
   useCatalogAppSpecQuery,
   useCatalogAppsQuery,
@@ -42,12 +44,11 @@ import {
   useResetConnectionEntityCheckpointMutation,
   useSearchTracesByCorrelationQuery,
   useSimulatePushMutation,
-  useStitchDefinitionQuery,
-  useStitchDefinitionsQuery,
   useStitchesQuery,
   useStitchRunQuery,
   useStitchRunsQuery,
   useSyncRunsQuery,
+  useTenantHubEntitiesQuery,
   useTriggerSyncRunMutation,
   useUpdateConnectionEntityMutation,
   useUpdateConnectionMutation,
@@ -371,8 +372,8 @@ describe('Application Layer InMemory Repository Ports', () => {
     });
     expect(dispatched.ok && dispatched.value.startedRunIds).toHaveLength(1);
 
-    const def = await harness.stitches.getDefinition(SEED_TENANT_ID, SEED_WORKFLOW_ID);
-    expect(def.ok && def.value.nodes).toHaveLength(2);
+    const blueprint = await harness.stitches.getBlueprint(SEED_TENANT_ID, SEED_WORKFLOW_ID);
+    expect(blueprint.ok && blueprint.value.steps).toHaveLength(2);
   });
 
   it('filters replayed traces by minReplayCount in InMemoryTraceRepository', async () => {
@@ -536,10 +537,9 @@ describe('Application Layer TanStack Hooks', () => {
       samplePayload: { record_id: 'REC-77410' },
     });
     await api.registerStitch.mutateAsync({
-      workflowId: SEED_WORKFLOW_ID,
-      canonicalEventType: 'canonical.record_alpha.v1',
-      idempotencyKeyField: 'source_id',
-      isActive: true,
+      blueprintId: SEED_WORKFLOW_ID,
+      bindings: { destination: [SEED_CONNECTION_ID] },
+      name: 'Alpha Sync Test',
     });
     await api.dispatchEvent.mutateAsync({
       canonicalEventType: 'canonical.record_alpha.v1',
@@ -600,8 +600,9 @@ describe('Application Layer TanStack Hooks', () => {
         useSyncRunsQuery(SEED_CONNECTION_ID, 20),
         useConnectionEntitiesQuery(SEED_CONNECTION_ID),
         useGemEntriesQuery({ entityDomain: 'device' }),
-        useStitchDefinitionsQuery(),
-        useStitchDefinitionQuery(SEED_WORKFLOW_ID, 1),
+        useBlueprintsQuery(),
+        useBlueprintQuery(SEED_WORKFLOW_ID),
+        useTenantHubEntitiesQuery(),
         useStitchesQuery(),
         useStitchRunsQuery({ workflowId: SEED_WORKFLOW_ID }),
         useStitchRunQuery(SEED_RUN_ID),
@@ -627,10 +628,10 @@ describe('Application Layer TanStack Hooks', () => {
     );
 
     renderToStaticMarkup(tree);
-    expect(capturedViews).toHaveLength(16);
+    expect(capturedViews).toHaveLength(17);
 
     const cachedQueries = queryClient.getQueryCache().getAll();
-    expect(cachedQueries.length).toBeGreaterThanOrEqual(16);
+    expect(cachedQueries.length).toBeGreaterThanOrEqual(17);
     await Promise.all(cachedQueries.map((query) => query.fetch()));
 
     renderToStaticMarkup(tree);

@@ -1,4 +1,6 @@
-"""Domain events for the Stitch workflow aggregate."""
+"""Domain events for the Stitch activation aggregate."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 
@@ -9,13 +11,13 @@ from ip.engine.domain.enums import IpEventType
 
 @dataclass(frozen=True)
 class StitchRegisteredEvent(DomainEvent):
-    """Domain event emitted when a Stitch is registered or updated in the Control Plane."""
+    """Domain event emitted when a Stitch is created in the Control Plane."""
 
     stitch_id: str
     tenant_id: str
     canonical_event_type: str
-    target_workflow_id: str
-    is_active: bool
+    blueprint_id: str
+    status: str
 
     @property
     def event_name(self) -> str:
@@ -30,13 +32,13 @@ class StitchRegisteredEvent(DomainEvent):
 
 @dataclass(frozen=True)
 class StitchUpdatedEvent(DomainEvent):
-    """Domain event emitted when a Stitch configuration or activation state is updated."""
+    """Domain event emitted when a Stitch activation or status is updated."""
 
     stitch_id: str
     tenant_id: str
     canonical_event_type: str
-    target_workflow_id: str
-    is_active: bool
+    blueprint_id: str
+    status: str
 
     @property
     def event_name(self) -> str:
@@ -55,7 +57,7 @@ class StitchDeletedEvent(DomainEvent):
 
     stitch_id: str
     tenant_id: str
-    target_workflow_id: str
+    blueprint_id: str
 
     @property
     def event_name(self) -> str:

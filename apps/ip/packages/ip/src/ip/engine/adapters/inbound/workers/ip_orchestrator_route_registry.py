@@ -18,6 +18,7 @@ from ip.engine.adapters.inbound.workers.ip_payload_dtos import (
     IpGenerationCompletedPayloadDTO,
     IpInboundRecordChunkPayloadDTO,
     IpIntervalBatchIngestedPayloadDTO,
+    IpIntervalBatchProcessedPayloadDTO,
     IpNormalizedRecordChunkPayloadDTO,
     IpReplicaRecordChunkPayloadDTO,
     IpStreamBackfillPayloadDTO,
@@ -187,6 +188,10 @@ class IpOrchestratorRouteRegistry:
         dispatcher.subscribe(
             IpEventType.INTERVAL_BATCH_INGESTED.value,
             self.handle_interval_batch_ingested,
+        )
+        dispatcher.subscribe(
+            IpEventType.INTERVAL_BATCH_PROCESSED.value,
+            self.handle_interval_batch_processed,
         )
         dispatcher.subscribe(
             IpEventType.FEEDER_OUTAGE_DETECTED.value,
@@ -512,7 +517,10 @@ class IpOrchestratorRouteRegistry:
         sem: asyncio.Semaphore,
     ) -> ConsumerAction:
         dispatcher = self._stitch_dispatcher
-        assert dispatcher is not None
+        if dispatcher is None:
+            raise RuntimeError(
+                "Stitch dispatcher must be configured for in-memory canonical dispatch."
+            )
 
         async def _dispatch_change(
             change: CanonicalChangeItemDTO,
@@ -607,7 +615,10 @@ class IpOrchestratorRouteRegistry:
         async def _execute_chunk(shard_id: str, shard_dsn: str) -> ConsumerAction:
             sem = asyncio.Semaphore(self._max_chunk_concurrency)
             dispatcher = self._stitch_dispatcher
-            assert dispatcher is not None
+            if dispatcher is None:
+                raise RuntimeError(
+                    "Stitch dispatcher must be configured to dispatch canonical chunks."
+                )
 
             async def _dispatch_one(
                 source_id: str,
@@ -619,6 +630,7 @@ class IpOrchestratorRouteRegistry:
                         shard_dsn=shard_dsn,
                         canonical_type=dto.canonical_type,
                         source_id=source_id,
+                        connection_id=dto.connection_id or None,
                         fallback_payload=envelope.payload,
                     )
                     res = await dispatcher.execute(
@@ -650,6 +662,35 @@ class IpOrchestratorRouteRegistry:
 
         return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_chunk)
 
+    async def _build_replayed_canonical_payload(
+        self,
+        *,
+        dto: IpNormalizedRecordChunkPayloadDTO,
+        shard_id: str,
+        shard_dsn: str,
+        norm_record_id: str,
+        fallback_payload: JsonDict,
+    ) -> JsonDict:
+        if dto.canonical_data is None:
+            return await self._load_canonical_payload_by_record_id(
+                tenant_id=dto.tenant_id,
+                shard_id=shard_id,
+                shard_dsn=shard_dsn,
+                record_id=norm_record_id,
+                canonical_type=dto.canonical_type,
+                source_id=dto.source_id or None,
+                connection_id=dto.connection_id or None,
+                fallback_payload=fallback_payload,
+            )
+        payload_data = _sanitize_json_dict(dto.canonical_data)
+        if dto.source_id:
+            payload_data.setdefault("source_id", dto.source_id)
+        payload_data.setdefault("canonical_type", dto.canonical_type)
+        if dto.connection_id:
+            payload_data.setdefault("connection_id", dto.connection_id)
+            payload_data.setdefault("source_connection_id", dto.connection_id)
+        return payload_data
+
     async def handle_normalized_record_created(self, envelope: EventEnvelope) -> ConsumerAction:
         """Handles `ip.normalized_record.created`.
 
@@ -663,7 +704,8 @@ class IpOrchestratorRouteRegistry:
             return IpWorkerResultDispositionHandler.to_consumer_action(envelope, parsed_res)
         dto = parsed_res.unwrap()
 
-        if dto.replay_count == 0 or self._stitch_dispatcher is None:
+        dispatcher = self._stitch_dispatcher
+        if dto.replay_count == 0 or dispatcher is None:
             logger.info(
                 "ip_orchestrator_normalized_audit_event_acknowledged",
                 event_id=envelope.id,
@@ -675,18 +717,16 @@ class IpOrchestratorRouteRegistry:
 
         async def _execute_chunk(shard_id: str, shard_dsn: str) -> ConsumerAction:
             sem = asyncio.Semaphore(self._max_chunk_concurrency)
-            dispatcher = self._stitch_dispatcher
-            assert dispatcher is not None
 
             async def _dispatch_replayed_one(
                 norm_record_id: str,
             ) -> Result[DispatchCanonicalEventResultDTO, IpError]:
                 async with sem:
-                    payload_data = await self._load_canonical_payload_by_record_id(
-                        tenant_id=dto.tenant_id,
+                    payload_data = await self._build_replayed_canonical_payload(
+                        dto=dto,
                         shard_id=shard_id,
                         shard_dsn=shard_dsn,
-                        record_id=norm_record_id,
+                        norm_record_id=norm_record_id,
                         fallback_payload=envelope.payload,
                     )
                     res = await dispatcher.execute(
@@ -697,6 +737,9 @@ class IpOrchestratorRouteRegistry:
                             payload=payload_data,
                             trace_id=dto.trace_id,
                             correlation_id=dto.correlation_id,
+                            parent_trace_id=dto.parent_trace_id,
+                            original_trace_id=dto.original_trace_id,
+                            replay_count=dto.replay_count,
                         )
                     )
                     if res.is_err:
@@ -784,6 +827,63 @@ class IpOrchestratorRouteRegistry:
             return IpWorkerResultDispositionHandler.to_consumer_action(envelope, res)
 
         return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_batch)
+
+    async def handle_interval_batch_processed(self, envelope: EventEnvelope) -> ConsumerAction:
+        """Handles `ip.interval_batch.processed` by dispatching Gear-2 batch events to active Stitches."""
+        parsed_res = IpIntervalBatchProcessedPayloadDTO.from_envelope(envelope)
+        if parsed_res.is_err:
+            return IpWorkerResultDispositionHandler.to_consumer_action(envelope, parsed_res)
+        dto = parsed_res.unwrap()
+
+        if self._stitch_dispatcher is None:
+            logger.info(
+                "ip_orchestrator_interval_batch_processed_skipped_no_stitch_dispatcher",
+                event_id=envelope.id,
+                tenant_id=dto.tenant_id,
+                batch_id=dto.batch_id,
+            )
+            return ConsumerAction.ACK
+
+        dispatcher = self._stitch_dispatcher
+
+        async def _execute_batch_dispatch(_shard_id: str, _shard_dsn: str) -> ConsumerAction:
+            payload_data: JsonDict = {
+                "batch_id": dto.batch_id,
+                "connection_id": dto.connection_id,
+                "source_connection_id": dto.connection_id,
+                "stream_name": dto.stream_name,
+                "raw_ingested_count": dto.raw_ingested_count,
+                "duplicates_dropped_count": dto.duplicates_dropped_count,
+                "valid_canonical_count": dto.valid_canonical_count,
+                "quarantined_held_count": dto.quarantined_held_count,
+                "promoted_outage_clusters_count": dto.promoted_outage_clusters_count,
+                "l2_replica_uri": dto.l2_replica_uri,
+                "l3_canonical_uri": dto.l3_canonical_uri,
+                "correlation_id": dto.correlation_id or dto.batch_id,
+                "source_id": dto.batch_id,
+                "canonical_type": IpEventType.INTERVAL_BATCH_PROCESSED.value,
+            }
+            res = await dispatcher.execute(
+                DispatchCanonicalEventToStitchesCommand(
+                    tenant_id=dto.tenant_id,
+                    canonical_event_type=IpEventType.INTERVAL_BATCH_PROCESSED.value,
+                    event_id=f"{envelope.id}:{dto.batch_id}",
+                    payload=payload_data,
+                    trace_id=dto.trace_id,
+                    correlation_id=dto.correlation_id,
+                )
+            )
+            if res.is_err:
+                return IpWorkerResultDispositionHandler.to_consumer_action(
+                    envelope,
+                    Result.err(_workflow_error_to_ip_error(res.unwrap_err())),
+                )
+            dispatch_dto = res.unwrap()
+            if dispatch_dto.started_run_ids or dispatch_dto.signalled_step_ids:
+                await self._trigger_stitch_tick()
+            return ConsumerAction.ACK
+
+        return await self._run_with_idempotency(envelope, dto.tenant_id, _execute_batch_dispatch)
 
     async def handle_feeder_outage_detected(self, envelope: EventEnvelope) -> ConsumerAction:
         """Handles storm-promoted `ip.feeder_outage.detected` on the P0_CRITICAL real-time bridge lane."""
@@ -888,6 +988,7 @@ class IpOrchestratorRouteRegistry:
         shard_dsn: str,
         canonical_type: str,
         source_id: str,
+        connection_id: str | None = None,
         fallback_payload: JsonDict,
     ) -> JsonDict:
         async with self._dp_uow_provider.get_data_plane_uow(tenant_id, shard_id, shard_dsn) as uow:
@@ -895,17 +996,32 @@ class IpOrchestratorRouteRegistry:
                 tenant_id=tenant_id,
                 canonical_type=canonical_type,
                 source_id=source_id,
+                connection_id=connection_id,
             )
             if records:
-                latest = records[-1]
+                latest = records[0]
                 merged = _sanitize_json_dict(latest.canonical_data)
                 merged.setdefault("source_id", source_id)
                 merged.setdefault("canonical_type", canonical_type)
                 merged.setdefault("connection_id", latest.connection_id)
+                merged.setdefault("source_connection_id", latest.connection_id)
                 return merged
+            replica_id_raw = fallback_payload.get("replica_id")
+            if isinstance(replica_id_raw, str) and replica_id_raw.strip():
+                replica = await uow.replica_records.get_by_id(tenant_id, replica_id_raw.strip())
+                if replica is not None:
+                    merged = _sanitize_json_dict(replica.data)
+                    merged.setdefault("source_id", source_id)
+                    merged.setdefault("canonical_type", canonical_type)
+                    merged.setdefault("connection_id", replica.connection_id)
+                    merged.setdefault("source_connection_id", replica.connection_id)
+                    return merged
         merged_fallback = dict(fallback_payload)
         merged_fallback.setdefault("source_id", source_id)
         merged_fallback.setdefault("canonical_type", canonical_type)
+        if connection_id:
+            merged_fallback.setdefault("connection_id", connection_id)
+            merged_fallback.setdefault("source_connection_id", connection_id)
         return merged_fallback
 
     async def _load_canonical_payload_by_record_id(
@@ -915,18 +1031,47 @@ class IpOrchestratorRouteRegistry:
         shard_id: str,
         shard_dsn: str,
         record_id: str,
+        canonical_type: str | None = None,
+        source_id: str | None = None,
+        connection_id: str | None = None,
         fallback_payload: JsonDict,
     ) -> JsonDict:
         async with self._dp_uow_provider.get_data_plane_uow(tenant_id, shard_id, shard_dsn) as uow:
             record = await uow.normalized_records.get_by_id(
                 record_id=record_id,
                 tenant_id=tenant_id,
+                canonical_type=canonical_type,
             )
             if record is not None:
                 merged = _sanitize_json_dict(record.canonical_data)
                 merged.setdefault("source_id", record.source_id)
                 merged.setdefault("canonical_type", record.canonical_type)
                 merged.setdefault("connection_id", record.connection_id)
+                merged.setdefault("source_connection_id", record.connection_id)
+                return merged
+            if canonical_type and source_id:
+                records = await uow.normalized_records.list_by_source(
+                    tenant_id=tenant_id,
+                    canonical_type=canonical_type,
+                    source_id=source_id,
+                    connection_id=connection_id,
+                )
+                if records:
+                    latest = records[0]
+                    merged = _sanitize_json_dict(latest.canonical_data)
+                    merged.setdefault("source_id", latest.source_id)
+                    merged.setdefault("canonical_type", latest.canonical_type)
+                    merged.setdefault("connection_id", latest.connection_id)
+                    merged.setdefault("source_connection_id", latest.connection_id)
+                    return merged
+            replica = await uow.replica_records.get_by_id(tenant_id, record_id)
+            if replica is not None:
+                merged = _sanitize_json_dict(replica.data)
+                merged.setdefault("source_id", source_id or replica.record_key)
+                if canonical_type:
+                    merged.setdefault("canonical_type", canonical_type)
+                merged.setdefault("connection_id", replica.connection_id)
+                merged.setdefault("source_connection_id", replica.connection_id)
                 return merged
         return dict(fallback_payload)
 

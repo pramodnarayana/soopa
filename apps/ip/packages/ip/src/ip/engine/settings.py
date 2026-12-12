@@ -176,6 +176,21 @@ class IpEngineSettings(CleanBaseSettings):
         default=2.0,
         validation_alias="IP_STITCH_TICK_INTERVAL_SEC",
     )
+    scheduled_sync_poll_interval_sec: float = Field(
+        default=10.0,
+        gt=0,
+        validation_alias="IP_SCHEDULED_SYNC_POLL_INTERVAL_SEC",
+    )
+    sync_run_pending_timeout_sec: int = Field(
+        default=300,
+        gt=0,
+        validation_alias="IP_SYNC_RUN_PENDING_TIMEOUT_SEC",
+    )
+    sync_run_stale_timeout_sec: int = Field(
+        default=900,
+        gt=0,
+        validation_alias="IP_SYNC_RUN_STALE_TIMEOUT_SEC",
+    )
     max_delivery_attempts: int = Field(
         default=5,
         validation_alias="IP_MAX_DELIVERY_ATTEMPTS",

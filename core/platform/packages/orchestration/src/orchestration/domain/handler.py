@@ -49,6 +49,7 @@ class HandlerExecutionScope:
     correlation_id: str | None = None
     trigger_id: str | None = None
     resource_scope_id: str | None = None
+    context_metadata: JsonDict = field(default_factory=dict)
     idempotency_key: str = ""
     retry_count: int = 0
     tags: tuple[str, ...] = ()

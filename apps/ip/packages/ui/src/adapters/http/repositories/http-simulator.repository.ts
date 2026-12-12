@@ -10,6 +10,7 @@ import type {
   CreateSimulatorEntityInput,
   SimulatePushInput,
   SimulatePushResult,
+  SimulatorCanonicalPreset,
   SimulatorEntity,
   UpdateSimulatorEntityInput,
 } from '../../../domain/simulator';
@@ -18,12 +19,14 @@ import {
   mapCreateSimulatorEntityToWire,
   mapSimulatePushFromWire,
   mapSimulatePushToWire,
+  mapSimulatorCanonicalPresetFromWire,
   mapSimulatorEntityFromWire,
   mapUpdateSimulatorEntityToWire,
 } from '../mappers/simulator.mapper';
 import { parseAndMapResult } from '../parse-wire';
 import {
   SimulatePushWireSchema,
+  SimulatorCanonicalPresetListWireSchema,
   SimulatorEntityListWireSchema,
   SimulatorEntityWireSchema,
 } from '../schemas/simulator.schema';
@@ -35,6 +38,24 @@ export class HttpSimulatorRepository implements SimulatorRepositoryPort {
   constructor(httpClient: HttpClientPort, logger?: FrontendLoggerPort) {
     this.httpClient = httpClient;
     this.logger = logger;
+  }
+
+  public async listCanonicalPresets(
+    tenantId: string,
+    connectionId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<readonly SimulatorCanonicalPreset[], ApiProblem>> {
+    const raw = await this.httpClient.get<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/connections/${encodeURIComponent(connectionId)}/simulator/canonical-presets`,
+      { signal },
+    );
+    return parseAndMapResult(
+      raw,
+      SimulatorCanonicalPresetListWireSchema,
+      (items) => items.map(mapSimulatorCanonicalPresetFromWire),
+      `GET /ip/connections/${connectionId}/simulator/canonical-presets`,
+      this.logger,
+    );
   }
 
   public async listEntities(

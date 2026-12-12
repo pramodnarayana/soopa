@@ -1,6 +1,6 @@
 import {
+  Badge,
   Button,
-  CopyableIdPill,
   DataTable,
   DropdownMenu,
   DropdownMenuContent,
@@ -15,20 +15,32 @@ import { MoreHorizontal, Pause, Pencil, Play, Send, Trash2, Workflow } from 'luc
 import React, { useMemo } from 'react';
 import type { CatalogAppSummary } from '../../domain/catalog';
 import type { Connection } from '../../domain/connection';
-import { formatStitchConditionSummary, type Stitch, type StitchRun } from '../../domain/stitch';
+import { ProcessingLane, StitchStatus } from '../../domain/enums';
+import {
+  type BlueprintSummary,
+  collectBoundConnectionIds,
+  formatProcessingLaneLabel,
+  formatStitchConditionSummary,
+  type Stitch,
+  type StitchRun,
+} from '../../domain/stitch';
 import { ConnectorIcon } from '../shared/ConnectorIcon';
 import { IpEmptyStateIllustration } from '../shared/IpEmptyStateIllustration';
-import { formatRelativeTimestamp, mapStitchRunStatusTone } from '../shared/status-mapping';
+import {
+  formatRelativeTimestamp,
+  mapStitchRunStatusTone,
+  mapStitchStatusTone,
+} from '../shared/status-mapping';
 
 export function ActiveStitchesTable({
   stitches,
   isLoading,
   canWriteFlows = false,
   togglingStitchId = null,
-  connectionNameById,
+  blueprintsById,
   connectionsById,
   catalogAppsById,
-  onOpenDefinition,
+  onOpenStitch,
   onEditStitch,
   onDeleteStitch,
   onToggleState,
@@ -38,10 +50,10 @@ export function ActiveStitchesTable({
   readonly isLoading: boolean;
   readonly canWriteFlows?: boolean;
   readonly togglingStitchId?: string | null;
-  readonly connectionNameById?: ReadonlyMap<string, string>;
+  readonly blueprintsById?: ReadonlyMap<string, BlueprintSummary>;
   readonly connectionsById?: ReadonlyMap<string, Connection>;
   readonly catalogAppsById?: ReadonlyMap<string, CatalogAppSummary>;
-  readonly onOpenDefinition: (workflowId: string) => void;
+  readonly onOpenStitch: (stitchId: string) => void;
   readonly onEditStitch: (stitch: Stitch) => void;
   readonly onDeleteStitch: (stitch: Stitch) => void;
   readonly onToggleState: (stitch: Stitch) => void;
@@ -52,82 +64,99 @@ export function ActiveStitchesTable({
     const baseColumns: ColumnDef<Stitch>[] = [
       {
         accessorKey: 'name',
-        header: 'Stitch Pipeline',
+        header: 'Stitch',
         cell: ({ row }) => {
-          const displayName = row.original.name?.trim() || row.original.workflowId;
-          const canonicalType = row.original.canonicalEventType;
-          const domain = canonicalType ? canonicalType.split('.')[0] : 'general';
+          const stitch = row.original;
+          const blueprint = blueprintsById?.get(stitch.blueprintId);
+          const displayName = stitch.name.trim() || blueprint?.name || stitch.id;
 
           return (
-            <div className="flex flex-col gap-1 py-0.5">
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-xs text-foreground hover:text-brand-ink transition-colors">
-                  {displayName}
-                </span>
-                <span className="inline-flex items-center gap-1 font-mono text-[10px] font-medium px-1.5 py-0.2 rounded border bg-primary/10 text-brand-ink border-primary/20">
-                  <Workflow className="h-3 w-3" />
-                  <span>{domain}</span>
-                </span>
-              </div>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {row.original.workflowId}
+            <div className="flex flex-col gap-0.5 py-0.5">
+              <span className="text-xs font-semibold text-foreground transition-colors hover:text-brand-ink">
+                {displayName}
               </span>
+              {stitch.description ? (
+                <span className="max-w-xs truncate text-[11px] text-muted-foreground">
+                  {stitch.description}
+                </span>
+              ) : null}
             </div>
           );
         },
       },
       {
-        accessorKey: 'canonicalEventType',
-        header: 'Canonical Standard',
-        cell: ({ row }) => (
-          <div className="flex flex-col gap-0.5">
-            <span className="font-mono text-xs font-medium text-foreground">
-              {row.original.canonicalEventType}
-            </span>
-            <span className="font-mono text-[10px] text-muted-foreground">
-              Key: {row.original.idempotencyKeyField}
-            </span>
-          </div>
-        ),
+        accessorKey: 'blueprintId',
+        header: 'Blueprint',
+        cell: ({ row }) => {
+          const stitch = row.original;
+          const blueprint = blueprintsById?.get(stitch.blueprintId);
+          const isBatchLane = blueprint?.processingLane === ProcessingLane.GEAR_2_BATCH_COLUMNAR;
+          return (
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-foreground">
+                {blueprint?.name ?? 'Workflow Blueprint'}
+              </span>
+              {blueprint ? (
+                <div className="flex items-center gap-1.5">
+                  <StatusBadge
+                    label={formatProcessingLaneLabel(blueprint.processingLane)}
+                    tone={isBatchLane ? StatusTone.REPLAY : StatusTone.HEALTHY}
+                  />
+                  <Badge variant="outline" className="text-[10px] font-normal">
+                    {blueprint.category}
+                  </Badge>
+                </div>
+              ) : null}
+            </div>
+          );
+        },
       },
       {
-        accessorKey: 'targetConnectionId',
-        header: 'Target Connection',
+        id: 'bindings',
+        header: 'Bound Connections',
         cell: ({ row }) => {
-          const targetId = row.original.targetConnectionId;
-          if (!targetId) {
-            return <span className="text-muted-foreground text-xs">Dynamic</span>;
+          const boundIds = collectBoundConnectionIds(row.original);
+          if (boundIds.length === 0) {
+            return <span className="text-xs text-muted-foreground italic">Unbound</span>;
           }
-          const targetConn = connectionsById?.get(targetId);
-          const catalogApp = targetConn ? catalogAppsById?.get(targetConn.appId) : undefined;
-          const displayName = targetConn?.name ?? connectionNameById?.get(targetId);
+          const visibleIds = boundIds.slice(0, 3);
+          const overflowCount = boundIds.length - visibleIds.length;
           return (
-            <div className="flex items-center gap-2">
-              {targetConn ? (
-                <ConnectorIcon
-                  appId={targetConn.appId}
-                  displayName={targetConn.name}
-                  iconUrl={catalogApp?.iconUrl}
-                  category={catalogApp?.category}
-                  runtimeArchitecture={catalogApp?.runtimeArchitecture}
-                  size="xs"
-                />
-              ) : null}
-              <div className="flex flex-col gap-0.5 min-w-0">
-                {displayName ? (
-                  <span className="truncate text-xs font-medium text-foreground">
-                    {displayName}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {visibleIds.map((connId) => {
+                const conn = connectionsById?.get(connId);
+                const app = conn ? catalogAppsById?.get(conn.appId) : undefined;
+                return (
+                  <span
+                    key={connId}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] text-foreground"
+                  >
+                    {conn ? (
+                      <ConnectorIcon
+                        appId={conn.appId}
+                        displayName={conn.name}
+                        iconUrl={app?.iconUrl}
+                        category={app?.category}
+                        runtimeArchitecture={app?.runtimeArchitecture}
+                        size="xs"
+                      />
+                    ) : null}
+                    <span className="max-w-[120px] truncate">{conn?.name ?? connId}</span>
                   </span>
-                ) : null}
-                <CopyableIdPill value={targetId} truncateLength={16} />
-              </div>
+                );
+              })}
+              {overflowCount > 0 ? (
+                <Badge variant="secondary" className="text-[10px]">
+                  +{overflowCount} more
+                </Badge>
+              ) : null}
             </div>
           );
         },
       },
       {
         accessorKey: 'condition',
-        header: 'Routing Rule',
+        header: 'Filter Rule',
         cell: ({ row }) => {
           const hasCondition = Boolean(row.original.condition);
           return (
@@ -139,12 +168,12 @@ export function ActiveStitchesTable({
         },
       },
       {
-        accessorKey: 'isActive',
+        accessorKey: 'status',
         header: 'Status',
         cell: ({ row }) => (
           <StatusBadge
-            label={row.original.isActive ? 'ACTIVE' : 'PAUSED'}
-            tone={row.original.isActive ? StatusTone.HEALTHY : StatusTone.NEUTRAL}
+            label={row.original.status}
+            tone={mapStitchStatusTone(row.original.status)}
           />
         ),
       },
@@ -161,9 +190,10 @@ export function ActiveStitchesTable({
         header: 'Actions',
         cell: ({ row }) => {
           const stitch = row.original;
-          const toggleLabel = stitch.isActive
-            ? `Pause ${stitch.name || stitch.workflowId}`
-            : `Activate ${stitch.name || stitch.workflowId}`;
+          const blueprintName = blueprintsById?.get(stitch.blueprintId)?.name;
+          const labelName = stitch.name.trim() || blueprintName || stitch.id;
+          const isActive = stitch.status === StitchStatus.ACTIVE;
+          const toggleLabel = isActive ? `Pause ${labelName}` : `Activate ${labelName}`;
           const isToggling = togglingStitchId === stitch.id;
           return (
             <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
@@ -174,10 +204,10 @@ export function ActiveStitchesTable({
                 disabled={isToggling}
                 className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                 aria-label={toggleLabel}
-                title={stitch.isActive ? 'Pause pipeline' : 'Activate pipeline'}
+                title={isActive ? 'Pause Stitch' : 'Activate Stitch'}
                 onClick={() => onToggleState(stitch)}
               >
-                {stitch.isActive ? (
+                {isActive ? (
                   <Pause
                     aria-hidden="true"
                     className="h-3.5 w-3.5 text-[var(--status-warning-fg)]"
@@ -196,7 +226,7 @@ export function ActiveStitchesTable({
                     variant="ghost"
                     size="sm"
                     className="h-7 w-7 p-0"
-                    aria-label={`Stitch actions for ${stitch.name || stitch.workflowId}`}
+                    aria-label={`Stitch actions for ${labelName}`}
                   >
                     <MoreHorizontal aria-hidden="true" className="h-3.5 w-3.5" />
                   </Button>
@@ -204,42 +234,42 @@ export function ActiveStitchesTable({
                 <DropdownMenuContent align="end" className="text-xs">
                   <DropdownMenuItem
                     onClick={() => onEditStitch(stitch)}
-                    className="gap-2 cursor-pointer"
+                    className="cursor-pointer gap-2"
                   >
                     <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span>Edit Pipeline</span>
+                    <span>Edit Stitch</span>
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     disabled={isToggling}
                     onClick={() => onToggleState(stitch)}
-                    className="gap-2 cursor-pointer"
+                    className="cursor-pointer gap-2"
                   >
-                    {stitch.isActive ? (
+                    {isActive ? (
                       <>
                         <Pause className="h-3.5 w-3.5 text-[var(--status-warning-fg)]" />
-                        <span>Pause Pipeline</span>
+                        <span>Pause Stitch</span>
                       </>
                     ) : (
                       <>
                         <Play className="h-3.5 w-3.5 text-[var(--status-healthy-fg)]" />
-                        <span>Activate Pipeline</span>
+                        <span>Activate Stitch</span>
                       </>
                     )}
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onClick={() => onDispatchEvent(stitch)}
-                    className="gap-2 cursor-pointer"
+                    className="cursor-pointer gap-2"
                   >
                     <Send className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span>Dispatch Test Event</span>
+                    <span>Test Dispatch</span>
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     onClick={() => onDeleteStitch(stitch)}
-                    className="gap-2 text-destructive focus:text-destructive cursor-pointer"
+                    className="cursor-pointer gap-2 text-destructive focus:text-destructive"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    <span>Delete Pipeline</span>
+                    <span>Delete Stitch</span>
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -249,9 +279,9 @@ export function ActiveStitchesTable({
       },
     ];
   }, [
+    blueprintsById,
     canWriteFlows,
     catalogAppsById,
-    connectionNameById,
     connectionsById,
     togglingStitchId,
     onDeleteStitch,
@@ -274,20 +304,22 @@ export function ActiveStitchesTable({
       dataLength={rows.length}
       ariaLabel="Active Stitches"
       emptyIcon={<IpEmptyStateIllustration variant="stitches" />}
-      emptyTitle="No Stitches Match Filter"
-      emptyDescription="No stitches match the current filter selection."
-      onRowClick={(row) => onOpenDefinition(row.original.workflowId)}
+      emptyTitle="No Stitches Found"
+      emptyDescription="Create a Stitch from a Workflow Blueprint or adjust your filter selection."
+      onRowClick={(row) => onOpenStitch(row.original.id)}
     />
   );
 }
 
 export function StitchRunsTable({
   runs,
+  blueprintsById,
   isLoading,
   onOpenRun,
   getRunHref,
 }: {
   readonly runs: readonly StitchRun[];
+  readonly blueprintsById?: ReadonlyMap<string, BlueprintSummary>;
   readonly isLoading: boolean;
   readonly onOpenRun: (runId: string) => void;
   readonly getRunHref?: (runId: string) => string;
@@ -303,12 +335,15 @@ export function StitchRunsTable({
       },
       {
         accessorKey: 'workflowId',
-        header: 'Integration Handler',
-        cell: ({ row }) => (
-          <span className="font-mono text-xs text-foreground font-medium">
-            {row.original.workflowId}
-          </span>
-        ),
+        header: 'Blueprint',
+        cell: ({ row }) => {
+          const blueprint = blueprintsById?.get(row.original.workflowId);
+          return (
+            <span className="text-xs font-medium text-foreground">
+              {blueprint?.name ?? row.original.workflowId}
+            </span>
+          );
+        },
       },
       {
         accessorKey: 'status',
@@ -328,7 +363,7 @@ export function StitchRunsTable({
         ),
       },
     ],
-    [],
+    [blueprintsById],
   );
 
   const table = useReactTable({

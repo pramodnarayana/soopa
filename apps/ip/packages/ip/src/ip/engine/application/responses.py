@@ -7,6 +7,7 @@ Pydantic BaseModels and ORM models must NEVER cross into this layer.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from seedwork.domain.types import JsonDict
 from strace.domain import TraceEvent, TraceLineageItemDTO
@@ -15,7 +16,7 @@ from ip.engine.domain.connection.connection import Connection
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.exceptions import IpError
 from ip.engine.domain.normalization.ledger import NormalizationRejectionEntry
-from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
+from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord, ReplicaRejection
 from ip.engine.domain.stitch.routing_decision import StitchRoutingDecision
@@ -116,8 +117,22 @@ IpTraceLineageItemDTO = TraceLineageItemDTO
 
 
 @dataclass(frozen=True, kw_only=True)
+class CanonicalRecordRefDTO:
+    """Engine-owned pointer from a Trace to a produced L3 canonical record (zero vertical table coupling)."""
+
+    canonical_type: str
+    record_id: str
+    replica_record_id: str
+    normalizer_id: str
+    outcome: str
+    trace_id: str
+    correlation_id: str | None = None
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class IpTraceDTO:
-    """End-to-end 5-layer waterfall snapshot of a single Integration Platform trace."""
+    """Engine-owned 5-layer waterfall snapshot of an Integration Platform trace."""
 
     trace_id: str
     tenant_id: str
@@ -129,7 +144,7 @@ class IpTraceDTO:
     inbound_record: InboundRecord | None = None
     replica_records: tuple[ReplicaRecord, ...] = ()
     replica_rejections: tuple[ReplicaRejection, ...] = ()
-    normalized_records: tuple[NormalizedRecord, ...] = ()
+    canonical_refs: tuple[CanonicalRecordRefDTO, ...] = ()
     normalization_rejections: tuple[NormalizationRejectionEntry, ...] = ()
     entity_mappings: tuple[GlobalEntityMap, ...] = ()
     outbound_records: tuple[OutboundRecord, ...] = ()
@@ -139,6 +154,7 @@ class IpTraceDTO:
 
 __all__ = [
     "AppSpecResultDTO",
+    "CanonicalRecordRefDTO",
     "ConnectionDTO",
     "ConnectionOperationResultDTO",
     "IpTraceDTO",

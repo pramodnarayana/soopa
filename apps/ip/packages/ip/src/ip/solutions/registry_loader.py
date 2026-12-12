@@ -1,8 +1,7 @@
-"""Default L4 Hub-and-Spoke Handler and Stitch registry loader across all domain bounded contexts."""
+"""Default L4 Hub-and-Spoke Handler and Blueprint registry loader across all domain bounded contexts."""
 
 from __future__ import annotations
 
-from identity.domain.identity_context import PLATFORM_TENANT_ID
 from orchestration.application.services import (
     InMemoryHandlerRegistry,
     InMemoryWorkflowDefinitionRegistry,
@@ -16,7 +15,18 @@ from ip.engine.adapters.outbound.stitches.ip_handler_registry import IpHandlerRe
 from ip.engine.adapters.outbound.stitches.mapped_delivery_handler import (
     register_engine_built_in_handlers,
 )
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.blueprint import (
+    BlueprintEventRoute,
+    BlueprintManifest,
+    BlueprintStepSpec,
+    BlueprintTriggerMode,
+    BlueprintVisibility,
+    ConnectionSlotSpec,
+    ProcessingLane,
+    SlotCardinality,
+    SlotRole,
+)
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
 from ip.engine.ports.outbound.handler_ports import (
     DeliveryResult,
     HandlerPorts,
@@ -24,17 +34,8 @@ from ip.engine.ports.outbound.handler_ports import (
     HandlerTag,
     IpHandlerRegistrarPort,
 )
-from ip.engine.ports.outbound.stitch_catalog_registry_port import (
-    StitchCatalogRegistryPort,
-)
-from ip.solutions.domains.energy.handlers import (
-    build_energy_stitches,
-    register_energy_handlers,
-)
-from ip.solutions.domains.tms.stitches import (
-    build_tms_stitches,
-    register_tms_handlers,
-)
+from ip.solutions.domains.energy.handlers import register_energy_handlers
+from ip.solutions.domains.tms.stitches import register_tms_handlers
 
 
 def _unconfigured_ports_factory(scope: HandlerExecutionScope, payload: JsonDict) -> HandlerPorts:
@@ -45,30 +46,112 @@ def _unconfigured_ports_factory(scope: HandlerExecutionScope, payload: JsonDict)
 
 
 def _sync_shopify_order_to_sap(payload: JsonDict, ports: HandlerPorts) -> DeliveryResult:
-    return ports.http.upsert("/sap/orders", dict(payload))
+    dest = ports.bindings.get_connection("destination")
+    client = ports.http_for(dest.connection_id) if dest is not None else ports.http
+    return client.upsert("/sap/orders", dict(payload))
 
 
 def _sync_alpha_to_sink(payload: JsonDict, ports: HandlerPorts) -> DeliveryResult:
-    return ports.http.upsert("/sink/records", dict(payload))
+    dest = ports.bindings.get_connection("destination")
+    client = ports.http_for(dest.connection_id) if dest is not None else ports.http
+    return client.upsert("/sink/records", dict(payload))
+
+
+SHOPIFY_ORDERS_TO_SAP_MANIFEST = BlueprintManifest(
+    id="workflow.shopify_orders_to_sap",
+    name="Shopify Orders to SAP S/4HANA",
+    description="Maps incoming Shopify orders via GEM and dispatches to SAP S/4HANA ERP.",
+    category="Commerce & ERP",
+    visibility=BlueprintVisibility.PUBLIC,
+    processing_lane=ProcessingLane.GEAR_1_TRANSACTIONAL,
+    trigger_mode=BlueprintTriggerMode.FIXED_EVENT,
+    event_routes=(
+        BlueprintEventRoute(
+            canonical_event_type="canonical.order.v1",
+            target_handler_id="workflow.shopify_orders_to_sap",
+            idempotency_key_field="event_id",
+            concurrency_key_field="order_id",
+        ),
+    ),
+    connection_slots=(
+        ConnectionSlotSpec(
+            key="destination",
+            label="SAP S/4HANA Destination",
+            description="Target SAP S/4HANA ERP connection receiving normalized orders.",
+            role=SlotRole.DESTINATION,
+            cardinality=SlotCardinality.SINGLE,
+            required=True,
+        ),
+    ),
+    supports_mapping_spec=False,
+    supports_filter_condition=True,
+    steps=(
+        BlueprintStepSpec(
+            step_id="sync_shopify_order_to_sap",
+            label="Upsert Order to SAP",
+            handler_id="workflow.shopify_orders_to_sap",
+        ),
+    ),
+    tags=(HandlerTag.GEM_LINK.value,),
+)
+
+SYNC_ALPHA_TO_SINK_MANIFEST = BlueprintManifest(
+    id="workflow.sync_alpha_to_sink",
+    name="Sync Alpha to Globex Sink",
+    description="Dispatches canonical alpha records to a bound downstream HTTP sink.",
+    category="Data Sync",
+    visibility=BlueprintVisibility.PUBLIC,
+    processing_lane=ProcessingLane.GEAR_1_TRANSACTIONAL,
+    trigger_mode=BlueprintTriggerMode.FIXED_EVENT,
+    event_routes=(
+        BlueprintEventRoute(
+            canonical_event_type="canonical.record_alpha.v1",
+            target_handler_id="workflow.sync_alpha_to_sink",
+            idempotency_key_field="event_id",
+            concurrency_key_field="record_id",
+        ),
+    ),
+    connection_slots=(
+        ConnectionSlotSpec(
+            key="destination",
+            label="Destination Sink Connection",
+            description="Downstream HTTP sink receiving canonical alpha records.",
+            role=SlotRole.DESTINATION,
+            cardinality=SlotCardinality.SINGLE,
+            required=True,
+        ),
+    ),
+    supports_mapping_spec=False,
+    supports_filter_condition=True,
+    steps=(
+        BlueprintStepSpec(
+            step_id="sync_alpha_to_sink",
+            label="Upsert Record to Sink",
+            handler_id="workflow.sync_alpha_to_sink",
+        ),
+    ),
+)
 
 
 def register_transactional_handlers(registry: IpHandlerRegistrarPort) -> None:
-    """Register built-in transactional order-to-cash sync handlers."""
+    """Register built-in transactional order-to-cash sync Blueprints."""
     registrations = (
         registry.register(
-            "workflow.shopify_orders_to_sap",
+            SHOPIFY_ORDERS_TO_SAP_MANIFEST.id,
             _sync_shopify_order_to_sap,
-            name="Shopify Orders to SAP S/4HANA",
-            description=("Maps incoming Shopify orders via GEM and dispatches to SAP S/4HANA ERP."),
+            name=SHOPIFY_ORDERS_TO_SAP_MANIFEST.name,
+            description=SHOPIFY_ORDERS_TO_SAP_MANIFEST.description,
             priority=HandlerPriority.REALTIME,
             tags=(HandlerTag.GEM_LINK,),
+            manifest=SHOPIFY_ORDERS_TO_SAP_MANIFEST,
         ),
         registry.register(
-            "workflow.sync_alpha_to_sink",
+            SYNC_ALPHA_TO_SINK_MANIFEST.id,
             _sync_alpha_to_sink,
-            name="Sync Alpha to Globex Sink",
-            description="Dispatches canonical alpha records to Globex Sink.",
+            name=SYNC_ALPHA_TO_SINK_MANIFEST.name,
+            description=SYNC_ALPHA_TO_SINK_MANIFEST.description,
             priority=HandlerPriority.REALTIME,
+            manifest=SYNC_ALPHA_TO_SINK_MANIFEST,
         ),
     )
     for res in registrations:
@@ -78,40 +161,27 @@ def register_transactional_handlers(registry: IpHandlerRegistrarPort) -> None:
             )
 
 
-def build_transactional_stitches() -> tuple[Stitch, ...]:
-    """Return built-in platform-shared Stitches connecting transactional canonical events to handlers."""
-    return (
-        Stitch(
-            id="ip_stch_default_shopify_orders_to_sap",
-            tenant_id=PLATFORM_TENANT_ID,
-            canonical_event_type="canonical.order.v1",
-            target_workflow_id="workflow.shopify_orders_to_sap",
-            name="Shopify Orders to SAP S/4HANA",
-            description=("Maps incoming Shopify orders via GEM and dispatches to SAP S/4HANA ERP."),
-            idempotency_key_field="event_id",
-            concurrency_key_field="order_id",
-            is_active=False,
-        ),
-        Stitch(
-            id="ip_stch_default_sync_alpha_to_sink",
-            tenant_id=PLATFORM_TENANT_ID,
-            canonical_event_type="canonical.record_alpha.v1",
-            target_workflow_id="workflow.sync_alpha_to_sink",
-            name="Sync Alpha to Globex Sink",
-            description="Dispatches canonical alpha records to Globex Sink.",
-            idempotency_key_field="event_id",
-            concurrency_key_field="record_id",
-            is_active=False,
-        ),
-    )
-
-
 def register_solution_handlers(registry: IpHandlerRegistrarPort) -> None:
-    """Register all engine built-in and vertical solution plain sync handlers into IpHandlerRegistrarPort."""
+    """Register all engine built-in and vertical solution plain sync Blueprints."""
     register_engine_built_in_handlers(registry)
     register_transactional_handlers(registry)
     register_energy_handlers(registry)
     register_tms_handlers(registry)
+
+
+def create_solution_registries(
+    *,
+    definition_registry: WorkflowDefinitionRegistryPort,
+    ports_factory: HandlerPortsFactory | None = None,
+) -> tuple[HandlerRegistryPort, BlueprintRegistryPort]:
+    """Create and populate synchronized HandlerRegistryPort and BlueprintRegistryPort."""
+    base_registry = InMemoryHandlerRegistry(definition_registry=definition_registry)
+    ip_registry = IpHandlerRegistry(
+        registry=base_registry,
+        ports_factory=ports_factory or _unconfigured_ports_factory,
+    )
+    register_solution_handlers(ip_registry)
+    return base_registry, ip_registry
 
 
 def create_solution_handler_registry(
@@ -120,43 +190,26 @@ def create_solution_handler_registry(
     ports_factory: HandlerPortsFactory | None = None,
 ) -> HandlerRegistryPort:
     """Create and populate an InMemoryHandlerRegistry synchronized with definition_registry."""
-    base_registry = InMemoryHandlerRegistry(definition_registry=definition_registry)
-    ip_registry = IpHandlerRegistry(
-        registry=base_registry,
-        ports_factory=ports_factory or _unconfigured_ports_factory,
+    base_registry, _ = create_solution_registries(
+        definition_registry=definition_registry,
+        ports_factory=ports_factory,
     )
-    register_solution_handlers(ip_registry)
     return base_registry
 
 
 def create_default_workflow_definition_registry() -> InMemoryWorkflowDefinitionRegistry:
-    """Create an InMemoryWorkflowDefinitionRegistry populated via Hub-and-Spoke HandlerSpecs."""
+    """Create an InMemoryWorkflowDefinitionRegistry populated via Hub-and-Spoke Blueprints."""
     definition_registry = InMemoryWorkflowDefinitionRegistry()
-    create_solution_handler_registry(definition_registry=definition_registry)
+    create_solution_registries(definition_registry=definition_registry)
     return definition_registry
 
 
-def build_default_stitches() -> tuple[Stitch, ...]:
-    """Return built-in platform-shared Stitches connecting canonical events to handlers."""
-    return (
-        *build_transactional_stitches(),
-        *build_energy_stitches(),
-        *build_tms_stitches(),
-    )
-
-
-def register_default_stitches(registry: StitchCatalogRegistryPort) -> None:
-    """Register all built-in Stitches into the provided stitch catalog registry."""
-    for stitch in build_default_stitches():
-        registry.register_stitch(stitch)
-
-
 __all__ = [
-    "build_default_stitches",
-    "build_transactional_stitches",
+    "SHOPIFY_ORDERS_TO_SAP_MANIFEST",
+    "SYNC_ALPHA_TO_SINK_MANIFEST",
     "create_default_workflow_definition_registry",
     "create_solution_handler_registry",
-    "register_default_stitches",
+    "create_solution_registries",
     "register_solution_handlers",
     "register_transactional_handlers",
 ]

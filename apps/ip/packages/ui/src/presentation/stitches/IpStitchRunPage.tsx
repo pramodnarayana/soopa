@@ -7,10 +7,14 @@ import {
   StatusBadge,
   StatusTone,
 } from '@soopa/ui';
-import { Activity } from 'lucide-react';
+import { Activity, Workflow } from 'lucide-react';
 import React, { useState } from 'react';
-import { useStitchDefinitionQuery, useStitchRunQuery } from '../../application/use-stitch-queries';
-import type { StitchDefinition, StitchRun, StitchStepRun } from '../../domain/stitch';
+import {
+  useBlueprintQuery,
+  useStitchQuery,
+  useStitchRunQuery,
+} from '../../application/use-stitch-queries';
+import type { BlueprintSummary, Stitch, StitchRun, StitchStepRun } from '../../domain/stitch';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 import { formatRelativeTimestamp, mapStitchRunStatusTone } from '../shared/status-mapping';
@@ -28,14 +32,14 @@ function StepTelemetryDrawer({
   readonly run: StitchRun;
   readonly selectedStep: StitchStepRun | undefined;
   readonly onSelectNode: (nodeKey: string) => void;
-}) {
+}): React.JSX.Element {
   return (
     <SplitInspectorDrawer
       title={selectedStep ? `Step: ${selectedStep.nodeKey}` : 'Step Execution Telemetry'}
       subtitle={
         selectedStep
           ? `Step Run ID: ${selectedStep.stepRunId}`
-          : 'Click any DAG node or step below to inspect retry budgets.'
+          : 'Click any pipeline step below to inspect retry budgets.'
       }
     >
       <div className="space-y-4 text-xs">
@@ -82,7 +86,7 @@ function StepTelemetryDrawer({
         ) : null}
 
         <div className="space-y-1.5">
-          <div className="font-semibold tracking-wider text-muted-foreground uppercase">
+          <div className="font-semibold uppercase tracking-wider text-muted-foreground">
             All Step Runs ({run.steps.length})
           </div>
           {run.steps.map((step) => (
@@ -110,13 +114,15 @@ function StepTelemetryDrawer({
 
 function StitchRunBody({
   run,
-  definition,
-  isDefinitionLoading,
+  stitch,
+  blueprint,
+  isBlueprintLoading,
 }: {
   readonly run: StitchRun;
-  readonly definition: StitchDefinition | undefined;
-  readonly isDefinitionLoading: boolean;
-}) {
+  readonly stitch: Stitch | undefined;
+  readonly blueprint: BlueprintSummary | undefined;
+  readonly isBlueprintLoading: boolean;
+}): React.JSX.Element {
   const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
   const defaultNodeKey = run.steps[0]?.nodeKey ?? null;
   const effectiveNodeKey = selectedNodeKey ?? defaultNodeKey;
@@ -139,21 +145,20 @@ function StitchRunBody({
 
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         <div className="xl:col-span-8">
-          {definition ? (
+          {blueprint ? (
             <VisualStitchPipeline
-              definition={definition}
+              stitch={stitch}
+              blueprint={blueprint}
               stepRuns={run.steps}
               selectedNodeKey={effectiveNodeKey}
               onSelectNode={setSelectedNodeKey}
               onResetSelection={() => setSelectedNodeKey(null)}
             />
-          ) : isDefinitionLoading ? (
+          ) : isBlueprintLoading ? (
             <Skeleton className="h-72 w-full rounded-2xl" />
           ) : (
             <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
-              Workflow DAG definition{' '}
-              <span className="font-mono text-foreground">{run.workflowId}</span> (v
-              {run.workflowVersion}) could not be loaded. Step telemetry remains available on the
+              Pipeline topology is unavailable for this run. Step telemetry remains available on the
               right.
             </div>
           )}
@@ -171,32 +176,56 @@ function StitchRunBody({
   );
 }
 
-export function IpStitchRunPage({ runId }: IpStitchRunPageProps) {
+export function IpStitchRunPage({ runId }: IpStitchRunPageProps): React.JSX.Element {
   const { navigation } = useIpWorkspace();
   const runView = useStitchRunQuery(runId);
   const run = runView.data;
-  const defView = useStitchDefinitionQuery(run?.workflowId ?? '', run?.workflowVersion);
-  const combinedProblem = runView.problem ?? defView.problem;
+  const stitchView = useStitchQuery(run?.stitchId ?? '', Boolean(run?.stitchId));
+  const blueprintId = stitchView.data?.blueprintId ?? run?.workflowId ?? '';
+  const blueprintView = useBlueprintQuery(blueprintId, Boolean(blueprintId));
+  const combinedProblem = runView.problem ?? blueprintView.problem;
+
+  const handleBack = (): void => {
+    if (run?.stitchId) {
+      navigation.toStitchDetail(run.stitchId, { tab: 'executions' });
+    } else {
+      navigation.toStitches();
+    }
+  };
 
   return (
     <div className="space-y-6">
       <PageHeader
         title={`Stitch Run ${runId}`}
         backButton={{
-          label: 'Back to Stitches',
-          onClick: () => navigation.toStitches(),
+          label: run?.stitchId ? 'Back to Stitch' : 'Back to Stitches',
+          onClick: handleBack,
         }}
         actions={
           run ? (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => navigation.toTraceDetail(run.traceId)}
-              className="gap-1.5"
-            >
-              <Activity aria-hidden="true" className="h-3.5 w-3.5" />
-              <span>Open 5-Layer Trace</span>
-            </Button>
+            <div className="flex items-center gap-2">
+              {run.stitchId ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigation.toStitchDetail(run.stitchId!)}
+                  className="gap-1.5"
+                >
+                  <Workflow aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>Open Stitch</span>
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => navigation.toTraceDetail(run.traceId)}
+                className="gap-1.5"
+              >
+                <Activity aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>Open 5-Layer Trace</span>
+              </Button>
+            </div>
           ) : null
         }
       />
@@ -205,8 +234,8 @@ export function IpStitchRunPage({ runId }: IpStitchRunPageProps) {
         problem={combinedProblem}
         onRetry={() => {
           void runView.refetch();
-          if (run?.workflowId) {
-            void defView.refetch();
+          if (blueprintId) {
+            void blueprintView.refetch();
           }
         }}
       />
@@ -220,8 +249,9 @@ export function IpStitchRunPage({ runId }: IpStitchRunPageProps) {
       ) : (
         <StitchRunBody
           run={run}
-          definition={defView.data}
-          isDefinitionLoading={defView.isLoading}
+          stitch={stitchView.data}
+          blueprint={blueprintView.data}
+          isBlueprintLoading={blueprintView.isLoading}
         />
       )}
     </div>

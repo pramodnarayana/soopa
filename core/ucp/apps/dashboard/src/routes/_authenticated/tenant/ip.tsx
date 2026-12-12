@@ -1,6 +1,9 @@
 import {
+  type IpConnectionEntityDetailTab,
   type IpDataExplorerSearchParams,
+  type IpEntityRecordSearchParams,
   type IpNavigationPort,
+  type IpTraceDetailSearchParams,
   type IpTracesSearchParams,
   IpUIProvider,
 } from '@soopa/ip-ui';
@@ -42,10 +45,17 @@ function IpLayout() {
           search,
         });
       },
-      toTraceDetail: (traceId: string) => {
+      toTraceDetail: (traceId: string, params?: IpTraceDetailSearchParams) => {
         void navigate({
           to: '/tenant/ip/traces/$traceId',
           params: { traceId },
+          search: {
+            tab: params?.tab && params.tab !== 'records' ? params.tab : undefined,
+            stage: params?.stage,
+            from: params?.from,
+            connectionId: params?.connectionId,
+            stream: params?.stream,
+          },
         });
       },
       toConnections: () => {
@@ -57,11 +67,63 @@ function IpLayout() {
           search: appId ? { appId } : {},
         });
       },
-      toConnectionDetail: (connectionId: string) => {
+      toConnectionDetail: (connectionId: string, tab?: 'connection' | 'entities') => {
         void navigate({
           to: '/tenant/ip/connections/$connectionId',
           params: { connectionId },
+          search: tab && tab !== 'connection' ? { tab } : {},
         });
+      },
+      toConnectionEntityDetail: (
+        connectionId: string,
+        streamName: string,
+        tab?: IpConnectionEntityDetailTab,
+      ) => {
+        void navigate({
+          to: '/tenant/ip/connections/$connectionId/entities/$streamName',
+          params: { connectionId, streamName },
+          search: tab && tab !== 'data' ? { tab } : {},
+        });
+      },
+      getConnectionEntityHref: (
+        connectionId: string,
+        streamName: string,
+        tab?: IpConnectionEntityDetailTab,
+      ) => {
+        const base = `/tenant/ip/connections/${encodeURIComponent(connectionId)}/entities/${encodeURIComponent(streamName)}`;
+        return tab && tab !== 'data' ? `${base}?tab=${encodeURIComponent(tab)}` : base;
+      },
+      toRecordDetail: (recordId: string, params?: IpEntityRecordSearchParams) => {
+        void navigate({
+          to: '/tenant/ip/records/$recordId',
+          params: { recordId },
+          search: {
+            tab: params?.tab && params.tab !== 'data' ? params.tab : undefined,
+            stage: params?.stage,
+            connectionId: params?.connectionId,
+            stream: params?.stream,
+            canonicalType: params?.canonicalType,
+            traceId: params?.traceId,
+            from: params?.from,
+            entity: params?.entity,
+            stitchId: params?.stitchId,
+          },
+        });
+      },
+      getRecordDetailHref: (recordId: string, params?: IpEntityRecordSearchParams) => {
+        const query = new URLSearchParams();
+        if (params?.tab && params.tab !== 'data') query.set('tab', params.tab);
+        if (params?.stage) query.set('stage', params.stage);
+        if (params?.connectionId) query.set('connectionId', params.connectionId);
+        if (params?.stream) query.set('stream', params.stream);
+        if (params?.canonicalType) query.set('canonicalType', params.canonicalType);
+        if (params?.traceId) query.set('traceId', params.traceId);
+        if (params?.from) query.set('from', params.from);
+        if (params?.entity) query.set('entity', params.entity);
+        if (params?.stitchId) query.set('stitchId', params.stitchId);
+        const qs = query.toString();
+        const base = `/tenant/ip/records/${encodeURIComponent(recordId)}`;
+        return qs ? `${base}?${qs}` : base;
       },
       toStitches: () => {
         void navigate({ to: '/tenant/ip/stitches' });
@@ -75,26 +137,32 @@ function IpLayout() {
           params: { stitchId },
         });
       },
-      toStitchDefinition: (
-        workflowId: string,
+      toStitchDetail: (
+        stitchId: string,
         search?: { traceId?: string; runId?: string; tab?: 'canvas' | 'executions' | 'data' },
       ) => {
         void navigate({
-          to: '/tenant/ip/stitches/definitions/$workflowId',
-          params: { workflowId },
+          to: '/tenant/ip/stitches/$stitchId',
+          params: { stitchId },
           search: search ?? {},
         });
+      },
+      getStitchDetailHref: (
+        stitchId: string,
+        search?: { traceId?: string; runId?: string; tab?: 'canvas' | 'executions' | 'data' },
+      ) => {
+        const query = new URLSearchParams();
+        if (search?.traceId) query.set('traceId', search.traceId);
+        if (search?.runId) query.set('runId', search.runId);
+        if (search?.tab && search.tab !== 'canvas') query.set('tab', search.tab);
+        const qs = query.toString();
+        const base = `/tenant/ip/stitches/${encodeURIComponent(stitchId)}`;
+        return qs ? `${base}?${qs}` : base;
       },
       toStitchRun: (runId: string) => {
         void navigate({
           to: '/tenant/ip/stitches/runs/$runId',
           params: { runId },
-        });
-      },
-      toTraceStitches: (traceId: string) => {
-        void navigate({
-          to: '/tenant/ip/traces/$traceId/stitches',
-          params: { traceId },
         });
       },
       toDataExplorer: (connectionIdOrParams?: string | IpDataExplorerSearchParams) => {
@@ -129,7 +197,17 @@ function IpLayout() {
           },
         });
       },
-      getTraceHref: (traceId: string) => `/tenant/ip/traces/${encodeURIComponent(traceId)}`,
+      getTraceHref: (traceId: string, params?: IpTraceDetailSearchParams) => {
+        const query = new URLSearchParams();
+        if (params?.tab && params.tab !== 'records') query.set('tab', params.tab);
+        if (params?.stage) query.set('stage', params.stage);
+        if (params?.from) query.set('from', params.from);
+        if (params?.connectionId) query.set('connectionId', params.connectionId);
+        if (params?.stream) query.set('stream', params.stream);
+        const qs = query.toString();
+        const base = `/tenant/ip/traces/${encodeURIComponent(traceId)}`;
+        return qs ? `${base}?${qs}` : base;
+      },
       getStitchRunHref: (runId: string) => `/tenant/ip/stitches/runs/${encodeURIComponent(runId)}`,
       getConnectionHref: (connectionId: string) =>
         `/tenant/ip/connections/${encodeURIComponent(connectionId)}`,

@@ -139,6 +139,9 @@ class ReplicaRecordRepositoryPort(Protocol):
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        limit: int | None = None,
     ) -> Sequence[ReplicaRecord]:
-        """Retrieves all replica records last updated under a given trace ID."""
+        """Retrieves replica records last updated under a given trace ID."""
+        _ = limit
         return ()

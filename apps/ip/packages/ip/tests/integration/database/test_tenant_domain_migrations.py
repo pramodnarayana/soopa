@@ -47,39 +47,60 @@ def test_domain_migration_modules_claim_every_tenant_table_uniquely() -> None:
     )
 
 
+_SHARD_POLLED_NO_FORCE_TABLES: frozenset[str] = frozenset(
+    {
+        "ip_outbox",
+        "workflow_runs",
+        "workflow_steps",
+        "workflow_matches",
+        "workflow_queue",
+    }
+)
+
+
 @pytest.mark.asyncio
 async def test_tenant_domain_migrations_enable_row_level_security(
     tenant_db_connection: AsyncConnection,
 ) -> None:
-    """Verifies that PostgreSQL row-level security is enabled on all tenant tables."""
+    """Verifies PostgreSQL RLS enablement and STRICT_FORCE vs NO FORCE mode on all tenant tables."""
     all_tables = [table for m in DOMAIN_MIGRATION_MODULES for table in m.owned_tables]
 
     rel_res = await tenant_db_connection.execute(
-        text("SELECT relname, relrowsecurity FROM pg_class WHERE relname = ANY(:names)"),
+        text(
+            "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ANY(:names)"
+        ),
         {"names": all_tables},
     )
-    rls_map = {row[0]: row[1] for row in rel_res.fetchall()}
+    rls_map = {row[0]: (row[1], row[2]) for row in rel_res.fetchall()}
     for table in all_tables:
-        assert rls_map.get(table) is True, f"RLS not enabled on table {table}"
+        enabled, forced = rls_map.get(table, (False, False))
+        assert enabled is True, f"RLS not enabled on table {table}"
+        expected_forced = table not in _SHARD_POLLED_NO_FORCE_TABLES
+        assert forced is expected_forced, (
+            f"Table {table} expected relforcerowsecurity={expected_forced}, got {forced}"
+        )
 
 
 @pytest.mark.asyncio
 async def test_tenant_domain_migrations_attach_tenant_isolation_policies(
     tenant_db_connection: AsyncConnection,
 ) -> None:
-    """Verifies that tenant_isolation policies are active on all tenant tables."""
+    """Verifies tenant_isolation policies use NULLIF current_tenant_id on USING and WITH CHECK."""
     all_tables = [table for m in DOMAIN_MIGRATION_MODULES for table in m.owned_tables]
 
     pol_res = await tenant_db_connection.execute(
-        text("SELECT tablename, policyname FROM pg_policies WHERE tablename = ANY(:names)"),
+        text(
+            "SELECT tablename, policyname, qual, with_check FROM pg_policies WHERE tablename = ANY(:names)"
+        ),
         {"names": all_tables},
     )
-    policy_map = {row[0]: row[1] for row in pol_res.fetchall()}
+    policy_map = {row[0]: (row[1], row[2] or "", row[3] or "") for row in pol_res.fetchall()}
     for table in all_tables:
         expected_policy = f"tenant_isolation_{table}"
-        assert policy_map.get(table) == expected_policy, (
-            f"Policy {expected_policy} missing on {table}"
-        )
+        name, qual, with_check = policy_map.get(table, ("", "", ""))
+        assert name == expected_policy, f"Policy {expected_policy} missing on {table}"
+        assert "platform.current_tenant_id" in qual, f"Missing USING predicate on {table}"
+        assert "platform.current_tenant_id" in with_check, f"Missing WITH CHECK on {table}"
 
 
 @pytest.mark.asyncio
@@ -102,33 +123,38 @@ async def test_tenant_domain_migrations_downgrade_isolation(
     # First upgrade all heads to ensure pristine starting state
     await asyncio.to_thread(command.upgrade, cfg, "heads")
 
-    # Downgrade energy branch only: energy@base
-    await asyncio.to_thread(command.downgrade, cfg, "energy@base")
+    try:
+        # Downgrade energy branch only: energy@base
+        await asyncio.to_thread(command.downgrade, cfg, "energy@base")
 
-    async with tenant_db_engine.connect() as conn:
-        res = await conn.execute(
-            text("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
-        )
-        existing_tables = {row[0] for row in res.fetchall()}
+        async with tenant_db_engine.connect() as conn:
+            res = await conn.execute(
+                text(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                )
+            )
+            existing_tables = {row[0] for row in res.fetchall()}
 
-        # Energy tables must be dropped
-        assert "mdm_meter_readings" not in existing_tables
-        assert "mdm_service_points" not in existing_tables
+            # Energy tables must be dropped
+            assert "mdm_meter_readings" not in existing_tables
+            assert "mdm_service_points" not in existing_tables
 
-        # Engine tables must remain intact
-        assert "inbound_records" in existing_tables
-        assert "replica_records" in existing_tables
-        assert "normalized_records" in existing_tables
-        assert "global_entity_map" in existing_tables
-        assert "outbound_records" in existing_tables
-        assert "ip_stitch_routing_decisions" in existing_tables
+            # Engine tables must remain intact (Clean V1: no generic normalized_records table)
+            assert "inbound_records" in existing_tables
+            assert "replica_records" in existing_tables
+            assert "normalized_records" not in existing_tables
+            assert "sync_runs" in existing_tables
+            assert "stream_sync_state" in existing_tables
+            assert "global_entity_map" in existing_tables
+            assert "outbound_records" in existing_tables
+            assert "ip_stitch_routing_decisions" in existing_tables
 
-        # TMS tables must remain intact
-        assert "tms_loads" in existing_tables
-        assert "tms_carriers" in existing_tables
-
-    # Re-upgrade heads so test database is restored
-    await asyncio.to_thread(command.upgrade, cfg, "heads")
+            # TMS tables must remain intact
+            assert "tms_loads" in existing_tables
+            assert "tms_carriers" in existing_tables
+    finally:
+        # Always re-upgrade heads so test database is restored even if an assertion fails
+        await asyncio.to_thread(command.upgrade, cfg, "heads")
 
     async with tenant_db_engine.connect() as conn:
         res = await conn.execute(

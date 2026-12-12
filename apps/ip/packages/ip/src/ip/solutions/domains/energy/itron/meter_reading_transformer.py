@@ -91,7 +91,11 @@ class ItronMeterReadingNormalizer(StreamNormalizerPort):
         kwh_received = to_finite_float(payload.get("kwh_received"), 0.0)
         interval_minutes = to_finite_int(payload.get("interval_minutes"), 15)
         voltage_avg = to_optional_finite_float(payload.get("voltage_avg"))
-        quality_flag = str(payload.get("quality") or MeterReadingQualityFlag.VALIDATED.value)
+        quality_flag = str(
+            payload.get("quality")
+            or payload.get("quality_flag")
+            or MeterReadingQualityFlag.VALIDATED.value
+        )
         sp_id_raw = payload.get("service_point_id")
         sp_id = str(sp_id_raw).strip() if sp_id_raw is not None and str(sp_id_raw).strip() else None
 
@@ -121,6 +125,7 @@ class ItronMeterReadingNormalizer(StreamNormalizerPort):
                         "quality_flag": quality_flag,
                     },
                     references=references,
+                    natural_key=serial_number,
                 ),
             )
         )

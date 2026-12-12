@@ -13,7 +13,19 @@ from ip.solutions.domains.tms.canonical import CanonicalCarrierDTO, CanonicalLoa
 class TmsDomainRepositoryPort(Protocol):
     """Abstract repository port for persisting and querying TMS canonical tables."""
 
-    async def save_load(self, dto: CanonicalLoadDTO) -> None: ...
+    async def save_load(self, dto: CanonicalLoadDTO) -> str: ...
+
+    async def soft_delete_load(
+        self,
+        *,
+        tenant_id: str,
+        load_reference_number: str,
+        trace_id: str,
+        correlation_id: str | None = None,
+        parent_trace_id: str | None = None,
+        original_trace_id: str | None = None,
+        replay_count: int = 0,
+    ) -> None: ...
 
     async def list_loads_by_status(
         self,
@@ -22,7 +34,19 @@ class TmsDomainRepositoryPort(Protocol):
         limit: int = 100,
     ) -> Sequence[CanonicalLoadDTO]: ...
 
-    async def save_carrier(self, dto: CanonicalCarrierDTO) -> None: ...
+    async def save_carrier(self, dto: CanonicalCarrierDTO) -> str: ...
+
+    async def soft_delete_carrier(
+        self,
+        *,
+        tenant_id: str,
+        scac_code: str,
+        trace_id: str,
+        correlation_id: str | None = None,
+        parent_trace_id: str | None = None,
+        original_trace_id: str | None = None,
+        replay_count: int = 0,
+    ) -> None: ...
 
     async def get_carrier_by_scac(
         self,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from typing import cast
@@ -13,6 +14,7 @@ from ip.engine.adapters.outbound.auth.resolver import AuthStrategyResolver
 from ip.engine.adapters.outbound.connectors.sftp_connector import SftpConnector
 from ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter import (
     ConnectionCredentialsResolverPort,
+    EntityMapGemClientAdapter,
     OutboundHttpDeliveryAdapter,
     OutboundKafkaDeliveryAdapter,
     OutboundSftpDeliveryAdapter,
@@ -21,16 +23,23 @@ from ip.engine.application.use_cases.connections.token_manager_service import (
     ResolvedConnectionCredentialsDTO,
 )
 from ip.engine.application.use_cases.delivery.outbound_delivery_ledger_service import (
+    SUCCESS_RETURN_LEG_POLICY,
     OutboundDeliveryLedgerService,
     StageOutboundIntentCommand,
 )
+from ip.engine.application.use_cases.stitch.gem_dependency_coordinator import (
+    format_gem_lock_key,
+    promote_or_create_gem_link,
+)
 from ip.engine.domain.connection.enums import AuthType
 from ip.engine.domain.constants import (
+    DEFAULT_MAX_CAUSATION_DEPTH,
     MAX_OUTBOUND_HTTP_METHOD_LENGTH,
     MAX_OUTBOUND_IDEMPOTENCY_KEY_LENGTH,
     MAX_OUTBOUND_STREAM_NAME_LENGTH,
     MAX_OUTBOUND_TARGET_URL_LENGTH,
     REDACTED_SECRET_VALUE,
+    RETURN_LEG_STREAM_SUFFIX,
 )
 from ip.engine.domain.dispatch.enums import (
     HttpWriteOperation,
@@ -40,11 +49,17 @@ from ip.engine.domain.dispatch.enums import (
 )
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.exceptions import Result, TenantShardNotFoundError
+from ip.engine.domain.normalization.enums import GemMatchStatus
+from ip.engine.domain.normalization.events import GemMappingResolvedEvent
+from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
+from ip.engine.domain.replication.enums import IngestionMode
+from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.ports.outbound.connector_port import (
     DestinationConnectorPort,
     WriteRecordCommand,
     WriteResultDTO,
 )
+from ip.engine.ports.outbound.entity_map_repository_port import GlobalEntityMapRepositoryPort
 from ip.engine.ports.outbound.handler_ports import RetryablePortError
 from ip.engine.ports.outbound.tiered_storage_port import TieredStoragePort, TieredStorageResultDTO
 from ip.engine.ports.outbound.uow import (
@@ -73,13 +88,35 @@ class _RecordingOutboundRepo:
     async def save(self, record: OutboundRecord) -> None:
         if self._fail_save_on_status is not None and record.status is self._fail_save_on_status:
             raise RuntimeError("Simulated database outage during Phase C")
-        self.last_record = record
-        self.records_by_id[record.id] = record
+        snapshot = copy.deepcopy(record)
+        self.last_record = snapshot
+        self.records_by_id[record.id] = snapshot
         if record.idempotency_key:
             self.records_by_idem[
                 (record.tenant_id, record.connection_id, record.idempotency_key)
-            ] = record
+            ] = snapshot
         self._timeline.append(f"db.save:{record.status.value}")
+
+    async def save_fenced(
+        self,
+        record: OutboundRecord,
+        *,
+        expected_attempt_number: int,
+        expected_status: str = OutboundDispatchStatus.IN_FLIGHT.value,
+    ) -> bool:
+        existing = self.records_by_id.get(record.id)
+        if (
+            existing is None
+            or existing.tenant_id != record.tenant_id
+            or existing.sent_at != record.sent_at
+            or existing.attempt_number != expected_attempt_number
+            or existing.status != expected_status
+        ):
+            record.clear_trace_events()
+            record.clear_domain_events()
+            return False
+        await self.save(record)
+        return True
 
     async def get_by_idempotency_key(
         self,
@@ -87,12 +124,86 @@ class _RecordingOutboundRepo:
         connection_id: str,
         idempotency_key: str,
     ) -> OutboundRecord | None:
-        return self.records_by_idem.get((tenant_id, connection_id, idempotency_key))
+        existing = self.records_by_idem.get((tenant_id, connection_id, idempotency_key))
+        return copy.deepcopy(existing) if existing is not None else None
+
+
+class _RecordingInboundRepo:
+    def __init__(self) -> None:
+        self.batches: list[tuple[InboundRecord, ...]] = []
+
+    async def save_batch(self, records: tuple[InboundRecord, ...]) -> None:
+        self.batches.append(tuple(records))
+
+
+class _RecordingQuarantineRepo:
+    def __init__(self) -> None:
+        self.saved: list[object] = []
+
+    async def save(self, record: object) -> None:
+        self.saved.append(record)
+
+
+class _RecordingEntityMapRepo:
+    def __init__(self) -> None:
+        self.saved: list[GlobalEntityMap] = []
+        self.emitted_events: list[object] = []
+
+    async def save(self, entity_map: GlobalEntityMap) -> None:
+        self.saved = [item for item in self.saved if item.id != entity_map.id]
+        self.saved.append(entity_map)
+        self.emitted_events.extend(entity_map.domain_events)
+
+    async def get_by_source(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+    ) -> GlobalEntityMap | None:
+        for item in self.saved:
+            if (
+                item.tenant_id == tenant_id
+                and item.entity_domain == entity_domain
+                and item.source_connection_id == source_connection_id
+                and item.source_entity_id == source_entity_id
+            ):
+                return item
+        return None
+
+    async def get_by_source_and_dest(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+        dest_connection_id: str,
+    ) -> GlobalEntityMap | None:
+        for item in self.saved:
+            if (
+                item.tenant_id == tenant_id
+                and item.entity_domain == entity_domain
+                and item.source_connection_id == source_connection_id
+                and item.source_entity_id == source_entity_id
+                and item.dest_connection_id == dest_connection_id
+            ):
+                return item
+        return None
 
 
 class _RecordingDataPlaneUow:
-    def __init__(self, repo: _RecordingOutboundRepo, timeline: list[str]) -> None:
+    def __init__(
+        self,
+        repo: _RecordingOutboundRepo,
+        inbound_repo: _RecordingInboundRepo,
+        entity_map_repo: _RecordingEntityMapRepo,
+        timeline: list[str],
+        quarantine_repo: _RecordingQuarantineRepo | None = None,
+    ) -> None:
         self.outbound_records = repo
+        self.inbound_records = inbound_repo
+        self.entity_maps = entity_map_repo
+        self.quarantine_records = quarantine_repo or _RecordingQuarantineRepo()
         self._timeline = timeline
         self.acquired_locks: list[str] = []
 
@@ -112,6 +223,9 @@ class _RecordingDataPlaneUowProvider:
     ) -> None:
         self._timeline = timeline
         self.repo = _RecordingOutboundRepo(timeline, fail_save_on_status=fail_save_on_status)
+        self.inbound_repo = _RecordingInboundRepo()
+        self.entity_map_repo = _RecordingEntityMapRepo()
+        self.acquired_locks: list[str] = []
         self.active_tx_count = 0
         self.uow_open_count = 0
 
@@ -131,7 +245,13 @@ class _RecordingDataPlaneUowProvider:
         _ = (tenant_id, shard_id, shard_dsn)
         self.active_tx_count += 1
         self.uow_open_count += 1
-        uow = _RecordingDataPlaneUow(self.repo, self._timeline)
+        uow = _RecordingDataPlaneUow(
+            self.repo,
+            self.inbound_repo,
+            self.entity_map_repo,
+            self._timeline,
+        )
+        uow.acquired_locks = self.acquired_locks
         try:
             yield cast(IpDataPlaneUnitOfWorkPort, uow)
         finally:
@@ -319,9 +439,7 @@ def test_create_in_flight_records_redacted_intent_without_outbox_event() -> None
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_persists_intent_before_network_send(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_persists_intent_before_network_send() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     response = httpx.Response(
@@ -335,16 +453,11 @@ async def test_outbound_http_delivery_persists_intent_before_network_send(
         responses=[response],
     )
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http)
     result = await adapter.upsert("/records", {"record_id": "REC-100", "amount": 42.5})
 
     assert timeline == [
@@ -374,9 +487,7 @@ async def test_outbound_http_delivery_persists_intent_before_network_send(
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_short_circuits_delivered_duplicate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_short_circuits_delivered_duplicate() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     existing = OutboundRecord.create_in_flight(
@@ -396,17 +507,12 @@ async def test_outbound_http_delivery_short_circuits_delivered_duplicate(
     timeline.clear()
 
     fake_http = _FakeShttpClient(timeline=timeline, uow_provider=uow_provider, responses=[])
-
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        retry_count=1,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http, retry_count=1)
     result = await adapter.upsert("/records", {"record_id": "REC-100"})
 
     assert fake_http.call_count == 0
@@ -417,9 +523,7 @@ async def test_outbound_http_delivery_short_circuits_delivered_duplicate(
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_reuses_record_on_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_reuses_record_on_retry() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_http = _FakeShttpClient(
@@ -432,21 +536,23 @@ async def test_outbound_http_delivery_reuses_record_on_retry(
             httpx.Response(status_code=200, json={"id": "EXT-RETRY-OK"}),
         ],
     )
+    creds_resolver = _FakeCredentialsResolver(_make_resolved_target_credentials())
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    attempt_one = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        retry_count=0,
+        credentials_resolver=creds_resolver,
     )
-
-    attempt_one = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http, retry_count=0)
     first_res = await attempt_one.upsert("/records", {"record_id": "REC-100"})
     first_record_id = first_res.metadata["outbound_record_id"]
 
-    attempt_two = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http, retry_count=1)
+    attempt_two = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        retry_count=1,
+        credentials_resolver=creds_resolver,
+    )
     second_res = await attempt_two.upsert("/records", {"record_id": "REC-100"})
 
     assert second_res.metadata["outbound_record_id"] == first_record_id
@@ -459,9 +565,7 @@ async def test_outbound_http_delivery_reuses_record_on_retry(
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_assigns_distinct_idempotency_keys_per_call(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_assigns_distinct_idempotency_keys_per_call() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_http = _FakeShttpClient(
@@ -473,16 +577,11 @@ async def test_outbound_http_delivery_assigns_distinct_idempotency_keys_per_call
         ],
     )
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http)
     await adapter.upsert("/records", {"record_id": "REC-1"})
     await adapter.upsert("/records", {"record_id": "REC-2"})
 
@@ -492,9 +591,7 @@ async def test_outbound_http_delivery_assigns_distinct_idempotency_keys_per_call
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_maps_get_to_read_with_redacted_query(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_maps_get_to_read_with_redacted_query() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_http = _FakeShttpClient(
@@ -503,16 +600,11 @@ async def test_outbound_http_delivery_maps_get_to_read_with_redacted_query(
         responses=[httpx.Response(status_code=200, json={"items": []})],
     )
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http)
     await adapter.send(
         {
             "method": "GET",
@@ -530,9 +622,7 @@ async def test_outbound_http_delivery_maps_get_to_read_with_redacted_query(
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_records_rate_limited_response(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_records_rate_limited_response() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_http = _FakeShttpClient(
@@ -547,16 +637,11 @@ async def test_outbound_http_delivery_records_rate_limited_response(
         ],
     )
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http)
     result = await adapter.upsert("/records", {"record_id": "REC-100"})
     assert result.status_code == 429
     saved = uow_provider.repo.last_record
@@ -568,9 +653,7 @@ async def test_outbound_http_delivery_records_rate_limited_response(
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_records_failed_transport_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_records_failed_transport_timeout() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_http = _FakeShttpClient(
@@ -579,16 +662,11 @@ async def test_outbound_http_delivery_records_failed_transport_timeout(
         error=HttpTimeoutError("Destination HTTP read timed out"),
     )
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http)
     with pytest.raises(RetryablePortError):
         await adapter.upsert("/records", {"record_id": "REC-100"})
 
@@ -608,9 +686,7 @@ async def test_outbound_http_delivery_records_failed_transport_timeout(
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_preserves_transport_error_on_phase_c_db_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_preserves_transport_error_on_phase_c_db_failure() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(
         timeline, fail_save_on_status=OutboundDispatchStatus.FAILED
@@ -621,41 +697,23 @@ async def test_outbound_http_delivery_preserves_transport_error_on_phase_c_db_fa
         error=HttpTimeoutError("Original timeout error"),
     )
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http)
     with pytest.raises(RetryablePortError, match=r"timed out \(HttpTimeoutError\)"):
         await adapter.upsert("/records", {"record_id": "REC-100"})
 
 
 @pytest.mark.asyncio
-async def test_outbound_kafka_delivery_persists_two_phase_outbound_record(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_kafka_delivery_persists_two_phase_outbound_record() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_connector = _FakeConnector(
         timeline=timeline,
         uow_provider=uow_provider,
         result=WriteResultDTO(record_id="REC-1", success=True, destination_id="offset:42"),
-    )
-
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials(
-            app_id="kafka", public_config={"brokers": "k:9092"}
-        )
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
     )
 
     adapter = OutboundKafkaDeliveryAdapter(
@@ -670,6 +728,9 @@ async def test_outbound_kafka_delivery_persists_two_phase_outbound_record(
         token_refresh_lock=None,
         token_refresher=None,
         kafka_connector=cast(DestinationConnectorPort, fake_connector),
+        credentials_resolver=_FakeCredentialsResolver(
+            _make_resolved_target_credentials(app_id="kafka", public_config={"brokers": "k:9092"})
+        ),
     )
 
     result = await adapter.publish_batch(
@@ -696,9 +757,7 @@ async def test_outbound_kafka_delivery_persists_two_phase_outbound_record(
 
 
 @pytest.mark.asyncio
-async def test_outbound_sftp_delivery_persists_two_phase_outbound_record(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_sftp_delivery_persists_two_phase_outbound_record() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_connector = _FakeConnector(
@@ -707,17 +766,6 @@ async def test_outbound_sftp_delivery_persists_two_phase_outbound_record(
         result=WriteResultDTO(
             record_id="batch_01.csv", success=True, destination_id="/out/batch_01.csv"
         ),
-    )
-
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials(
-            app_id="sftp", public_config={"host": "sftp.example.com"}
-        )
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
     )
 
     adapter = OutboundSftpDeliveryAdapter(
@@ -732,6 +780,11 @@ async def test_outbound_sftp_delivery_persists_two_phase_outbound_record(
         token_refresh_lock=None,
         token_refresher=None,
         sftp_connector=cast(SftpConnector, fake_connector),
+        credentials_resolver=_FakeCredentialsResolver(
+            _make_resolved_target_credentials(
+                app_id="sftp", public_config={"host": "sftp.example.com"}
+            )
+        ),
     )
 
     result = await adapter.upload({"filename": "batch_01.csv", "rows": 5})
@@ -755,9 +808,7 @@ async def test_outbound_sftp_delivery_persists_two_phase_outbound_record(
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_rejects_concurrent_in_flight_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_rejects_concurrent_in_flight_attempt() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     in_flight = OutboundRecord.create_in_flight(
@@ -777,25 +828,19 @@ async def test_outbound_http_delivery_rejects_concurrent_in_flight_attempt(
 
     fake_http = _FakeShttpClient(timeline=timeline, uow_provider=uow_provider, responses=[])
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        retry_count=0,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http, retry_count=0)
     with pytest.raises(RetryablePortError):
         await adapter.upsert("/records", {"record_id": "REC-100"})
     assert fake_http.call_count == 0
 
 
 @pytest.mark.asyncio
-async def test_outbound_http_delivery_schedules_retry_on_server_503(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_outbound_http_delivery_schedules_retry_on_server_503() -> None:
     timeline: list[str] = []
     uow_provider = _RecordingDataPlaneUowProvider(timeline)
     fake_http = _FakeShttpClient(
@@ -804,16 +849,12 @@ async def test_outbound_http_delivery_schedules_retry_on_server_503(
         responses=[httpx.Response(status_code=503, json={"error": "upstream_unavailable"})],
     )
 
-    async def _fake_resolve(**kwargs: object) -> ResolvedConnectionCredentialsDTO:
-        _ = kwargs
-        return _make_resolved_target_credentials()
-
-    monkeypatch.setattr(
-        "ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter._resolve_connection_credentials",
-        _fake_resolve,
+    adapter = _build_http_adapter(
+        uow_provider=uow_provider,
+        fake_http=fake_http,
+        retry_count=0,
+        credentials_resolver=_FakeCredentialsResolver(_make_resolved_target_credentials()),
     )
-
-    adapter = _build_http_adapter(uow_provider=uow_provider, fake_http=fake_http, retry_count=0)
     result = await adapter.upsert("/records", {"record_id": "REC-503"})
 
     assert result.status_code == 503
@@ -966,3 +1007,515 @@ async def test_outbound_ledger_large_payload_tx2_recheck_short_circuits_concurre
     assert staged.short_circuited_delivery is not None
     assert staged.short_circuited_delivery.external_id == "EXT-WINNER-99"
     assert tiered.active_tx_during_store == [0]
+
+
+class _StubDestinationConnector:
+    def __init__(self, result: WriteResultDTO) -> None:
+        self._result = result
+        self.commands: list[tuple[str, WriteRecordCommand]] = []
+
+    async def write_record(
+        self,
+        stream_name: str,
+        command: WriteRecordCommand,
+        public_config: JsonDict,
+        credentials: JsonDict,
+        *,
+        tenant_id: str,
+        connection_id: str,
+    ) -> WriteResultDTO:
+        _ = (public_config, credentials, tenant_id, connection_id)
+        self.commands.append((stream_name, command))
+        return self._result
+
+
+@pytest.mark.asyncio
+async def test_outbound_http_delivery_routes_to_destination_connector_without_base_url() -> None:
+    timeline: list[str] = []
+    uow_provider = _RecordingDataPlaneUowProvider(timeline)
+    ledger = OutboundDeliveryLedgerService(
+        dp_uow_provider=cast(IpDataPlaneUnitOfWorkProviderPort, uow_provider)
+    )
+    fake_http = _FakeShttpClient(timeline=timeline, uow_provider=uow_provider)
+    stub_connector = _StubDestinationConnector(
+        WriteResultDTO(
+            success=True,
+            record_id="SRC-42",
+            destination_id="DEST-SIM-42",
+            target_url="simulator://target_entity",
+            response_status_code=200,
+            response_body={"status": "ACCEPTED", "destination_id": "DEST-SIM-42"},
+            duration_ms=7,
+        )
+    )
+    creds = ResolvedConnectionCredentialsDTO(
+        tenant_id="ten_01",
+        connection_id="conn_target_sim",
+        app_id="sandbox_target",
+        auth_type=AuthType.NO_AUTH,
+        public_config={},
+        credentials={},
+    )
+    adapter = OutboundHttpDeliveryAdapter(
+        scope=HandlerExecutionScope(
+            tenant_id="ten_01",
+            run_id="wf_run_01",
+            step_run_id="wf_step_01",
+            handler_id="ip.deliver_mapped_record",
+            trace_id="ip_trc_sim",
+            correlation_id="SRC-42",
+            resource_scope_id="conn_target_sim",
+            idempotency_key="idem_sim_42",
+        ),
+        http_client=cast(AsyncShttpClient, fake_http),
+        auth_resolver=AuthStrategyResolver(),
+        ledger=ledger,
+        runtime_config_registry=None,
+        db_router=None,
+        cp_uow_factory=None,
+        cipher=None,
+        token_refresh_lock=None,
+        token_refresher=None,
+        credentials_resolver=_FakeCredentialsResolver(creds),
+        connectors={"sandbox_target": cast(DestinationConnectorPort, stub_connector)},
+        payload={"source_id": "SRC-42", "causation_depth": 0},
+    )
+
+    result = await adapter.upsert("/target_entity", {"serial": "SN-42", "value": 12.5})
+
+    assert fake_http.call_count == 0
+    assert len(stub_connector.commands) == 1
+    assert stub_connector.commands[0][0] == "target_entity"
+    assert stub_connector.commands[0][1].record_id == "SRC-42"
+    assert result.status_code == 200
+    assert result.external_id == "DEST-SIM-42"
+    assert result.response_body == {"status": "ACCEPTED", "destination_id": "DEST-SIM-42"}
+    assert uow_provider.repo.last_record is not None
+    assert uow_provider.repo.last_record.status is OutboundDispatchStatus.DELIVERED
+
+
+@pytest.mark.asyncio
+async def test_outbound_http_delivery_extracts_nested_external_id_via_response_id_path() -> None:
+    timeline: list[str] = []
+    uow_provider = _RecordingDataPlaneUowProvider(timeline)
+    ledger = OutboundDeliveryLedgerService(
+        dp_uow_provider=cast(IpDataPlaneUnitOfWorkProviderPort, uow_provider)
+    )
+    fake_http = _FakeShttpClient(
+        timeline=timeline,
+        uow_provider=uow_provider,
+        responses=[
+            httpx.Response(
+                201,
+                json={"d": {"document_ref": "ERP-DOC-7788"}, "ok": True},
+            )
+        ],
+    )
+    creds = ResolvedConnectionCredentialsDTO(
+        tenant_id="ten_01",
+        connection_id="conn_target_erp",
+        app_id="http",
+        auth_type=AuthType.NO_AUTH,
+        public_config={"base_url": "https://erp.example.com/odata"},
+        credentials={},
+    )
+    adapter = OutboundHttpDeliveryAdapter(
+        scope=HandlerExecutionScope(
+            tenant_id="ten_01",
+            run_id="wf_run_02",
+            step_run_id="wf_step_02",
+            handler_id="solution.sync_doc",
+            trace_id="ip_trc_erp",
+            correlation_id="SRC-77",
+            resource_scope_id="conn_target_erp",
+            idempotency_key="idem_erp_77",
+        ),
+        http_client=cast(AsyncShttpClient, fake_http),
+        auth_resolver=AuthStrategyResolver(),
+        ledger=ledger,
+        runtime_config_registry=None,
+        db_router=None,
+        cp_uow_factory=None,
+        cipher=None,
+        token_refresh_lock=None,
+        token_refresher=None,
+        credentials_resolver=_FakeCredentialsResolver(creds),
+    )
+
+    result = await adapter.upsert(
+        "/documents",
+        {"doc_no": "77"},
+        response_id_path="d.document_ref",
+    )
+
+    assert result.status_code == 201
+    assert result.external_id == "ERP-DOC-7788"
+    assert result.response_body == {"d": {"document_ref": "ERP-DOC-7788"}, "ok": True}
+
+
+@pytest.mark.asyncio
+async def test_outbound_http_delivery_persists_return_leg_inbound_record_incrementing_causation_depth() -> (
+    None
+):
+    timeline: list[str] = []
+    uow_provider = _RecordingDataPlaneUowProvider(timeline)
+    ledger = OutboundDeliveryLedgerService(
+        dp_uow_provider=cast(IpDataPlaneUnitOfWorkProviderPort, uow_provider)
+    )
+    fake_http = _FakeShttpClient(
+        timeline=timeline,
+        uow_provider=uow_provider,
+        responses=[httpx.Response(200, json={"id": "EXT-RET-1"})],
+    )
+    creds = ResolvedConnectionCredentialsDTO(
+        tenant_id="ten_01",
+        connection_id="conn_target_sink",
+        app_id="http",
+        auth_type=AuthType.NO_AUTH,
+        public_config={"base_url": "https://dest.example.com/api"},
+        credentials={},
+    )
+    adapter = OutboundHttpDeliveryAdapter(
+        scope=HandlerExecutionScope(
+            tenant_id="ten_01",
+            run_id="wf_run_03",
+            step_run_id="wf_step_03",
+            handler_id="ip.deliver_mapped_record",
+            trace_id="ip_trc_ret",
+            correlation_id="SRC-RET-1",
+            resource_scope_id="conn_target_sink",
+            idempotency_key="idem_ret_1",
+        ),
+        http_client=cast(AsyncShttpClient, fake_http),
+        auth_resolver=AuthStrategyResolver(),
+        ledger=ledger,
+        runtime_config_registry=None,
+        db_router=None,
+        cp_uow_factory=None,
+        cipher=None,
+        token_refresh_lock=None,
+        token_refresher=None,
+        credentials_resolver=_FakeCredentialsResolver(creds),
+        payload={"source_id": "SRC-RET-1", "causation_depth": 1},
+        return_leg_policy=SUCCESS_RETURN_LEG_POLICY,
+    )
+
+    await adapter.upsert("/orders", {"code": "ORD-1"})
+
+    assert len(uow_provider.inbound_repo.batches) == 1
+    return_leg = uow_provider.inbound_repo.batches[0][0]
+    assert return_leg.causation_depth == 2
+    assert return_leg.stream_name == f"orders{RETURN_LEG_STREAM_SUFFIX}"
+    assert return_leg.ingestion_mode is IngestionMode.RETURN_LEG_CALLBACK
+
+
+@pytest.mark.asyncio
+async def test_outbound_http_delivery_defaults_to_no_return_leg_emission() -> None:
+    timeline: list[str] = []
+    uow_provider = _RecordingDataPlaneUowProvider(timeline)
+    ledger = OutboundDeliveryLedgerService(
+        dp_uow_provider=cast(IpDataPlaneUnitOfWorkProviderPort, uow_provider)
+    )
+    fake_http = _FakeShttpClient(
+        timeline=timeline,
+        uow_provider=uow_provider,
+        responses=[httpx.Response(200, json={"id": "EXT-ONEWAY-1"})],
+    )
+    creds = ResolvedConnectionCredentialsDTO(
+        tenant_id="ten_01",
+        connection_id="conn_target_sink",
+        app_id="http",
+        auth_type=AuthType.NO_AUTH,
+        public_config={"base_url": "https://dest.example.com/api"},
+        credentials={},
+    )
+    adapter = OutboundHttpDeliveryAdapter(
+        scope=HandlerExecutionScope(
+            tenant_id="ten_01",
+            run_id="wf_run_oneway",
+            step_run_id="wf_step_oneway",
+            handler_id="ip.deliver_mapped_record",
+            trace_id="ip_trc_oneway",
+            correlation_id="SRC-ONEWAY-1",
+            resource_scope_id="conn_target_sink",
+            idempotency_key="idem_oneway_1",
+        ),
+        http_client=cast(AsyncShttpClient, fake_http),
+        auth_resolver=AuthStrategyResolver(),
+        ledger=ledger,
+        runtime_config_registry=None,
+        db_router=None,
+        cp_uow_factory=None,
+        cipher=None,
+        token_refresh_lock=None,
+        token_refresher=None,
+        credentials_resolver=_FakeCredentialsResolver(creds),
+        payload={"source_id": "SRC-ONEWAY-1", "causation_depth": 0},
+    )
+
+    result = await adapter.upsert("/orders", {"code": "ORD-ONEWAY"})
+
+    assert result.external_id == "EXT-ONEWAY-1"
+    assert len(uow_provider.inbound_repo.batches) == 0
+
+
+@pytest.mark.asyncio
+async def test_outbound_http_delivery_suppresses_return_leg_at_max_causation_depth() -> None:
+    timeline: list[str] = []
+    uow_provider = _RecordingDataPlaneUowProvider(timeline)
+    ledger = OutboundDeliveryLedgerService(
+        dp_uow_provider=cast(IpDataPlaneUnitOfWorkProviderPort, uow_provider)
+    )
+    fake_http = _FakeShttpClient(
+        timeline=timeline,
+        uow_provider=uow_provider,
+        responses=[httpx.Response(200, json={"id": "EXT-LOOP-1"})],
+    )
+    creds = ResolvedConnectionCredentialsDTO(
+        tenant_id="ten_01",
+        connection_id="conn_target_sink",
+        app_id="http",
+        auth_type=AuthType.NO_AUTH,
+        public_config={"base_url": "https://dest.example.com/api"},
+        credentials={},
+    )
+    adapter = OutboundHttpDeliveryAdapter(
+        scope=HandlerExecutionScope(
+            tenant_id="ten_01",
+            run_id="wf_run_04",
+            step_run_id="wf_step_04",
+            handler_id="ip.deliver_mapped_record",
+            trace_id="ip_trc_loop",
+            correlation_id="SRC-LOOP-1",
+            resource_scope_id="conn_target_sink",
+            idempotency_key="idem_loop_1",
+        ),
+        http_client=cast(AsyncShttpClient, fake_http),
+        auth_resolver=AuthStrategyResolver(),
+        ledger=ledger,
+        runtime_config_registry=None,
+        db_router=None,
+        cp_uow_factory=None,
+        cipher=None,
+        token_refresh_lock=None,
+        token_refresher=None,
+        credentials_resolver=_FakeCredentialsResolver(creds),
+        payload={"source_id": "SRC-LOOP-1", "causation_depth": DEFAULT_MAX_CAUSATION_DEPTH},
+        max_causation_depth=DEFAULT_MAX_CAUSATION_DEPTH,
+        return_leg_policy=SUCCESS_RETURN_LEG_POLICY,
+    )
+
+    result = await adapter.upsert("/orders", {"code": "ORD-LOOP"})
+
+    assert result.external_id == "EXT-LOOP-1"
+    assert len(uow_provider.inbound_repo.batches) == 0
+
+
+@pytest.mark.asyncio
+async def test_entity_map_gem_adapter_links_source_to_destination_promoting_unmatched_row() -> None:
+    timeline: list[str] = []
+    uow_provider = _RecordingDataPlaneUowProvider(timeline)
+    unmatched = GlobalEntityMap.create(
+        tenant_id="ten_01",
+        trace_id="ip_trc_src",
+        entity_domain="canonical.record",
+        canonical_id="ip_norm_101",
+        source_connection_id="conn_src_a",
+        source_entity_id="SRC-101",
+        natural_key="NK-101",
+    )
+    await uow_provider.entity_map_repo.save(unmatched)
+
+    gem_adapter = EntityMapGemClientAdapter(
+        scope=HandlerExecutionScope(
+            tenant_id="ten_01",
+            run_id="wf_run_gem",
+            step_run_id="wf_step_gem",
+            handler_id="solution.custom_sync",
+            trace_id="ip_trc_gem",
+            resource_scope_id="conn_dest_b",
+        ),
+        payload={"source_connection_id": "conn_src_a"},
+        dp_uow_provider=cast(IpDataPlaneUnitOfWorkProviderPort, uow_provider),
+    )
+
+    gem_id = await gem_adapter.link(
+        "canonical.record",
+        "SRC-101",
+        "DEST-DOC-999",
+    )
+
+    assert gem_id == unmatched.id
+    expected_lock = format_gem_lock_key(
+        "ten_01", "canonical.record", "conn_src_a", "SRC-101", "conn_dest_b"
+    )
+    assert expected_lock in uow_provider.acquired_locks
+    assert len(uow_provider.entity_map_repo.saved) == 1
+    persisted = uow_provider.entity_map_repo.saved[0]
+    assert persisted.canonical_id == "ip_norm_101"
+    assert persisted.dest_connection_id == "conn_dest_b"
+    assert persisted.dest_entity_id == "DEST-DOC-999"
+    assert persisted.match_status is GemMatchStatus.AUTO_MATCHED
+    assert any(
+        isinstance(ev, GemMappingResolvedEvent)
+        for ev in uow_provider.entity_map_repo.emitted_events
+    )
+    resolved_dest = await gem_adapter.get_id("canonical.record", "SRC-101")
+    assert resolved_dest == "DEST-DOC-999"
+
+
+@pytest.mark.asyncio
+async def test_promote_or_create_gem_link_inherits_canonical_id_on_multi_target_fanout() -> None:
+    repo = _RecordingEntityMapRepo()
+    first_target = GlobalEntityMap.create(
+        tenant_id="ten_01",
+        trace_id="ip_trc_1",
+        entity_domain="canonical.record",
+        canonical_id="ip_norm_fanout_1",
+        source_connection_id="conn_src_a",
+        source_entity_id="SRC-500",
+        dest_connection_id="conn_dest_1",
+        dest_entity_id="DEST-1-500",
+        natural_key="NK-500",
+    )
+    await repo.save(first_target)
+
+    second_target = await promote_or_create_gem_link(
+        cast(GlobalEntityMapRepositoryPort, repo),
+        tenant_id="ten_01",
+        entity_domain="canonical.record",
+        source_connection_id="conn_src_a",
+        source_entity_id="SRC-500",
+        dest_connection_id="conn_dest_2",
+        dest_entity_id="DEST-2-500",
+        trace_id="ip_trc_2",
+    )
+
+    assert second_target.id != first_target.id
+    assert second_target.canonical_id == "ip_norm_fanout_1"
+    assert second_target.natural_key == "NK-500"
+    assert second_target.dest_connection_id == "conn_dest_2"
+    assert second_target.dest_entity_id == "DEST-2-500"
+
+
+class _RotatingCredentialsResolver(ConnectionCredentialsResolverPort):
+    def __init__(
+        self,
+        initial: ResolvedConnectionCredentialsDTO,
+        rotated: ResolvedConnectionCredentialsDTO,
+    ) -> None:
+        self._initial = initial
+        self._rotated = rotated
+        self.policies: list[TokenRefreshPolicy] = []
+
+    async def resolve(
+        self,
+        *,
+        tenant_id: str,
+        connection_id: str,
+        refresh_policy: TokenRefreshPolicy = TokenRefreshPolicy.PROACTIVE_IF_EXPIRING,
+        stale_access_token: str | None = None,
+    ) -> ResolvedConnectionCredentialsDTO:
+        _ = (tenant_id, connection_id, stale_access_token)
+        self.policies.append(refresh_policy)
+        if refresh_policy is TokenRefreshPolicy.FORCE_ROTATION:
+            return self._rotated
+        return self._initial
+
+
+class _SequencedDestinationConnector:
+    def __init__(self, results: list[WriteResultDTO]) -> None:
+        self._results = list(results)
+        self.seen_tokens: list[str] = []
+
+    async def write_record(
+        self,
+        stream_name: str,
+        command: WriteRecordCommand,
+        public_config: JsonDict,
+        credentials: JsonDict,
+        *,
+        tenant_id: str,
+        connection_id: str,
+    ) -> WriteResultDTO:
+        _ = (stream_name, command, public_config, tenant_id, connection_id)
+        self.seen_tokens.append(str(credentials.get("access_token") or ""))
+        return self._results.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_outbound_connector_delivery_rotates_oauth_token_on_401() -> None:
+    timeline: list[str] = []
+    uow_provider = _RecordingDataPlaneUowProvider(timeline)
+    ledger = OutboundDeliveryLedgerService(
+        dp_uow_provider=cast(IpDataPlaneUnitOfWorkProviderPort, uow_provider)
+    )
+    fake_http = _FakeShttpClient(timeline=timeline, uow_provider=uow_provider)
+    connector = _SequencedDestinationConnector(
+        [
+            WriteResultDTO(
+                success=False,
+                record_id="SRC-401",
+                response_status_code=401,
+                error_message="Expired token",
+            ),
+            WriteResultDTO(
+                success=True,
+                record_id="SRC-401",
+                destination_id="DEST-401-OK",
+                response_status_code=200,
+                response_body={"destination_id": "DEST-401-OK"},
+            ),
+        ]
+    )
+    resolver = _RotatingCredentialsResolver(
+        initial=ResolvedConnectionCredentialsDTO(
+            tenant_id="ten_01",
+            connection_id="conn_native_oauth",
+            app_id="native_oauth",
+            auth_type=AuthType.OAUTH2,
+            public_config={},
+            credentials={"access_token": "stale_tok"},
+        ),
+        rotated=ResolvedConnectionCredentialsDTO(
+            tenant_id="ten_01",
+            connection_id="conn_native_oauth",
+            app_id="native_oauth",
+            auth_type=AuthType.OAUTH2,
+            public_config={},
+            credentials={"access_token": "fresh_tok"},
+        ),
+    )
+    adapter = OutboundHttpDeliveryAdapter(
+        scope=HandlerExecutionScope(
+            tenant_id="ten_01",
+            run_id="wf_run_401",
+            step_run_id="wf_step_401",
+            handler_id="ip.deliver_mapped_record",
+            trace_id="ip_trc_401",
+            correlation_id="SRC-401",
+            resource_scope_id="conn_native_oauth",
+            idempotency_key="idem_401",
+        ),
+        http_client=cast(AsyncShttpClient, fake_http),
+        auth_resolver=AuthStrategyResolver(),
+        ledger=ledger,
+        runtime_config_registry=None,
+        db_router=None,
+        cp_uow_factory=None,
+        cipher=None,
+        token_refresh_lock=None,
+        token_refresher=None,
+        credentials_resolver=resolver,
+        connectors={"native_oauth": cast(DestinationConnectorPort, connector)},
+    )
+
+    result = await adapter.upsert("/records", {"code": "R-401"})
+
+    assert result.status_code == 200
+    assert result.external_id == "DEST-401-OK"
+    assert connector.seen_tokens == ["stale_tok", "fresh_tok"]
+    assert resolver.policies == [
+        TokenRefreshPolicy.PROACTIVE_IF_EXPIRING,
+        TokenRefreshPolicy.FORCE_ROTATION,
+    ]

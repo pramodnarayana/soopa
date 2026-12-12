@@ -54,7 +54,7 @@ from ip.engine.domain.stitch.filter_predicate import (
     FilterPredicate,
 )
 from ip.engine.domain.stitch.routing_decision import StitchRoutingOutcome
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 from ip.engine.ports.outbound.handler_ports import DeliveryResult
 from ip.solutions.bootstrap import create_solution_data_plane_uow
 from ip.solutions.domains.energy.canonical import EnergyEntityType
@@ -100,7 +100,14 @@ class _RecordingAsyncHttpClient(AsyncHttpClientPort):
             return self._responses.pop(0)
         return DeliveryResult(external_id=default_external_id, status_code=200)
 
-    async def upsert(self, path: str, body: JsonDict) -> DeliveryResult:
+    async def upsert(
+        self,
+        path: str,
+        body: JsonDict,
+        *,
+        response_id_path: str | None = None,
+    ) -> DeliveryResult:
+        _ = response_id_path
         self._sink.append({"method": "POST", "path": path, "body": dict(body)})
         return self._next_result(f"ext_{len(self._sink)}")
 
@@ -216,10 +223,14 @@ async def test_postgres_energy_mdm_hes_extract_fans_out_across_three_vendors(
         Stitch(
             id="ip_stch_pg_mdm_hes_extract",
             tenant_id=seeded_ip_tenant,
+            blueprint_id=EnergyHandlerId.MDM_HES_EXTRACT.value,
             canonical_event_type=EnergyEventType.COMMAND_MDM_HES_EXTRACT.value,
-            target_workflow_id=EnergyHandlerId.MDM_HES_EXTRACT.value,
+            bindings={
+                "mdm": ("ip_conn_mdm_01",),
+                "hes_sources": ("ip_conn_001", "ip_conn_002", "ip_conn_003"),
+            },
             idempotency_key_field="correlation_id",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
 
@@ -306,14 +317,14 @@ async def test_postgres_energy_intervals_condition_filters_then_publishes_to_kaf
         Stitch(
             id="ip_stch_pg_intervals_kafka",
             tenant_id=seeded_ip_tenant,
-            canonical_event_type=EnergyEventType.INTERVALS_NORMALIZED.value,
-            target_workflow_id=EnergyHandlerId.PUBLISH_INTERVALS_KAFKA.value,
-            target_connection_id="ip_conn_kafka_mdm",
+            blueprint_id=EnergyHandlerId.DELIVER_GEAR2_BATCH_TO_MDM.value,
+            canonical_event_type="ip.interval_batch.processed",
+            bindings={"mdm": ("ip_conn_kafka_mdm",)},
             condition=ConditionGroup(
                 all=(FilterPredicate(field="valid_count", op=FilterOperator.GT, value=0),)
             ),
             idempotency_key_field="correlation_id",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
 
@@ -321,7 +332,7 @@ async def test_postgres_energy_intervals_condition_filters_then_publishes_to_kaf
     filtered_res = await dispatcher.execute(
         DispatchCanonicalEventToStitchesCommand(
             tenant_id=seeded_ip_tenant,
-            canonical_event_type=EnergyEventType.INTERVALS_NORMALIZED.value,
+            canonical_event_type="ip.interval_batch.processed",
             event_id="evt_empty_batch",
             payload={
                 "correlation_id": "corr_empty_batch",
@@ -340,7 +351,7 @@ async def test_postgres_energy_intervals_condition_filters_then_publishes_to_kaf
     matched_res = await dispatcher.execute(
         DispatchCanonicalEventToStitchesCommand(
             tenant_id=seeded_ip_tenant,
-            canonical_event_type=EnergyEventType.INTERVALS_NORMALIZED.value,
+            canonical_event_type="ip.interval_batch.processed",
             event_id="evt_valid_batch",
             payload={
                 "correlation_id": "corr_valid_batch",
@@ -405,22 +416,22 @@ async def test_postgres_energy_outage_restored_handler_suppresses_delayed_escala
         Stitch(
             id="ip_stch_pg_outage_detected",
             tenant_id=seeded_ip_tenant,
+            blueprint_id=EnergyHandlerId.HANDLE_OUTAGE_DETECTED.value,
             canonical_event_type=EnergyEventType.OUTAGE_DETECTED.value,
-            target_workflow_id=EnergyHandlerId.HANDLE_OUTAGE_DETECTED.value,
-            target_connection_id=conn_id,
+            bindings={"source": (conn_id,)},
             idempotency_key_field="outage_id",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
     catalog.register_stitch(
         Stitch(
             id="ip_stch_pg_outage_restored",
             tenant_id=seeded_ip_tenant,
+            blueprint_id=EnergyHandlerId.HANDLE_OUTAGE_RESTORED.value,
             canonical_event_type=EnergyEventType.OUTAGE_RESTORED.value,
-            target_workflow_id=EnergyHandlerId.HANDLE_OUTAGE_RESTORED.value,
-            target_connection_id=conn_id,
+            bindings={"source": (conn_id,)},
             idempotency_key_field="outage_id",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
 
@@ -557,11 +568,11 @@ async def test_postgres_energy_outage_delayed_escalation_alerts_when_open(
         Stitch(
             id="ip_stch_pg_outage_open",
             tenant_id=seeded_ip_tenant,
+            blueprint_id=EnergyHandlerId.HANDLE_OUTAGE_DETECTED.value,
             canonical_event_type=EnergyEventType.OUTAGE_DETECTED.value,
-            target_workflow_id=EnergyHandlerId.HANDLE_OUTAGE_DETECTED.value,
-            target_connection_id=conn_id,
+            bindings={"source": (conn_id,)},
             idempotency_key_field="outage_id",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
 
@@ -641,10 +652,10 @@ async def test_postgres_energy_meter_reading_erp_sync_enriches_service_point(
         Stitch(
             id="ip_stch_pg_reading_erp",
             tenant_id=seeded_ip_tenant,
+            blueprint_id=EnergyHandlerId.SYNC_METER_READING_ERP.value,
             canonical_event_type=EnergyEntityType.MDM_METER_READING.value,
-            target_workflow_id=EnergyHandlerId.SYNC_METER_READING_ERP.value,
-            target_connection_id="ip_conn_erp_sap",
-            is_active=True,
+            bindings={"destination": ("ip_conn_erp_sap",)},
+            status=StitchStatus.ACTIVE,
         )
     )
 
@@ -715,9 +726,10 @@ async def test_postgres_energy_dispatch_hes_slice_retries_on_429_then_succeeds(
         Stitch(
             id="ip_stch_pg_slice_429",
             tenant_id=seeded_ip_tenant,
+            blueprint_id=EnergyHandlerId.DISPATCH_HES_SLICE.value,
             canonical_event_type="command.single_hes_slice",
-            target_workflow_id=EnergyHandlerId.DISPATCH_HES_SLICE.value,
-            is_active=True,
+            bindings={"hes_sources": ("ip_conn_itron_1",)},
+            status=StitchStatus.ACTIVE,
         )
     )
 
@@ -786,9 +798,10 @@ async def test_postgres_worker_tick_reaps_expired_lease_for_recovery(
         Stitch(
             id="ip_stch_pg_reap",
             tenant_id=seeded_ip_tenant,
+            blueprint_id=EnergyHandlerId.DISPATCH_HES_SLICE.value,
             canonical_event_type="command.reap_test_slice",
-            target_workflow_id=EnergyHandlerId.DISPATCH_HES_SLICE.value,
-            is_active=True,
+            bindings={"hes_sources": ("ip_conn_itron_1",)},
+            status=StitchStatus.ACTIVE,
         )
     )
 

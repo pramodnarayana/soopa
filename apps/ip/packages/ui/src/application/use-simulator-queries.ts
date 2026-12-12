@@ -11,11 +11,28 @@ import type { DiscoveredCatalog } from '../domain/connection';
 import type {
   CreateSimulatorEntityInput,
   SimulatePushInput,
+  SimulatorCanonicalPreset,
   SimulatorEntity,
   UpdateSimulatorEntityInput,
 } from '../domain/simulator';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
 import { ipQueryKeys } from './query-keys';
+
+export function useSimulatorCanonicalPresetsQuery(
+  connectionId: string | null | undefined,
+  enabled: boolean = true,
+): PlatformResultQueryView<readonly SimulatorCanonicalPreset[]> {
+  const { tenantId, repositories } = useIpWorkspace();
+  const resolvedConnectionId = connectionId?.trim() ?? '';
+  const query = useQuery({
+    queryKey: ipQueryKeys.simulator.canonicalPresets(tenantId, resolvedConnectionId),
+    queryFn: ({ signal }) =>
+      repositories.simulator.listCanonicalPresets(tenantId, resolvedConnectionId, signal),
+    enabled: Boolean(tenantId && resolvedConnectionId && enabled),
+    staleTime: 5 * 60 * 1000,
+  });
+  return projectPlatformResultQuery(query);
+}
 
 export function useSimulatorEntitiesQuery(
   connectionId: string | null | undefined,

@@ -1,33 +1,27 @@
-"""Use case for registering or updating a Stitch for a tenant."""
+"""Use case for creating a tenant Stitch activation from a PUBLIC Workflow Blueprint."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 import structlog
-from identity.domain.identity_context import PLATFORM_TENANT_ID
-from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
 from seedwork.domain.types import JsonDict
 from seedwork.utils import generate_id
-from structlog.typing import FilteringBoundLogger
 
 from ip.engine.application.use_cases.stitch.responses import StitchSummaryDTO, to_stitch_dto
 from ip.engine.application.use_cases.stitch.validation import (
-    validate_built_in_mapped_delivery_requirements,
+    resolve_and_validate_trigger_in_uow,
+    resolve_public_blueprint,
     validate_mapping_spec_in_uow,
-    validate_target_connection_in_uow,
+    validate_stitch_bindings_in_uow,
 )
 from ip.engine.domain.enums import IpIdPrefix
-from ip.engine.domain.exceptions import (
-    HandlerNotFoundError,
-    InvalidConnectionConfigError,
-    IpError,
-    IpErrorCode,
-    Result,
-)
+from ip.engine.domain.exceptions import IpError, IpErrorCode, Result
 from ip.engine.domain.stitch.filter_predicate import ConditionGroup, StitchCondition
-from ip.engine.domain.stitch.stitch import Stitch
-from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchCatalogRegistryPort
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus, normalize_bindings
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
+from ip.engine.ports.outbound.catalog_registry_port import CatalogRegistryPort
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -35,36 +29,33 @@ logger = structlog.get_logger(__name__)
 
 @dataclass(frozen=True)
 class RegisterStitchCommand:
-    """Command to register or update a Stitch for a tenant."""
+    """Command to create a new tenant Stitch activation for a PUBLIC Blueprint."""
 
     tenant_id: str
-    canonical_event_type: str
-    target_workflow_id: str
+    blueprint_id: str
     name: str = ""
     description: str = ""
-    target_connection_id: str | None = None
+    bindings: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    source_connection_entity_id: str | None = None
     mapping_spec_id: str | None = None
-    stitch_id: str | None = None
     condition: JsonDict | None = None
-    is_active: bool = True
-    idempotency_key_field: str = ""
-    concurrency_key_field: str = ""
-    linked_stitch_id: str | None = None
+    config: JsonDict = field(default_factory=dict)
+    status: StitchStatus = StitchStatus.ACTIVE
 
 
 class RegisterStitchUseCase:
-    """Validates and persists a Stitch connecting a Canonical Event to an automated handler."""
+    """Validates and persists a tenant Stitch activation strictly in Control Plane PostgreSQL."""
 
     def __init__(
         self,
         *,
-        stitch_catalog: StitchCatalogRegistryPort,
-        handler_registry: HandlerRegistryPort,
-        uow: IpControlPlaneUnitOfWorkPort | None = None,
+        uow: IpControlPlaneUnitOfWorkPort,
+        blueprint_registry: BlueprintRegistryPort,
+        catalog_registry: CatalogRegistryPort | None = None,
     ) -> None:
-        self._stitch_catalog = stitch_catalog
-        self._handler_registry = handler_registry
         self._uow = uow
+        self._blueprint_registry = blueprint_registry
+        self._catalog_registry = catalog_registry
 
     @staticmethod
     def _parse_condition(raw: JsonDict) -> Result[StitchCondition, IpError]:
@@ -80,182 +71,28 @@ class RegisterStitchUseCase:
             )
         return Result.ok(parsed.unwrap())
 
-    @staticmethod
-    async def _validate_references_in_uow(
-        uow: IpControlPlaneUnitOfWorkPort,
-        *,
-        tenant_id: str,
-        canonical_event_type: str,
-        target_workflow_id: str,
-        target_connection_id: str | None,
-        mapping_spec_id: str | None,
-    ) -> Result[None, IpError]:
-        built_in_res = validate_built_in_mapped_delivery_requirements(
-            target_workflow_id=target_workflow_id,
-            target_connection_id=target_connection_id,
-            mapping_spec_id=mapping_spec_id,
-        )
-        if built_in_res.is_err:
-            return built_in_res
-        if target_connection_id is not None:
-            conn_res = await validate_target_connection_in_uow(
-                uow,
-                tenant_id=tenant_id,
-                target_connection_id=target_connection_id,
-            )
-            if conn_res.is_err:
-                return conn_res
-        if mapping_spec_id is not None:
-            spec_res = await validate_mapping_spec_in_uow(
-                uow,
-                tenant_id=tenant_id,
-                mapping_spec_id=mapping_spec_id,
-                canonical_event_type=canonical_event_type,
-                target_connection_id=target_connection_id,
-            )
-            if spec_res.is_err:
-                return spec_res
-        return Result.ok(None)
-
-    @staticmethod
-    async def _check_collision_in_uow(
-        uow: IpControlPlaneUnitOfWorkPort,
-        *,
-        stitch_id: str,
-        tenant_id: str,
-        bound: FilteringBoundLogger,
-    ) -> Result[None, IpError]:
-        existing = await uow.stitches.get_by_id_global(stitch_id=stitch_id)
-        if (
-            existing is not None
-            and existing.tenant_id != tenant_id
-            and existing.tenant_id != PLATFORM_TENANT_ID
-        ):
-            bound.error(
-                "register_stitch.cross_tenant_collision",
-                existing_tenant_id=existing.tenant_id,
-            )
-            return Result.err(
-                IpError(
-                    code=IpErrorCode.VALIDATION_FAILED,
-                    message=f"Stitch '{stitch_id}' already exists and belongs to another tenant.",
-                    http_status=409,
-                    details={"stitch_id": stitch_id, "tenant_id": tenant_id},
-                )
-            )
-        return Result.ok(None)
-
-    def _check_collision_in_catalog(
-        self,
-        *,
-        stitch_id: str,
-        tenant_id: str,
-        bound: FilteringBoundLogger,
-    ) -> Result[None, IpError]:
-        existing_in_mem = self._stitch_catalog.find_any_stitch_by_id(stitch_id=stitch_id)
-        if (
-            existing_in_mem is not None
-            and existing_in_mem.tenant_id != tenant_id
-            and existing_in_mem.tenant_id != PLATFORM_TENANT_ID
-        ):
-            bound.error(
-                "register_stitch.cross_tenant_collision",
-                existing_tenant_id=existing_in_mem.tenant_id,
-            )
-            return Result.err(
-                IpError(
-                    code=IpErrorCode.VALIDATION_FAILED,
-                    message=f"Stitch '{stitch_id}' already exists and belongs to another tenant.",
-                    http_status=409,
-                    details={"stitch_id": stitch_id, "tenant_id": tenant_id},
-                )
-            )
-        return Result.ok(None)
-
-    async def _persist_stitch(
-        self,
-        *,
-        stitch: Stitch,
-        explicit_stitch_id: str | None,
-        bound: FilteringBoundLogger,
-    ) -> Result[None, IpError]:
-        if self._uow is not None:
-            async with self._uow:
-                if explicit_stitch_id is not None:
-                    collision_res = await self._check_collision_in_uow(
-                        self._uow,
-                        stitch_id=stitch.id,
-                        tenant_id=stitch.tenant_id,
-                        bound=bound,
-                    )
-                    if collision_res.is_err:
-                        await self._uow.rollback()
-                        return Result.err(collision_res.unwrap_err())
-                ref_res = await self._validate_references_in_uow(
-                    self._uow,
-                    tenant_id=stitch.tenant_id,
-                    canonical_event_type=stitch.canonical_event_type,
-                    target_workflow_id=stitch.target_workflow_id,
-                    target_connection_id=stitch.target_connection_id,
-                    mapping_spec_id=stitch.mapping_spec_id,
-                )
-                if ref_res.is_err:
-                    await self._uow.rollback()
-                    return Result.err(ref_res.unwrap_err())
-                await self._uow.stitches.save(stitch)
-                await self._uow.commit()
-            return Result.ok(None)
-        built_in_res = validate_built_in_mapped_delivery_requirements(
-            target_workflow_id=stitch.target_workflow_id,
-            target_connection_id=stitch.target_connection_id,
-            mapping_spec_id=stitch.mapping_spec_id,
-        )
-        if built_in_res.is_err:
-            return built_in_res
-        if explicit_stitch_id is not None:
-            return self._check_collision_in_catalog(
-                stitch_id=stitch.id,
-                tenant_id=stitch.tenant_id,
-                bound=bound,
-            )
-        return Result.ok(None)
-
     async def execute(self, command: RegisterStitchCommand) -> Result[StitchSummaryDTO, IpError]:
-        target_wf_id = command.target_workflow_id.strip()
+        blueprint_id = command.blueprint_id.strip()
         bound = logger.bind(
             tenant_id=command.tenant_id,
-            target_workflow_id=target_wf_id,
-            canonical_event_type=command.canonical_event_type,
+            blueprint_id=blueprint_id,
+            status=command.status.value,
         )
         bound.info("register_stitch.received")
 
-        if not command.canonical_event_type.strip():
-            bound.error("register_stitch.empty_event_type")
-            return Result.err(
-                InvalidConnectionConfigError(
-                    field_name="canonical_event_type",
-                    message="canonical_event_type must not be empty.",
-                )
-            )
+        blueprint_res = resolve_public_blueprint(self._blueprint_registry, blueprint_id)
+        if blueprint_res.is_err:
+            err = blueprint_res.unwrap_err()
+            bound.error("register_stitch.blueprint_rejected", error_code=err.code.value)
+            return Result.err(err)
+        blueprint = blueprint_res.unwrap()
 
-        if not target_wf_id:
-            bound.error("register_stitch.empty_target_workflow_id")
-            return Result.err(
-                InvalidConnectionConfigError(
-                    field_name="target_workflow_id",
-                    message="target_workflow_id must not be empty.",
-                )
-            )
-
-        handler_res = self._handler_registry.get(target_wf_id)
-        if handler_res.is_err:
-            bound.error("register_stitch.handler_not_found")
-            return Result.err(HandlerNotFoundError.for_id(target_wf_id))
-
-        explicit_stitch_id = (
-            command.stitch_id.strip() if command.stitch_id and command.stitch_id.strip() else None
-        )
-        stitch_id = explicit_stitch_id or generate_id(IpIdPrefix.STITCH.value)
+        config_res = blueprint.validate_config(command.config)
+        if config_res.is_err:
+            err = config_res.unwrap_err()
+            bound.error("register_stitch.invalid_config", error_code=err.code.value)
+            return Result.err(err)
+        validated_config = config_res.unwrap()
 
         parsed_condition: StitchCondition | None = None
         if command.condition is not None:
@@ -264,40 +101,74 @@ class RegisterStitchUseCase:
                 return Result.err(cond_res.unwrap_err())
             parsed_condition = cond_res.unwrap()
 
-        clean_target_conn = (
-            command.target_connection_id.strip()
-            if command.target_connection_id and command.target_connection_id.strip()
-            else None
-        )
+        normalized_bindings = normalize_bindings(command.bindings)
         clean_mapping_spec = (
             command.mapping_spec_id.strip()
             if command.mapping_spec_id and command.mapping_spec_id.strip()
             else None
         )
-        stitch = Stitch(
-            id=stitch_id,
-            tenant_id=command.tenant_id,
-            canonical_event_type=command.canonical_event_type.strip(),
-            target_workflow_id=target_wf_id,
-            name=command.name.strip(),
-            description=command.description.strip(),
-            target_connection_id=clean_target_conn,
-            mapping_spec_id=clean_mapping_spec,
-            condition=parsed_condition,
-            is_active=command.is_active,
-            idempotency_key_field=command.idempotency_key_field,
-            concurrency_key_field=command.concurrency_key_field,
-            linked_stitch_id=command.linked_stitch_id,
-        )
-        stitch.record_registered()
-        persist_res = await self._persist_stitch(
-            stitch=stitch,
-            explicit_stitch_id=explicit_stitch_id,
-            bound=bound,
-        )
-        if persist_res.is_err:
-            return Result.err(persist_res.unwrap_err())
-        self._stitch_catalog.register_stitch(stitch)
+
+        async with self._uow:
+            bindings_res = await validate_stitch_bindings_in_uow(
+                self._uow,
+                tenant_id=command.tenant_id,
+                blueprint=blueprint,
+                bindings=normalized_bindings,
+                target_status=command.status,
+                catalog_registry=self._catalog_registry,
+            )
+            if bindings_res.is_err:
+                await self._uow.rollback()
+                return Result.err(bindings_res.unwrap_err())
+
+            trigger_res = await resolve_and_validate_trigger_in_uow(
+                self._uow,
+                tenant_id=command.tenant_id,
+                blueprint=blueprint,
+                source_connection_entity_id=command.source_connection_entity_id,
+                target_status=command.status,
+            )
+            if trigger_res.is_err:
+                await self._uow.rollback()
+                return Result.err(trigger_res.unwrap_err())
+            trigger = trigger_res.unwrap()
+
+            if clean_mapping_spec is not None:
+                spec_res = await validate_mapping_spec_in_uow(
+                    self._uow,
+                    tenant_id=command.tenant_id,
+                    blueprint=blueprint,
+                    mapping_spec_id=clean_mapping_spec,
+                    canonical_event_type=trigger.canonical_event_type,
+                    bindings=normalized_bindings,
+                )
+                if spec_res.is_err:
+                    await self._uow.rollback()
+                    return Result.err(spec_res.unwrap_err())
+
+            stitch = Stitch(
+                id=generate_id(IpIdPrefix.STITCH.value),
+                tenant_id=command.tenant_id,
+                blueprint_id=blueprint.id,
+                blueprint_version=blueprint.version,
+                canonical_event_type=trigger.canonical_event_type,
+                status=command.status,
+                name=command.name.strip() or blueprint.name,
+                description=command.description.strip(),
+                bindings=normalized_bindings,
+                source_connection_entity_id=trigger.source_connection_entity_id,
+                source_canonical_type=trigger.source_canonical_type,
+                mapping_spec_id=clean_mapping_spec,
+                condition=parsed_condition,
+                config=validated_config,
+                idempotency_key_field=trigger.idempotency_key_field,
+                concurrency_key_field=trigger.concurrency_key_field,
+                event_routes=trigger.event_routes,
+            )
+            stitch.record_registered()
+            await self._uow.stitches.save(stitch)
+            await self._uow.commit()
+
         bound.info("register_stitch.completed", stitch_id=stitch.id)
         return Result.ok(to_stitch_dto(stitch))
 

@@ -31,6 +31,18 @@ export type PushCadenceModeValue = (typeof PushCadenceMode)[keyof typeof PushCad
 
 export type SimulatorBlueprintJson = JsonRecord | readonly unknown[];
 
+export interface SimulatorCanonicalPreset {
+  readonly canonicalType: string;
+  readonly displayName: string;
+  readonly domain: string;
+  readonly tableName: string;
+  readonly streamName: string;
+  readonly primaryKey: string;
+  readonly cursorField: string;
+  readonly description: string;
+  readonly samplePayload: JsonRecord;
+}
+
 export interface SimulatorEntity {
   readonly id: string;
   readonly tenantId: string;

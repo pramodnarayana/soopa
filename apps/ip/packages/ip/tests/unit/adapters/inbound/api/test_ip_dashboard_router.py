@@ -9,6 +9,7 @@ from types import TracebackType
 
 import pytest
 from fastapi import FastAPI, Request, Response
+from helpers.pdp_fakes import wire_test_pdp_runtime
 from httpx import ASGITransport, AsyncClient
 from identity.domain.constants import ActorType, AuthzEffect, AuthzReasonCode
 from identity.domain.dtos import AuthzDecision, AuthzRequest, PrincipalContext
@@ -248,6 +249,13 @@ async def test_dashboard_router_returns_403_when_capability_missing() -> None:
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_tenant_repository] = lambda: _StubTenantRepo()
+    principal = wire_test_pdp_runtime(
+        app,
+        user_id="usr_dash",
+        tenant_id="ten_01",
+        capabilities=(IpPermission.IP_FLOWS_READ.value,),
+        attach_principal_middleware=False,
+    )
 
     @app.middleware("http")
     async def _attach_identity(
@@ -255,6 +263,7 @@ async def test_dashboard_router_returns_403_when_capability_missing() -> None:
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
         request.state.identity = _identity_with(IpPermission.IP_FLOWS_READ.value)
+        request.state.principal = principal
         return await call_next(request)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

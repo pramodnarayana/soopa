@@ -14,8 +14,6 @@ import { DailyCompletenessRibbonPanel } from '../presentation/intervals/DailyCom
 import { IpIntervalStreamsPage } from '../presentation/intervals/IpIntervalStreamsPage';
 import { IpOverviewPage } from '../presentation/overview/IpOverviewPage';
 import { NormalizedEntityDataTable } from '../presentation/records/NormalizedEntityDataTable';
-import { RecordEntityStageView } from '../presentation/records/RecordEntityStageView';
-import { parseEntityRecordSummary } from '../presentation/records/record-detail-utils';
 import { DestinationSchemaSheet } from '../presentation/stitch-mapper/DestinationSchemaSheet';
 import { IpStitchRunPage } from '../presentation/stitches/IpStitchRunPage';
 import { IpTracesTimelinePage } from '../presentation/traces/IpTracesTimelinePage';
@@ -31,7 +29,6 @@ import {
   SEED_SERVICE_DATE,
   SEED_STITCH_RUN,
   SEED_TENANT_ID,
-  SEED_TRACE,
   SEED_TRACE_ID,
 } from '../testing';
 
@@ -87,9 +84,10 @@ function renderWorkspace(ui: React.ReactElement, harness = createInMemoryIpWorks
 }
 
 describe('Connections with entities sync interactive flows', () => {
-  it('filters entities, opens mapper, resets checkpoint, removes entity in ConnectionEntitiesSyncTab', async () => {
+  it('filters entities, toggles active switch, resets checkpoint, removes entity in ConnectionEntitiesSyncTab', async () => {
     const user = userEvent.setup();
     const harness = createInMemoryIpWorkspaceSeed();
+    const updateSpy = vi.spyOn(harness.repositories.entities, 'updateEntity');
     const resetSpy = vi.spyOn(harness.repositories.entities, 'resetCheckpoint');
     const removeSpy = vi.spyOn(harness.repositories.entities, 'removeEntity');
 
@@ -97,40 +95,48 @@ describe('Connections with entities sync interactive flows', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       harness,
     );
 
-    await screen.findByText('records_alpha');
+    await screen.findByRole('button', { name: /Inspect records_alpha/i }, { timeout: 5000 });
 
     const searchInput = screen.getByLabelText(/Search subscribed entities/i);
     await user.type(searchInput, 'records_alpha');
     await user.clear(searchInput);
 
-    const stitchBtn = screen.getByRole('button', {
-      name: /Stitch and map fields for records_alpha/i,
+    const activeSwitch = screen.getByRole('switch', {
+      name: /Toggle sync for records_alpha/i,
     });
-    await user.click(stitchBtn);
-    expect(harness.navigation.visited.some((v) => v.includes('/stitches/mapper'))).toBe(true);
+    await user.click(activeSwitch);
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(SEED_TENANT_ID, SEED_CONNECTION_ID, 'records_alpha', {
+        isEnabled: false,
+      });
+    });
 
-    const resetBtn = screen.getByRole('button', { name: /^Reset$/i });
-    await user.click(resetBtn);
+    const moreMenuBtn = screen.getByRole('button', {
+      name: /More actions for records_alpha/i,
+    });
+    await user.click(moreMenuBtn);
+    const resetItem = await screen.findByRole('menuitem', { name: /Reset Checkpoint/i });
+    await user.click(resetItem);
     const confirmReset = await screen.findByRole('button', { name: /Reset Checkpoint/i });
     await user.click(confirmReset);
     await waitFor(() => {
       expect(resetSpy).toHaveBeenCalledTimes(1);
     });
 
-    const removeBtn = screen.getByRole('button', { name: /Remove records_alpha/i });
-    await user.click(removeBtn);
+    await user.click(screen.getByRole('button', { name: /More actions for records_alpha/i }));
+    const removeItem = await screen.findByRole('menuitem', { name: /Remove Entity/i });
+    await user.click(removeItem);
     const confirmRemove = await screen.findByRole('button', { name: /Remove Entity/i });
     await user.click(confirmRemove);
     await waitFor(() => {
       expect(removeSpy).toHaveBeenCalledTimes(1);
     });
-  });
+  }, 30000);
 
   it('saves updated connection name in ConnectionOverviewTab', async () => {
     const user = userEvent.setup();
@@ -208,27 +214,29 @@ describe('Traces timeline, waterfall stages, overview flows', () => {
     });
   });
 
-  it('switches across all 5 waterfall stage tabs on IpTraceWaterfallPage', async () => {
+  it('switches across Records tab with Pipeline Step Bar stages on IpTraceWaterfallPage', async () => {
     const user = userEvent.setup();
     const harness = createInMemoryIpWorkspaceSeed();
 
     renderWorkspace(<IpTraceWaterfallPage traceId={SEED_TRACE_ID} />, harness);
     await screen.findAllByText(/REC-77410/i);
+    expect(screen.getByText('Run Summary')).toBeTruthy();
+    expect(screen.getByText('Synced Records')).toBeTruthy();
 
-    await user.click(screen.getByRole('tab', { name: /Inbound/i }));
-    expect(screen.getByText(/Inbound ·/i)).toBeTruthy();
+    await user.click(screen.getByRole('tab', { name: /^Pipeline$/i }));
 
-    await user.click(screen.getByRole('tab', { name: /Replica/i }));
-    expect(screen.getByText(/Generation #/i)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /1\.\s*Inbound/i }));
+    expect(screen.getByText('Inbound Overview')).toBeTruthy();
+    expect(screen.getByText('Request')).toBeTruthy();
+    expect(screen.getByText('Response')).toBeTruthy();
 
-    await user.click(screen.getByRole('tab', { name: /Record/i }));
-    expect(screen.getByText(/Cross-System Identity Mappings/i)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /2\.\s*Stitch Routing/i }));
+    expect(screen.getByText('MATCHED')).toBeTruthy();
 
-    await user.click(screen.getByRole('tab', { name: /Stitch \/ Workflow/i }));
-    expect(screen.getByText(/Stitch \/ Workflow Timeline Events/i)).toBeTruthy();
-
-    await user.click(screen.getByRole('tab', { name: /Outbound/i }));
-    expect(screen.getByText(/Outbound Request/i)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /3\.\s*Outbound/i }));
+    expect(screen.getByText('Outbound Overview')).toBeTruthy();
+    expect(screen.getByText('Request')).toBeTruthy();
+    expect(screen.getByText('Response')).toBeTruthy();
   });
 
   it('navigates from IpOverviewPage stalled banner, failed KPI card, activity row action', async () => {
@@ -329,9 +337,9 @@ describe('Intervals, schema sheet, record views, stitch run page', () => {
     expect(onSelectFeeder).toHaveBeenCalledWith(null);
   });
 
-  it('renders workflow definition with steps on IpStitchRunPage', async () => {
+  it('renders pipeline steps on IpStitchRunPage', async () => {
     renderWorkspace(<IpStitchRunPage runId={SEED_STITCH_RUN.runId} />);
-    await screen.findByText(SEED_STITCH_RUN.workflowId);
+    await screen.findByText(/Validate Canonical Record/i);
     expect(screen.getByText(/All Step Runs/i)).toBeTruthy();
   });
 
@@ -360,49 +368,6 @@ describe('Intervals, schema sheet, record views, stitch run page', () => {
     expect(onApply).toHaveBeenCalledTimes(1);
   });
 
-  it('renders Document or JSON views of RecordEntityStageView without duplicating currency labels', () => {
-    const richRecord = {
-      ...SEED_TRACE.normalizedRecords[0]!,
-      canonicalData: {
-        invoiceNumber: 'INV-900',
-        total: 1250.5,
-        subtotal: 1150.5,
-        tax: 100,
-        currency: 'USD',
-        status: 'PAID',
-        customer: { name: 'Acme Utility', email: 'ops@acme.example' },
-        line_items: [{ sku: 'A-1', description: 'Smart Sensor', quantity: 2, amount: 625.25 }],
-      },
-    };
-    const summary = parseEntityRecordSummary(richRecord);
-
-    const saasView = renderWorkspace(
-      <RecordEntityStageView
-        record={richRecord}
-        entityName="Invoice"
-        summary={summary}
-        entityMappings={SEED_TRACE.entityMappings}
-        viewMode="saas"
-        onChangeViewMode={() => undefined}
-      />,
-    );
-    expect(screen.getByText(/INV-900/i)).toBeTruthy();
-    expect(screen.queryByText(/\$1,250\.50 USD/i)).toBeNull();
-    saasView.unmount();
-
-    renderWorkspace(
-      <RecordEntityStageView
-        record={richRecord}
-        entityName="Invoice"
-        summary={summary}
-        entityMappings={[]}
-        viewMode="json"
-        onChangeViewMode={() => undefined}
-      />,
-    );
-    expect(screen.getByText(/Canonical Payload Schema/i)).toBeTruthy();
-  });
-
   it('filters normalized records in NormalizedEntityDataTable', async () => {
     const user = userEvent.setup();
     renderWorkspace(
@@ -410,12 +375,14 @@ describe('Intervals, schema sheet, record views, stitch run page', () => {
         connectionId={SEED_CONNECTION_ID}
         streamName="records_alpha"
         primaryKey={['source_id']}
-        onOpenTrace={() => undefined}
       />,
     );
-    const tableSearch = await screen.findByPlaceholderText(/Search/i);
+    const tableSearch = (await screen.findByPlaceholderText(/Search/i)) as HTMLInputElement;
+    await waitFor(() => {
+      expect(tableSearch.disabled).toBe(false);
+    });
     await user.type(tableSearch, 'REC');
-    expect((tableSearch as HTMLInputElement).value).toBe('REC');
+    expect(tableSearch.value).toBe('REC');
     await user.clear(tableSearch);
   });
 });

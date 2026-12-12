@@ -35,12 +35,14 @@ import {
 } from '../../application/use-trace-queries';
 import { IpCapability } from '../../domain/capabilities';
 import { ReplayStage, type ReplayStageValue, TraceStatus } from '../../domain/enums';
+import { filterAuthorizedReplayStages } from '../../domain/replay/derive-replay-eligibility';
 import type { IpTracesSearchParams } from '../../domain/search-params';
 import type { IpTraceLineageItem } from '../../domain/trace';
 import { isReplayStageValue } from '../../domain/type-guards';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
-import { LayerTagBadge } from '../shared/FiveLayerStagePill';
+import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
+import { LayerTagBadge } from '../shared/LayerTagBadge';
 import {
   formatRelativeTimestamp,
   formatReplayStageLabel,
@@ -52,9 +54,12 @@ const STATUS_FILTER_ALL = 'ALL';
 const STATUS_OPTIONS: ReadonlyArray<{ readonly value: string; readonly label: string }> = [
   { value: STATUS_FILTER_ALL, label: 'All Statuses' },
   { value: TraceStatus.DELIVERED, label: 'Delivered' },
+  { value: TraceStatus.PROCESSED, label: 'Processed' },
+  { value: TraceStatus.NORMALIZED, label: 'Normalized' },
+  { value: TraceStatus.RETRY_SCHEDULED, label: 'Retry Scheduled' },
   { value: TraceStatus.FAILED, label: 'Failed' },
+  { value: TraceStatus.DEAD_LETTERED, label: 'Dead-Lettered' },
   { value: TraceStatus.REJECTED, label: 'Rejected' },
-  { value: TraceStatus.NORMALIZED, label: 'Processed' },
   { value: TraceStatus.REPLICATED, label: 'Staged' },
   { value: TraceStatus.INGESTED, label: 'Received' },
 ];
@@ -75,19 +80,23 @@ export interface IpTracesTimelinePageProps {
 
 function BulkReplayCommandBar({
   selectedTraceIds,
+  authorizedStages,
   onClearSelection,
   onProblem,
 }: {
   readonly selectedTraceIds: readonly string[];
+  readonly authorizedStages: readonly ReplayStageValue[];
   readonly onClearSelection: () => void;
   readonly onProblem: (problem: ApiProblem | null) => void;
 }) {
-  const [stage, setStage] = useState<ReplayStageValue>(ReplayStage.RETRY_DELIVER);
+  const [stageOverride, setStageOverride] = useState<ReplayStageValue | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const bulkMutation = useBulkReplayMutation();
+  const stage =
+    stageOverride && authorizedStages.includes(stageOverride) ? stageOverride : authorizedStages[0];
 
-  if (selectedTraceIds.length === 0) {
+  if (selectedTraceIds.length === 0 || !stage) {
     return null;
   }
 
@@ -104,7 +113,7 @@ function BulkReplayCommandBar({
       return;
     }
     toast.success(
-      `Replayed ${res.value.replayedCount} trace(s) at ${stage} (${res.value.failedItems.length} skipped).`,
+      `Replayed ${res.value.replayedCount} trace(s) at ${formatReplayStageLabel(stage)} (${res.value.failedItems.length} skipped).`,
     );
     setConfirmOpen(false);
     onClearSelection();
@@ -122,7 +131,7 @@ function BulkReplayCommandBar({
             value={stage}
             onValueChange={(v) => {
               if (isReplayStageValue(v)) {
-                setStage(v);
+                setStageOverride(v);
               }
             }}
           >
@@ -130,7 +139,7 @@ function BulkReplayCommandBar({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {BULK_STAGE_OPTIONS.map((opt) => (
+              {authorizedStages.map((opt) => (
                 <SelectItem key={opt} value={opt}>
                   {formatReplayStageLabel(opt)}
                 </SelectItem>
@@ -162,8 +171,9 @@ function BulkReplayCommandBar({
         title="Confirm Bulk Replay"
         description={
           <>
-            Dispatch replay at stage <span className="font-mono font-semibold">{stage}</span> for{' '}
-            <span className="font-semibold text-foreground">{selectedTraceIds.length}</span>{' '}
+            Dispatch replay at stage{' '}
+            <span className="font-semibold text-foreground">{formatReplayStageLabel(stage)}</span>{' '}
+            for <span className="font-semibold text-foreground">{selectedTraceIds.length}</span>{' '}
             selected trace(s)?
           </>
         }
@@ -184,7 +194,19 @@ export function IpTracesTimelinePage({
   onSearchChange,
 }: IpTracesTimelinePageProps) {
   const { navigation, hasCapability } = useIpWorkspace();
-  const canReplayTraces = hasCapability(IpCapability.FLOWS_WRITE);
+  const canReadTraces = hasCapability(IpCapability.TRACES_READ);
+  const canReadRaw = hasCapability(IpCapability.RECORDS_RAW_READ);
+  const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
+  const authorizedBulkStages = useMemo(
+    () =>
+      filterAuthorizedReplayStages(BULK_STAGE_OPTIONS, {
+        canReadRaw,
+        canReadCanonical,
+      }),
+    [canReadCanonical, canReadRaw],
+  );
+  const canReplayTraces =
+    canReadTraces && hasCapability(IpCapability.FLOWS_WRITE) && authorizedBulkStages.length > 0;
   const [correlationInput, setCorrelationInput] = useState(initialCorrelationQuery);
   const [debouncedQuery, setDebouncedQuery] = useState(initialCorrelationQuery.trim());
   const [prevInitialQuery, setPrevInitialQuery] = useState(initialCorrelationQuery);
@@ -223,6 +245,9 @@ export function IpTracesTimelinePage({
       setDebouncedQuery('');
       return;
     }
+    if (trimmed === debouncedQuery) {
+      return;
+    }
     const timer = setTimeout(() => {
       setDebouncedQuery(trimmed);
       onSearchChange?.({
@@ -232,7 +257,7 @@ export function IpTracesTimelinePage({
       });
     }, 300);
     return () => clearTimeout(timer);
-  }, [correlationInput, onSearchChange, replayedOnly, statusFilter]);
+  }, [correlationInput, debouncedQuery, onSearchChange, replayedOnly, statusFilter]);
 
   const trimmedQuery = debouncedQuery;
   const isSearchMode = trimmedQuery.length > 0;
@@ -243,9 +268,9 @@ export function IpTracesTimelinePage({
       minReplayCount: replayedOnly ? 1 : undefined,
       limit: 75,
     },
-    !isSearchMode,
+    canReadTraces && !isSearchMode,
   );
-  const searchView = useSearchTracesByCorrelationQuery(trimmedQuery, 75);
+  const searchView = useSearchTracesByCorrelationQuery(trimmedQuery, 75, canReadTraces);
 
   const activeView = isSearchMode ? searchView : recentView;
   const rowsData = useMemo(() => [...(activeView.data ?? [])], [activeView.data]);
@@ -350,6 +375,19 @@ export function IpTracesTimelinePage({
 
   const selectedIds = table.getSelectedRowModel().rows.map((row) => row.original.traceId);
 
+  if (!canReadTraces) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Traces" />
+        <IpAccessRestrictedCard
+          title="Trace inspection restricted"
+          description="Viewing execution traces and correlation timelines requires trace read permissions in this tenant."
+          requiredCapability={IpCapability.TRACES_READ}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       <PageHeader title="Traces" />
@@ -375,7 +413,7 @@ export function IpTracesTimelinePage({
                     emitSearch({ q: '', status: statusFilter, replayedOnly });
                   }
                 }}
-                placeholder="Filter by exact business correlation ID (e.g. MTR-700, ORD-1042)..."
+                placeholder="Filter by exact business correlation ID (e.g. ORD-1042, INV-2048)..."
                 className="pl-9 font-mono text-sm"
               />
             </div>
@@ -424,6 +462,7 @@ export function IpTracesTimelinePage({
       {canReplayTraces ? (
         <BulkReplayCommandBar
           selectedTraceIds={selectedIds}
+          authorizedStages={authorizedBulkStages}
           onClearSelection={() => setRowSelection({})}
           onProblem={setMutationProblem}
         />
@@ -439,9 +478,11 @@ export function IpTracesTimelinePage({
         emptyTitle={isSearchMode ? `No Traces Matched "${trimmedQuery}"` : 'No Traces Found'}
         emptyDescription="No traces found."
         getRowHref={
-          navigation.getTraceHref ? (row) => navigation.getTraceHref!(row.traceId) : undefined
+          navigation.getTraceHref
+            ? (row) => navigation.getTraceHref?.(row.traceId, { from: 'traces' })
+            : undefined
         }
-        onRowClick={(row) => navigation.toTraceDetail(row.original.traceId)}
+        onRowClick={(row) => navigation.toTraceDetail(row.original.traceId, { from: 'traces' })}
       />
     </div>
   );

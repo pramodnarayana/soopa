@@ -52,6 +52,10 @@ class CatalogAppSummaryHttpResponse(BaseModel):
     description: str | None = Field(None, description="Brief summary of application capabilities")
     connector_type: str = Field("DECLARATIVE_HTTP", description="Connector runtime architecture")
     icon_url: str | None = Field(None, description="Static icon asset URL")
+    role: str = Field(
+        "OUTBOUND_CLIENT",
+        description="Connector role: OUTBOUND_CLIENT or INBOUND_INGRESS",
+    )
 
 
 class AppSpecHttpResponse(BaseModel):

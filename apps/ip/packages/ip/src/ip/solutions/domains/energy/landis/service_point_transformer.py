@@ -44,13 +44,17 @@ class AmiServicePointNormalizer(StreamNormalizerPort):
                 )
             )
 
-        meter_serial_raw = payload.get("meter_serial") or payload.get("meter_id")
+        meter_serial_raw = (
+            payload.get("meter_serial")
+            or payload.get("meter_serial_number")
+            or payload.get("meter_id")
+        )
         meter_serial = (
             str(meter_serial_raw).strip()
             if meter_serial_raw is not None and str(meter_serial_raw).strip()
             else None
         )
-        customer_id_raw = payload.get("customer_id")
+        customer_id_raw = payload.get("customer_id") or payload.get("customer_external_id")
         customer_id = (
             str(customer_id_raw).strip()
             if customer_id_raw is not None and str(customer_id_raw).strip()
@@ -82,6 +86,7 @@ class AmiServicePointNormalizer(StreamNormalizerPort):
                         "grid_region": grid_region,
                         "status": str(payload.get("status") or ServicePointStatus.ACTIVE.value),
                     },
+                    natural_key=meter_serial or sp_id,
                 ),
             )
         )

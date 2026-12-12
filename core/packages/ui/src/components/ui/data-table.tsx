@@ -636,7 +636,7 @@ export function DataTable<TData>(props: DataTableProps<TData>): React.JSX.Elemen
       totalUnfilteredCount,
       onRowClick,
       pagination,
-      variant = 'plain',
+      variant = 'grid',
       ...sharedProps
     } = props;
     return (

@@ -3,11 +3,18 @@ import type {
   CreateSimulatorEntityInput,
   SimulatePushInput,
   SimulatePushResult,
+  SimulatorCanonicalPreset,
   SimulatorEntity,
   UpdateSimulatorEntityInput,
 } from '../domain/simulator';
 
 export interface SimulatorRepositoryPort {
+  listCanonicalPresets(
+    tenantId: string,
+    connectionId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<readonly SimulatorCanonicalPreset[], ApiProblem>>;
+
   listEntities(
     tenantId: string,
     connectionId: string,

@@ -9,6 +9,13 @@ from datetime import timedelta
 from ip.engine.application.use_cases.stitch.gem_dependency_coordinator import (
     format_gem_wait_key,
 )
+from ip.engine.domain.stitch.blueprint import (
+    BlueprintManifest,
+    BlueprintStepSpec,
+    BlueprintVisibility,
+    ProcessingLane,
+)
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
 from ip.engine.ports.outbound.handler_ports import (
     DeliveryResult,
     HandlerPortErrorCode,
@@ -19,6 +26,7 @@ from ip.engine.ports.outbound.handler_ports import (
     IpHandlerRegistrarPort,
     RetryablePortError,
     RetryLater,
+    StitchBindingsView,
     WaitForGem,
     resolve_gem_source_connection_id,
 )
@@ -115,12 +123,15 @@ def _translate_delivery_result(value: DeliveryResult) -> HandlerOutcome:
         )
     if 200 <= value.status_code < 300:
         safe_ok_meta = _summarize_safe_metadata(value.metadata, allow_success_keys=True)
+        output: JsonDict = {
+            "external_id": value.external_id,
+            "status_code": value.status_code,
+            "metadata": safe_ok_meta,
+        }
+        if value.connection_id:
+            output["connection_id"] = value.connection_id
         return HandlerCompleted(
-            output={
-                "external_id": value.external_id,
-                "status_code": value.status_code,
-                "metadata": safe_ok_meta,
-            },
+            output=output,
             external_id=value.external_id,
         )
     return HandlerTerminalFailure(
@@ -139,13 +150,19 @@ def _translate_handler_return(
     if isinstance(value, DeliveryResult):
         return _translate_delivery_result(value)
     if isinstance(value, WaitForGem):
-        dest_conn = (scope.resource_scope_id or "").strip()
+        bindings = StitchBindingsView.from_context_metadata(scope.context_metadata)
+        dest_conn = (
+            value.dest_connection_id
+            or scope.resource_scope_id
+            or bindings.connection_id("destination")
+            or ""
+        ).strip()
         source_conn = resolve_gem_source_connection_id(value.source_connection_id, payload)
         if not dest_conn or not source_conn:
             return HandlerTerminalFailure(
                 error_code=StepFailureCode.VALIDATION_REJECTED,
                 message=(
-                    "WaitForGem requires non-empty source_connection_id and target_connection_id."
+                    "WaitForGem requires non-empty source_connection_id and dest_connection_id."
                 ),
             )
         return HandlerWaitDependency(
@@ -162,8 +179,8 @@ def _translate_handler_return(
     return HandlerCompleted(output=dict(value))
 
 
-class IpHandlerRegistry(IpHandlerRegistrarPort):
-    """Thin IP wrapper allowing 1-line registration of plain sync Python handlers at Composition Root."""
+class IpHandlerRegistry(IpHandlerRegistrarPort, BlueprintRegistryPort):
+    """IP registry bridging plain sync Python handlers to orchestration and exposing BlueprintManifests."""
 
     def __init__(
         self,
@@ -173,6 +190,7 @@ class IpHandlerRegistry(IpHandlerRegistrarPort):
     ) -> None:
         self._registry = registry
         self._ports_factory = ports_factory
+        self._manifests: dict[str, BlueprintManifest] = {}
 
     def register(
         self,
@@ -184,6 +202,7 @@ class IpHandlerRegistry(IpHandlerRegistrarPort):
         priority: HandlerPriority = HandlerPriority.REALTIME,
         timeout: timedelta = timedelta(minutes=2),
         tags: Sequence[HandlerTag] = (),
+        manifest: BlueprintManifest | None = None,
     ) -> Result[HandlerSpec, DagValidationError]:
         async def _bound(payload: JsonDict, scope: HandlerExecutionScope) -> HandlerOutcome:
             # Build sync port bridges on the main asyncio loop thread before offloading fn().
@@ -221,10 +240,47 @@ class IpHandlerRegistry(IpHandlerRegistrarPort):
             timeout=timeout,
             tags=tag_values,
         )
-        return self._registry.register(spec)
+        reg_res = self._registry.register(spec)
+        if reg_res.is_ok:
+            resolved_manifest = manifest or BlueprintManifest(
+                id=handler_id,
+                name=name,
+                description=description,
+                visibility=BlueprintVisibility.INTERNAL,
+                processing_lane=(
+                    ProcessingLane.GEAR_2_BATCH_COLUMNAR
+                    if priority is HandlerPriority.BULK
+                    else ProcessingLane.GEAR_1_TRANSACTIONAL
+                ),
+                steps=(
+                    BlueprintStepSpec(
+                        step_id="execute",
+                        label=name,
+                        handler_id=handler_id,
+                        description=description,
+                    ),
+                ),
+                tags=tag_values,
+            )
+            self._manifests[resolved_manifest.id] = resolved_manifest
+        return reg_res
 
     def list_handlers(self) -> tuple[HandlerSpec, ...]:
         return self._registry.list_handlers()
+
+    def list_public(self) -> tuple[BlueprintManifest, ...]:
+        return tuple(
+            m for m in self._manifests.values() if m.visibility is BlueprintVisibility.PUBLIC
+        )
+
+    def get_public(self, blueprint_id: str) -> BlueprintManifest | None:
+        manifest = self._manifests.get(blueprint_id)
+        if manifest is None or manifest.visibility is not BlueprintVisibility.PUBLIC:
+            return None
+        return manifest
+
+    def get_any(self, blueprint_id: str) -> BlueprintManifest | None:
+        return self._manifests.get(blueprint_id)
 
 
 __all__ = [

@@ -52,6 +52,9 @@ from ip.engine.ports.outbound.stitch_repository_port import (
 from ip.engine.ports.outbound.stitch_routing_decision_repository_port import (
     StitchRoutingDecisionRepositoryPort,
 )
+from ip.engine.ports.outbound.stream_sync_state_repository_port import (
+    StreamSyncStateRepositoryPort,
+)
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
 from ip.engine.ports.outbound.trace_dashboard_query_port import TraceDashboardQueryPort
 from ip.engine.ports.outbound.webhook_endpoint_repository_port import (
@@ -78,7 +81,6 @@ class IpControlPlaneUnitOfWorkPort(UnitOfWorkPort, Protocol):
     connections: ConnectionRepositoryPort
     connection_policies: ConnectionPolicyRepositoryPort
     entities: ConnectionEntityRepositoryPort
-    sync_runs: SyncRunRepositoryPort
     mapping_specs: MappingSpecRepositoryPort
     stitches: StitchRepositoryPort
     webhook_endpoints: WebhookEndpointRepositoryPort
@@ -105,6 +107,8 @@ class IpDataPlaneUnitOfWorkPort(UnitOfWorkPort, Protocol):
     batch_manifests: BatchManifestRepositoryPort
     replay_ledger: IpReplayLedgerRepositoryPort
     routing_decisions: StitchRoutingDecisionRepositoryPort
+    sync_runs: SyncRunRepositoryPort
+    stream_sync_states: StreamSyncStateRepositoryPort
 
     async def record_idempotency(self, tenant_id: str, idempotency_key: str) -> bool:
         """Atomically claims an inbound event idempotency key inside the current transaction.
@@ -123,7 +127,7 @@ class IpDataPlaneUnitOfWorkPort(UnitOfWorkPort, Protocol):
 
     async def acquire_advisory_xact_lock(self, lock_key: str) -> None:
         """Acquires a transaction-scoped advisory lock serializing concurrent writers on `lock_key`."""
-        return None
+        ...
 
     def resolve_domain_repository(
         self, key: DomainRepositoryKey[TDomainRepo]
@@ -160,6 +164,7 @@ class IpDataPlaneUnitOfWorkProviderPort(Protocol):
 
 
 __all__ = [
+    "DomainRepositoryKey",
     "IpControlPlaneUnitOfWorkPort",
     "IpDataPlaneUnitOfWorkPort",
     "IpDataPlaneUnitOfWorkProviderPort",

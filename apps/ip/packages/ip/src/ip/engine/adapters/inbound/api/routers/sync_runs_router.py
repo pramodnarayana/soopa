@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
 from identity.domain.identity_context import IdentityContext
 from ip.engine.adapters.inbound.api.dependencies import (
+    get_cancel_sync_run_use_case,
     get_effective_ucp_tenant_id,
     get_get_sync_run_use_case,
     get_list_sync_runs_use_case,
@@ -16,12 +17,18 @@ from ip.engine.adapters.inbound.api.dependencies import (
     require_flows_read,
     require_sync_trigger,
 )
-from ip.engine.adapters.inbound.api.dtos.error_dtos import from_ip_error
+from ip.engine.adapters.inbound.api.dtos.error_dtos import (
+    ApiErrorHttpResponse,
+    from_ip_error,
+)
 from ip.engine.adapters.inbound.api.dtos.sync_run_dtos import (
+    CancelSyncRunHttpRequest,
     SyncRunHttpResponse,
     TriggerSyncRunHttpRequest,
 )
 from ip.engine.application.use_cases.ingestion import (
+    CancelSyncRunCommand,
+    CancelSyncRunUseCase,
     GetSyncRunQuery,
     GetSyncRunUseCase,
     ListSyncRunsQuery,
@@ -67,6 +74,10 @@ def _to_sync_run_response(dto: SyncRunSummaryDTO) -> SyncRunHttpResponse:
     "/sync-runs",
     response_model=SyncRunHttpResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        status.HTTP_404_NOT_FOUND: {"model": ApiErrorHttpResponse},
+        status.HTTP_409_CONFLICT: {"model": ApiErrorHttpResponse},
+    },
 )
 async def trigger_sync_run(
     connection_id: str,
@@ -75,7 +86,7 @@ async def trigger_sync_run(
     effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
     use_case: Annotated[TriggerSyncRunUseCase, Depends(get_trigger_sync_run_use_case)],
 ) -> SyncRunHttpResponse | JSONResponse:
-    """Queues an asynchronous pull synchronization run via the Control Plane outbox."""
+    """Queues an asynchronous Data Plane pull synchronization run via the tenant shard outbox."""
     logger.info(
         "http_trigger_sync_run.received",
         tenant_id=effective_tenant_id,
@@ -113,7 +124,11 @@ async def trigger_sync_run(
     return _to_sync_run_response(dto)
 
 
-@router.get("/sync-runs", response_model=list[SyncRunHttpResponse])
+@router.get(
+    "/sync-runs",
+    response_model=list[SyncRunHttpResponse],
+    responses={status.HTTP_404_NOT_FOUND: {"model": ApiErrorHttpResponse}},
+)
 async def list_sync_runs(
     connection_id: str,
     _identity: Annotated[IdentityContext, Depends(require_flows_read)],
@@ -154,7 +169,11 @@ async def list_sync_runs(
     return [_to_sync_run_response(r) for r in runs]
 
 
-@router.get("/sync-runs/{run_id}", response_model=SyncRunHttpResponse)
+@router.get(
+    "/sync-runs/{run_id}",
+    response_model=SyncRunHttpResponse,
+    responses={status.HTTP_404_NOT_FOUND: {"model": ApiErrorHttpResponse}},
+)
 async def get_sync_run(
     connection_id: str,
     run_id: str,
@@ -189,6 +208,63 @@ async def get_sync_run(
     run = res.unwrap()
     logger.info(
         "http_get_sync_run.completed",
+        tenant_id=effective_tenant_id,
+        connection_id=connection_id,
+        run_id=run_id,
+        status=run.status,
+    )
+    return _to_sync_run_response(run)
+
+
+@router.post(
+    "/sync-runs/{run_id}/cancel",
+    response_model=SyncRunHttpResponse,
+    responses={
+        status.HTTP_404_NOT_FOUND: {"model": ApiErrorHttpResponse},
+        status.HTTP_409_CONFLICT: {"model": ApiErrorHttpResponse},
+    },
+)
+async def cancel_sync_run(
+    connection_id: str,
+    run_id: str,
+    identity: Annotated[IdentityContext, Depends(require_sync_trigger)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    use_case: Annotated[CancelSyncRunUseCase, Depends(get_cancel_sync_run_use_case)],
+    body: CancelSyncRunHttpRequest | None = None,
+) -> SyncRunHttpResponse | JSONResponse:
+    """Cancels an active PENDING or RUNNING Data Plane pull sync run."""
+    raw_reason = body.reason.strip() if body is not None else ""
+    reason = raw_reason or "Cancelled by user"
+    actor = identity.subject or "USER"
+    logger.info(
+        "http_cancel_sync_run.received",
+        tenant_id=effective_tenant_id,
+        connection_id=connection_id,
+        run_id=run_id,
+        actor=actor,
+    )
+    res = await use_case.execute(
+        CancelSyncRunCommand(
+            tenant_id=effective_tenant_id,
+            connection_id=connection_id,
+            run_id=run_id,
+            reason=reason,
+            actor=actor,
+        )
+    )
+    if res.is_err:
+        err = res.unwrap_err()
+        logger.error(
+            "http_cancel_sync_run.failed",
+            tenant_id=effective_tenant_id,
+            connection_id=connection_id,
+            run_id=run_id,
+            error_code=err.code.value,
+        )
+        return from_ip_error(err)
+    run = res.unwrap()
+    logger.info(
+        "http_cancel_sync_run.completed",
         tenant_id=effective_tenant_id,
         connection_id=connection_id,
         run_id=run_id,

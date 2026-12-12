@@ -1,34 +1,46 @@
+import { StitchStatus, type StitchStatusValue } from './enums';
 import type { RegisterStitchInput, StitchCondition } from './stitch';
 
 export interface BuildRegisterStitchParams {
-  readonly workflowId: string;
-  readonly canonicalEventType: string;
-  readonly idempotencyField: string;
-  readonly concurrencyField: string;
-  readonly targetConnectionId?: string | null;
+  readonly blueprintId: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly bindings: Readonly<Record<string, readonly string[]>>;
+  readonly sourceConnectionEntityId?: string | null;
+  readonly mappingSpecId?: string | null;
   readonly condition?: StitchCondition | null;
+  readonly config?: Readonly<Record<string, unknown>>;
+  readonly status?: StitchStatusValue;
 }
 
 export function buildRegisterStitchInput(
   params: BuildRegisterStitchParams,
 ): RegisterStitchInput | null {
-  const workflowId = params.workflowId.trim();
-  const canonicalEventType = params.canonicalEventType.trim();
-  const idempotencyKeyField = params.idempotencyField.trim();
-  if (!workflowId || !canonicalEventType || !idempotencyKeyField) {
+  const blueprintId = params.blueprintId.trim();
+  if (!blueprintId) {
     return null;
   }
 
-  const trimmedConcurrency = params.concurrencyField.trim();
-  const trimmedTargetConn = params.targetConnectionId?.trim() ?? '';
+  const normalizedBindings: Record<string, readonly string[]> = {};
+  for (const [slotKey, connectionIds] of Object.entries(params.bindings)) {
+    const cleaned = connectionIds.map((id) => id.trim()).filter((id) => id.length > 0);
+    if (cleaned.length > 0) {
+      normalizedBindings[slotKey] = cleaned;
+    }
+  }
+
+  const trimmedSourceEntity = params.sourceConnectionEntityId?.trim() ?? '';
+  const trimmedMappingSpec = params.mappingSpecId?.trim() ?? '';
 
   return {
-    workflowId,
-    canonicalEventType,
-    targetConnectionId: trimmedTargetConn || null,
+    blueprintId,
+    name: params.name?.trim() ?? '',
+    description: params.description?.trim() ?? '',
+    bindings: normalizedBindings,
+    sourceConnectionEntityId: trimmedSourceEntity || null,
+    mappingSpecId: trimmedMappingSpec || null,
     condition: params.condition ?? null,
-    idempotencyKeyField,
-    concurrencyKeyField: trimmedConcurrency || null,
-    isActive: true,
+    config: params.config ?? {},
+    status: params.status ?? StitchStatus.ACTIVE,
   };
 }

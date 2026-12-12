@@ -31,6 +31,7 @@ export const CatalogAppSummaryWireSchema = z.object({
   description: z.string().nullable().optional().default(null),
   connector_type: z.string().default('DECLARATIVE_HTTP'),
   icon_url: z.string().nullable().optional().default(null),
+  role: z.string().optional().default('OUTBOUND_CLIENT'),
 });
 
 export const CatalogAppSummaryListWireSchema = z.array(CatalogAppSummaryWireSchema);

@@ -15,6 +15,7 @@ from ip.engine.ports.outbound.canonical_reader_port import (
 )
 from ip.solutions.domains.energy.canonical import (
     EnergyEntityType,
+    EnergyIdPrefix,
     MeterReadingQualityFlag,
     ServicePointStatus,
 )
@@ -96,6 +97,10 @@ class SqlAlchemyMeterReadingCanonicalReader(CanonicalReaderPort):
     def canonical_type(self) -> str:
         return EnergyEntityType.MDM_METER_READING.value
 
+    @property
+    def id_prefix(self) -> str:
+        return EnergyIdPrefix.MDM_READING.value
+
     async def get_by_id(
         self,
         session: object,
@@ -117,12 +122,37 @@ class SqlAlchemyMeterReadingCanonicalReader(CanonicalReaderPort):
         orm = res.scalars().first()
         return _meter_reading_to_normalized_record(orm) if orm is not None else None
 
+    async def get_by_ids(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        record_ids: Sequence[str],
+        connection_id: str | None = None,
+    ) -> Sequence[NormalizedRecord]:
+        if not record_ids:
+            return ()
+        async_session = _require_async_session(session)
+        stmt = select(MdmMeterReadingRecord).where(
+            MdmMeterReadingRecord.tenant_id == tenant_id,
+            MdmMeterReadingRecord.id.in_(tuple(record_ids)),
+        )
+        if connection_id is not None:
+            stmt = stmt.where(MdmMeterReadingRecord.source_connection_id == connection_id)
+        stmt = stmt.order_by(
+            MdmMeterReadingRecord.recorded_at.desc(),
+            MdmMeterReadingRecord.id.desc(),
+        )
+        res = await async_session.execute(stmt)
+        return [_meter_reading_to_normalized_record(r) for r in res.scalars().all()]
+
     async def get_by_trace_id(
         self,
         session: object,
         *,
         tenant_id: str,
         trace_id: str,
+        limit: int | None = None,
     ) -> Sequence[NormalizedRecord]:
         async_session = _require_async_session(session)
         stmt = (
@@ -131,8 +161,13 @@ class SqlAlchemyMeterReadingCanonicalReader(CanonicalReaderPort):
                 MdmMeterReadingRecord.tenant_id == tenant_id,
                 MdmMeterReadingRecord.trace_id == trace_id,
             )
-            .order_by(MdmMeterReadingRecord.reading_timestamp.asc())
+            .order_by(
+                MdmMeterReadingRecord.recorded_at.desc(),
+                MdmMeterReadingRecord.id.desc(),
+            )
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         res = await async_session.execute(stmt)
         return [_meter_reading_to_normalized_record(r) for r in res.scalars().all()]
 
@@ -152,7 +187,7 @@ class SqlAlchemyMeterReadingCanonicalReader(CanonicalReaderPort):
         stmt = (
             stmt.order_by(
                 MdmMeterReadingRecord.recorded_at.desc(),
-                MdmMeterReadingRecord.id.asc(),
+                MdmMeterReadingRecord.id.desc(),
             )
             .offset(offset)
             .limit(limit)
@@ -256,6 +291,10 @@ class SqlAlchemyServicePointCanonicalReader(CanonicalReaderPort):
     def canonical_type(self) -> str:
         return EnergyEntityType.MDM_SERVICE_POINT.value
 
+    @property
+    def id_prefix(self) -> str:
+        return EnergyIdPrefix.MDM_SERVICE_POINT.value
+
     async def get_by_id(
         self,
         session: object,
@@ -272,12 +311,37 @@ class SqlAlchemyServicePointCanonicalReader(CanonicalReaderPort):
         orm = res.scalar_one_or_none()
         return _service_point_to_normalized_record(orm) if orm is not None else None
 
+    async def get_by_ids(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        record_ids: Sequence[str],
+        connection_id: str | None = None,
+    ) -> Sequence[NormalizedRecord]:
+        if not record_ids:
+            return ()
+        async_session = _require_async_session(session)
+        stmt = select(MdmServicePointRecord).where(
+            MdmServicePointRecord.tenant_id == tenant_id,
+            MdmServicePointRecord.id.in_(tuple(record_ids)),
+        )
+        if connection_id is not None:
+            stmt = stmt.where(MdmServicePointRecord.source_connection_id == connection_id)
+        stmt = stmt.order_by(
+            MdmServicePointRecord.updated_at.desc(),
+            MdmServicePointRecord.id.desc(),
+        )
+        res = await async_session.execute(stmt)
+        return [_service_point_to_normalized_record(sp) for sp in res.scalars().all()]
+
     async def get_by_trace_id(
         self,
         session: object,
         *,
         tenant_id: str,
         trace_id: str,
+        limit: int | None = None,
     ) -> Sequence[NormalizedRecord]:
         async_session = _require_async_session(session)
         stmt = (
@@ -286,8 +350,13 @@ class SqlAlchemyServicePointCanonicalReader(CanonicalReaderPort):
                 MdmServicePointRecord.tenant_id == tenant_id,
                 MdmServicePointRecord.trace_id == trace_id,
             )
-            .order_by(MdmServicePointRecord.updated_at.asc())
+            .order_by(
+                MdmServicePointRecord.updated_at.desc(),
+                MdmServicePointRecord.id.desc(),
+            )
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         res = await async_session.execute(stmt)
         return [_service_point_to_normalized_record(sp) for sp in res.scalars().all()]
 
@@ -307,7 +376,7 @@ class SqlAlchemyServicePointCanonicalReader(CanonicalReaderPort):
         stmt = (
             stmt.order_by(
                 MdmServicePointRecord.updated_at.desc(),
-                MdmServicePointRecord.id.asc(),
+                MdmServicePointRecord.id.desc(),
             )
             .offset(offset)
             .limit(limit)
@@ -439,6 +508,10 @@ class SqlAlchemyBillingReadingCanonicalReader(CanonicalReaderPort):
     def canonical_type(self) -> str:
         return EnergyEntityType.MDM_BILLING_READING.value
 
+    @property
+    def id_prefix(self) -> str:
+        return EnergyIdPrefix.MDM_BILLING_READING.value
+
     async def get_by_id(
         self,
         session: object,
@@ -460,12 +533,37 @@ class SqlAlchemyBillingReadingCanonicalReader(CanonicalReaderPort):
         orm = res.scalars().first()
         return _billing_reading_to_normalized_record(orm) if orm is not None else None
 
+    async def get_by_ids(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        record_ids: Sequence[str],
+        connection_id: str | None = None,
+    ) -> Sequence[NormalizedRecord]:
+        if not record_ids:
+            return ()
+        async_session = _require_async_session(session)
+        stmt = select(MdmBillingReadingRecord).where(
+            MdmBillingReadingRecord.tenant_id == tenant_id,
+            MdmBillingReadingRecord.id.in_(tuple(record_ids)),
+        )
+        if connection_id is not None:
+            stmt = stmt.where(MdmBillingReadingRecord.source_connection_id == connection_id)
+        stmt = stmt.order_by(
+            MdmBillingReadingRecord.recorded_at.desc(),
+            MdmBillingReadingRecord.id.desc(),
+        )
+        res = await async_session.execute(stmt)
+        return [_billing_reading_to_normalized_record(r) for r in res.scalars().all()]
+
     async def get_by_trace_id(
         self,
         session: object,
         *,
         tenant_id: str,
         trace_id: str,
+        limit: int | None = None,
     ) -> Sequence[NormalizedRecord]:
         async_session = _require_async_session(session)
         stmt = (
@@ -474,8 +572,13 @@ class SqlAlchemyBillingReadingCanonicalReader(CanonicalReaderPort):
                 MdmBillingReadingRecord.tenant_id == tenant_id,
                 MdmBillingReadingRecord.trace_id == trace_id,
             )
-            .order_by(MdmBillingReadingRecord.recorded_at.asc())
+            .order_by(
+                MdmBillingReadingRecord.recorded_at.desc(),
+                MdmBillingReadingRecord.id.desc(),
+            )
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         res = await async_session.execute(stmt)
         return [_billing_reading_to_normalized_record(r) for r in res.scalars().all()]
 
@@ -495,7 +598,7 @@ class SqlAlchemyBillingReadingCanonicalReader(CanonicalReaderPort):
         stmt = (
             stmt.order_by(
                 MdmBillingReadingRecord.recorded_at.desc(),
-                MdmBillingReadingRecord.id.asc(),
+                MdmBillingReadingRecord.id.desc(),
             )
             .offset(offset)
             .limit(limit)

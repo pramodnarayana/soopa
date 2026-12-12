@@ -677,7 +677,19 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
 
             await shard_session.execute(
                 text(
-                    "ALTER TABLE public.inbound_records ADD COLUMN IF NOT EXISTS causation_depth INTEGER NOT NULL DEFAULT 0;"
+                    """
+                    ALTER TABLE public.inbound_records
+                        ALTER COLUMN batch_id SET DEFAULT '',
+                        ALTER COLUMN batch_id SET NOT NULL,
+                        ALTER COLUMN batch_seq SET DEFAULT 0,
+                        ALTER COLUMN batch_seq SET NOT NULL,
+                        ADD COLUMN IF NOT EXISTS causation_depth INTEGER NOT NULL DEFAULT 0;
+                    """
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "ALTER TABLE public.outbound_records ADD COLUMN IF NOT EXISTS in_flight_started_at TIMESTAMPTZ;"
                 )
             )
             await shard_session.execute(
@@ -696,18 +708,193 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 )
             )
             await shard_session.execute(
+                text("DROP TABLE IF EXISTS public.normalized_records CASCADE;")
+            )
+            await shard_session.execute(
                 text(
-                    "CREATE INDEX IF NOT EXISTS idx_norm_tenant_normalized_at ON public.normalized_records (tenant_id, normalized_at DESC);"
+                    """
+                    CREATE TABLE IF NOT EXISTS public.sync_runs (
+                        id VARCHAR(64) NOT NULL PRIMARY KEY,
+                        tenant_id VARCHAR(128) NOT NULL,
+                        connection_id VARCHAR(64) NOT NULL,
+                        stream VARCHAR(128) NOT NULL,
+                        kind VARCHAR(32) NOT NULL DEFAULT 'INCREMENTAL',
+                        generation_id INTEGER NOT NULL DEFAULT 1,
+                        status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+                        start_checkpoint TEXT,
+                        end_checkpoint TEXT,
+                        pages_synced INTEGER NOT NULL DEFAULT 0,
+                        records_synced BIGINT NOT NULL DEFAULT 0,
+                        bytes_synced BIGINT NOT NULL DEFAULT 0,
+                        retries_count INTEGER NOT NULL DEFAULT 0,
+                        error_code VARCHAR(64),
+                        error_message TEXT,
+                        trace_id VARCHAR(128) NOT NULL,
+                        correlation_id VARCHAR(255),
+                        started_at TIMESTAMPTZ,
+                        finished_at TIMESTAMPTZ,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
                 )
             )
             await shard_session.execute(
                 text(
-                    "CREATE INDEX IF NOT EXISTS idx_norm_tenant_conn_type_ts ON public.normalized_records (tenant_id, connection_id, canonical_type, normalized_at DESC, id);"
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'sync_runs'
+                              AND column_name = 'completed_at'
+                        ) AND NOT EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'sync_runs'
+                              AND column_name = 'finished_at'
+                        ) THEN
+                            ALTER TABLE public.sync_runs RENAME COLUMN completed_at TO finished_at;
+                        END IF;
+                    END $$;
+                    """
                 )
             )
             await shard_session.execute(
                 text(
-                    "ALTER TABLE public.normalized_records ALTER COLUMN canonical_type TYPE VARCHAR(128);"
+                    """
+                    ALTER TABLE public.sync_runs
+                        ADD COLUMN IF NOT EXISTS retries_count INTEGER NOT NULL DEFAULT 0,
+                        ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ,
+                        ALTER COLUMN records_synced TYPE BIGINT,
+                        DROP COLUMN IF EXISTS completed_at,
+                        DROP COLUMN IF EXISTS parent_trace_id,
+                        DROP COLUMN IF EXISTS original_trace_id,
+                        DROP COLUMN IF EXISTS replay_count;
+                    """
+                )
+            )
+            await shard_session.execute(
+                text("DROP INDEX IF EXISTS public.idx_sync_runs_tenant_conn_created;")
+            )
+            await shard_session.execute(text("DROP INDEX IF EXISTS public.idx_sync_runs_trace;"))
+            await shard_session.execute(
+                text("DROP INDEX IF EXISTS public.uq_sync_runs_active_stream;")
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_sync_runs_tenant_conn_created ON public.sync_runs (tenant_id, connection_id, created_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_sync_runs_trace ON public.sync_runs (tenant_id, trace_id);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_sync_runs_status_updated ON public.sync_runs (tenant_id, status, updated_at);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_sync_runs_stream_generation ON public.sync_runs (tenant_id, connection_id, stream, generation_id DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_sync_runs_active_watchdog ON public.sync_runs (tenant_id, status, updated_at, created_at) WHERE status IN ('PENDING', 'RUNNING');"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_sync_runs_tenant_created_at ON public.sync_runs (tenant_id, created_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_sync_runs_corr ON public.sync_runs (tenant_id, correlation_id);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_inbound_orig_trace ON public.inbound_records (tenant_id, original_trace_id) WHERE original_trace_id IS NOT NULL;"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_outbound_orig_trace ON public.outbound_records (tenant_id, original_trace_id) WHERE original_trace_id IS NOT NULL;"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_replica_orig_trace ON public.replica_records (tenant_id, original_trace_id) WHERE original_trace_id IS NOT NULL;"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_replica_tenant_conn_stream_updated ON public.replica_records (tenant_id, connection_id, stream, updated_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_ip_sync_runs_active_stream ON public.sync_runs (tenant_id, connection_id, stream) WHERE status IN ('PENDING', 'RUNNING');"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.stream_sync_state (
+                        id VARCHAR(64) NOT NULL PRIMARY KEY,
+                        tenant_id VARCHAR(128) NOT NULL,
+                        connection_id VARCHAR(64) NOT NULL,
+                        stream_name VARCHAR(128) NOT NULL,
+                        cursor_value TEXT,
+                        records_synced_count BIGINT NOT NULL DEFAULT 0,
+                        latest_generation_id INTEGER NOT NULL DEFAULT 0,
+                        last_synced_at TIMESTAMPTZ,
+                        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                        last_error_code VARCHAR(64),
+                        last_error_message TEXT,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        CONSTRAINT uq_ip_stream_sync_state_stream
+                            UNIQUE (tenant_id, connection_id, stream_name)
+                    );
+                    """
+                )
+            )
+            await shard_session.execute(
+                text("DROP INDEX IF EXISTS public.idx_stream_sync_state_tenant_conn;")
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_ip_stream_sync_state_tenant_conn ON public.stream_sync_state (tenant_id, connection_id);"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_norm_ledger_tenant_created_at ON public.normalization_ledger (tenant_id, created_at DESC);"
+                )
+            )
+            await shard_session.execute(
+                text("ALTER TABLE public.stream_sync_state ENABLE ROW LEVEL SECURITY;")
+            )
+            await shard_session.execute(
+                text("ALTER TABLE public.stream_sync_state FORCE ROW LEVEL SECURITY;")
+            )
+            await shard_session.execute(
+                text(
+                    "DROP POLICY IF EXISTS tenant_isolation_stream_sync_state ON public.stream_sync_state;"
+                )
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    CREATE POLICY tenant_isolation_stream_sync_state ON public.stream_sync_state
+                        USING (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''))
+                        WITH CHECK (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''));
+                    """
                 )
             )
             await shard_session.execute(
@@ -765,7 +952,8 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     BEGIN
                         IF to_regclass('public.normalization_ledger') IS NOT NULL THEN
                             ALTER TABLE public.normalization_ledger
-                                ADD COLUMN IF NOT EXISTS normalizer_id VARCHAR(128);
+                                ADD COLUMN IF NOT EXISTS normalizer_id VARCHAR(128),
+                                ADD COLUMN IF NOT EXISTS produced_canonical_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
                             IF EXISTS (
                                 SELECT 1 FROM information_schema.columns
                                 WHERE table_schema = 'public'
@@ -783,19 +971,21 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                             ALTER TABLE public.normalization_ledger
                                 ALTER COLUMN normalizer_id SET NOT NULL,
                                 DROP CONSTRAINT IF EXISTS uq_ip_norm_ledger_replica_transformation,
+                                DROP CONSTRAINT IF EXISTS uq_ip_norm_ledger_replica_normalizer,
                                 DROP COLUMN IF EXISTS transformation_id,
-                                DROP COLUMN IF EXISTS transformation_version;
+                                DROP COLUMN IF EXISTS transformation_version,
+                                DROP COLUMN IF EXISTS produced_canonical_ids;
                             IF NOT EXISTS (
                                 SELECT 1 FROM pg_constraint c
                                 JOIN pg_class rel ON rel.oid = c.conrelid
                                 JOIN pg_namespace n ON n.oid = c.connamespace
                                 WHERE n.nspname = 'public'
                                   AND rel.relname = 'normalization_ledger'
-                                  AND c.conname = 'uq_ip_norm_ledger_replica_normalizer'
+                                  AND c.conname = 'uq_ip_norm_ledger_execution'
                             ) THEN
                                 ALTER TABLE public.normalization_ledger
-                                ADD CONSTRAINT uq_ip_norm_ledger_replica_normalizer
-                                UNIQUE (tenant_id, replica_record_id, normalizer_id);
+                                ADD CONSTRAINT uq_ip_norm_ledger_execution
+                                UNIQUE (tenant_id, replica_record_id, replica_version, normalizer_id, trace_id);
                             END IF;
                         END IF;
 
@@ -957,18 +1147,9 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 )
             )
             await shard_session.execute(
-                text("ALTER TABLE public.quarantine_records ENABLE ROW LEVEL SECURITY;")
-            )
-            await shard_session.execute(
                 text(
-                    "DROP POLICY IF EXISTS tenant_isolation_quarantine_records ON public.quarantine_records;"
+                    "ALTER TABLE public.quarantine_records ALTER COLUMN trace_id TYPE VARCHAR(128);"
                 )
-            )
-            await shard_session.execute(
-                text("""
-                CREATE POLICY tenant_isolation_quarantine_records ON public.quarantine_records
-                    USING (tenant_id = current_setting('platform.current_tenant_id', true));
-                """)
             )
             await shard_session.execute(
                 text("""
@@ -996,10 +1177,10 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     promoted_outage_clusters_count INTEGER NOT NULL DEFAULT 0,
                     delivery_receipt_id VARCHAR(128),
                     error_message TEXT,
-                    trace_id VARCHAR(64) NOT NULL,
+                    trace_id VARCHAR(128) NOT NULL,
                     correlation_id VARCHAR(255),
-                    parent_trace_id VARCHAR(64),
-                    original_trace_id VARCHAR(64),
+                    parent_trace_id VARCHAR(128),
+                    original_trace_id VARCHAR(128),
                     replay_count INTEGER NOT NULL DEFAULT 0,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     completed_at TIMESTAMPTZ,
@@ -1010,6 +1191,16 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     )
                 );
                 """)
+            )
+            await shard_session.execute(
+                text(
+                    """
+                    ALTER TABLE public.ip_batch_manifests
+                        ALTER COLUMN trace_id TYPE VARCHAR(128),
+                        ALTER COLUMN parent_trace_id TYPE VARCHAR(128),
+                        ALTER COLUMN original_trace_id TYPE VARCHAR(128);
+                    """
+                )
             )
             await shard_session.execute(
                 text(
@@ -1027,21 +1218,9 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 )
             )
             await shard_session.execute(
-                text("ALTER TABLE public.ip_batch_manifests ENABLE ROW LEVEL SECURITY;")
-            )
-            await shard_session.execute(
-                text("ALTER TABLE public.ip_batch_manifests FORCE ROW LEVEL SECURITY;")
-            )
-            await shard_session.execute(
                 text(
-                    "DROP POLICY IF EXISTS tenant_isolation_ip_batch_manifests ON public.ip_batch_manifests;"
+                    "CREATE INDEX IF NOT EXISTS idx_ip_batch_manifests_orig_trace ON public.ip_batch_manifests (tenant_id, original_trace_id) WHERE original_trace_id IS NOT NULL;"
                 )
-            )
-            await shard_session.execute(
-                text("""
-                CREATE POLICY tenant_isolation_ip_batch_manifests ON public.ip_batch_manifests
-                    USING (tenant_id = current_setting('platform.current_tenant_id', true));
-                """)
             )
 
             await shard_session.execute(
@@ -1050,18 +1229,18 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     id VARCHAR(64) NOT NULL PRIMARY KEY,
                     tenant_id VARCHAR(128) NOT NULL,
                     actor VARCHAR(255) NOT NULL,
-                    target_type VARCHAR(64) NOT NULL,
-                    target_id VARCHAR(255) NOT NULL,
-                    target_stage VARCHAR(64) NOT NULL,
-                    trace_id VARCHAR(64) NOT NULL,
-                    parent_trace_id VARCHAR(64),
-                    original_trace_id VARCHAR(64),
+                    target_type VARCHAR(32) NOT NULL,
+                    target_id VARCHAR(64) NOT NULL,
+                    target_stage VARCHAR(32) NOT NULL,
+                    trace_id VARCHAR(128) NOT NULL,
+                    parent_trace_id VARCHAR(128) NOT NULL,
+                    original_trace_id VARCHAR(128),
                     correlation_id VARCHAR(255),
-                    idempotency_key VARCHAR(255) NOT NULL,
+                    idempotency_key VARCHAR(128) NOT NULL,
                     reason TEXT NOT NULL,
                     payload_override JSONB,
                     affected_records INTEGER NOT NULL DEFAULT 0,
-                    status VARCHAR(32) NOT NULL,
+                    status VARCHAR(32) NOT NULL DEFAULT 'IN_FLIGHT',
                     error_message TEXT,
                     created_at TIMESTAMPTZ NOT NULL,
                     completed_at TIMESTAMPTZ,
@@ -1073,11 +1252,16 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 text(
                     """
                     ALTER TABLE public.ip_replay_ledger
-                        ADD COLUMN IF NOT EXISTS parent_trace_id VARCHAR(64),
-                        ADD COLUMN IF NOT EXISTS original_trace_id VARCHAR(64),
+                        ADD COLUMN IF NOT EXISTS parent_trace_id VARCHAR(128),
+                        ADD COLUMN IF NOT EXISTS original_trace_id VARCHAR(128),
                         ADD COLUMN IF NOT EXISTS correlation_id VARCHAR(255),
                         ADD COLUMN IF NOT EXISTS affected_records INTEGER NOT NULL DEFAULT 0,
-                        ADD COLUMN IF NOT EXISTS error_message TEXT;
+                        ADD COLUMN IF NOT EXISTS error_message TEXT,
+                        ALTER COLUMN actor TYPE VARCHAR(255),
+                        ALTER COLUMN trace_id TYPE VARCHAR(128),
+                        ALTER COLUMN parent_trace_id TYPE VARCHAR(128),
+                        ALTER COLUMN original_trace_id TYPE VARCHAR(128),
+                        ALTER COLUMN status SET DEFAULT 'IN_FLIGHT';
                     """
                 )
             )
@@ -1101,33 +1285,16 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     "CREATE INDEX IF NOT EXISTS idx_ip_replay_status ON public.ip_replay_ledger (tenant_id, status, created_at);"
                 )
             )
-            await shard_session.execute(
-                text("ALTER TABLE public.ip_replay_ledger ENABLE ROW LEVEL SECURITY;")
-            )
-            await shard_session.execute(
-                text("ALTER TABLE public.ip_replay_ledger FORCE ROW LEVEL SECURITY;")
-            )
-            await shard_session.execute(
-                text(
-                    "DROP POLICY IF EXISTS tenant_isolation_ip_replay_ledger ON public.ip_replay_ledger;"
-                )
-            )
-            await shard_session.execute(
-                text("""
-                CREATE POLICY tenant_isolation_ip_replay_ledger ON public.ip_replay_ledger
-                    USING (tenant_id = current_setting('platform.current_tenant_id', true));
-                """)
-            )
 
             await shard_session.execute(
                 text("""
                 CREATE TABLE IF NOT EXISTS public.mdm_billing_readings (
                     id VARCHAR(64) NOT NULL,
                     tenant_id VARCHAR(128) NOT NULL,
-                    trace_id VARCHAR(64) NOT NULL,
+                    trace_id VARCHAR(128) NOT NULL,
                     correlation_id VARCHAR(255),
-                    parent_trace_id VARCHAR(64),
-                    original_trace_id VARCHAR(64),
+                    parent_trace_id VARCHAR(128),
+                    original_trace_id VARCHAR(128),
                     replay_count INTEGER NOT NULL DEFAULT 0,
                     source_connection_id VARCHAR(64) NOT NULL,
                     source_replica_id VARCHAR(64) NOT NULL,
@@ -1148,6 +1315,9 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     """
                     ALTER TABLE public.mdm_billing_readings
                         ADD COLUMN IF NOT EXISTS normalizer_id VARCHAR(128) NOT NULL DEFAULT 'energy.sap_billing_reading',
+                        ALTER COLUMN trace_id TYPE VARCHAR(128),
+                        ALTER COLUMN parent_trace_id TYPE VARCHAR(128),
+                        ALTER COLUMN original_trace_id TYPE VARCHAR(128),
                         DROP COLUMN IF EXISTS transformation_id,
                         DROP COLUMN IF EXISTS transformation_version;
                     """
@@ -1187,7 +1357,8 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
             await shard_session.execute(
                 text("""
                 CREATE POLICY tenant_isolation_mdm_billing_readings ON public.mdm_billing_readings
-                    USING (tenant_id = current_setting('platform.current_tenant_id', true));
+                    USING (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''))
+                    WITH CHECK (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''));
                 """)
             )
 
@@ -1207,10 +1378,10 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     idempotency_key VARCHAR(255) NOT NULL,
                     parent_run_id VARCHAR(64),
                     parent_step_run_id VARCHAR(64),
-                    trace_id VARCHAR(64) NOT NULL,
+                    trace_id VARCHAR(128) NOT NULL,
                     correlation_id VARCHAR(255),
-                    parent_trace_id VARCHAR(64),
-                    original_trace_id VARCHAR(64),
+                    parent_trace_id VARCHAR(128),
+                    original_trace_id VARCHAR(128),
                     replay_count INTEGER NOT NULL DEFAULT 0,
                     failure_code VARCHAR(64),
                     failure_detail TEXT,
@@ -1222,6 +1393,8 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 """,
                 "ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS trigger_id VARCHAR(64);",
                 "ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS resource_scope_id VARCHAR(64);",
+                "ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS context_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;",
+                "ALTER TABLE public.workflow_runs ALTER COLUMN trace_id TYPE VARCHAR(128), ALTER COLUMN parent_trace_id TYPE VARCHAR(128), ALTER COLUMN original_trace_id TYPE VARCHAR(128);",
                 "ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS parent_step_run_id VARCHAR(64);",
                 "CREATE INDEX IF NOT EXISTS idx_wf_runs_active_conc ON public.workflow_runs (tenant_id, workflow_id, concurrency_key) WHERE status IN ('QUEUED', 'RUNNING', 'WAITING');",
                 "CREATE INDEX IF NOT EXISTS idx_wf_runs_trace ON public.workflow_runs (tenant_id, trace_id);",
@@ -1366,7 +1539,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_wf_match_cond_timeout ON public.workflow_match_conditions (timeout_at) WHERE NOT is_satisfied AND timeout_at IS NOT NULL;",
                 """
                 CREATE TABLE IF NOT EXISTS public.workflow_queue_items (
-                    id BIGSERIAL PRIMARY KEY,
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                     tenant_id VARCHAR(128) NOT NULL,
                     run_id VARCHAR(64) NOT NULL,
                     step_run_id VARCHAR(64) NOT NULL,
@@ -1385,7 +1558,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_wf_queue_poll ON public.workflow_queue_items (queue_name, available_at, tenant_id, priority, id);",
                 """
                 CREATE TABLE IF NOT EXISTS public.workflow_paused_queue_items (
-                    id BIGSERIAL PRIMARY KEY,
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                     tenant_id VARCHAR(128) NOT NULL,
                     rate_limit_key VARCHAR(255) NOT NULL,
                     run_id VARCHAR(64) NOT NULL,
@@ -1411,7 +1584,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 """,
                 """
                 CREATE TABLE IF NOT EXISTS public.workflow_concurrency_slots (
-                    sort_id BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL,
+                    sort_id BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL,
                     tenant_id VARCHAR(128) NOT NULL,
                     strategy_id VARCHAR(64) NOT NULL,
                     concurrency_key VARCHAR(255) NOT NULL,
@@ -1449,7 +1622,7 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     id VARCHAR(64) NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL,
                     tenant_id VARCHAR(128) NOT NULL,
-                    trace_id VARCHAR(64) NOT NULL,
+                    trace_id VARCHAR(128) NOT NULL,
                     correlation_id VARCHAR(255),
                     stitch_id VARCHAR(64) NOT NULL,
                     canonical_event_type VARCHAR(128) NOT NULL,
@@ -1459,13 +1632,17 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                     PRIMARY KEY (id, created_at)
                 );
                 """,
+                "ALTER TABLE public.ip_stitch_routing_decisions ALTER COLUMN trace_id TYPE VARCHAR(128);",
                 "CREATE INDEX IF NOT EXISTS idx_ip_srd_tenant_trace ON public.ip_stitch_routing_decisions (tenant_id, trace_id, created_at);",
                 "CREATE INDEX IF NOT EXISTS idx_ip_srd_tenant_corr ON public.ip_stitch_routing_decisions (tenant_id, correlation_id, created_at);",
                 "CREATE INDEX IF NOT EXISTS idx_ip_srd_tenant_created ON public.ip_stitch_routing_decisions (tenant_id, created_at DESC);",
             ):
                 await shard_session.execute(text(stmt))
 
-            orchestration_rls_tables = (
+            shard_polled_rls_tables = (
+                "ip_outbox",
+                "ip_processed_events",
+                "ip_trace_events",
                 "workflow_runs",
                 "workflow_step_runs",
                 "workflow_active_leases",
@@ -1478,14 +1655,13 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 "workflow_paused_queue_items",
                 "workflow_concurrency_slots",
                 "workflow_rate_limit_buckets",
-                "ip_stitch_routing_decisions",
             )
-            for tbl in orchestration_rls_tables:
+            for tbl in shard_polled_rls_tables:
                 await shard_session.execute(
                     text(f"ALTER TABLE public.{tbl} ENABLE ROW LEVEL SECURITY;")
                 )
                 await shard_session.execute(
-                    text(f"ALTER TABLE public.{tbl} FORCE ROW LEVEL SECURITY;")
+                    text(f"ALTER TABLE public.{tbl} NO FORCE ROW LEVEL SECURITY;")
                 )
                 await shard_session.execute(
                     text(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON public.{tbl};")
@@ -1493,8 +1669,172 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 await shard_session.execute(
                     text(f"""
                     CREATE POLICY tenant_isolation_{tbl} ON public.{tbl}
-                        USING (tenant_id = current_setting('platform.current_tenant_id', true));
+                        USING (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''))
+                        WITH CHECK (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''));
                     """)
+                )
+
+            for widen_table, widen_col, widen_len in (
+                ("inbound_records", "trace_id", 128),
+                ("inbound_records", "parent_trace_id", 128),
+                ("inbound_records", "original_trace_id", 128),
+                ("outbound_records", "trace_id", 128),
+                ("outbound_records", "parent_trace_id", 128),
+                ("outbound_records", "original_trace_id", 128),
+                ("replica_records", "trace_id", 128),
+                ("replica_records", "parent_trace_id", 128),
+                ("replica_records", "original_trace_id", 128),
+                ("replica_rejections", "trace_id", 128),
+                ("global_entity_map", "trace_id", 128),
+                ("global_entity_map", "parent_trace_id", 128),
+                ("global_entity_map", "original_trace_id", 128),
+                ("normalization_ledger", "trace_id", 128),
+                ("normalization_rejections", "trace_id", 128),
+                ("pending_references", "trace_id", 128),
+                ("ip_trace_events", "trace_id", 128),
+                ("ip_trace_events", "actor", 255),
+                ("ip_batch_manifests", "trace_id", 128),
+                ("ip_batch_manifests", "parent_trace_id", 128),
+                ("ip_batch_manifests", "original_trace_id", 128),
+                ("ip_replay_ledger", "trace_id", 128),
+                ("ip_replay_ledger", "parent_trace_id", 128),
+                ("ip_replay_ledger", "original_trace_id", 128),
+                ("ip_replay_ledger", "actor", 255),
+                ("workflow_runs", "trace_id", 128),
+                ("workflow_runs", "parent_trace_id", 128),
+                ("workflow_runs", "original_trace_id", 128),
+                ("ip_stitch_routing_decisions", "trace_id", 128),
+                ("quarantine_records", "trace_id", 128),
+                ("sync_runs", "trace_id", 128),
+                ("mdm_meter_readings", "trace_id", 128),
+                ("mdm_meter_readings", "parent_trace_id", 128),
+                ("mdm_meter_readings", "original_trace_id", 128),
+                ("mdm_service_points", "trace_id", 128),
+                ("mdm_service_points", "parent_trace_id", 128),
+                ("mdm_service_points", "original_trace_id", 128),
+                ("mdm_billing_readings", "trace_id", 128),
+                ("mdm_billing_readings", "parent_trace_id", 128),
+                ("mdm_billing_readings", "original_trace_id", 128),
+                ("tms_loads", "trace_id", 128),
+                ("tms_loads", "parent_trace_id", 128),
+                ("tms_loads", "original_trace_id", 128),
+                ("tms_carriers", "trace_id", 128),
+                ("tms_carriers", "parent_trace_id", 128),
+                ("tms_carriers", "original_trace_id", 128),
+            ):
+                col_len_res = await shard_session.execute(
+                    text(
+                        """
+                        SELECT character_maximum_length
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = :table_name
+                          AND column_name = :column_name
+                        """
+                    ),
+                    {"table_name": widen_table, "column_name": widen_col},
+                )
+                current_len = col_len_res.scalar_one_or_none()
+                if current_len is not None and int(current_len) < widen_len:
+                    await shard_session.execute(
+                        text(
+                            f"ALTER TABLE public.{widen_table} ALTER COLUMN {widen_col} TYPE VARCHAR({widen_len});"
+                        )
+                    )
+
+            for idx_table, idx_sql in (
+                (
+                    "mdm_meter_readings",
+                    "CREATE INDEX IF NOT EXISTS idx_mdm_readings_tenant_recorded ON public.mdm_meter_readings (tenant_id, recorded_at DESC, id);",
+                ),
+                (
+                    "mdm_meter_readings",
+                    "CREATE INDEX IF NOT EXISTS idx_mdm_readings_conn_recorded ON public.mdm_meter_readings (tenant_id, source_connection_id, recorded_at DESC, id);",
+                ),
+                (
+                    "mdm_service_points",
+                    "CREATE INDEX IF NOT EXISTS idx_mdm_sp_tenant_updated ON public.mdm_service_points (tenant_id, updated_at DESC, id);",
+                ),
+                (
+                    "mdm_service_points",
+                    "CREATE INDEX IF NOT EXISTS idx_mdm_sp_conn_updated ON public.mdm_service_points (tenant_id, source_connection_id, updated_at DESC, id);",
+                ),
+                (
+                    "mdm_billing_readings",
+                    "CREATE INDEX IF NOT EXISTS idx_mdm_billing_tenant_recorded ON public.mdm_billing_readings (tenant_id, recorded_at DESC, id);",
+                ),
+                (
+                    "mdm_billing_readings",
+                    "CREATE INDEX IF NOT EXISTS idx_mdm_billing_conn_recorded ON public.mdm_billing_readings (tenant_id, source_connection_id, recorded_at DESC, id);",
+                ),
+                (
+                    "tms_loads",
+                    "CREATE INDEX IF NOT EXISTS idx_tms_loads_tenant_updated ON public.tms_loads (tenant_id, updated_at DESC, id);",
+                ),
+                (
+                    "tms_loads",
+                    "CREATE INDEX IF NOT EXISTS idx_tms_loads_conn_updated ON public.tms_loads (tenant_id, source_connection_id, updated_at DESC, id);",
+                ),
+                (
+                    "tms_carriers",
+                    "CREATE INDEX IF NOT EXISTS idx_tms_carriers_tenant_updated ON public.tms_carriers (tenant_id, updated_at DESC, id);",
+                ),
+                (
+                    "tms_carriers",
+                    "CREATE INDEX IF NOT EXISTS idx_tms_carriers_conn_updated ON public.tms_carriers (tenant_id, source_connection_id, updated_at DESC, id);",
+                ),
+            ):
+                await shard_session.execute(
+                    text(
+                        f"""
+                        DO $$
+                        BEGIN
+                            IF to_regclass('public.{idx_table}') IS NOT NULL THEN
+                                EXECUTE '{idx_sql}';
+                            END IF;
+                        END $$;
+                        """
+                    )
+                )
+
+            for rls_table in (
+                "inbound_records",
+                "outbound_records",
+                "quarantine_records",
+                "replica_records",
+                "replica_rejections",
+                "global_entity_map",
+                "normalization_ledger",
+                "normalization_rejections",
+                "pending_references",
+                "ip_trace_events",
+                "ip_batch_manifests",
+                "ip_replay_ledger",
+                "ip_stitch_routing_decisions",
+                "sync_runs",
+                "stream_sync_state",
+                "mdm_meter_readings",
+                "mdm_service_points",
+                "mdm_billing_readings",
+                "tms_loads",
+                "tms_carriers",
+            ):
+                await shard_session.execute(
+                    text(
+                        f"""
+                        DO $$
+                        BEGIN
+                            IF to_regclass('public.{rls_table}') IS NOT NULL THEN
+                                ALTER TABLE public.{rls_table} ENABLE ROW LEVEL SECURITY;
+                                ALTER TABLE public.{rls_table} FORCE ROW LEVEL SECURITY;
+                                DROP POLICY IF EXISTS tenant_isolation_{rls_table} ON public.{rls_table};
+                                CREATE POLICY tenant_isolation_{rls_table} ON public.{rls_table}
+                                    USING (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''))
+                                    WITH CHECK (tenant_id = NULLIF(current_setting('platform.current_tenant_id', true), ''));
+                            END IF;
+                        END $$;
+                        """
+                    )
                 )
             await shard_session.commit()
     finally:
@@ -1737,13 +2077,13 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
 
     try:
         async with provider.session() as session:
-            # 1. IP Domain: connection_entities (unified subscription + sync watermark table)
+            # 1. IP Domain: connection_entities (Control Plane configuration only; runtime watermarks live in Data Plane)
             if target in ("all", "ip"):
                 await session.execute(
                     text("""
                     CREATE TABLE IF NOT EXISTS ip.connection_entities (
                         id VARCHAR(64) NOT NULL PRIMARY KEY,
-                        tenant_id VARCHAR(64) NOT NULL,
+                        tenant_id VARCHAR(128) NOT NULL,
                         connection_id VARCHAR(64) NOT NULL REFERENCES ip.connections(id) ON DELETE CASCADE,
                         stream_name VARCHAR(128) NOT NULL,
                         sync_mode VARCHAR(32) NOT NULL DEFAULT 'INCREMENTAL',
@@ -1755,9 +2095,6 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                         primary_key JSONB NOT NULL DEFAULT '[]'::jsonb,
                         fields_schema JSONB NOT NULL DEFAULT '[]'::jsonb,
                         cursor_field VARCHAR(128),
-                        cursor_value TEXT,
-                        records_synced_count BIGINT NOT NULL DEFAULT 0,
-                        last_synced_at TIMESTAMPTZ,
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         CONSTRAINT uq_ip_connection_entities_tenant_conn_stream
@@ -1765,6 +2102,17 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                     );
                     """)
                 )
+                await session.execute(
+                    text(
+                        """
+                        ALTER TABLE ip.connection_entities
+                            DROP COLUMN IF EXISTS cursor_value,
+                            DROP COLUMN IF EXISTS records_synced_count,
+                            DROP COLUMN IF EXISTS last_synced_at;
+                        """
+                    )
+                )
+                await session.execute(text("DROP TABLE IF EXISTS ip.sync_runs CASCADE;"))
                 await session.execute(
                     text(
                         "CREATE INDEX IF NOT EXISTS idx_ip_connection_entities_conn ON ip.connection_entities (tenant_id, connection_id);"
@@ -1776,7 +2124,7 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                     )
                 )
 
-                # Migrate any legacy stream_state rows before dropping obsolete tables
+                # Drop obsolete legacy tables if present
                 await session.execute(
                     text("""
                     DO $$
@@ -1785,18 +2133,6 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                             SELECT 1 FROM information_schema.tables
                             WHERE table_schema = 'ip' AND table_name = 'connection_stream_state'
                         ) THEN
-                            INSERT INTO ip.connection_entities (
-                                id, tenant_id, connection_id, stream_name,
-                                cursor_field, cursor_value, records_synced_count,
-                                last_synced_at, created_at, updated_at
-                            )
-                            SELECT
-                                s.id, s.tenant_id, s.connection_id, s.stream_name,
-                                s.cursor_field, s.cursor_value, s.records_synced_count,
-                                s.last_synced_at, COALESCE(s.last_synced_at, NOW()), COALESCE(s.last_synced_at, NOW())
-                            FROM ip.connection_stream_state s
-                            INNER JOIN ip.connections c ON c.id = s.connection_id
-                            ON CONFLICT (tenant_id, connection_id, stream_name) DO NOTHING;
                             DROP TABLE ip.connection_stream_state CASCADE;
                         END IF;
                         IF EXISTS (
@@ -1868,7 +2204,7 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                         """
                         CREATE TABLE IF NOT EXISTS ip.mapping_specs (
                             id VARCHAR(64) NOT NULL PRIMARY KEY,
-                            tenant_id VARCHAR(64) NOT NULL,
+                            tenant_id VARCHAR(128) NOT NULL,
                             name VARCHAR(255) NOT NULL,
                             description TEXT NOT NULL DEFAULT '',
                             source_type VARCHAR(128) NOT NULL,
@@ -1914,25 +2250,222 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                         """
                     )
                 )
+                # Clean V1 Blueprint & Multi-Slot Stitch Schema Reconciliation
+                await _execute_chunked_mutation(
+                    session,
+                    """
+                    WITH batch AS (
+                        SELECT id, tenant_id
+                        FROM ip.stitches
+                        WHERE tenant_id IN ('*', :platform_tenant_id)
+                        LIMIT :batch_size
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    DELETE FROM ip.stitches AS target
+                    USING batch
+                    WHERE target.id = batch.id
+                      AND target.tenant_id = batch.tenant_id
+                    RETURNING target.id;
+                    """,
+                    params={"platform_tenant_id": PLATFORM_TENANT_ID},
+                )
                 await session.execute(
                     text(
                         """
-                        ALTER TABLE ip.stitches
-                            DROP COLUMN IF EXISTS filter_conditions,
-                            ADD COLUMN IF NOT EXISTS target_connection_id VARCHAR(64) REFERENCES ip.connections(id) ON DELETE RESTRICT,
-                            ADD COLUMN IF NOT EXISTS mapping_spec_id VARCHAR(64) REFERENCES ip.mapping_specs(id) ON DELETE SET NULL,
-                            ADD COLUMN IF NOT EXISTS condition JSONB NULL,
-                            ADD COLUMN IF NOT EXISTS idempotency_key_field VARCHAR(128) NOT NULL DEFAULT '',
-                            ADD COLUMN IF NOT EXISTS concurrency_key_field VARCHAR(128) NOT NULL DEFAULT '',
-                            ADD COLUMN IF NOT EXISTS linked_stitch_id VARCHAR(64) NULL;
+                        DO $$
+                        BEGIN
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'uq_ip_connections_id_tenant'
+                            ) THEN
+                                ALTER TABLE ip.connections
+                                    ADD CONSTRAINT uq_ip_connections_id_tenant UNIQUE (id, tenant_id);
+                            END IF;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'uq_ip_connection_entities_id_tenant'
+                            ) THEN
+                                ALTER TABLE ip.connection_entities
+                                    ADD CONSTRAINT uq_ip_connection_entities_id_tenant UNIQUE (id, tenant_id);
+                            END IF;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'uq_ip_mapping_specs_id_tenant'
+                            ) THEN
+                                ALTER TABLE ip.mapping_specs
+                                    ADD CONSTRAINT uq_ip_mapping_specs_id_tenant UNIQUE (id, tenant_id);
+                            END IF;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'uq_ip_stitches_id_tenant'
+                            ) THEN
+                                ALTER TABLE ip.stitches
+                                    ADD CONSTRAINT uq_ip_stitches_id_tenant UNIQUE (id, tenant_id);
+                            END IF;
+                        END $$;
                         """
                     )
                 )
                 await session.execute(
                     text(
                         """
-                        CREATE INDEX IF NOT EXISTS ix_ip_stitches_target_connection_id
-                            ON ip.stitches (target_connection_id);
+                        DO $$
+                        BEGIN
+                            IF EXISTS (
+                                SELECT 1 FROM information_schema.columns
+                                WHERE table_schema = 'ip'
+                                  AND table_name = 'stitches'
+                                  AND column_name = 'target_workflow_id'
+                            ) AND NOT EXISTS (
+                                SELECT 1 FROM information_schema.columns
+                                WHERE table_schema = 'ip'
+                                  AND table_name = 'stitches'
+                                  AND column_name = 'blueprint_id'
+                            ) THEN
+                                ALTER TABLE ip.stitches RENAME COLUMN target_workflow_id TO blueprint_id;
+                            END IF;
+                        END $$;
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        ALTER TABLE ip.stitches
+                            DROP COLUMN IF EXISTS filter_conditions,
+                            DROP COLUMN IF EXISTS linked_stitch_id,
+                            ADD COLUMN IF NOT EXISTS blueprint_id VARCHAR(128) NOT NULL DEFAULT '',
+                            ADD COLUMN IF NOT EXISTS blueprint_version INTEGER NOT NULL DEFAULT 1,
+                            ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+                            ADD COLUMN IF NOT EXISTS source_connection_entity_id VARCHAR(64) NULL,
+                            ADD COLUMN IF NOT EXISTS source_canonical_type VARCHAR(128) NULL,
+                            ADD COLUMN IF NOT EXISTS mapping_spec_id VARCHAR(64) REFERENCES ip.mapping_specs(id) ON DELETE SET NULL,
+                            ADD COLUMN IF NOT EXISTS condition JSONB NULL,
+                            ADD COLUMN IF NOT EXISTS config JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            ADD COLUMN IF NOT EXISTS event_routes JSONB NOT NULL DEFAULT '[]'::jsonb,
+                            ADD COLUMN IF NOT EXISTS idempotency_key_field VARCHAR(128) NOT NULL DEFAULT '',
+                            ADD COLUMN IF NOT EXISTS concurrency_key_field VARCHAR(128) NOT NULL DEFAULT '';
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        CREATE TABLE IF NOT EXISTS ip.stitch_connection_bindings (
+                            stitch_id VARCHAR(64) NOT NULL,
+                            tenant_id VARCHAR(128) NOT NULL,
+                            slot_key VARCHAR(64) NOT NULL,
+                            connection_id VARCHAR(64) NOT NULL,
+                            position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            PRIMARY KEY (stitch_id, tenant_id, slot_key, connection_id),
+                            CONSTRAINT uq_ip_stitch_bindings_slot_position
+                                UNIQUE (stitch_id, tenant_id, slot_key, position),
+                            CONSTRAINT fk_ip_stitch_bindings_stitch
+                                FOREIGN KEY (stitch_id, tenant_id)
+                                REFERENCES ip.stitches (id, tenant_id) ON DELETE CASCADE,
+                            CONSTRAINT fk_ip_stitch_bindings_connection
+                                FOREIGN KEY (connection_id, tenant_id)
+                                REFERENCES ip.connections (id, tenant_id) ON DELETE RESTRICT
+                        );
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        CREATE INDEX IF NOT EXISTS ix_ip_stitch_bindings_tenant_conn
+                            ON ip.stitch_connection_bindings (tenant_id, connection_id);
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        DO $$
+                        BEGIN
+                            IF EXISTS (
+                                SELECT 1 FROM information_schema.columns
+                                WHERE table_schema = 'ip'
+                                  AND table_name = 'stitches'
+                                  AND column_name = 'is_active'
+                            ) THEN
+                                UPDATE ip.stitches
+                                SET status = CASE WHEN is_active THEN 'ACTIVE' ELSE 'PAUSED' END
+                                WHERE status = 'DRAFT';
+                                ALTER TABLE ip.stitches DROP COLUMN is_active;
+                            END IF;
+                            IF EXISTS (
+                                SELECT 1 FROM information_schema.columns
+                                WHERE table_schema = 'ip'
+                                  AND table_name = 'stitches'
+                                  AND column_name = 'target_connection_id'
+                            ) THEN
+                                INSERT INTO ip.stitch_connection_bindings (
+                                    stitch_id, tenant_id, slot_key, connection_id, position
+                                )
+                                SELECT s.id, s.tenant_id, 'destination', s.target_connection_id, 0
+                                FROM ip.stitches s
+                                JOIN ip.connections c
+                                  ON c.id = s.target_connection_id
+                                 AND c.tenant_id = s.tenant_id
+                                WHERE s.target_connection_id IS NOT NULL
+                                ON CONFLICT DO NOTHING;
+                                DROP INDEX IF EXISTS ip.ix_ip_stitches_target_connection_id;
+                                ALTER TABLE ip.stitches DROP COLUMN target_connection_id;
+                            END IF;
+                            DROP INDEX IF EXISTS ip.uq_ip_stitches_concrete_id;
+                            DROP INDEX IF EXISTS ip.ix_ip_stitches_target_workflow;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'ck_ip_stitches_status'
+                            ) THEN
+                                ALTER TABLE ip.stitches
+                                    ADD CONSTRAINT ck_ip_stitches_status
+                                    CHECK (status IN ('DRAFT', 'ACTIVE', 'PAUSED'));
+                            END IF;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'ck_ip_stitches_single_source_mode'
+                            ) THEN
+                                ALTER TABLE ip.stitches
+                                    ADD CONSTRAINT ck_ip_stitches_single_source_mode
+                                    CHECK (NOT (source_connection_entity_id IS NOT NULL AND source_canonical_type IS NOT NULL));
+                            END IF;
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint c
+                                JOIN pg_namespace n ON n.oid = c.connamespace
+                                WHERE n.nspname = 'ip' AND c.conname = 'fk_ip_stitches_source_connection_entity'
+                            ) THEN
+                                ALTER TABLE ip.stitches
+                                    ADD CONSTRAINT fk_ip_stitches_source_connection_entity
+                                    FOREIGN KEY (source_connection_entity_id, tenant_id)
+                                    REFERENCES ip.connection_entities (id, tenant_id)
+                                    ON DELETE RESTRICT;
+                            END IF;
+                        END $$;
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        CREATE INDEX IF NOT EXISTS ix_ip_stitches_tenant_blueprint
+                            ON ip.stitches (tenant_id, blueprint_id);
+                        """
+                    )
+                )
+                await session.execute(
+                    text(
+                        """
+                        CREATE INDEX IF NOT EXISTS ix_ip_stitches_tenant_status
+                            ON ip.stitches (tenant_id, status);
                         """
                     )
                 )
@@ -1948,7 +2481,7 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                         """
                         CREATE TABLE IF NOT EXISTS ip.connection_policies (
                             id VARCHAR(64) NOT NULL PRIMARY KEY,
-                            tenant_id VARCHAR(64) NOT NULL,
+                            tenant_id VARCHAR(128) NOT NULL,
                             connection_id VARCHAR(64) NOT NULL REFERENCES ip.connections(id) ON DELETE CASCADE,
                             max_query_window_days INTEGER NOT NULL DEFAULT 1,
                             max_query_window_hours INTEGER,
@@ -2019,93 +2552,6 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                 )
                 await session.commit()
 
-                # Retire legacy '*' tenant sentinel on ip.stitches in favor of canonical PLATFORM_TENANT_ID
-                await _execute_chunked_mutation(
-                    session,
-                    """
-                    WITH batch AS (
-                        SELECT legacy.id
-                        FROM ip.stitches AS legacy
-                        WHERE legacy.tenant_id = '*'
-                          AND EXISTS (
-                              SELECT 1
-                              FROM ip.stitches AS canonical
-                              WHERE canonical.id = legacy.id
-                                AND canonical.tenant_id = :platform_tenant_id
-                          )
-                        LIMIT :batch_size
-                        FOR UPDATE SKIP LOCKED
-                    )
-                    DELETE FROM ip.stitches AS target
-                    USING batch
-                    WHERE target.id = batch.id
-                      AND target.tenant_id = '*'
-                    RETURNING target.id;
-                    """,
-                    params={"platform_tenant_id": PLATFORM_TENANT_ID},
-                )
-                migrated_stitches = await _execute_chunked_mutation(
-                    session,
-                    """
-                    WITH batch AS (
-                        SELECT id
-                        FROM ip.stitches
-                        WHERE tenant_id = '*'
-                        LIMIT :batch_size
-                        FOR UPDATE SKIP LOCKED
-                    )
-                    UPDATE ip.stitches AS target
-                    SET tenant_id = :platform_tenant_id,
-                        updated_at = NOW()
-                    FROM batch
-                    WHERE target.id = batch.id
-                      AND target.tenant_id = '*'
-                    RETURNING target.id;
-                    """,
-                    params={"platform_tenant_id": PLATFORM_TENANT_ID},
-                )
-                if migrated_stitches > 0:
-                    logger.info(
-                        "reconciled_ip_stitches_platform_tenant_id",
-                        migrated_count=migrated_stitches,
-                        platform_tenant_id=PLATFORM_TENANT_ID,
-                    )
-                idx_def_result = await session.execute(
-                    text(
-                        """
-                        SELECT pg_get_indexdef(c.oid)
-                        FROM pg_class c
-                        JOIN pg_namespace n ON n.oid = c.relnamespace
-                        WHERE n.nspname = :schema_name
-                          AND c.relname = :index_name;
-                        """
-                    ),
-                    {
-                        "schema_name": "ip",
-                        "index_name": "uq_ip_stitches_concrete_id",
-                    },
-                )
-                existing_idx_def = idx_def_result.scalar_one_or_none()
-                if isinstance(existing_idx_def, str) and PLATFORM_TENANT_ID not in existing_idx_def:
-                    await session.execute(
-                        text("DROP INDEX IF EXISTS ip.uq_ip_stitches_concrete_id;")
-                    )
-                ip_reconcile_metadata = MetaData()
-                stitches_table = Table(
-                    "stitches",
-                    ip_reconcile_metadata,
-                    Column("id", String(64)),
-                    Column("tenant_id", String(64)),
-                    schema="ip",
-                )
-                stitches_concrete_idx = Index(
-                    "uq_ip_stitches_concrete_id",
-                    stitches_table.c.id,
-                    unique=True,
-                    postgresql_where=column("tenant_id") != literal(PLATFORM_TENANT_ID),
-                )
-                await session.execute(CreateIndex(stitches_concrete_idx, if_not_exists=True))
-
                 await session.execute(text("DROP TABLE IF EXISTS ip.simulator_sandboxes CASCADE;"))
                 await session.execute(
                     text("""
@@ -2129,7 +2575,7 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                     text("""
                     CREATE TABLE IF NOT EXISTS ip.simulator_entities (
                         id VARCHAR(64) NOT NULL PRIMARY KEY,
-                        tenant_id VARCHAR(64) NOT NULL,
+                        tenant_id VARCHAR(128) NOT NULL,
                         connection_id VARCHAR(64) NOT NULL REFERENCES ip.connections(id) ON DELETE CASCADE,
                         entity_name VARCHAR(128) NOT NULL,
                         primary_key_field VARCHAR(128) NOT NULL,
@@ -2149,6 +2595,28 @@ async def reconcile(domain: str = "all", *, skip_dotenv: bool = False) -> None:
                     );
                     """)
                 )
+                for cp_table in (
+                    "connections",
+                    "connection_entities",
+                    "mapping_specs",
+                    "connection_policies",
+                    "stitches",
+                    "webhook_endpoints",
+                    "simulator_entities",
+                    "outbox",
+                ):
+                    await session.execute(
+                        text(
+                            f"""
+                            DO $$
+                            BEGIN
+                                IF to_regclass('ip.{cp_table}') IS NOT NULL THEN
+                                    ALTER TABLE ip.{cp_table} ALTER COLUMN tenant_id TYPE VARCHAR(128);
+                                END IF;
+                            END $$;
+                            """
+                        )
+                    )
                 await session.execute(
                     text("""
                     ALTER TABLE ip.simulator_entities

@@ -2,32 +2,22 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Awaitable, Sequence
+from collections.abc import Sequence
 
 from ip.engine.adapters.outbound.database.base_repository import TenantSqlAlchemyRepository
 from ip.engine.adapters.outbound.database.data_plane.mappers import inbound_record_to_domain
-from ip.engine.adapters.outbound.database.data_plane.payload_hydration import (
-    hydrate_s3_json_payload,
-)
 from ip.engine.adapters.outbound.database.models.data_plane import InboundRecordModel
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.ports.outbound.inbound_record_repository_port import InboundRecordRepositoryPort
-from ip.engine.ports.outbound.tiered_storage_port import TieredStoragePort
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class SqlAlchemyInboundRecordRepository(TenantSqlAlchemyRepository, InboundRecordRepositoryPort):
-    """Repository persisting and retrieving InboundRecord audit entities."""
+    """Repository persisting and retrieving InboundRecord audit entities (S3 hydration happens outside UoWs)."""
 
-    def __init__(
-        self,
-        session: AsyncSession,
-        storage: TieredStoragePort | None = None,
-    ) -> None:
+    def __init__(self, session: AsyncSession) -> None:
         super().__init__(session)
-        self._storage = storage
 
     @staticmethod
     def _to_domain_model(orm: InboundRecordModel) -> InboundRecord:
@@ -84,7 +74,11 @@ class SqlAlchemyInboundRecordRepository(TenantSqlAlchemyRepository, InboundRecor
             self._drain_events(record, default_tenant_id=record.tenant_id)
         await self._session.flush()
 
-    async def get_by_id(self, record_id: str, tenant_id: str) -> InboundRecord | None:
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str,
+    ) -> InboundRecord | None:
         stmt = select(InboundRecordModel).where(
             InboundRecordModel.id == record_id,
             InboundRecordModel.tenant_id == tenant_id,
@@ -148,79 +142,36 @@ class SqlAlchemyInboundRecordRepository(TenantSqlAlchemyRepository, InboundRecor
         by_id = {orm.id: self._to_domain_model(orm) for orm in result.scalars().all()}
         return [by_id[rec_id] for rec_id in target_ids if rec_id in by_id]
 
-    async def _hydrate_single_request(
-        self,
-        rec: InboundRecord,
-        sem: asyncio.Semaphore,
-    ) -> None:
-        if not rec.request_s3_key or self._storage is None:
-            return
-        async with sem:
-            rec.request_body = await hydrate_s3_json_payload(
-                self._storage,
-                s3_key=rec.request_s3_key,
-                inline_body=rec.request_body,
-                size_bytes=rec.request_size_bytes,
-                sha256=rec.request_sha256,
-            )
-
-    async def _hydrate_single_response(
-        self,
-        rec: InboundRecord,
-        sem: asyncio.Semaphore,
-    ) -> None:
-        if not rec.response_s3_key or self._storage is None:
-            return
-        async with sem:
-            rec.response_body = await hydrate_s3_json_payload(
-                self._storage,
-                s3_key=rec.response_s3_key,
-                inline_body=rec.response_body,
-            )
-
-    async def _hydrate_payloads_concurrently(self, records: Sequence[InboundRecord]) -> None:
-        """Hydrates offloaded S3 request and response payloads concurrently with bounded concurrency and aggregate byte guard."""
-        if self._storage is None or not records:
-            return
-
-        max_concurrent_downloads = 10
-        max_aggregate_bytes = 50 * 1024 * 1024  # 50 MB safeguard
-        sem = asyncio.Semaphore(max_concurrent_downloads)
-        total_hydrated_bytes = 0
-
-        tasks: list[Awaitable[None]] = []
-        for r in records:
-            if r.request_s3_key and (
-                total_hydrated_bytes + r.request_size_bytes <= max_aggregate_bytes
-            ):
-                total_hydrated_bytes += r.request_size_bytes
-                tasks.append(self._hydrate_single_request(r, sem))
-            if r.response_s3_key:
-                tasks.append(self._hydrate_single_response(r, sem))
-
-        if tasks:
-            await asyncio.gather(*tasks)
-
     async def get_by_trace_id(
         self,
         trace_id: str,
         tenant_id: str,
         *,
-        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[InboundRecord]:
-        stmt = (
-            select(InboundRecordModel)
-            .where(
-                InboundRecordModel.trace_id == trace_id,
-                InboundRecordModel.tenant_id == tenant_id,
+        if limit == 1:
+            stmt = (
+                select(InboundRecordModel)
+                .where(
+                    InboundRecordModel.trace_id == trace_id,
+                    InboundRecordModel.tenant_id == tenant_id,
+                )
+                .order_by(InboundRecordModel.received_at.desc())
+                .limit(1)
             )
-            .order_by(InboundRecordModel.received_at.asc())
-        )
+        else:
+            stmt = (
+                select(InboundRecordModel)
+                .where(
+                    InboundRecordModel.trace_id == trace_id,
+                    InboundRecordModel.tenant_id == tenant_id,
+                )
+                .order_by(InboundRecordModel.received_at.asc())
+            )
+            if limit is not None:
+                stmt = stmt.limit(limit)
         result = await self._session.execute(stmt)
-        records = [self._to_domain_model(orm) for orm in result.scalars().all()]
-        if hydrate_payloads:
-            await self._hydrate_payloads_concurrently(records)
-        return records
+        return [self._to_domain_model(orm) for orm in result.scalars().all()]
 
     async def get_by_external_event_id(
         self,
@@ -247,7 +198,6 @@ class SqlAlchemyInboundRecordRepository(TenantSqlAlchemyRepository, InboundRecor
         stream_name: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        hydrate_payloads: bool = False,
     ) -> Sequence[InboundRecord]:
         stmt = select(InboundRecordModel).where(InboundRecordModel.tenant_id == tenant_id)
         if connection_id is not None:
@@ -260,7 +210,4 @@ class SqlAlchemyInboundRecordRepository(TenantSqlAlchemyRepository, InboundRecor
             .limit(limit)
         )
         result = await self._session.execute(stmt)
-        records = [self._to_domain_model(orm) for orm in result.scalars().all()]
-        if hydrate_payloads:
-            await self._hydrate_payloads_concurrently(records)
-        return records
+        return [self._to_domain_model(orm) for orm in result.scalars().all()]

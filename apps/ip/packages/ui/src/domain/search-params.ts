@@ -52,8 +52,103 @@ export function parseIpConnectionDetailSearchParams(
   };
 }
 
+export type IpConnectionEntityDetailTab = 'data' | 'schema' | 'runs' | 'settings';
+
+export interface IpConnectionEntityDetailSearchParams {
+  readonly tab?: IpConnectionEntityDetailTab;
+}
+
+export function parseIpConnectionEntityDetailSearchParams(
+  search: Record<string, unknown>,
+): IpConnectionEntityDetailSearchParams {
+  const rawTab = readNonEmptyString(search.tab);
+  return {
+    tab:
+      rawTab === 'data' || rawTab === 'schema' || rawTab === 'runs' || rawTab === 'settings'
+        ? rawTab
+        : undefined,
+  };
+}
+
+export type IpEntityRecordTab = 'data' | 'pipeline';
+export type IpEntityRecordPipelineStage = 'inbound' | 'stitch' | 'outbound';
+export type IpEntityRecordSourceView = 'explorer' | 'entity' | 'stitch' | 'trace';
+
+export interface IpEntityRecordSearchParams {
+  readonly tab?: IpEntityRecordTab;
+  readonly stage?: IpEntityRecordPipelineStage;
+  readonly connectionId?: string;
+  readonly stream?: string;
+  readonly canonicalType?: string;
+  readonly traceId?: string;
+  readonly from?: IpEntityRecordSourceView;
+  readonly entity?: string;
+  readonly stitchId?: string;
+}
+
+export function parseIpEntityRecordSearchParams(
+  search: Record<string, unknown>,
+): IpEntityRecordSearchParams {
+  const rawTab = readNonEmptyString(search.tab);
+  const rawStage = readNonEmptyString(search.stage);
+  const rawFrom = readNonEmptyString(search.from);
+  return {
+    tab: rawTab === 'data' || rawTab === 'pipeline' ? rawTab : undefined,
+    stage:
+      rawStage === 'inbound' || rawStage === 'stitch' || rawStage === 'outbound'
+        ? rawStage
+        : undefined,
+    connectionId: readNonEmptyString(search.connectionId),
+    stream: readNonEmptyString(search.stream),
+    canonicalType: readNonEmptyString(search.canonicalType),
+    traceId: readNonEmptyString(search.traceId),
+    from:
+      rawFrom === 'explorer' || rawFrom === 'entity' || rawFrom === 'stitch' || rawFrom === 'trace'
+        ? rawFrom
+        : undefined,
+    entity: readNonEmptyString(search.entity),
+    stitchId: readNonEmptyString(search.stitchId),
+  };
+}
+
+export type IpTraceDetailTab = 'records' | 'pipeline';
+export type IpTraceDetailSourceView = 'entity' | 'traces' | 'overview' | 'explorer' | 'stitch';
+
+export interface IpTraceDetailSearchParams {
+  readonly tab?: IpTraceDetailTab;
+  readonly stage?: IpEntityRecordPipelineStage;
+  readonly from?: IpTraceDetailSourceView;
+  readonly connectionId?: string;
+  readonly stream?: string;
+}
+
+export function parseIpTraceDetailSearchParams(
+  search: Record<string, unknown>,
+): IpTraceDetailSearchParams {
+  const rawTab = readNonEmptyString(search.tab);
+  const rawStage = readNonEmptyString(search.stage);
+  const rawFrom = readNonEmptyString(search.from);
+  return {
+    tab: rawTab === 'records' || rawTab === 'pipeline' ? rawTab : undefined,
+    stage:
+      rawStage === 'inbound' || rawStage === 'stitch' || rawStage === 'outbound'
+        ? rawStage
+        : undefined,
+    from:
+      rawFrom === 'entity' ||
+      rawFrom === 'traces' ||
+      rawFrom === 'overview' ||
+      rawFrom === 'explorer' ||
+      rawFrom === 'stitch'
+        ? rawFrom
+        : undefined,
+    connectionId: readNonEmptyString(search.connectionId),
+    stream: readNonEmptyString(search.stream),
+  };
+}
+
 export interface IpStitchesSearchParams {
-  readonly state?: 'ALL' | 'ACTIVE' | 'PAUSED';
+  readonly state?: 'ALL' | 'ACTIVE' | 'DRAFT' | 'PAUSED';
   readonly q?: string;
 }
 
@@ -63,7 +158,9 @@ export function parseIpStitchesSearchParams(
   const rawState = readNonEmptyString(search.state)?.toUpperCase();
   return {
     state:
-      rawState === 'ALL' || rawState === 'ACTIVE' || rawState === 'PAUSED' ? rawState : undefined,
+      rawState === 'ALL' || rawState === 'ACTIVE' || rawState === 'DRAFT' || rawState === 'PAUSED'
+        ? rawState
+        : undefined,
     q: readNonEmptyString(search.q),
   };
 }
@@ -132,15 +229,15 @@ export function parseIpStitchMapperSearchParams(
   };
 }
 
-export interface IpStitchDefinitionSearchParams {
+export interface IpStitchDetailSearchParams {
   readonly traceId?: string;
   readonly runId?: string;
   readonly tab?: 'canvas' | 'executions' | 'data';
 }
 
-export function parseIpStitchDefinitionSearchParams(
+export function parseIpStitchDetailSearchParams(
   search: Record<string, unknown>,
-): IpStitchDefinitionSearchParams {
+): IpStitchDetailSearchParams {
   const rawTab = readNonEmptyString(search.tab);
   return {
     traceId: readNonEmptyString(search.traceId),

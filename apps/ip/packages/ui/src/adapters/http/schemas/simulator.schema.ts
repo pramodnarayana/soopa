@@ -50,5 +50,20 @@ export const SimulatePushWireSchema = z.object({
   status: z.string().default('ACCEPTED'),
 });
 
+export const SimulatorCanonicalPresetWireSchema = z.object({
+  canonical_type: z.string(),
+  display_name: z.string(),
+  domain: z.string(),
+  table_name: z.string(),
+  stream_name: z.string(),
+  primary_key: z.string(),
+  cursor_field: z.string(),
+  description: z.string(),
+  sample_payload: z.record(z.string(), z.unknown()),
+});
+
+export const SimulatorCanonicalPresetListWireSchema = z.array(SimulatorCanonicalPresetWireSchema);
+
+export type SimulatorCanonicalPresetWire = z.infer<typeof SimulatorCanonicalPresetWireSchema>;
 export type SimulatorEntityWire = z.infer<typeof SimulatorEntityWireSchema>;
 export type SimulatePushWire = z.infer<typeof SimulatePushWireSchema>;

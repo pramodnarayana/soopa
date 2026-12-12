@@ -60,6 +60,9 @@ class WorkflowRunModel(WorkflowBase):
     priority: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=2)
     trigger_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     resource_scope_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    context_metadata: Mapped[JsonDict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     concurrency_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     parent_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

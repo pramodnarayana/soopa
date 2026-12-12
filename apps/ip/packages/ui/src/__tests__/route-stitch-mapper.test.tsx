@@ -12,12 +12,12 @@ import { IpStitchFieldMapperPage } from '../presentation/stitch-mapper/IpStitchF
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
+  SEED_BLUEPRINTS,
   SEED_CATALOG_APPS,
   SEED_CONNECTION,
   SEED_CONNECTION_ENTITY,
   SEED_CONNECTION_ID,
   SEED_DISCOVERED_CATALOG,
-  SEED_STITCH_DEFINITION,
   SEED_TENANT_ID,
 } from '../testing';
 
@@ -40,7 +40,7 @@ function createHydratedQueryClient(): QueryClient {
     ipQueryKeys.connections.entities(SEED_TENANT_ID, SEED_CONNECTION_ID),
     ok([SEED_CONNECTION_ENTITY]),
   );
-  qc.setQueryData(ipQueryKeys.stitches.definitions(SEED_TENANT_ID), ok([SEED_STITCH_DEFINITION]));
+  qc.setQueryData(ipQueryKeys.stitches.blueprints(SEED_TENANT_ID), ok(SEED_BLUEPRINTS));
 
   return qc;
 }
@@ -154,7 +154,7 @@ describe('Stitch Field Mapper Page', () => {
     expect(html).not.toContain('Live Preview');
   });
 
-  it('renders Normalization column with Stitch button in ConnectionEntitiesSyncTab', () => {
+  it('keeps ConnectionEntitiesSyncTab focused on sync controls without redundant Stitch or Data row buttons', () => {
     const harness = createInMemoryIpWorkspaceSeed();
     const qc = createHydratedQueryClient();
 
@@ -172,7 +172,6 @@ describe('Stitch Field Mapper Page', () => {
           <ConnectionEntitiesSyncTab
             connectionId={SEED_CONNECTION_ID}
             connection={SEED_CONNECTION}
-            onOpenTrace={() => {}}
             onProblem={() => {}}
           />
         </IpUIProvider>
@@ -180,7 +179,9 @@ describe('Stitch Field Mapper Page', () => {
     );
 
     expect(html).not.toContain('Normalization');
-    expect(html).toContain('Stitch');
+    expect(html).not.toContain('>Stitch<');
+    expect(html).toContain('Discover Entities');
+    expect(html).toContain('More actions for records_alpha');
   });
 
   it('navigates to the stitch mapper when toStitchMapper is called on navigation', () => {
@@ -258,12 +259,13 @@ describe('Stitch Field Mapper Page', () => {
     expect(spec.id).toContain('ip_fmap_');
 
     const stitchRes = await harness.repositories.stitches.registerStitch(SEED_TENANT_ID, {
+      blueprintId: 'platform.entity_destination_sync',
       name: 'Alpha Wire Stitch',
+      bindings: { destination: [SEED_CONNECTION_ID] },
+      sourceConnectionEntityId: SEED_CONNECTION_ENTITY.entityId,
       mappingSpecId: spec.id,
-      workflowId: 'stitch.records_alpha',
-      canonicalEventType: 'canonical.records_alpha',
-      idempotencyKeyField: 'record_id',
-      isActive: true,
+      config: { target_path: '/records' },
+      status: 'ACTIVE',
     });
 
     expect(stitchRes.ok).toBe(true);

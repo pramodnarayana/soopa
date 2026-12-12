@@ -182,6 +182,17 @@ export interface TraceEventEntry {
   readonly metadata: JsonRecord | null;
 }
 
+export interface CanonicalRecordRef {
+  readonly canonicalType: string;
+  readonly recordId: string;
+  readonly replicaRecordId: string;
+  readonly normalizerId: string;
+  readonly outcome: string;
+  readonly traceId: string;
+  readonly correlationId: string | null;
+  readonly createdAt: string | null;
+}
+
 export interface IpTrace {
   readonly traceId: string;
   readonly tenantId: string;
@@ -193,11 +204,11 @@ export interface IpTrace {
   readonly inboundRecord: InboundRecord | null;
   readonly replicaRecords: readonly ReplicaRecord[];
   readonly replicaRejections: readonly ReplicaRejection[];
-  readonly normalizedRecords: readonly NormalizedRecord[];
+  readonly canonicalRefs: readonly CanonicalRecordRef[];
   readonly normalizationRejections: readonly NormalizationRejection[];
   readonly entityMappings: readonly GlobalEntityMapEntry[];
   readonly outboundRecords: readonly OutboundRecord[];
-  readonly stitchRoutingDecisions?: readonly StitchRoutingDecision[];
+  readonly stitchRoutingDecisions: readonly StitchRoutingDecision[];
   readonly traceEvents: readonly TraceEventEntry[];
 }
 

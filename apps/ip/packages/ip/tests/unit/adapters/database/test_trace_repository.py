@@ -11,7 +11,6 @@ from ip.engine.adapters.outbound.database.data_plane.mappers import (
     entity_map_to_domain,
     inbound_record_to_domain,
     normalization_rejection_to_domain,
-    normalized_record_to_domain,
     outbound_record_to_domain,
     replica_record_to_domain,
     replica_rejection_to_domain,
@@ -31,12 +30,15 @@ from ip.engine.adapters.outbound.database.models.data_plane import (
     InboundRecordModel,
     IpDataPlaneOutboxRecord,
     IpTraceEventModel,
+    NormalizationLedgerModel,
     NormalizationRejectionModel,
-    NormalizedRecordModel,
     OutboundRecordModel,
+    QuarantineRecordModel,
     ReplicaRecordModel,
     ReplicaRejectionModel,
+    SyncRunModel,
 )
+from ip.engine.application.responses import CanonicalRecordRefDTO
 from ip.engine.application.use_cases.trace.get_ip_trace_use_case import (
     GetIpTraceUseCase,
 )
@@ -45,6 +47,7 @@ from ip.engine.domain.constants import REDACTED_SECRET_VALUE
 from ip.engine.domain.dispatch.enums import OutboundDispatchStatus
 from ip.engine.domain.enums import PipelineStage
 from ip.engine.domain.exceptions import PayloadNotFoundError, Result
+from ip.engine.domain.normalization.normalized_record import NormalizedRecord
 from ip.engine.domain.trace import IpTraceStatus as TraceStatus
 from ip.engine.ports.outbound.tiered_storage_port import TieredStoragePort, TieredStorageResultDTO
 from seedwork.domain.types import JsonValue
@@ -143,7 +146,7 @@ def test_data_plane_mappers_redact_secret_headers() -> None:
     rep_rej = replica_rejection_to_domain(rep_rej_orm)
     assert rep_rej.id == "ip_rej_01"
 
-    nrm_orm = NormalizedRecordModel(
+    nrm = NormalizedRecord(
         id="ip_nrm_01",
         tenant_id="ten_01",
         connection_id="conn_01",
@@ -157,7 +160,6 @@ def test_data_plane_mappers_redact_secret_headers() -> None:
         replay_count=0,
         normalized_at=now,
     )
-    nrm = normalized_record_to_domain(nrm_orm)
     assert nrm.id == "ip_nrm_01"
     assert nrm.canonical_type == "canonical.record_alpha.v1"
 
@@ -244,11 +246,22 @@ def test_data_plane_mappers_redact_secret_headers() -> None:
     evt = trace_event_to_domain(evt_orm)
     assert evt.event_type == "L5_DISPATCH_DELIVERED"
 
+    canonical_ref = CanonicalRecordRefDTO(
+        canonical_type=nrm.canonical_type,
+        record_id=nrm.id,
+        replica_record_id=rep.id,
+        normalizer_id="synthetic.record_alpha",
+        outcome="NORMALIZED",
+        trace_id=nrm.trace_id,
+        correlation_id=nrm.correlation_id,
+        created_at=now,
+    )
+
     # Verify derive_overall_status and extract_lineage_context
     status = GetIpTraceUseCase.derive_overall_status(
         outbound_records=(out,),
         normalization_rejections=(),
-        normalized_records=(nrm,),
+        canonical_refs=(canonical_ref,),
         replica_rejections=(),
         replica_records=(rep,),
         inbound_record=inb,
@@ -258,7 +271,7 @@ def test_data_plane_mappers_redact_secret_headers() -> None:
     rej_status = GetIpTraceUseCase.derive_overall_status(
         outbound_records=(),
         normalization_rejections=(nrm_rej,),
-        normalized_records=(),
+        canonical_refs=(),
         replica_rejections=(rep_rej,),
         replica_records=(),
         inbound_record=None,
@@ -268,10 +281,10 @@ def test_data_plane_mappers_redact_secret_headers() -> None:
     lineage_ctx = GetIpTraceUseCase.extract_lineage_context(
         trace_id="ip_trc_01",
         outbound_records=(out,),
-        normalized_records=(nrm,),
         inbound_record=inb,
         replica_records=(rep,),
         trace_events=(evt,),
+        canonical_refs=(canonical_ref,),
     )
     assert lineage_ctx.original_trace_id == "ip_trc_01"
     assert lineage_ctx.correlation_id == "REC-100"
@@ -336,10 +349,14 @@ async def test_trace_stage_specs_map_in_flight_outbound_status_with_deduplicated
                 lambda sync_conn: IpTenantBase.metadata.create_all(
                     sync_conn,
                     tables=[
+                        SyncRunModel.__table__,
                         InboundRecordModel.__table__,
                         ReplicaRecordModel.__table__,
-                        NormalizedRecordModel.__table__,
+                        ReplicaRejectionModel.__table__,
+                        NormalizationLedgerModel.__table__,
+                        NormalizationRejectionModel.__table__,
                         OutboundRecordModel.__table__,
+                        QuarantineRecordModel.__table__,
                         BatchManifestModel.__table__,
                         IpTraceEventModel.__table__,
                         IpDataPlaneOutboxRecord.__table__,
@@ -437,5 +454,75 @@ async def test_trace_stage_specs_map_in_flight_outbound_status_with_deduplicated
             assert rows[0].event_type == expected.event_type
             assert rows[0].lane == expected.lane
             assert rows[0].payload == expected.payload
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_lineage_resolves_sync_run_trace_without_original_trace_id() -> None:
+    provider = DatabaseProvider(get_async_engine("sqlite+aiosqlite:///:memory:"))
+    try:
+        async with provider.engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: IpTenantBase.metadata.create_all(
+                    sync_conn,
+                    tables=[
+                        SyncRunModel.__table__,
+                        InboundRecordModel.__table__,
+                        ReplicaRecordModel.__table__,
+                        ReplicaRejectionModel.__table__,
+                        NormalizationLedgerModel.__table__,
+                        NormalizationRejectionModel.__table__,
+                        OutboundRecordModel.__table__,
+                        QuarantineRecordModel.__table__,
+                        BatchManifestModel.__table__,
+                        IpTraceEventModel.__table__,
+                    ],
+                )
+            )
+
+        async with provider.session() as session:
+            now = datetime.now(UTC)
+            session.add(
+                SyncRunModel(
+                    id="ip_srun_lineage_01",
+                    tenant_id="ten_01",
+                    connection_id="conn_01",
+                    stream="records_alpha",
+                    kind="INCREMENTAL",
+                    generation_id=1,
+                    status="SUCCEEDED",
+                    pages_count=1,
+                    records_count=5,
+                    bytes_count=1024,
+                    retry_count=0,
+                    trace_id="ip_trc_sync_01",
+                    correlation_id="corr_sync_01",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.flush()
+
+            repo = SqlAlchemyTraceRepository(
+                session,
+                event_spec=IP_TRACE_EVENT_SPEC,
+                stage_specs=IP_TRACE_STAGE_SPECS,
+            )
+            assert await repo.resolve_root_trace_id("ten_01", "ip_trc_sync_01") == "ip_trc_sync_01"
+
+            lineage = await repo.get_trace_lineage("ten_01", "ip_trc_sync_01")
+            assert len(lineage) == 1
+            assert lineage[0].trace_id == "ip_trc_sync_01"
+            assert lineage[0].original_trace_id == "ip_trc_sync_01"
+            assert lineage[0].status == TraceStatus.PROCESSED
+
+            by_trace_id = await repo.find_traces_by_correlation_id("ten_01", "ip_trc_sync_01")
+            assert len(by_trace_id) == 1
+            assert by_trace_id[0].trace_id == "ip_trc_sync_01"
+
+            by_corr_id = await repo.find_traces_by_correlation_id("ten_01", "corr_sync_01")
+            assert len(by_corr_id) == 1
+            assert by_corr_id[0].trace_id == "ip_trc_sync_01"
     finally:
         await provider.close()

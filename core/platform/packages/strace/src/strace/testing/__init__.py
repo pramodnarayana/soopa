@@ -58,9 +58,7 @@ class InMemoryTraceRepository(TraceRepositoryPort):
         self,
         tenant_id: str,
         trace_id: str,
-        stage_models_deepest_first: Sequence[type[object]] | None = None,
     ) -> str:
-        _ = stage_models_deepest_first
         for item in self._lineage_by_tenant.get(tenant_id, []):
             if item.trace_id == trace_id and item.original_trace_id:
                 return item.original_trace_id

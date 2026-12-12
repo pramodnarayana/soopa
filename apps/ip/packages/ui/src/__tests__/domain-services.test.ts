@@ -15,17 +15,18 @@ import {
   PipelineLayer,
   ReplayDispatchStatus,
   ReplayStage,
-  StagePosture,
 } from '../domain/enums';
 import {
-  computePipelineWaterfallSummary,
   deriveEligibleReplayStages,
   extractModifiablePayloadSeed,
+  filterAuthorizedReplayStages,
+  isUnhydratedInboundPayload,
 } from '../domain/replay/derive-replay-eligibility';
 import { isPlainJsonRecord, parseJsonObject } from '../domain/replay/parse-json-object';
 import { clampSimulatorRecordsPerPull } from '../domain/simulator';
 import { buildRegisterStitchInput } from '../domain/stitch-registration';
 import type { IpTrace } from '../domain/trace';
+import { isOutboundFailed } from '../domain/trace-helpers';
 import { isAuthTypeValue, isReplayStageValue } from '../domain/type-guards';
 
 describe('IP Domain: computeDagLayout', () => {
@@ -178,24 +179,16 @@ describe('IP Domain: Replay Eligibility', () => {
       },
     ],
     replicaRejections: [],
-    normalizedRecords: [
+    canonicalRefs: [
       {
-        id: 'nrm_01',
-        tenantId: 'ten_01',
+        canonicalType: 'canonical.record_alpha.v1',
+        recordId: 'nrm_01',
+        replicaRecordId: 'rep_01',
+        normalizerId: 'norm.record_alpha',
+        outcome: 'NORMALIZED',
         traceId: 'ip_trc_101',
         correlationId: 'REC-700',
-        parentTraceId: 'ip_trc_100',
-        originalTraceId: 'ip_trc_100',
-        replayCount: 1,
-        connectionId: 'conn_acme',
-        canonicalType: 'canonical.record_alpha.v1',
-        sourceId: 'REC-700',
-        canonicalData: {
-          external_serial_number: 'REC-700',
-          metric_value: '42.5',
-          extensions: { revision: '4.2' },
-        },
-        normalizedAt: '2026-10-29T08:00:01Z',
+        createdAt: '2026-10-29T08:00:01Z',
       },
     ],
     normalizationRejections: [],
@@ -252,6 +245,7 @@ describe('IP Domain: Replay Eligibility', () => {
         sentAt: '2026-10-29T08:00:02Z',
       },
     ],
+    stitchRoutingDecisions: [],
     traceEvents: [],
   };
 
@@ -270,23 +264,53 @@ describe('IP Domain: Replay Eligibility', () => {
     expect(eligibility.recommendedStage).toBe(ReplayStage.RETRY_DELIVER);
   });
 
-  it('computes 5-layer waterfall posture while flagging unhydrated S3 payloads', () => {
-    const summary = computePipelineWaterfallSummary(sampleFailedTrace);
-    expect(summary.hasUnhydratedS3Payloads).toBe(true);
-    const byLayer = new Map(summary.layers.map((layer) => [layer.layer, layer]));
-    expect(byLayer.get(PipelineLayer.L1_INGEST)?.posture).toBe(StagePosture.HEALTHY);
-    expect(byLayer.get(PipelineLayer.L2_REPLICA)?.posture).toBe(StagePosture.HEALTHY);
-    expect(byLayer.get(PipelineLayer.L3_NORMALIZE)?.posture).toBe(StagePosture.HEALTHY);
-    expect(byLayer.get(PipelineLayer.L5_DELIVER)?.posture).toBe(StagePosture.CRITICAL);
+  it('detects unhydrated S3 inbound payloads', () => {
+    expect(isUnhydratedInboundPayload(sampleFailedTrace)).toBe(true);
+    expect(
+      isUnhydratedInboundPayload({
+        ...sampleFailedTrace,
+        inboundRecord: null,
+      }),
+    ).toBe(false);
+  });
+
+  it('filters replay stages strictly by raw or canonical read permissions', () => {
+    const allStages = [
+      ReplayStage.RETRY_INGEST,
+      ReplayStage.RETRY_NORMALIZE,
+      ReplayStage.RETRY_STITCH,
+      ReplayStage.RETRY_DELIVER,
+    ] as const;
+    expect(
+      filterAuthorizedReplayStages(allStages, { canReadRaw: false, canReadCanonical: true }),
+    ).toEqual([ReplayStage.RETRY_STITCH]);
+    expect(
+      filterAuthorizedReplayStages(allStages, { canReadRaw: true, canReadCanonical: false }),
+    ).toEqual([ReplayStage.RETRY_INGEST, ReplayStage.RETRY_NORMALIZE, ReplayStage.RETRY_DELIVER]);
+  });
+
+  it('treats RATE_LIMITED 429 or RETRY_SCHEDULED 503 dispatches as non-terminal', () => {
+    const baseOutbound = sampleFailedTrace.outboundRecords[0]!;
+    expect(
+      isOutboundFailed({ ...baseOutbound, status: 'RATE_LIMITED', responseStatusCode: 429 }),
+    ).toBe(false);
+    expect(
+      isOutboundFailed({ ...baseOutbound, status: 'RETRY_SCHEDULED', responseStatusCode: 503 }),
+    ).toBe(false);
+    expect(isOutboundFailed({ ...baseOutbound, status: 'FAILED', responseStatusCode: 500 })).toBe(
+      true,
+    );
   });
 
   it('extracts modifiable payload seeds per eligible replay stage', () => {
     expect(extractModifiablePayloadSeed(sampleFailedTrace, ReplayStage.RETRY_INGEST)).toEqual({});
-    expect(extractModifiablePayloadSeed(sampleFailedTrace, ReplayStage.RETRY_STITCH)).toMatchObject(
-      {
+    expect(
+      extractModifiablePayloadSeed(sampleFailedTrace, ReplayStage.RETRY_STITCH, {
         external_serial_number: 'REC-700',
-      },
-    );
+      }),
+    ).toMatchObject({
+      external_serial_number: 'REC-700',
+    });
   });
 
   it('returns empty eligibility for traces without persisted stage records', () => {
@@ -295,16 +319,17 @@ describe('IP Domain: Replay Eligibility', () => {
       inboundRecord: null,
       replicaRecords: [],
       replicaRejections: [],
-      normalizedRecords: [],
+      canonicalRefs: [],
       normalizationRejections: [],
       entityMappings: [],
       outboundRecords: [],
+      stitchRoutingDecisions: [],
       traceEvents: [],
     };
     const emptyElig = deriveEligibleReplayStages(emptyTrace);
     expect(emptyElig.stages).toEqual([]);
     expect(emptyElig.recommendedStage).toBeNull();
-    expect(computePipelineWaterfallSummary(emptyTrace).hasUnhydratedS3Payloads).toBe(false);
+    expect(isUnhydratedInboundPayload(emptyTrace)).toBe(false);
   });
 
   it('recommends normalization replay when normalization rejections exist', () => {
@@ -342,11 +367,6 @@ describe('IP Domain: Replay Eligibility', () => {
     expect(deriveEligibleReplayStages(normRejectedTrace).recommendedStage).toBe(
       ReplayStage.RETRY_NORMALIZE,
     );
-    const normSummary = computePipelineWaterfallSummary(normRejectedTrace);
-    const normMap = new Map(normSummary.layers.map((l) => [l.layer, l]));
-    expect(normMap.get(PipelineLayer.L3_NORMALIZE)?.posture).toBe(StagePosture.CRITICAL);
-    expect(normMap.get(PipelineLayer.L4_STITCH)?.posture).toBe(StagePosture.HEALTHY);
-    expect(normMap.get(PipelineLayer.L5_DELIVER)?.posture).toBe(StagePosture.SKIPPED);
   });
 
   it('recommends ingest replay when replica rejections exist', () => {
@@ -360,7 +380,7 @@ describe('IP Domain: Replay Eligibility', () => {
         requestS3Key: null,
       },
       replicaRecords: [],
-      normalizedRecords: [],
+      canonicalRefs: [],
       normalizationRejections: [],
       entityMappings: [],
       traceEvents: [],
@@ -382,6 +402,7 @@ describe('IP Domain: Replay Eligibility', () => {
         {
           ...baseOutbound,
           status: 'DELIVERED',
+          responseStatusCode: 200,
           failureCategory: null,
           responseBody: null,
           responseS3Key: 's3://ip/resp.json',
@@ -391,11 +412,7 @@ describe('IP Domain: Replay Eligibility', () => {
     expect(deriveEligibleReplayStages(repRejectedTrace).recommendedStage).toBe(
       ReplayStage.RETRY_INGEST,
     );
-    const repSummary = computePipelineWaterfallSummary(repRejectedTrace);
-    expect(repSummary.hasUnhydratedS3Payloads).toBe(true);
-    const repMap = new Map(repSummary.layers.map((l) => [l.layer, l]));
-    expect(repMap.get(PipelineLayer.L2_REPLICA)?.posture).toBe(StagePosture.CRITICAL);
-    expect(repMap.get(PipelineLayer.L5_DELIVER)?.posture).toBe(StagePosture.HEALTHY);
+    expect(isUnhydratedInboundPayload(repRejectedTrace)).toBe(false);
   });
 });
 
@@ -462,43 +479,45 @@ describe('IP Domain: Type Guards', () => {
     }
   });
 
-  it('normalizes RegisterStitchInput trimming handler, event, target connection fields', () => {
+  it('normalizes RegisterStitchInput trimming blueprint, bindings, optional fields', () => {
     expect(
       buildRegisterStitchInput({
-        workflowId: '  ',
-        canonicalEventType: 'canonical.record_alpha.v1',
-        idempotencyField: 'source_id',
-        concurrencyField: '',
+        blueprintId: '  ',
+        bindings: {},
       }),
     ).toBeNull();
 
     const triggerInput = buildRegisterStitchInput({
-      workflowId: 'workflow.sync_alpha_to_sink',
-      canonicalEventType: ' canonical.record_alpha.v1 ',
-      idempotencyField: ' source_id ',
-      concurrencyField: '   ',
-      targetConnectionId: '  ',
+      blueprintId: ' workflow.sync_alpha_to_sink ',
+      name: ' Alpha Sync ',
+      description: ' Sync records ',
+      bindings: { destination: [' ip_conn_01 ', '  '] },
     });
     expect(triggerInput).toEqual({
-      workflowId: 'workflow.sync_alpha_to_sink',
-      canonicalEventType: 'canonical.record_alpha.v1',
-      targetConnectionId: null,
+      blueprintId: 'workflow.sync_alpha_to_sink',
+      name: 'Alpha Sync',
+      description: 'Sync records',
+      bindings: { destination: ['ip_conn_01'] },
+      sourceConnectionEntityId: null,
+      mappingSpecId: null,
       condition: null,
-      idempotencyKeyField: 'source_id',
-      concurrencyKeyField: null,
-      isActive: true,
+      config: {},
+      status: 'ACTIVE',
     });
 
     const conditionalInput = buildRegisterStitchInput({
-      workflowId: 'workflow.sync_alpha_to_sink',
-      canonicalEventType: 'canonical.approval.granted',
-      idempotencyField: 'source_id',
-      concurrencyField: ' record_id ',
-      targetConnectionId: ' ip_conn_01 ',
+      blueprintId: 'workflow.sync_alpha_to_sink',
+      bindings: { destination: ['ip_conn_01'] },
+      sourceConnectionEntityId: ' ent_01 ',
+      mappingSpecId: ' spec_01 ',
       condition: { field: 'status', op: 'EQ', value: 'APPROVED' },
+      config: { target_path: '/records' },
+      status: 'DRAFT',
     });
-    expect(conditionalInput?.targetConnectionId).toBe('ip_conn_01');
-    expect(conditionalInput?.concurrencyKeyField).toBe('record_id');
+    expect(conditionalInput?.bindings).toEqual({ destination: ['ip_conn_01'] });
+    expect(conditionalInput?.sourceConnectionEntityId).toBe('ent_01');
+    expect(conditionalInput?.mappingSpecId).toBe('spec_01');
+    expect(conditionalInput?.status).toBe('DRAFT');
     expect(conditionalInput?.condition).toEqual({ field: 'status', op: 'EQ', value: 'APPROVED' });
   });
 

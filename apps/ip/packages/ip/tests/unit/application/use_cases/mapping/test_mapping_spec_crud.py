@@ -20,7 +20,7 @@ from ip.engine.domain.exceptions import (
     Result,
 )
 from ip.engine.domain.mapping import MappingRule, MappingRuleType, MappingSpec
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
 )
@@ -259,11 +259,11 @@ async def test_delete_mapping_spec_rejected_when_referenced_by_active_stitch() -
     stitch = Stitch(
         id="stch_active_user",
         tenant_id="tenant_alpha",
-        target_workflow_id="wf_pipe",
-        workflow_version=1,
+        blueprint_id="wf_pipe",
+        blueprint_version=1,
         canonical_event_type="canonical.event",
         mapping_spec_id="fmap_test_locked",
-        is_active=True,
+        status=StitchStatus.ACTIVE,
     )
     await uow.stitches.save(stitch)
 

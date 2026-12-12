@@ -3,6 +3,7 @@ import {
   Card,
   CardContent,
   CardHeader,
+  DataTable,
   Input,
   Select,
   SelectContent,
@@ -11,25 +12,21 @@ import {
   SelectValue,
   StatusBadge,
   StatusTone,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
 } from '@soopa/ui';
-import React from 'react';
+import type { ColumnDef } from '@tanstack/react-table';
+import React, { createContext, useContext } from 'react';
 import {
+  type CanonicalFieldDef,
   type CanonicalModelDef,
   type FieldMappingRule,
   MappingRuleType,
-  type MappingRuleTypeValue,
   type TargetSchemaField,
 } from '../../domain/field-mapping';
+import { isMappingRuleTypeValue } from '../../domain/type-guards';
 import { DestinationSchemaMonacoEditor } from './DestinationSchemaMonacoEditor';
 import { isRuleEffectivelyMapped, UNMAPPED_FIELD_SENTINEL } from './mapper-constants';
 
@@ -46,6 +43,337 @@ export interface MapperWorkspaceTabsProps {
   readonly onClearCustomContract: () => void;
   readonly onUpdateMappingRule: (targetField: string, patch: Partial<FieldMappingRule>) => void;
 }
+
+interface MapperTableContextValue {
+  readonly sourceFields: readonly CanonicalFieldDef[];
+  readonly mappingRules: readonly FieldMappingRule[];
+  readonly onUpdateMappingRule: (targetField: string, patch: Partial<FieldMappingRule>) => void;
+}
+
+const MapperTableContext = createContext<MapperTableContextValue | null>(null);
+
+function MappingSourceCell({
+  target,
+}: {
+  readonly target: TargetSchemaField;
+}): React.JSX.Element | null {
+  const ctx = useContext(MapperTableContext);
+  if (!ctx) return null;
+  const rule = ctx.mappingRules.find((r) => r.targetField === target.name) ?? {
+    targetField: target.name,
+    ruleType: MappingRuleType.IGNORE,
+  };
+
+  if (rule.ruleType === MappingRuleType.GEM_LOOKUP) {
+    return (
+      <div className="grid grid-cols-2 gap-1.5">
+        <Select
+          value={rule.sourceField ?? UNMAPPED_FIELD_SENTINEL}
+          onValueChange={(val) =>
+            ctx.onUpdateMappingRule(target.name, {
+              ruleType: MappingRuleType.GEM_LOOKUP,
+              sourceField: val === UNMAPPED_FIELD_SENTINEL ? undefined : val,
+            })
+          }
+        >
+          <SelectTrigger
+            aria-label={`GEM source field for ${target.name}`}
+            className="h-7 text-xs font-mono"
+          >
+            <SelectValue placeholder="Source key field">
+              {rule.sourceField || (
+                <span className="text-muted-foreground font-sans italic">Source key</span>
+              )}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={UNMAPPED_FIELD_SENTINEL}>
+              <span className="text-muted-foreground font-sans italic">-- Select key --</span>
+            </SelectItem>
+            {ctx.sourceFields.map((f) => (
+              <SelectItem key={f.name} value={f.name}>
+                {f.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Input
+          aria-label={`GEM entity domain for ${target.name}`}
+          value={rule.gemEntityDomain ?? ''}
+          onChange={(e) =>
+            ctx.onUpdateMappingRule(target.name, {
+              ruleType: MappingRuleType.GEM_LOOKUP,
+              gemEntityDomain: e.target.value,
+            })
+          }
+          placeholder="e.g. canonical.account"
+          className="h-7 text-xs font-mono"
+        />
+      </div>
+    );
+  }
+
+  if (rule.ruleType === MappingRuleType.CONSTANT) {
+    return (
+      <Input
+        aria-label={`Constant value for ${target.name}`}
+        value={String(rule.constantValue ?? '')}
+        onChange={(e) =>
+          ctx.onUpdateMappingRule(target.name, {
+            ruleType: MappingRuleType.CONSTANT,
+            constantValue: e.target.value,
+          })
+        }
+        placeholder="Static constant value"
+        className="h-7 text-xs font-mono"
+      />
+    );
+  }
+
+  return (
+    <Select
+      value={rule.sourceField ?? UNMAPPED_FIELD_SENTINEL}
+      onValueChange={(val) => {
+        if (val === UNMAPPED_FIELD_SENTINEL) {
+          ctx.onUpdateMappingRule(target.name, {
+            ruleType: MappingRuleType.IGNORE,
+            sourceField: undefined,
+          });
+        } else {
+          ctx.onUpdateMappingRule(target.name, {
+            ruleType: MappingRuleType.DIRECT,
+            sourceField: val,
+          });
+        }
+      }}
+    >
+      <SelectTrigger
+        aria-label={`Source field for ${target.name}`}
+        className="h-7 text-xs font-mono"
+      >
+        <SelectValue placeholder="Select source canonical field">
+          {rule.sourceField ? (
+            rule.sourceField
+          ) : (
+            <span className="text-muted-foreground font-sans italic">-- Unmapped --</span>
+          )}
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={UNMAPPED_FIELD_SENTINEL}>
+          <span className="text-muted-foreground font-sans italic">-- Unmapped --</span>
+        </SelectItem>
+        {ctx.sourceFields.map((f) => (
+          <SelectItem key={f.name} value={f.name}>
+            {f.name} ({f.type})
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+function MappingRuleTypeCell({
+  target,
+}: {
+  readonly target: TargetSchemaField;
+}): React.JSX.Element | null {
+  const ctx = useContext(MapperTableContext);
+  if (!ctx) return null;
+  const rule = ctx.mappingRules.find((r) => r.targetField === target.name) ?? {
+    targetField: target.name,
+    ruleType: MappingRuleType.IGNORE,
+  };
+  return (
+    <Select
+      value={rule.ruleType}
+      onValueChange={(val) => {
+        if (!isMappingRuleTypeValue(val)) return;
+        const newType = val;
+        if (newType === MappingRuleType.IGNORE) {
+          ctx.onUpdateMappingRule(target.name, {
+            ruleType: newType,
+            sourceField: undefined,
+            constantValue: undefined,
+            gemEntityDomain: undefined,
+          });
+        } else if (newType === MappingRuleType.CONSTANT) {
+          ctx.onUpdateMappingRule(target.name, {
+            ruleType: newType,
+            sourceField: undefined,
+            gemEntityDomain: undefined,
+          });
+        } else if (newType === MappingRuleType.DIRECT) {
+          ctx.onUpdateMappingRule(target.name, {
+            ruleType: newType,
+            constantValue: undefined,
+            gemEntityDomain: undefined,
+          });
+        } else {
+          ctx.onUpdateMappingRule(target.name, {
+            ruleType: newType,
+            constantValue: undefined,
+          });
+        }
+      }}
+    >
+      <SelectTrigger aria-label={`Mapping rule type for ${target.name}`} className="h-7 text-xs">
+        <SelectValue>
+          {rule.ruleType === MappingRuleType.DIRECT
+            ? 'Direct Map'
+            : rule.ruleType === MappingRuleType.GEM_LOOKUP
+              ? 'GEM Crosswalk Lookup'
+              : rule.ruleType === MappingRuleType.CONSTANT
+                ? 'Constant'
+                : 'Ignore / Exclude'}
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={MappingRuleType.DIRECT}>Direct Map</SelectItem>
+        <SelectItem value={MappingRuleType.GEM_LOOKUP}>GEM Crosswalk Lookup</SelectItem>
+        <SelectItem value={MappingRuleType.CONSTANT}>Constant</SelectItem>
+        <SelectItem value={MappingRuleType.IGNORE}>Ignore / Exclude</SelectItem>
+      </SelectContent>
+    </Select>
+  );
+}
+
+function MappingStatusCell({
+  target,
+}: {
+  readonly target: TargetSchemaField;
+}): React.JSX.Element | null {
+  const ctx = useContext(MapperTableContext);
+  if (!ctx) return null;
+  const rule = ctx.mappingRules.find((r) => r.targetField === target.name) ?? {
+    targetField: target.name,
+    ruleType: MappingRuleType.IGNORE,
+  };
+  const isMapped = isRuleEffectivelyMapped(rule);
+  if (isMapped) {
+    return <StatusBadge label="MAPPED" tone={StatusTone.HEALTHY} />;
+  }
+  if (target.required) {
+    return (
+      <Badge variant="outline" className="text-[10px] font-medium h-5 px-1.5 text-muted-foreground">
+        Unmapped
+      </Badge>
+    );
+  }
+  return <span className="text-xs text-muted-foreground font-mono">—</span>;
+}
+
+const SOURCE_COLUMNS: readonly ColumnDef<CanonicalFieldDef, unknown>[] = [
+  {
+    accessorKey: 'name',
+    header: 'Field Name',
+    cell: ({ row }) => <span className="font-mono text-xs font-medium">{row.original.name}</span>,
+  },
+  {
+    accessorKey: 'type',
+    header: 'Data Type',
+    cell: ({ row }) => (
+      <span className="font-mono text-xs text-muted-foreground">{row.original.type}</span>
+    ),
+  },
+  {
+    accessorKey: 'required',
+    header: 'Requirement',
+    cell: ({ row }) =>
+      row.original.required ? (
+        <Badge variant="secondary" className="text-[10px] font-medium h-5 px-1.5">
+          Required
+        </Badge>
+      ) : (
+        <span className="text-muted-foreground text-xs">Optional</span>
+      ),
+  },
+  {
+    accessorKey: 'sampleValue',
+    header: 'Sample Value',
+    cell: ({ row }) => (
+      <span className="font-mono text-xs text-muted-foreground">
+        {String(row.original.sampleValue)}
+      </span>
+    ),
+  },
+];
+
+const MAPPING_COLUMNS: readonly ColumnDef<TargetSchemaField, unknown>[] = [
+  {
+    id: 'source',
+    header: 'Source (Field / GEM Crosswalk / Value)',
+    meta: { headerClassName: 'w-2/5', cellClassName: 'w-2/5' },
+    cell: ({ row }) => <MappingSourceCell target={row.original} />,
+  },
+  {
+    id: 'ruleType',
+    header: 'Mapping Rule',
+    meta: { headerClassName: 'w-1/5', cellClassName: 'w-1/5' },
+    cell: ({ row }) => <MappingRuleTypeCell target={row.original} />,
+  },
+  {
+    id: 'targetField',
+    header: 'Target Wire Field',
+    meta: { headerClassName: 'w-1/4', cellClassName: 'w-1/4' },
+    cell: ({ row }) => {
+      const target = row.original;
+      return (
+        <div className="flex items-center gap-1.5 text-xs">
+          <span className="font-mono font-semibold">{target.name}</span>
+          <span className="text-[10px] font-mono text-muted-foreground uppercase">
+            ({target.type})
+          </span>
+          {target.required ? (
+            <Badge variant="secondary" className="text-[9px] font-medium h-4 px-1">
+              Required
+            </Badge>
+          ) : null}
+        </div>
+      );
+    },
+  },
+  {
+    id: 'status',
+    header: 'Status',
+    meta: { headerClassName: 'text-right', cellClassName: 'text-right' },
+    cell: ({ row }) => <MappingStatusCell target={row.original} />,
+  },
+];
+
+const DESTINATION_COLUMNS: readonly ColumnDef<TargetSchemaField, unknown>[] = [
+  {
+    accessorKey: 'name',
+    header: 'Wire Field',
+    cell: ({ row }) => <span className="font-mono text-xs font-medium">{row.original.name}</span>,
+  },
+  {
+    accessorKey: 'type',
+    header: 'Data Type',
+    cell: ({ row }) => (
+      <span className="font-mono text-xs text-muted-foreground">{row.original.type}</span>
+    ),
+  },
+  {
+    accessorKey: 'required',
+    header: 'Requirement',
+    cell: ({ row }) =>
+      row.original.required ? (
+        <Badge variant="secondary" className="text-[10px] font-medium h-5 px-1.5">
+          Required
+        </Badge>
+      ) : (
+        <span className="text-muted-foreground text-xs">Optional</span>
+      ),
+  },
+  {
+    accessorKey: 'description',
+    header: 'Description',
+    cell: ({ row }) => (
+      <span className="text-xs text-muted-foreground">{row.original.description ?? '—'}</span>
+    ),
+  },
+];
 
 export function MapperWorkspaceTabs({
   activeCanonicalModel,
@@ -82,40 +410,16 @@ export function MapperWorkspaceTabs({
             </span>
           </CardHeader>
           <CardContent className="px-4 pb-4">
-            <div className="rounded-lg border border-border bg-card overflow-hidden">
-              <Table className="text-xs">
-                <TableHeader className="bg-muted/50">
-                  <TableRow>
-                    <TableHead className="py-2 px-3 font-semibold">Field Name</TableHead>
-                    <TableHead className="py-2 px-3 font-semibold">Data Type</TableHead>
-                    <TableHead className="py-2 px-3 font-semibold">Requirement</TableHead>
-                    <TableHead className="py-2 px-3 font-semibold">Sample Value</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {activeCanonicalModel.fields.map((f) => (
-                    <TableRow key={f.name}>
-                      <TableCell className="font-mono font-medium py-2 px-3">{f.name}</TableCell>
-                      <TableCell className="font-mono text-muted-foreground py-2 px-3">
-                        {f.type}
-                      </TableCell>
-                      <TableCell className="py-2 px-3">
-                        {f.required ? (
-                          <Badge variant="secondary" className="text-[10px] font-medium h-5 px-1.5">
-                            Required
-                          </Badge>
-                        ) : (
-                          <span className="text-muted-foreground text-xs">Optional</span>
-                        )}
-                      </TableCell>
-                      <TableCell className="font-mono text-muted-foreground py-2 px-3">
-                        {String(f.sampleValue)}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
+            <DataTable
+              variant="grid"
+              maxHeight="none"
+              data={activeCanonicalModel.fields}
+              columns={SOURCE_COLUMNS}
+              getRowId={(field) => field.name}
+              ariaLabel="Source canonical fields"
+              emptyTitle="No source fields defined."
+              pageSize={100}
+            />
           </CardContent>
         </Card>
       </TabsContent>
@@ -131,236 +435,24 @@ export function MapperWorkspaceTabs({
             </div>
           </CardHeader>
           <CardContent className="px-4 pb-4">
-            <div className="rounded-lg border border-border bg-card overflow-hidden">
-              <Table className="text-xs">
-                <TableHeader className="bg-muted/50">
-                  <TableRow>
-                    <TableHead className="py-2.5 px-3 font-semibold w-2/5">
-                      Source (Field / GEM Crosswalk / Value)
-                    </TableHead>
-                    <TableHead className="py-2.5 px-3 font-semibold w-1/5">Mapping Rule</TableHead>
-                    <TableHead className="py-2.5 px-3 font-semibold w-1/4">
-                      Target Wire Field
-                    </TableHead>
-                    <TableHead className="py-2.5 px-3 font-semibold text-right">Status</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {targetFields.map((target) => {
-                    const rule = mappingRules.find((r) => r.targetField === target.name) ?? {
-                      targetField: target.name,
-                      ruleType: MappingRuleType.IGNORE,
-                    };
-                    const isMapped = isRuleEffectivelyMapped(rule);
-
-                    return (
-                      <TableRow key={target.name} className="hover:bg-muted/30">
-                        <TableCell className="py-2 px-3 align-middle">
-                          {rule.ruleType === MappingRuleType.GEM_LOOKUP ? (
-                            <div className="grid grid-cols-2 gap-1.5">
-                              <Select
-                                value={rule.sourceField ?? UNMAPPED_FIELD_SENTINEL}
-                                onValueChange={(val) =>
-                                  onUpdateMappingRule(target.name, {
-                                    ruleType: MappingRuleType.GEM_LOOKUP,
-                                    sourceField: val === UNMAPPED_FIELD_SENTINEL ? undefined : val,
-                                  })
-                                }
-                              >
-                                <SelectTrigger
-                                  aria-label={`GEM source field for ${target.name}`}
-                                  className="h-7 text-xs font-mono"
-                                >
-                                  <SelectValue placeholder="Source key field">
-                                    {rule.sourceField || (
-                                      <span className="text-muted-foreground font-sans italic">
-                                        Source key
-                                      </span>
-                                    )}
-                                  </SelectValue>
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value={UNMAPPED_FIELD_SENTINEL}>
-                                    <span className="text-muted-foreground font-sans italic">
-                                      -- Select key --
-                                    </span>
-                                  </SelectItem>
-                                  {activeCanonicalModel.fields.map((f) => (
-                                    <SelectItem key={f.name} value={f.name}>
-                                      {f.name}
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                              <Input
-                                aria-label={`GEM entity domain for ${target.name}`}
-                                value={rule.gemEntityDomain ?? ''}
-                                onChange={(e) =>
-                                  onUpdateMappingRule(target.name, {
-                                    ruleType: MappingRuleType.GEM_LOOKUP,
-                                    gemEntityDomain: e.target.value,
-                                  })
-                                }
-                                placeholder="e.g. canonical.account"
-                                className="h-7 text-xs font-mono"
-                              />
-                            </div>
-                          ) : rule.ruleType === MappingRuleType.CONSTANT ? (
-                            <Input
-                              aria-label={`Constant value for ${target.name}`}
-                              value={String(rule.constantValue ?? '')}
-                              onChange={(e) =>
-                                onUpdateMappingRule(target.name, {
-                                  ruleType: MappingRuleType.CONSTANT,
-                                  constantValue: e.target.value,
-                                })
-                              }
-                              placeholder="Static constant value"
-                              className="h-7 text-xs font-mono"
-                            />
-                          ) : (
-                            <Select
-                              value={rule.sourceField ?? UNMAPPED_FIELD_SENTINEL}
-                              onValueChange={(val) => {
-                                if (val === UNMAPPED_FIELD_SENTINEL) {
-                                  onUpdateMappingRule(target.name, {
-                                    ruleType: MappingRuleType.IGNORE,
-                                    sourceField: undefined,
-                                  });
-                                } else {
-                                  onUpdateMappingRule(target.name, {
-                                    ruleType: MappingRuleType.DIRECT,
-                                    sourceField: val,
-                                  });
-                                }
-                              }}
-                            >
-                              <SelectTrigger
-                                aria-label={`Source field for ${target.name}`}
-                                className="h-7 text-xs font-mono"
-                              >
-                                <SelectValue placeholder="Select source canonical field">
-                                  {rule.sourceField ? (
-                                    rule.sourceField
-                                  ) : (
-                                    <span className="text-muted-foreground font-sans italic">
-                                      -- Unmapped --
-                                    </span>
-                                  )}
-                                </SelectValue>
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value={UNMAPPED_FIELD_SENTINEL}>
-                                  <span className="text-muted-foreground font-sans italic">
-                                    -- Unmapped --
-                                  </span>
-                                </SelectItem>
-                                {activeCanonicalModel.fields.map((f) => (
-                                  <SelectItem key={f.name} value={f.name}>
-                                    {f.name} ({f.type})
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          )}
-                        </TableCell>
-
-                        <TableCell className="py-2 px-3 align-middle">
-                          <Select
-                            value={rule.ruleType}
-                            onValueChange={(val) => {
-                              const newType = val as MappingRuleTypeValue;
-                              if (newType === MappingRuleType.IGNORE) {
-                                onUpdateMappingRule(target.name, {
-                                  ruleType: newType,
-                                  sourceField: undefined,
-                                  constantValue: undefined,
-                                  gemEntityDomain: undefined,
-                                });
-                              } else if (newType === MappingRuleType.CONSTANT) {
-                                onUpdateMappingRule(target.name, {
-                                  ruleType: newType,
-                                  sourceField: undefined,
-                                  gemEntityDomain: undefined,
-                                });
-                              } else if (newType === MappingRuleType.DIRECT) {
-                                onUpdateMappingRule(target.name, {
-                                  ruleType: newType,
-                                  constantValue: undefined,
-                                  gemEntityDomain: undefined,
-                                });
-                              } else {
-                                onUpdateMappingRule(target.name, {
-                                  ruleType: newType,
-                                  constantValue: undefined,
-                                });
-                              }
-                            }}
-                          >
-                            <SelectTrigger
-                              aria-label={`Mapping rule type for ${target.name}`}
-                              className="h-7 text-xs"
-                            >
-                              <SelectValue>
-                                {rule.ruleType === MappingRuleType.DIRECT
-                                  ? 'Direct Map'
-                                  : rule.ruleType === MappingRuleType.GEM_LOOKUP
-                                    ? 'GEM Crosswalk Lookup'
-                                    : rule.ruleType === MappingRuleType.CONSTANT
-                                      ? 'Constant'
-                                      : 'Ignore / Exclude'}
-                              </SelectValue>
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value={MappingRuleType.DIRECT}>Direct Map</SelectItem>
-                              <SelectItem value={MappingRuleType.GEM_LOOKUP}>
-                                GEM Crosswalk Lookup
-                              </SelectItem>
-                              <SelectItem value={MappingRuleType.CONSTANT}>Constant</SelectItem>
-                              <SelectItem value={MappingRuleType.IGNORE}>
-                                Ignore / Exclude
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </TableCell>
-
-                        <TableCell className="py-2 px-3 align-middle">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-mono font-semibold">{target.name}</span>
-                            <span className="text-[10px] font-mono text-muted-foreground uppercase">
-                              ({target.type})
-                            </span>
-                            {target.required ? (
-                              <Badge
-                                variant="secondary"
-                                className="text-[9px] font-medium h-4 px-1"
-                              >
-                                Required
-                              </Badge>
-                            ) : null}
-                          </div>
-                        </TableCell>
-
-                        <TableCell className="py-2 px-3 align-middle text-right">
-                          {isMapped ? (
-                            <StatusBadge label="MAPPED" tone={StatusTone.HEALTHY} />
-                          ) : target.required ? (
-                            <Badge
-                              variant="outline"
-                              className="text-[10px] font-medium h-5 px-1.5 text-muted-foreground"
-                            >
-                              Unmapped
-                            </Badge>
-                          ) : (
-                            <span className="text-xs text-muted-foreground font-mono">—</span>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </div>
+            <MapperTableContext.Provider
+              value={{
+                sourceFields: activeCanonicalModel.fields,
+                mappingRules,
+                onUpdateMappingRule,
+              }}
+            >
+              <DataTable
+                variant="grid"
+                maxHeight="none"
+                data={targetFields}
+                columns={MAPPING_COLUMNS}
+                getRowId={(target) => target.name}
+                ariaLabel="Field mapping rules"
+                emptyTitle="No target wire fields configured."
+                pageSize={100}
+              />
+            </MapperTableContext.Provider>
           </CardContent>
         </Card>
       </TabsContent>
@@ -390,45 +482,16 @@ export function MapperWorkspaceTabs({
                     {targetFields.length} field(s)
                   </span>
                 </div>
-                <div className="rounded-lg border border-border bg-card overflow-hidden max-h-[380px] overflow-y-auto">
-                  <Table className="text-xs">
-                    <TableHeader className="bg-muted/50 sticky top-0 z-10">
-                      <TableRow>
-                        <TableHead className="py-2 px-3 font-semibold">Wire Field</TableHead>
-                        <TableHead className="py-2 px-3 font-semibold">Data Type</TableHead>
-                        <TableHead className="py-2 px-3 font-semibold">Requirement</TableHead>
-                        <TableHead className="py-2 px-3 font-semibold">Description</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {targetFields.map((t) => (
-                        <TableRow key={t.name}>
-                          <TableCell className="font-mono font-medium py-2 px-3">
-                            {t.name}
-                          </TableCell>
-                          <TableCell className="font-mono text-muted-foreground py-2 px-3">
-                            {t.type}
-                          </TableCell>
-                          <TableCell className="py-2 px-3">
-                            {t.required ? (
-                              <Badge
-                                variant="secondary"
-                                className="text-[10px] font-medium h-5 px-1.5"
-                              >
-                                Required
-                              </Badge>
-                            ) : (
-                              <span className="text-muted-foreground text-xs">Optional</span>
-                            )}
-                          </TableCell>
-                          <TableCell className="text-muted-foreground py-2 px-3">
-                            {t.description ?? '—'}
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                </div>
+                <DataTable
+                  variant="grid"
+                  maxHeight="380px"
+                  data={targetFields}
+                  columns={DESTINATION_COLUMNS}
+                  getRowId={(field) => field.name}
+                  ariaLabel="Active destination wire fields"
+                  emptyTitle="No destination wire fields defined."
+                  pageSize={100}
+                />
               </div>
             </div>
           </CardContent>

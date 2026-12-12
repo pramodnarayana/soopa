@@ -1,7 +1,13 @@
 import type { FrontendLoggerPort } from '@soopa/ui';
 import { createContext, useContext } from 'react';
 import type { IpCapabilityValue } from '../domain/capabilities';
-import type { IpDataExplorerSearchParams, IpTracesSearchParams } from '../domain/search-params';
+import type {
+  IpConnectionEntityDetailTab,
+  IpDataExplorerSearchParams,
+  IpEntityRecordSearchParams,
+  IpTraceDetailSearchParams,
+  IpTracesSearchParams,
+} from '../domain/search-params';
 import type { CatalogRepositoryPort } from '../ports/catalog-repository.port';
 import type { ConnectionEntityRepositoryPort } from '../ports/connection-entity-repository.port';
 import type { ConnectionRepositoryPort } from '../ports/connection-repository.port';
@@ -37,7 +43,7 @@ export interface StitchMapperParams {
   readonly targetTopic?: string;
 }
 
-export interface StitchDefinitionNavParams {
+export interface StitchDetailNavParams {
   readonly traceId?: string;
   readonly runId?: string;
   readonly tab?: 'canvas' | 'executions' | 'data';
@@ -46,20 +52,32 @@ export interface StitchDefinitionNavParams {
 export interface IpNavigationPort {
   readonly toOverview: () => void;
   readonly toTraces: (queryOrParams?: string | IpTracesSearchParams) => void;
-  readonly toTraceDetail: (traceId: string) => void;
+  readonly toTraceDetail: (traceId: string, params?: IpTraceDetailSearchParams) => void;
   readonly toConnections: () => void;
   readonly toCreateConnection: (appId?: string) => void;
-  readonly toConnectionDetail: (connectionId: string) => void;
+  readonly toConnectionDetail: (connectionId: string, tab?: 'connection' | 'entities') => void;
+  readonly toConnectionEntityDetail?: (
+    connectionId: string,
+    streamName: string,
+    tab?: IpConnectionEntityDetailTab,
+  ) => void;
+  readonly getConnectionEntityHref?: (
+    connectionId: string,
+    streamName: string,
+    tab?: IpConnectionEntityDetailTab,
+  ) => string;
+  readonly toRecordDetail?: (recordId: string, params?: IpEntityRecordSearchParams) => void;
+  readonly getRecordDetailHref?: (recordId: string, params?: IpEntityRecordSearchParams) => string;
   readonly toStitches: () => void;
   readonly toCreateStitch: () => void;
   readonly toEditStitch: (stitchId: string) => void;
-  readonly toStitchDefinition: (workflowId: string, search?: StitchDefinitionNavParams) => void;
+  readonly toStitchDetail: (stitchId: string, search?: StitchDetailNavParams) => void;
+  readonly getStitchDetailHref?: (stitchId: string, search?: StitchDetailNavParams) => string;
   readonly toStitchRun: (runId: string) => void;
-  readonly toTraceStitches?: (traceId: string) => void;
   readonly toDataExplorer?: (connectionIdOrParams?: string | IpDataExplorerSearchParams) => void;
   readonly toIntervals?: (connectionId?: string) => void;
   readonly toStitchMapper?: (params?: StitchMapperParams) => void;
-  readonly getTraceHref?: (traceId: string) => string;
+  readonly getTraceHref?: (traceId: string, params?: IpTraceDetailSearchParams) => string;
   readonly getStitchRunHref?: (runId: string) => string;
   readonly getConnectionHref?: (connectionId: string) => string;
 }

@@ -85,6 +85,7 @@ class ReplayStageCommand:
     stage: PipelineStage | ReplayStage
     actor: str = "SYSTEM"
     modified_payload: JsonDict | None = None
+    target_record_id: str | None = None
 
 
 ReplayStageResultDTO = TraceReplayResultDTO
@@ -140,7 +141,7 @@ class ReplayStageUseCase:
             uow,
             tenant_id=command.tenant_id,
             trace_id=command.trace_id,
-            hydrate_payloads=False,
+            stage_limit=None,
         )
         if trace is None:
             return Result.err(TraceNotFoundError.for_trace(command.trace_id))
@@ -161,6 +162,7 @@ class ReplayStageUseCase:
                 stage_label=replay_stage.value,
                 actor=command.actor,
                 modified_payload=command.modified_payload,
+                target_record_id=command.target_record_id,
             ),
         )
         if outcome_res.is_err:

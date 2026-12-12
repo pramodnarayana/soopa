@@ -7,7 +7,6 @@ import asyncio
 import pytest
 from database.testing import TransactionalTestRouter
 from database.types import GlobalSession
-from identity.domain.identity_context import PLATFORM_TENANT_ID
 from ip.engine.adapters.outbound.auth.token_refresh_lock import (
     SqlAlchemyTokenRefreshLockAdapter,
 )
@@ -20,8 +19,8 @@ from ip.engine.application.use_cases.stitch import (
 )
 from ip.engine.bootstrap.container import Container, create_ip_control_plane_uow
 from ip.engine.domain.enums import IpEventType
+from ip.engine.domain.stitch.stitch import StitchStatus
 from ip.solutions.bootstrap import configure_solution_container
-from ip.solutions.domains.energy.canonical import EnergyEntityType
 from sqlalchemy import select
 
 pytestmark = pytest.mark.integration
@@ -35,100 +34,75 @@ async def test_postgres_stitch_repository_persists_tenant_stitches_with_outbox_e
     """Verifies Stitches persist in PostgreSQL (`ip.stitches`) and stage STITCH_REGISTERED outbox events."""
     container = configure_solution_container(Container())
     cp_uow = create_ip_control_plane_uow(global_session)
-    handler_reg = container.job_handler_registry()
-    stitch_cat = container.stitch_catalog()
 
     reg_uc = RegisterStitchUseCase(
-        stitch_catalog=stitch_cat,
-        handler_registry=handler_reg,
         uow=cp_uow,
+        blueprint_registry=container.blueprint_registry(),
+        catalog_registry=container.catalog_registry(),
     )
     reg_res = await reg_uc.execute(
         RegisterStitchCommand(
             tenant_id=seeded_ip_tenant,
-            stitch_id="stitch_energy_custom_pg_01",
-            target_workflow_id="energy.handle_outage_detected",
-            canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
+            blueprint_id="energy.handle_outage_detected",
+            name="PG Outage Stitch",
+            bindings={},
+            status=StitchStatus.DRAFT,
         )
     )
     assert reg_res.is_ok
-    assert reg_res.unwrap().id == "stitch_energy_custom_pg_01"
+    created = reg_res.unwrap()
 
-    fresh_cat = container.stitch_catalog()
-    list_uc = ListStitchesUseCase(
-        stitch_catalog=fresh_cat,
-        uow=create_ip_control_plane_uow(global_session),
-    )
+    list_uc = ListStitchesUseCase(uow=create_ip_control_plane_uow(global_session))
     listed = await list_uc.execute(ListStitchesQuery(tenant_id=seeded_ip_tenant))
-    assert any(s.id == "stitch_energy_custom_pg_01" for s in listed)
+    assert any(s.id == created.id for s in listed)
 
     persisted = await cp_uow.stitches.get_by_id(
         tenant_id=seeded_ip_tenant,
-        stitch_id="stitch_energy_custom_pg_01",
+        stitch_id=created.id,
     )
     assert persisted is not None
-    assert persisted.target_workflow_id == "energy.handle_outage_detected"
-    assert persisted.canonical_event_type == EnergyEntityType.MDM_SERVICE_POINT.value
+    assert persisted.blueprint_id == "energy.handle_outage_detected"
+    assert persisted.status == StitchStatus.DRAFT
 
     cp_outbox_stmt = select(IpOutboxRecord).where(
         IpOutboxRecord.tenant_id == seeded_ip_tenant,
         IpOutboxRecord.event_type == IpEventType.STITCH_REGISTERED.value,
     )
     cp_outbox_rows = (await global_session.execute(cp_outbox_stmt)).scalars().all()
-    assert any(r.payload.get("stitch_id") == "stitch_energy_custom_pg_01" for r in cp_outbox_rows)
+    assert any(r.payload.get("stitch_id") == created.id for r in cp_outbox_rows)
 
 
 @pytest.mark.asyncio
-async def test_postgres_stitch_repository_supports_wildcard_override_with_conflict_protection(
+async def test_postgres_stitch_repository_enforces_strict_tenant_isolation(
     global_session: GlobalSession,
     seeded_ip_tenant: str,
 ) -> None:
-    """Verifies wildcard stitch override priority and cross-tenant 409 collision protection in PostgreSQL."""
+    """Verifies tenant Stitches are strictly isolated and invisible across tenants in PostgreSQL."""
     container = configure_solution_container(Container())
     cp_uow = create_ip_control_plane_uow(global_session)
     reg_uc = RegisterStitchUseCase(
-        stitch_catalog=container.stitch_catalog(),
-        handler_registry=container.job_handler_registry(),
         uow=cp_uow,
+        blueprint_registry=container.blueprint_registry(),
+        catalog_registry=container.catalog_registry(),
     )
 
-    reg_platform_res = await reg_uc.execute(
-        RegisterStitchCommand(
-            tenant_id=PLATFORM_TENANT_ID,
-            stitch_id="stitch_shared_override_test",
-            target_workflow_id="energy.handle_outage_detected",
-            canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
-        )
-    )
-    assert reg_platform_res.is_ok
-
-    reg_override_res = await reg_uc.execute(
+    reg_res = await reg_uc.execute(
         RegisterStitchCommand(
             tenant_id=seeded_ip_tenant,
-            stitch_id="stitch_shared_override_test",
-            target_workflow_id="energy.handle_outage_detected",
-            canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
+            blueprint_id="energy.handle_outage_detected",
+            name="Isolated Tenant Stitch",
+            bindings={},
+            status=StitchStatus.DRAFT,
         )
     )
-    assert reg_override_res.is_ok
+    assert reg_res.is_ok
+    stitch_id = reg_res.unwrap().id
 
-    persisted_override = await cp_uow.stitches.get_by_id(
-        tenant_id=seeded_ip_tenant,
-        stitch_id="stitch_shared_override_test",
+    other_lookup = await cp_uow.stitches.get_by_id(
+        tenant_id="other_concrete_tenant_999",
+        stitch_id=stitch_id,
     )
-    assert persisted_override is not None
-    assert persisted_override.tenant_id == seeded_ip_tenant
-
-    reg_conflict_res = await reg_uc.execute(
-        RegisterStitchCommand(
-            tenant_id="other_concrete_tenant_999",
-            stitch_id="stitch_shared_override_test",
-            target_workflow_id="energy.handle_outage_detected",
-            canonical_event_type=EnergyEntityType.MDM_SERVICE_POINT.value,
-        )
-    )
-    assert reg_conflict_res.is_err
-    assert reg_conflict_res.unwrap_err().http_status == 409
+    assert other_lookup is None
 
 
 @pytest.mark.asyncio

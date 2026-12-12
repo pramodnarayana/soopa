@@ -11,6 +11,11 @@ import {
   FormMessage,
   Input,
   MonacoCodeEditor,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   Sheet,
   SheetContent,
   SheetDescription,
@@ -22,7 +27,10 @@ import React, { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import { z } from 'zod';
-import { useDispatchStitchEventMutation } from '../../application/use-stitch-queries';
+import {
+  useDispatchStitchEventMutation,
+  useStitchesQuery,
+} from '../../application/use-stitch-queries';
 import { parseJsonObject } from '../../domain/replay/parse-json-object';
 import type { TriggerStitchEventResult } from '../../domain/stitch';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
@@ -37,7 +45,7 @@ const DEFAULT_EVENT_PAYLOAD = JSON.stringify(
 );
 
 const dispatchEventSchema = z.object({
-  canonicalEventType: z.string().trim().min(1, 'Canonical event type is required.'),
+  stitchId: z.string().trim().min(1, 'Select a target Stitch.'),
   correlationId: z.string().trim().optional(),
   payloadText: z.string().superRefine((val, ctx) => {
     const parsed = parseJsonObject(val);
@@ -56,19 +64,23 @@ export interface DispatchCanonicalEventSheetProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onOpenRun: (runId: string) => void;
-  readonly defaultCanonicalEventType?: string;
+  readonly defaultStitchId?: string;
 }
 
 export function DispatchCanonicalEventSheet({
   open,
   onOpenChange,
   onOpenRun,
-  defaultCanonicalEventType,
+  defaultStitchId,
 }: DispatchCanonicalEventSheetProps): React.JSX.Element {
   const [result, setResult] = useState<TriggerStitchEventResult | null>(null);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [wasOpen, setWasOpen] = useState(open);
+  const stitchesView = useStitchesQuery(open);
   const dispatchMutation = useDispatchStitchEventMutation();
+
+  const stitches = stitchesView.data ?? [];
+  const fallbackStitchId = defaultStitchId || stitches[0]?.id || '';
 
   if (open && !wasOpen) {
     setWasOpen(true);
@@ -82,7 +94,7 @@ export function DispatchCanonicalEventSheet({
     resolver: zodResolver(dispatchEventSchema),
     mode: 'onChange',
     defaultValues: {
-      canonicalEventType: defaultCanonicalEventType || 'RECORD_EVENT',
+      stitchId: fallbackStitchId,
       correlationId: 'corr_1001',
       payloadText: DEFAULT_EVENT_PAYLOAD,
     },
@@ -91,12 +103,12 @@ export function DispatchCanonicalEventSheet({
   useEffect(() => {
     if (open) {
       form.reset({
-        canonicalEventType: defaultCanonicalEventType || 'RECORD_EVENT',
+        stitchId: fallbackStitchId,
         correlationId: 'corr_1001',
         payloadText: DEFAULT_EVENT_PAYLOAD,
       });
     }
-  }, [open, defaultCanonicalEventType, form]);
+  }, [open, fallbackStitchId, form]);
 
   const onSubmit = form.handleSubmit(async (values) => {
     const parsed = parseJsonObject(values.payloadText);
@@ -105,7 +117,7 @@ export function DispatchCanonicalEventSheet({
     }
     setProblem(null);
     const res = await dispatchMutation.mutateAsync({
-      canonicalEventType: values.canonicalEventType,
+      stitchId: values.stitchId,
       correlationId: values.correlationId?.trim() || null,
       payload: parsed.value,
     });
@@ -114,39 +126,46 @@ export function DispatchCanonicalEventSheet({
       return;
     }
     setResult(res.value);
-    toast.success(`Dispatched canonical event (${res.value.startedRunIds.length} run(s) started).`);
+    toast.success(`Dispatched test event (${res.value.startedRunIds.length} run(s) started).`);
   });
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-xl">
         <SheetHeader className="border-b border-border px-6 py-4 pr-12 text-left">
-          <SheetTitle>Test Canonical Event Dispatcher</SheetTitle>
+          <SheetTitle>Test Stitch Dispatch</SheetTitle>
           <SheetDescription>
-            Emit a synthetic L3 canonical event to verify Stitch fan-out, idempotency deduplication,
-            or WAIT_FOR_EVENT gate signalling.
+            Send a synthetic test payload directly to a Stitch to verify routing, mapping, and
+            execution behavior.
           </SheetDescription>
         </SheetHeader>
 
         <Form {...form}>
           <form onSubmit={(e) => void onSubmit(e)} className="flex flex-1 flex-col overflow-hidden">
             <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
-              <ApiProblemBanner problem={problem} />
+              <ApiProblemBanner problem={problem ?? stitchesView.problem} />
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <FormField
                   control={form.control}
-                  name="canonicalEventType"
+                  name="stitchId"
                   render={({ field }) => (
                     <FormItem>
-                      <FormLabel className="text-xs">Canonical Event Type</FormLabel>
-                      <FormControl>
-                        <Input
-                          {...field}
-                          placeholder="e.g. canonical.record.created"
-                          className="font-mono text-xs"
-                        />
-                      </FormControl>
+                      <FormLabel className="text-xs">Target Stitch</FormLabel>
+                      <Select value={field.value} onValueChange={field.onChange}>
+                        <FormControl>
+                          <SelectTrigger aria-label="Select target Stitch" className="text-xs">
+                            <SelectValue placeholder="Choose a Stitch" />
+                          </SelectTrigger>
+                        </FormControl>
+                        <SelectContent>
+                          {stitches.map((stitch) => (
+                            <SelectItem key={stitch.id} value={stitch.id}>
+                              {stitch.name || stitch.id} ({stitch.status})
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                       <FormMessage />
                     </FormItem>
                   )}
@@ -172,8 +191,8 @@ export function DispatchCanonicalEventSheet({
                 render={({ field }) => (
                   <FormItem>
                     <div className="flex items-center justify-between">
-                      <FormLabel className="text-xs">Canonical JSON Payload</FormLabel>
-                      <span className="text-xs text-muted-foreground">Monaco Editor</span>
+                      <FormLabel className="text-xs">Test JSON Payload</FormLabel>
+                      <span className="text-xs text-muted-foreground">JSON</span>
                     </div>
                     <FormControl>
                       <MonacoCodeEditor
@@ -189,7 +208,7 @@ export function DispatchCanonicalEventSheet({
               />
 
               {result ? (
-                <div className="rounded-md border border-border bg-muted/40 p-3 space-y-2 text-xs">
+                <div className="space-y-2 rounded-md border border-border bg-muted/40 p-3 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-foreground">Dispatch Outcome</span>
                     <span className="font-mono text-muted-foreground">
@@ -199,7 +218,7 @@ export function DispatchCanonicalEventSheet({
 
                   {result.startedRunIds.length > 0 ? (
                     <div className="space-y-1">
-                      <span className="text-muted-foreground block">Started Workflow Runs:</span>
+                      <span className="block text-muted-foreground">Started Runs:</span>
                       <div className="flex flex-wrap gap-1.5">
                         {result.startedRunIds.map((runId) => (
                           <div
@@ -227,7 +246,7 @@ export function DispatchCanonicalEventSheet({
 
                   {result.signalledStepIds.length > 0 ? (
                     <div className="space-y-1">
-                      <span className="text-muted-foreground block">Signalled Step Gates:</span>
+                      <span className="block text-muted-foreground">Signalled Gates:</span>
                       <div className="flex flex-wrap gap-1">
                         {result.signalledStepIds.map((stepId) => (
                           <code
@@ -242,8 +261,8 @@ export function DispatchCanonicalEventSheet({
                   ) : null}
 
                   {result.startedRunIds.length === 0 && result.signalledStepIds.length === 0 ? (
-                    <p className="text-muted-foreground italic">
-                      No active trigger stitches or gate conditions matched this canonical event.
+                    <p className="italic text-muted-foreground">
+                      No active runs were triggered for this payload.
                     </p>
                   ) : null}
                 </div>
@@ -265,7 +284,7 @@ export function DispatchCanonicalEventSheet({
                 size="sm"
                 disabled={dispatchMutation.isPending || !form.formState.isValid}
               >
-                {dispatchMutation.isPending ? 'Dispatching...' : 'Dispatch Canonical Event'}
+                {dispatchMutation.isPending ? 'Dispatching...' : 'Dispatch Test Event'}
               </Button>
             </SheetFooter>
           </form>

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from ip.engine.domain.replication.enums import SyncRunKind
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class TriggerSyncRunHttpRequest(BaseModel):
@@ -14,6 +14,20 @@ class TriggerSyncRunHttpRequest(BaseModel):
     stream_name: str = Field(..., min_length=1)
     forced_kind: SyncRunKind | None = None
     correlation_id: str | None = None
+
+
+class CancelSyncRunHttpRequest(BaseModel):
+    """HTTP request DTO to cancel an active pull synchronization run."""
+
+    reason: str = Field(default="Cancelled by user", min_length=1, max_length=255)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _normalize_reason(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or "Cancelled by user"
+        return value
 
 
 class SyncRunHttpResponse(BaseModel):
@@ -41,6 +55,7 @@ class SyncRunHttpResponse(BaseModel):
 
 
 __all__ = [
+    "CancelSyncRunHttpRequest",
     "SyncRunHttpResponse",
     "TriggerSyncRunHttpRequest",
 ]

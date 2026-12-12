@@ -14,6 +14,8 @@ import { useConnectionDetailQuery } from '../../application/use-connection-queri
 import { IpCapability } from '../../domain/capabilities';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
+import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
+import { UNDERLINE_TAB_TRIGGER_CLASS } from '../shared/tab-styles';
 import { ConnectionEntitiesSyncTab } from './ConnectionEntitiesSyncTab';
 import { ConnectionOverviewTab } from './ConnectionOverviewTab';
 import { resolveConnectionOverviewExtension } from './connection-overview-extensions';
@@ -25,9 +27,6 @@ export const ConnectionDetailTab = {
 
 export type ConnectionDetailTabValue =
   (typeof ConnectionDetailTab)[keyof typeof ConnectionDetailTab];
-
-const DETAIL_TAB_TRIGGER_CLASS =
-  'rounded-none border-b-2 border-transparent bg-transparent px-1 py-2.5 text-sm font-medium text-muted-foreground shadow-none hover:text-foreground data-[state=active]:border-primary data-[state=active]:text-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none -mb-px';
 
 export interface IpConnectionDetailPageProps {
   readonly connectionId: string;
@@ -41,22 +40,41 @@ export function IpConnectionDetailPage({
   onTabChange,
 }: IpConnectionDetailPageProps) {
   const { navigation, hasCapability } = useIpWorkspace();
+  const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
   const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
   const [actionProblem, setActionProblem] = useState<ApiProblem | null>(null);
   const [activeTab, setActiveTab] = useState<ConnectionDetailTabValue>(initialTab);
   const [prevInitialTab, setPrevInitialTab] = useState<ConnectionDetailTabValue>(initialTab);
-  const [inspectEntityFilter, setInspectEntityFilter] = useState<string | null>(null);
 
   if (initialTab !== prevInitialTab) {
     setPrevInitialTab(initialTab);
     setActiveTab(initialTab);
   }
 
-  const detailView = useConnectionDetailQuery(connectionId);
+  const detailView = useConnectionDetailQuery(canReadFlows ? connectionId : '');
   const connection = detailView.data;
   const OverviewExtension = connection
     ? resolveConnectionOverviewExtension(connection.appId)
     : null;
+
+  if (!canReadFlows) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          title={`Connection ${connectionId}`}
+          backButton={{
+            label: 'Back to Connections',
+            onClick: () => navigation.toConnections(),
+          }}
+        />
+        <IpAccessRestrictedCard
+          title="Connection inspection restricted"
+          description="Viewing connection configuration and subscribed entities requires flow read permissions in this tenant."
+          requiredCapability={IpCapability.FLOWS_READ}
+        />
+      </div>
+    );
+  }
 
   const handleTabChange = (nextTab: string): void => {
     const resolved: ConnectionDetailTabValue =
@@ -66,11 +84,6 @@ export function IpConnectionDetailPage({
     setActionProblem(null);
     setActiveTab(resolved);
     onTabChange?.(resolved);
-  };
-
-  const handleInspectEntity = (entityName: string) => {
-    setInspectEntityFilter(entityName);
-    handleTabChange(ConnectionDetailTab.ENTITIES);
   };
 
   return (
@@ -114,11 +127,14 @@ export function IpConnectionDetailPage({
           <TabsList className="w-full justify-start rounded-none border-b border-border bg-transparent p-0 h-auto gap-8">
             <TabsTrigger
               value={ConnectionDetailTab.CONNECTION}
-              className={DETAIL_TAB_TRIGGER_CLASS}
+              className={`${UNDERLINE_TAB_TRIGGER_CLASS} px-1`}
             >
               Connection
             </TabsTrigger>
-            <TabsTrigger value={ConnectionDetailTab.ENTITIES} className={DETAIL_TAB_TRIGGER_CLASS}>
+            <TabsTrigger
+              value={ConnectionDetailTab.ENTITIES}
+              className={`${UNDERLINE_TAB_TRIGGER_CLASS} px-1`}
+            >
               Entities
             </TabsTrigger>
           </TabsList>
@@ -139,9 +155,6 @@ export function IpConnectionDetailPage({
             <ConnectionEntitiesSyncTab
               connectionId={connection.id}
               connection={connection}
-              initialExpandedEntity={inspectEntityFilter}
-              onInspectEntity={handleInspectEntity}
-              onOpenTrace={(traceId) => navigation.toTraceDetail(traceId)}
               onProblem={setActionProblem}
             />
           </TabsContent>

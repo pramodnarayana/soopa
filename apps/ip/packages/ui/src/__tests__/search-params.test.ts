@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   parseIpConnectionDetailSearchParams,
+  parseIpConnectionEntityDetailSearchParams,
   parseIpConnectionsSearchParams,
   parseIpCreateConnectionSearchParams,
   parseIpDataExplorerSearchParams,
+  parseIpEntityRecordSearchParams,
   parseIpIntervalsSearchParams,
-  parseIpStitchDefinitionSearchParams,
+  parseIpStitchDetailSearchParams,
   parseIpStitchesSearchParams,
   parseIpStitchMapperSearchParams,
+  parseIpTraceDetailSearchParams,
   parseIpTracesSearchParams,
 } from '../domain/search-params';
 
@@ -44,6 +47,10 @@ describe('IP route search param parsers', () => {
       state: 'ACTIVE',
       q: 'orders',
     });
+    expect(parseIpStitchesSearchParams({ state: 'DRAFT' })).toEqual({
+      state: 'DRAFT',
+      q: undefined,
+    });
     expect(parseIpStitchesSearchParams({ state: 'PAUSED' })).toEqual({
       state: 'PAUSED',
       q: undefined,
@@ -71,7 +78,7 @@ describe('IP route search param parsers', () => {
       status: undefined,
       replayedOnly: false,
     });
-    expect(parseIpTracesSearchParams({ status: 'UNKNOWN', replayedOnly: 'maybe' })).toEqual({
+    expect(parseIpTracesSearchParams({ status: 'BOGUS_STATUS', replayedOnly: 'maybe' })).toEqual({
       q: undefined,
       status: undefined,
       replayedOnly: undefined,
@@ -117,9 +124,9 @@ describe('IP route search param parsers', () => {
     });
   });
 
-  it('parses stitch definition search params with strict tab whitelist', () => {
+  it('parses stitch detail search params with strict tab whitelist', () => {
     expect(
-      parseIpStitchDefinitionSearchParams({
+      parseIpStitchDetailSearchParams({
         traceId: 'ip_trc_1',
         runId: 'ip_run_1',
         tab: 'executions',
@@ -129,10 +136,97 @@ describe('IP route search param parsers', () => {
       runId: 'ip_run_1',
       tab: 'executions',
     });
-    expect(parseIpStitchDefinitionSearchParams({ tab: 'invalid', traceId: '' })).toEqual({
+    expect(parseIpStitchDetailSearchParams({ tab: 'invalid', traceId: '' })).toEqual({
       traceId: undefined,
       runId: undefined,
       tab: undefined,
+    });
+  });
+
+  it('parses connection entity detail search params with strict tab whitelist', () => {
+    expect(parseIpConnectionEntityDetailSearchParams({ tab: 'runs' })).toEqual({ tab: 'runs' });
+    expect(parseIpConnectionEntityDetailSearchParams({ tab: 'settings' })).toEqual({
+      tab: 'settings',
+    });
+    expect(parseIpConnectionEntityDetailSearchParams({ tab: 'bogus' })).toEqual({
+      tab: undefined,
+    });
+  });
+
+  it('parses entity record search params while dropping unknown enum values', () => {
+    expect(
+      parseIpEntityRecordSearchParams({
+        tab: 'pipeline',
+        stage: 'outbound',
+        connectionId: ' conn_1 ',
+        stream: 'records_alpha',
+        canonicalType: ' canonical.record_alpha ',
+        traceId: 'trc_01',
+        from: 'trace',
+        entity: 'records_alpha',
+        stitchId: 'st_01',
+      }),
+    ).toEqual({
+      tab: 'pipeline',
+      stage: 'outbound',
+      connectionId: 'conn_1',
+      stream: 'records_alpha',
+      canonicalType: 'canonical.record_alpha',
+      traceId: 'trc_01',
+      from: 'trace',
+      entity: 'records_alpha',
+      stitchId: 'st_01',
+    });
+    expect(
+      parseIpEntityRecordSearchParams({
+        tab: 'unknown',
+        stage: 'invalid',
+        from: 'invalid',
+        canonicalType: '   ',
+        traceId: '   ',
+      }),
+    ).toEqual({
+      tab: undefined,
+      stage: undefined,
+      connectionId: undefined,
+      stream: undefined,
+      canonicalType: undefined,
+      traceId: undefined,
+      from: undefined,
+      entity: undefined,
+      stitchId: undefined,
+    });
+  });
+
+  it('parses trace detail search params with source context preservation', () => {
+    expect(
+      parseIpTraceDetailSearchParams({
+        tab: 'records',
+        stage: 'stitch',
+        from: 'stitch',
+        connectionId: 'conn_1',
+        stream: 'records_alpha',
+      }),
+    ).toEqual({
+      tab: 'records',
+      stage: 'stitch',
+      from: 'stitch',
+      connectionId: 'conn_1',
+      stream: 'records_alpha',
+    });
+    expect(
+      parseIpTraceDetailSearchParams({
+        tab: 'bogus',
+        stage: 'bogus',
+        from: 'bogus',
+        stream: '',
+      }),
+    ).toEqual({
+      tab: undefined,
+      stage: undefined,
+      from: undefined,
+      connectionId: undefined,
+      stream: undefined,
     });
   });
 });

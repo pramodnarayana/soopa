@@ -3,11 +3,11 @@ import contextlib
 import os
 import signal
 import sys
-from typing import Any
 
 import structlog
 from dotenv import find_dotenv, load_dotenv
 from observability import ObservabilityProvider
+from seedwork.infra.worker import LaunchableWorker
 from unified_worker.registry import get_worker_instance
 
 # Ensure root .env is loaded before bootstrapping any worker or security cipher
@@ -22,30 +22,36 @@ if _dotenv_file:
 logger = structlog.get_logger(__name__)
 
 
-async def _start_workers(workers: list[tuple[str, Any]]) -> list[Any]:
-    started_workers = []
+async def _start_workers(workers: list[tuple[str, LaunchableWorker]]) -> list[LaunchableWorker]:
+    started_workers: list[LaunchableWorker] = []
     start_tasks = [worker.start() for _, worker in workers]
     results = await asyncio.gather(*start_tasks, return_exceptions=True)
+    first_error: BaseException | None = None
     for (name, worker), res in zip(workers, results, strict=True):
-        if isinstance(res, Exception):
-            logger.error("worker_start_failed", worker=name, error=str(res), exc_info=True)
-            raise res
-        started_workers.append(worker)
+        if isinstance(res, BaseException):
+            logger.error("worker_start_failed", worker=name, error=str(res), exc_info=res)
+            if first_error is None:
+                first_error = res
+        else:
+            started_workers.append(worker)
+    if first_error is not None:
+        await _stop_workers(started_workers)
+        raise first_error
     return started_workers
 
 
-async def _stop_workers(started_workers: list[Any]) -> None:
+async def _stop_workers(started_workers: list[LaunchableWorker]) -> None:
     if not started_workers:
         return
     stop_tasks = [worker.stop() for worker in started_workers]
     results = await asyncio.gather(*stop_tasks, return_exceptions=True)
     for worker, res in zip(started_workers, results, strict=True):
-        if isinstance(res, Exception):
+        if isinstance(res, BaseException):
             logger.error(
                 "worker_stop_failed",
                 worker=worker.__class__.__name__,
                 error=str(res),
-                exc_info=True,
+                exc_info=res,
             )
 
 
@@ -60,7 +66,12 @@ async def main(stop_event: asyncio.Event | None = None) -> None:
         accumulated_modules: list[str] = []
         if "ip" in tokens:
             accumulated_modules.extend(
-                ["ip-orchestrator-worker", "ip-delivery-worker", "ip-dp-jobs-worker"]
+                [
+                    "ip-orchestrator-worker",
+                    "ip-delivery-worker",
+                    "ip-dp-jobs-worker",
+                    "ip-cp-jobs-worker",
+                ]
             )
         if "edi" in tokens:
             accumulated_modules.extend(
@@ -69,6 +80,7 @@ async def main(stop_event: asyncio.Event | None = None) -> None:
                     "edi-delivery-worker",
                     "edi-compute-worker",
                     "edi-dp-jobs-worker",
+                    "edi-cp-jobs-worker",
                 ]
             )
         if accumulated_modules:

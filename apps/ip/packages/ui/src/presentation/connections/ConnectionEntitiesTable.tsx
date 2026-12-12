@@ -1,85 +1,88 @@
-import {
-  ConfirmActionDialog,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@soopa/ui';
-import { flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table';
-import React, { useCallback, useMemo, useState } from 'react';
+import { type ApiProblem, Button, ConfirmActionDialog, DataTable } from '@soopa/ui';
+import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
+import { Compass, Layers, Play, Search } from 'lucide-react';
+import React, { useMemo } from 'react';
 import type { SyncRunKindValue } from '../../domain/enums';
-import { NormalizedEntityDataTable } from '../records/NormalizedEntityDataTable';
 import {
   buildConnectionEntitiesColumns,
   type PendingEntityAction,
 } from './connection-entities-columns';
-import type { EntityRow } from './connection-entities-types';
+import {
+  EntityInspectorTab,
+  type EntityInspectorTabValue,
+  type EntityRow,
+} from './connection-entities-types';
 
 export interface ConnectionEntitiesTableProps {
-  readonly connectionId: string;
   readonly rows: readonly EntityRow[];
+  readonly totalSubscribedCount: number;
   readonly isLoading: boolean;
+  readonly problem?: ApiProblem | null;
+  readonly onRetryLoad?: () => void;
   readonly isAuthPending: boolean;
   readonly canWriteFlows?: boolean;
   readonly canTriggerSync?: boolean;
   readonly isSyncingAll: boolean;
   readonly isTriggerPending: boolean;
+  readonly stoppingStreamName: string | null;
   readonly resetPendingStream: string | null;
   readonly removePendingStream: string | null;
   readonly selectedStreams: ReadonlySet<string>;
-  readonly expandedStreams: ReadonlySet<string>;
   readonly allVisibleSelected: boolean;
+  readonly someVisibleSelected: boolean;
+  readonly pendingAction: PendingEntityAction | null;
+  readonly actionError: string | null;
+  readonly onPendingActionChange: (action: PendingEntityAction | null) => void;
+  readonly onConfirmPendingAction: () => Promise<void>;
   readonly onToggleSelectAll: () => void;
   readonly onToggleStream: (streamName: string) => void;
-  readonly onToggleExpanded: (streamName: string) => void;
+  readonly onToggleEnabled: (streamName: string, nextEnabled: boolean) => Promise<void>;
+  readonly onSyncModeChange: (streamName: string, rawSyncMode: string) => Promise<void>;
   readonly onSyncFromChange: (row: EntityRow, rawSyncFrom: string) => Promise<void>;
   readonly onCustomDateChange: (streamName: string, nextDate: string) => Promise<void>;
   readonly onScheduleChange: (streamName: string, rawSchedule: string) => Promise<void>;
   readonly onTrigger: (streamName: string, forcedKind: SyncRunKindValue) => Promise<void>;
-  readonly onResetCheckpoint: (streamName: string) => Promise<string | null>;
-  readonly onRemoveEntity: (streamName: string) => Promise<string | null>;
-  readonly onInspectEntity?: (entityName: string) => void;
-  readonly onOpenTrace: (traceId: string) => void;
-  readonly onOpenMapper?: (streamName: string) => void;
+  readonly onStopEntity: (row: EntityRow) => Promise<void>;
+  readonly onInspectRow: (streamName: string, tab: EntityInspectorTabValue) => void;
+  readonly getRowHref?: (row: EntityRow) => string | undefined;
+  readonly onOpenDiscover: () => void;
 }
 
 export function ConnectionEntitiesTable({
-  connectionId,
   rows,
+  totalSubscribedCount,
   isLoading,
+  problem = null,
+  onRetryLoad,
   isAuthPending,
   canWriteFlows = false,
   canTriggerSync = false,
   isSyncingAll,
   isTriggerPending,
+  stoppingStreamName,
   resetPendingStream,
   removePendingStream,
   selectedStreams,
-  expandedStreams,
   allVisibleSelected,
+  someVisibleSelected,
+  pendingAction,
+  actionError,
+  onPendingActionChange,
+  onConfirmPendingAction,
   onToggleSelectAll,
   onToggleStream,
-  onToggleExpanded,
+  onToggleEnabled,
+  onSyncModeChange,
   onSyncFromChange,
   onCustomDateChange,
   onScheduleChange,
   onTrigger,
-  onResetCheckpoint,
-  onRemoveEntity,
-  onInspectEntity,
-  onOpenTrace,
-  onOpenMapper,
+  onStopEntity,
+  onInspectRow,
+  getRowHref,
+  onOpenDiscover,
 }: ConnectionEntitiesTableProps): React.JSX.Element {
-  const [pendingAction, setPendingAction] = useState<PendingEntityAction | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const tableData = useMemo(() => [...rows], [rows]);
-
-  const handleRequestPendingAction = useCallback((action: PendingEntityAction) => {
-    setActionError(null);
-    setPendingAction(action);
-  }, []);
 
   const entityColumns = useMemo(
     () =>
@@ -89,43 +92,47 @@ export function ConnectionEntitiesTable({
         canTriggerSync,
         isSyncingAll,
         isTriggerPending,
+        stoppingStreamName,
         resetPendingStream,
         removePendingStream,
         selectedStreams,
-        expandedStreams,
         allVisibleSelected,
+        someVisibleSelected,
         onToggleSelectAll,
         onToggleStream,
-        onToggleExpanded,
+        onToggleEnabled,
+        onSyncModeChange,
         onSyncFromChange,
         onCustomDateChange,
         onScheduleChange,
         onTrigger,
-        onInspectEntity,
-        onOpenMapper,
-        onRequestPendingAction: handleRequestPendingAction,
+        onStopEntity,
+        onInspectRow,
+        onRequestPendingAction: onPendingActionChange,
       }),
     [
       allVisibleSelected,
+      someVisibleSelected,
       selectedStreams,
-      expandedStreams,
       isAuthPending,
       canWriteFlows,
       canTriggerSync,
       isTriggerPending,
+      stoppingStreamName,
       resetPendingStream,
       removePendingStream,
       isSyncingAll,
-      onInspectEntity,
-      onOpenMapper,
       onToggleSelectAll,
       onToggleStream,
-      onToggleExpanded,
+      onToggleEnabled,
+      onSyncModeChange,
       onSyncFromChange,
       onCustomDateChange,
       onScheduleChange,
       onTrigger,
-      handleRequestPendingAction,
+      onStopEntity,
+      onInspectRow,
+      onPendingActionChange,
     ],
   );
 
@@ -143,98 +150,84 @@ export function ConnectionEntitiesTable({
         ? removePendingStream === pendingAction.streamName
         : false;
 
-  const handleConfirmPendingAction = async (): Promise<void> => {
-    if (!pendingAction) return;
-    setActionError(null);
-    const errorMessage =
-      pendingAction.kind === 'reset'
-        ? await onResetCheckpoint(pendingAction.streamName)
-        : await onRemoveEntity(pendingAction.streamName);
-    if (errorMessage) {
-      setActionError(errorMessage);
-      return;
-    }
-    setPendingAction(null);
-  };
+  const onboardingAction = !isAuthPending ? (
+    <div className="mx-auto mt-3 flex max-w-lg flex-col items-center gap-4 text-center">
+      <div className="grid w-full grid-cols-1 gap-2 text-left sm:grid-cols-3">
+        <div className="rounded-lg border border-border/80 bg-muted/20 p-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+            <Compass aria-hidden="true" className="h-3.5 w-3.5 text-primary" />
+            <span>1. Discover</span>
+          </div>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            Select one or more streams from the connector catalog.
+          </p>
+        </div>
+        <div className="rounded-lg border border-border/80 bg-muted/20 p-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+            <Play aria-hidden="true" className="h-3.5 w-3.5 text-primary" />
+            <span>2. Schedule &amp; Sync</span>
+          </div>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            Pick Incremental or Full Refresh and a cadence from 30s to Daily.
+          </p>
+        </div>
+        <div className="rounded-lg border border-border/80 bg-muted/20 p-2.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+            <Layers aria-hidden="true" className="h-3.5 w-3.5 text-primary" />
+            <span>3. Normalize</span>
+          </div>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            Data lands in typed L3 tables or L2 Replica in your Data Plane.
+          </p>
+        </div>
+      </div>
+
+      {canWriteFlows ? (
+        <Button type="button" size="sm" onClick={onOpenDiscover} className="h-8 gap-1.5 text-xs">
+          <Compass aria-hidden="true" className="h-3.5 w-3.5" />
+          <span>Discover Entities</span>
+        </Button>
+      ) : null}
+    </div>
+  ) : undefined;
 
   return (
     <>
-      <div className="rounded-xl border border-border bg-card overflow-hidden">
-        <Table>
-          <TableHeader className="bg-muted/50 border-b border-border">
-            {entityTable.getHeaderGroups().map((headerGroup) => (
-              <TableRow key={headerGroup.id} className="hover:bg-transparent border-0">
-                {headerGroup.headers.map((header) => (
-                  <TableHead
-                    key={header.id}
-                    scope="col"
-                    className="font-semibold text-foreground text-xs py-2.5 px-3"
-                  >
-                    {header.isPlaceholder
-                      ? null
-                      : flexRender(header.column.columnDef.header, header.getContext())}
-                  </TableHead>
-                ))}
-              </TableRow>
-            ))}
-          </TableHeader>
-          <TableBody>
-            {isLoading ? (
-              <TableRow>
-                <TableCell
-                  colSpan={entityColumns.length}
-                  className="h-32 text-center text-xs text-muted-foreground"
-                >
-                  Loading entity streams...
-                </TableCell>
-              </TableRow>
-            ) : rows.length === 0 ? (
-              <TableRow>
-                <TableCell
-                  colSpan={entityColumns.length}
-                  className="h-32 text-center text-xs text-muted-foreground"
-                >
-                  {isAuthPending ? 'Authentication Pending' : 'No entities'}
-                </TableCell>
-              </TableRow>
-            ) : (
-              entityTable.getRowModel().rows.map((row) => (
-                <React.Fragment key={row.id}>
-                  <TableRow className="hover:bg-muted/40 transition-colors">
-                    {row.getVisibleCells().map((cell) => (
-                      <TableCell key={cell.id} className="py-2 px-3 align-middle">
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </TableCell>
-                    ))}
-                  </TableRow>
-                  {expandedStreams.has(row.original.streamName) ? (
-                    <TableRow className="bg-muted/15 border-b border-border hover:bg-muted/15">
-                      <TableCell colSpan={entityColumns.length} className="py-3 px-6 text-xs">
-                        <div className="rounded-xl border border-border/80 bg-background/95 p-4 shadow-xs">
-                          <NormalizedEntityDataTable
-                            connectionId={connectionId}
-                            streamName={row.original.streamName}
-                            fields={row.original.fields}
-                            primaryKey={row.original.primaryKey}
-                            onOpenTrace={onOpenTrace}
-                          />
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ) : null}
-                </React.Fragment>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </div>
+      <DataTable
+        variant="grid"
+        maxHeight="none"
+        table={entityTable}
+        columnsLength={entityColumns.length}
+        dataLength={rows.length}
+        totalUnfilteredCount={totalSubscribedCount}
+        hasActiveFilters={totalSubscribedCount > 0 && rows.length === 0}
+        ariaLabel="Subscribed entities table"
+        isLoading={isLoading}
+        errorMessage={
+          problem && rows.length === 0 ? `Failed to load entities: ${problem.message}` : null
+        }
+        onRetry={onRetryLoad}
+        getRowClassName={(row) => (row.isEnabled ? undefined : 'opacity-70')}
+        onRowClick={(row) => onInspectRow(row.original.streamName, EntityInspectorTab.DATA)}
+        getRowHref={getRowHref}
+        noMatchesTitle="No matching entities"
+        emptyIcon={
+          totalSubscribedCount > 0 ? <Search aria-hidden="true" className="h-5 w-5" /> : undefined
+        }
+        emptyTitle={isAuthPending ? 'Authentication Pending' : 'No entities subscribed yet'}
+        emptyDescription={
+          isAuthPending
+            ? 'Complete connection auth to discover entities.'
+            : 'Discover upstream streams from this connection and configure sync cadence into your Tenant Data Plane.'
+        }
+        emptyAction={onboardingAction}
+      />
 
       <ConfirmActionDialog
         open={Boolean(pendingAction)}
         onOpenChange={(next) => {
           if (!next) {
-            setActionError(null);
-            setPendingAction(null);
+            onPendingActionChange(null);
           }
         }}
         title={
@@ -263,7 +256,7 @@ export function ConnectionEntitiesTable({
         pendingLabel={pendingAction?.kind === 'reset' ? 'Resetting...' : 'Removing...'}
         isPending={isConfirmPending}
         errorMessage={actionError}
-        onConfirm={() => void handleConfirmPendingAction()}
+        onConfirm={() => void onConfirmPendingAction()}
       />
     </>
   );

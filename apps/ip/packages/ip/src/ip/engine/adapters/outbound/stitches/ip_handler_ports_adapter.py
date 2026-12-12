@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime, timedelta
-from typing import Protocol
-from urllib.parse import urljoin, urlsplit
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import timedelta
+from typing import TypeVar
 
-import httpx
 import structlog
 from database.router import DatabaseRouterPort
 from ip.engine.adapters.outbound.auth.oauth2_strategy import OAuth2StrategyTokenRefresher
@@ -18,9 +15,26 @@ from ip.engine.adapters.outbound.auth.resolver import AuthStrategyResolver
 from ip.engine.adapters.outbound.auth.token_refresh_lock import SqlAlchemyTokenRefreshLockAdapter
 from ip.engine.adapters.outbound.connectors.kafka_connector import KafkaConnector
 from ip.engine.adapters.outbound.connectors.sftp_connector import SftpConnector
+from ip.engine.adapters.outbound.stitches.delivery_support import (
+    ClockFn,
+    ConnectionCredentialsResolverPort,
+    ControlPlaneCredentialsResolver,
+    ControlPlaneUowFromSession,
+    SharedRequestSequence,
+    enforce_authorized_connection_binding,
+    enforce_synced_connection_guards,
+    next_scoped_idempotency_key,
+    serialize_request_audit_payload,
+    unwrap_staged_or_raise,
+    utc_now,
+)
+from ip.engine.adapters.outbound.stitches.gem_client_adapter import EntityMapGemClientAdapter
+from ip.engine.adapters.outbound.stitches.outbound_http_delivery_adapter import (
+    OutboundHttpDeliveryAdapter,
+)
 from ip.engine.adapters.outbound.stitches.sync_port_bridge import (
     AsyncBlobStoragePort,
-    AsyncGemReaderPort,
+    AsyncGemClientPort,
     AsyncHttpClientPort,
     AsyncJobSpawnerPort,
     AsyncKafkaProducerPort,
@@ -28,7 +42,7 @@ from ip.engine.adapters.outbound.stitches.sync_port_bridge import (
     AsyncReplicaReaderPort,
     AsyncSftpClientPort,
     SyncBlobStorageBridge,
-    SyncGemReaderBridge,
+    SyncGemClientBridge,
     SyncHttpClientBridge,
     SyncJobSpawnerBridge,
     SyncKafkaProducerBridge,
@@ -37,37 +51,27 @@ from ip.engine.adapters.outbound.stitches.sync_port_bridge import (
     SyncSftpClientBridge,
 )
 from ip.engine.application.use_cases.connections.token_manager_service import (
-    GetValidCredentialsCommand,
     ResolvedConnectionCredentialsDTO,
-    TokenManagerService,
 )
 from ip.engine.application.use_cases.delivery.outbound_delivery_ledger_service import (
+    NO_RETURN_LEG_POLICY,
     OutboundDeliveryLedgerService,
     RecordDeliveryRejectionCommand,
     RecordDeliverySuccessCommand,
     RecordDeliveryTransportFailureCommand,
-    RecordHttpDeliveryOutcomeCommand,
+    ReturnLegEmissionPolicyPort,
     StageOutboundIntentCommand,
-    StageOutboundIntentResult,
 )
-from ip.engine.domain.connection.enums import AuthType, ConnectionStatus
-from ip.engine.domain.constants import DEFAULT_IDEMPOTENCY_HEADER, DEFAULT_SFTP_STREAM_NAME
-from ip.engine.domain.dispatch.classifier import (
-    parse_retry_after_seconds,
-    redact_sensitive_query_params,
-)
+from ip.engine.domain.constants import DEFAULT_MAX_CAUSATION_DEPTH, DEFAULT_SFTP_STREAM_NAME
 from ip.engine.domain.dispatch.enums import (
     FailureDisposition,
     HttpWriteOperation,
     OutboundFailureCategory,
     OutboundRejectionCode,
     OutboundTransportMethod,
-    TokenRefreshPolicy,
 )
 from ip.engine.domain.enums import IpOutboxSource
-from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.domain.mapping.mapping_spec import MappingSpec
-from ip.engine.domain.normalization.enums import GemMatchStatus
 from ip.engine.ports.outbound.auth_resolver_port import AuthStrategyResolverPort
 from ip.engine.ports.outbound.connector_port import DestinationConnectorPort, WriteRecordCommand
 from ip.engine.ports.outbound.handler_ports import (
@@ -75,9 +79,12 @@ from ip.engine.ports.outbound.handler_ports import (
     HandlerPortErrorCode,
     HandlerPorts,
     HandlerPortsFactory,
+    HttpClient,
+    KafkaProducer,
     MappingSpecReader,
     RetryablePortError,
-    resolve_gem_source_connection_id,
+    SftpClient,
+    StitchBindingsView,
 )
 from ip.engine.ports.outbound.notification_outbox_port import NotificationOutboxPort
 from ip.engine.ports.outbound.replica_lookup_port import ReplicaLookupPort
@@ -87,10 +94,7 @@ from ip.engine.ports.outbound.token_refresh_lock_port import (
     OAuth2TokenRefresherPort,
     TokenRefreshLockPort,
 )
-from ip.engine.ports.outbound.uow import (
-    IpControlPlaneUnitOfWorkPort,
-    IpDataPlaneUnitOfWorkProviderPort,
-)
+from ip.engine.ports.outbound.uow import IpDataPlaneUnitOfWorkProviderPort
 from notification.facade import notify as build_notification_envelope
 from orchestration.application.services import WorkflowStepSchedulerService
 from orchestration.application.use_cases import StartRunCommand, StartRunUseCase
@@ -102,15 +106,12 @@ from orchestration.ports.outbound.repository_ports import (
     WorkflowUnitOfWorkPort,
 )
 from security.ports.cipher_port import CipherPort
-from seedwork.domain.types import JsonDict, JsonValue
+from seedwork.domain.types import JsonDict
 from seedwork.events import EventEnvelope, EventProcessingLane
 from shttp import (
     HttpBackoffHandler,
-    HttpError,
     HttpRequestAuthenticator,
-    HttpTimeoutError,
     PassThroughPolicy,
-    SsrfSecurityError,
     create_http_client,
 )
 from shttp import HttpClient as AsyncShttpClient
@@ -120,9 +121,7 @@ from storage.ports.payload_storage_port import PayloadStoragePort
 
 logger = structlog.get_logger(__name__)
 
-ControlPlaneUowFromSession = Callable[[AsyncSession], IpControlPlaneUnitOfWorkPort]
 WorkflowUowFromSession = Callable[[AsyncSession], WorkflowUnitOfWorkPort]
-ClockFn = Callable[[], datetime]
 
 _TERMINAL_SPAWN_ERROR_CODES: frozenset[WorkflowErrorCode] = frozenset(
     {
@@ -133,185 +132,6 @@ _TERMINAL_SPAWN_ERROR_CODES: frozenset[WorkflowErrorCode] = frozenset(
         WorkflowErrorCode.CODEC_ERROR,
     }
 )
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _unwrap_staged_or_raise(
-    staged_res: Result[StageOutboundIntentResult, IpError],
-) -> StageOutboundIntentResult:
-    if staged_res.is_ok and staged_res.value is not None:
-        return staged_res.value
-    err = staged_res.unwrap_err()
-    if err.disposition is FailureDisposition.RETRY:
-        raise RetryablePortError(
-            err.message,
-            error_code=HandlerPortErrorCode.CONNECTION_ERROR,
-        )
-    raise ValueError(err.message)
-
-
-def _build_safe_target_url(base_url: str, path: str) -> str:
-    """Combines `base_url` with relative `path`, rejecting any scheme or host origin escape."""
-    base_parts = urlsplit(base_url.strip())
-    if base_parts.scheme not in ("http", "https") or not base_parts.netloc:
-        raise ValueError(f"Configured base_url '{base_url}' must include http(s) scheme and host.")
-    raw_path = path.strip()
-    # Reject explicit scheme or protocol-relative paths before joining so credentials can never leak.
-    if "://" in raw_path or raw_path.startswith("//"):
-        raise ValueError(f"Target path '{path}' cannot override configured origin '{base_url}'.")
-    joined = urljoin(base_url.rstrip("/") + "/", raw_path.lstrip("/"))
-    joined_parts = urlsplit(joined)
-    if joined_parts.scheme != base_parts.scheme or joined_parts.netloc != base_parts.netloc:
-        raise ValueError(f"Target URL '{joined}' deviates from configured origin '{base_url}'.")
-    return joined
-
-
-def _extract_retry_after(
-    headers: httpx.Headers, *, now: datetime | None = None
-) -> timedelta | None:
-    seconds = parse_retry_after_seconds({str(k): str(v) for k, v in headers.items()}, now=now)
-    return timedelta(seconds=seconds) if seconds is not None else None
-
-
-def _extract_external_id(response: httpx.Response) -> str | None:
-    try:
-        parsed = response.json()
-    except ValueError:
-        return None
-    if isinstance(parsed, dict):
-        for key in ("id", "external_id", "job_id", "Id", "ID"):
-            val = parsed.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-            if isinstance(val, int) and not isinstance(val, bool):
-                return str(val)
-    return None
-
-
-def _enforce_synced_connection_guards(
-    *,
-    runtime_config_registry: IpRuntimeConfigRegistryPort | None,
-    tenant_id: str,
-    connection_id: str,
-) -> None:
-    if runtime_config_registry is None:
-        return
-    policy = runtime_config_registry.get_connection_policy(
-        tenant_id=tenant_id,
-        connection_id=connection_id,
-    )
-    if policy is not None and not policy.is_enabled:
-        raise ValueError(f"Connection '{connection_id}' is disabled by ConnectionPolicy.")
-    meta = runtime_config_registry.get_connection(
-        tenant_id=tenant_id,
-        connection_id=connection_id,
-    )
-    if meta is not None and meta.status is ConnectionStatus.DEACTIVATED:
-        raise ValueError(f"Connection '{connection_id}' is deactivated.")
-    if meta is not None and meta.status is ConnectionStatus.PENDING_AUTH:
-        raise ValueError(f"Connection '{connection_id}' is pending authentication.")
-
-
-class ConnectionCredentialsResolverPort(Protocol):
-    """Port resolving and optionally rotating connection credentials for L5 delivery adapters."""
-
-    async def resolve(
-        self,
-        *,
-        tenant_id: str,
-        connection_id: str,
-        refresh_policy: TokenRefreshPolicy = TokenRefreshPolicy.PROACTIVE_IF_EXPIRING,
-        stale_access_token: str | None = None,
-    ) -> ResolvedConnectionCredentialsDTO: ...
-
-
-class _ControlPlaneCredentialsResolver:
-    """Default Control-Plane-backed ConnectionCredentialsResolverPort implementation."""
-
-    def __init__(
-        self,
-        *,
-        db_router: DatabaseRouterPort | None,
-        cp_uow_factory: ControlPlaneUowFromSession | None,
-        cipher: CipherPort | None,
-        token_refresh_lock: TokenRefreshLockPort | None,
-        token_refresher: OAuth2TokenRefresherPort | None,
-    ) -> None:
-        self._db_router = db_router
-        self._cp_uow_factory = cp_uow_factory
-        self._cipher = cipher
-        self._token_refresh_lock = token_refresh_lock
-        self._token_refresher = token_refresher
-
-    async def resolve(
-        self,
-        *,
-        tenant_id: str,
-        connection_id: str,
-        refresh_policy: TokenRefreshPolicy = TokenRefreshPolicy.PROACTIVE_IF_EXPIRING,
-        stale_access_token: str | None = None,
-    ) -> ResolvedConnectionCredentialsDTO:
-        return await _resolve_connection_credentials(
-            tenant_id=tenant_id,
-            connection_id=connection_id,
-            db_router=self._db_router,
-            cp_uow_factory=self._cp_uow_factory,
-            cipher=self._cipher,
-            token_refresh_lock=self._token_refresh_lock,
-            token_refresher=self._token_refresher,
-            refresh_policy=refresh_policy,
-            stale_access_token=stale_access_token,
-        )
-
-
-async def _resolve_connection_credentials(
-    *,
-    tenant_id: str,
-    connection_id: str,
-    db_router: DatabaseRouterPort | None,
-    cp_uow_factory: ControlPlaneUowFromSession | None,
-    cipher: CipherPort | None,
-    token_refresh_lock: TokenRefreshLockPort | None,
-    token_refresher: OAuth2TokenRefresherPort | None,
-    refresh_policy: TokenRefreshPolicy = TokenRefreshPolicy.PROACTIVE_IF_EXPIRING,
-    stale_access_token: str | None = None,
-) -> ResolvedConnectionCredentialsDTO:
-    if db_router is None or cp_uow_factory is None or cipher is None:
-        raise ValueError(
-            "Connection credential resolution requires db_router, cp_uow_factory, and cipher."
-        )
-    async with db_router.global_session_scope() as global_session:
-        cp_uow = cp_uow_factory(global_session)
-        token_mgr = TokenManagerService(
-            control_plane_uow=cp_uow,
-            cipher=cipher,
-            lock_port=token_refresh_lock,
-            token_refresher=token_refresher,
-        )
-        res = await token_mgr.get_valid_credentials(
-            GetValidCredentialsCommand(
-                tenant_id=tenant_id,
-                connection_id=connection_id,
-                refresh_policy=refresh_policy,
-                stale_access_token=stale_access_token,
-            )
-        )
-        if res.is_err or res.value is None:
-            err = res.error
-            if err is not None and err.disposition is FailureDisposition.RETRY:
-                raise RetryablePortError(
-                    err.message,
-                    error_code=HandlerPortErrorCode.CONNECTION_ERROR,
-                )
-            raise ValueError(
-                err.message
-                if err is not None
-                else f"Failed to resolve connection '{connection_id}'."
-            )
-        return res.value
 
 
 class _WorkflowJobSpawnerAdapter(AsyncJobSpawnerPort):
@@ -325,7 +145,7 @@ class _WorkflowJobSpawnerAdapter(AsyncJobSpawnerPort):
         definition_registry: WorkflowDefinitionRegistryPort,
         step_scheduler: WorkflowStepSchedulerService,
         payload_blob_store: PayloadBlobStorePort | None = None,
-        clock: ClockFn = _utc_now,
+        clock: ClockFn = utc_now,
     ) -> None:
         self._scope = scope
         self._uow_factory_resolver = uow_factory_resolver
@@ -385,6 +205,7 @@ class _WorkflowJobSpawnerAdapter(AsyncJobSpawnerPort):
                 parent_step_run_id=None,
                 trigger_id=self._scope.trigger_id,
                 resource_scope_id=connection_id or self._scope.resource_scope_id,
+                context_metadata=dict(self._scope.context_metadata),
                 deduplicate_if_exists=True,
                 delay=delay,
                 now=self._clock(),
@@ -446,67 +267,6 @@ class _WorkflowJobSpawnerAdapter(AsyncJobSpawnerPort):
         )
 
 
-class _EntityMapGemReaderAdapter(AsyncGemReaderPort):
-    """Read-only GEM crosswalk resolver scoped to the tenant and target connection."""
-
-    def __init__(
-        self,
-        *,
-        scope: HandlerExecutionScope,
-        payload: JsonDict,
-        dp_uow_provider: IpDataPlaneUnitOfWorkProviderPort,
-    ) -> None:
-        self._scope = scope
-        self._payload = payload
-        self._dp_uow_provider = dp_uow_provider
-
-    async def get_id(
-        self,
-        entity: str,
-        source_id: str,
-        *,
-        source_connection_id: str = "",
-    ) -> str | None:
-        resolved_source = resolve_gem_source_connection_id(source_connection_id, self._payload)
-        if not resolved_source:
-            raise ValueError(
-                f"GemReader.get_id('{entity}', '{source_id}') requires a non-empty source_connection_id."
-            )
-        dest_conn = (self._scope.resource_scope_id or "").strip() or None
-        shard_res = await self._dp_uow_provider.resolve_shard_info(self._scope.tenant_id)
-        if shard_res.is_err:
-            raise RetryablePortError(
-                f"Shard resolution failed for GEM lookup: {shard_res.unwrap_err().message}",
-                error_code=HandlerPortErrorCode.CONNECTION_ERROR,
-            )
-        shard_id, shard_dsn = shard_res.unwrap()
-        async with self._dp_uow_provider.get_data_plane_uow(
-            self._scope.tenant_id, shard_id, shard_dsn
-        ) as uow:
-            if dest_conn is not None:
-                entry = await uow.entity_maps.get_by_source_and_dest(
-                    tenant_id=self._scope.tenant_id,
-                    entity_domain=entity,
-                    source_connection_id=resolved_source,
-                    source_entity_id=source_id,
-                    dest_connection_id=dest_conn,
-                )
-            else:
-                entry = await uow.entity_maps.get_by_source(
-                    tenant_id=self._scope.tenant_id,
-                    entity_domain=entity,
-                    source_connection_id=resolved_source,
-                    source_entity_id=source_id,
-                )
-            if (
-                entry is None
-                or entry.match_status is GemMatchStatus.UNMATCHED
-                or entry.dest_entity_id is None
-            ):
-                return None
-            return entry.dest_entity_id.strip() or None
-
-
 class _ReplicaReaderAdapter(AsyncReplicaReaderPort):
     """Tenant-scoped L2 replica_records reader & state-snapshot writer."""
 
@@ -552,7 +312,13 @@ class _ReplicaReaderAdapter(AsyncReplicaReaderPort):
         data: JsonDict,
         connection_id: str | None = None,
     ) -> None:
-        resolved_conn = (connection_id or self._scope.resource_scope_id or "").strip()
+        bindings = StitchBindingsView.from_context_metadata(self._scope.context_metadata)
+        resolved_conn = (
+            connection_id
+            or self._scope.resource_scope_id
+            or bindings.connection_id("destination")
+            or ""
+        ).strip()
         await self._replica_lookup.upsert_snapshot(
             tenant_id=self._scope.tenant_id,
             connection_id=resolved_conn,
@@ -625,405 +391,6 @@ class _NotificationSenderAdapter(AsyncNotificationSenderPort):
         await self._notification_outbox.publish_envelope(envelope)
 
 
-def _serialize_request_audit_payload(
-    body: JsonValue | str | bytes | None,
-) -> tuple[bytes, JsonDict | None]:
-    if body is None:
-        return b"", None
-    if isinstance(body, bytes):
-        try:
-            decoded = json.loads(body.decode("utf-8"))
-            if isinstance(decoded, dict):
-                return body, dict(decoded)
-            return body, {"payload": decoded}
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return body, {"raw_text": body.decode("utf-8", errors="replace")}
-    if isinstance(body, str):
-        raw_bytes = body.encode("utf-8")
-        try:
-            decoded = json.loads(body)
-            if isinstance(decoded, dict):
-                return raw_bytes, dict(decoded)
-            return raw_bytes, {"payload": decoded}
-        except json.JSONDecodeError:
-            return raw_bytes, {"raw_text": body}
-    raw_bytes = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    if isinstance(body, dict):
-        return raw_bytes, dict(body)
-    return raw_bytes, {"payload": body}
-
-
-def _parse_response_audit_payload(response: httpx.Response) -> tuple[bytes, JsonDict | None]:
-    raw_bytes = response.content or b""
-    if not raw_bytes:
-        return b"", None
-    try:
-        parsed = response.json()
-        if isinstance(parsed, dict):
-            return raw_bytes, dict(parsed)
-        return raw_bytes, {"payload": parsed}
-    except (ValueError, UnicodeDecodeError):
-        return raw_bytes, {"raw_text": raw_bytes.decode("utf-8", errors="replace")}
-
-
-def _resolve_http_write_operation(method: str) -> str:
-    upper = method.strip().upper()
-    if upper in ("GET", "HEAD", "OPTIONS"):
-        return HttpWriteOperation.READ.value
-    if upper in ("PUT", "PATCH"):
-        return HttpWriteOperation.UPSERT.value
-    if upper == "DELETE":
-        return HttpWriteOperation.DELETE.value
-    return HttpWriteOperation.CREATE.value
-
-
-def _split_http_body(
-    body: JsonValue | str | bytes | None,
-) -> tuple[bytes | None, JsonValue | None]:
-    if isinstance(body, bytes):
-        return body, None
-    if isinstance(body, str):
-        return body.encode("utf-8"), None
-    if body is not None:
-        return None, body
-    return None, None
-
-
-def _next_scoped_idempotency_key(
-    scope: HandlerExecutionScope,
-    seq: int,
-) -> str:
-    base_key = scope.idempotency_key.strip() or f"{scope.run_id}:{scope.step_run_id}"
-    return base_key if seq == 1 else f"{base_key}:{seq}"
-
-
-class OutboundHttpDeliveryAdapter(AsyncHttpClientPort):
-    """Layer-5 outbound HTTP delivery adapter delegating ledger orchestration to OutboundDeliveryLedgerService.
-
-    1. Phase A: Short-circuit DELIVERED duplicates, reuse existing row on retry, or commit IN_FLIGHT
-       before opening external network I/O.
-    2. Phase B: Execute authenticated HTTP delivery with origin pinning, idempotency header injection,
-       and transparent OAuth2 401 rotation (zero DB connection held open).
-    3. Phase C: Commit DELIVERED / RATE_LIMITED / FAILED with response status, redacted headers,
-       response body/S3 key, external ID, and latency without ever masking transport exceptions.
-    """
-
-    def __init__(
-        self,
-        *,
-        scope: HandlerExecutionScope,
-        http_client: AsyncShttpClient,
-        auth_resolver: AuthStrategyResolverPort[HttpRequestAuthenticator],
-        ledger: OutboundDeliveryLedgerService,
-        runtime_config_registry: IpRuntimeConfigRegistryPort | None,
-        db_router: DatabaseRouterPort | None,
-        cp_uow_factory: ControlPlaneUowFromSession | None,
-        cipher: CipherPort | None,
-        token_refresh_lock: TokenRefreshLockPort | None,
-        token_refresher: OAuth2TokenRefresherPort | None,
-        credentials_resolver: ConnectionCredentialsResolverPort | None = None,
-        allow_private_ips: bool = False,
-        clock: ClockFn = _utc_now,
-    ) -> None:
-        self._scope = scope
-        self._http_client = http_client
-        self._auth_resolver = auth_resolver
-        self._ledger = ledger
-        self._runtime_config_registry = runtime_config_registry
-        self._credentials_resolver: ConnectionCredentialsResolverPort = (
-            credentials_resolver
-            or _ControlPlaneCredentialsResolver(
-                db_router=db_router,
-                cp_uow_factory=cp_uow_factory,
-                cipher=cipher,
-                token_refresh_lock=token_refresh_lock,
-                token_refresher=token_refresher,
-            )
-        )
-        self._allow_private_ips = allow_private_ips
-        self._clock = clock
-        self._request_seq = 0
-
-    def _resolve_idempotency_key(self, headers: dict[str, str]) -> str:
-        for key, val in headers.items():
-            if key.lower() == DEFAULT_IDEMPOTENCY_HEADER.lower() and val.strip():
-                return val.strip()
-        self._request_seq += 1
-        idempotency_key = _next_scoped_idempotency_key(self._scope, self._request_seq)
-        headers[DEFAULT_IDEMPOTENCY_HEADER] = idempotency_key
-        return idempotency_key
-
-    async def _send_authenticated_request(
-        self,
-        *,
-        target_conn_id: str,
-        resolved: ResolvedConnectionCredentialsDTO,
-        method: str,
-        target_url: str,
-        audited_target_url: str,
-        headers: dict[str, str],
-        params: dict[str, str] | None,
-        raw_content: bytes | None,
-        json_payload: JsonValue | None,
-    ) -> httpx.Response:
-        authenticator = self._auth_resolver.resolve(
-            resolved.auth_type,
-            resolved.credentials,
-            allow_private_ips=self._allow_private_ips,
-        )
-        req = httpx.Request(
-            method=method.upper(),
-            url=target_url,
-            headers=dict(headers),
-            params=params,
-            content=raw_content,
-            json=json_payload,
-        )
-        req = authenticator.authenticate_request(req)
-        url_without_query = str(req.url).split("?")[0]
-        effective_params = dict(req.url.params) if req.url.params else None
-        try:
-            return await self._http_client.request(
-                method=req.method,
-                url=url_without_query,
-                headers=dict(req.headers),
-                params=effective_params,
-                content=req.content,
-            )
-        except SsrfSecurityError as exc:
-            raise ValueError(
-                f"SSRF security violation for connection '{target_conn_id}' "
-                f"({audited_target_url}): {type(exc).__name__}"
-            ) from exc
-        except (HttpTimeoutError, httpx.TimeoutException) as exc:
-            raise RetryablePortError(
-                f"HTTP request to '{target_conn_id}' ({audited_target_url}) "
-                f"timed out ({type(exc).__name__}).",
-                error_code=HandlerPortErrorCode.TIMEOUT,
-            ) from exc
-        except (HttpError, httpx.HTTPError) as exc:
-            raise RetryablePortError(
-                f"HTTP transport error for '{target_conn_id}' ({audited_target_url}) "
-                f"({type(exc).__name__}).",
-                error_code=HandlerPortErrorCode.CONNECTION_ERROR,
-            ) from exc
-
-    async def _send_with_oauth_retry(
-        self,
-        *,
-        target_conn_id: str,
-        resolved: ResolvedConnectionCredentialsDTO,
-        method: str,
-        target_url: str,
-        audited_target_url: str,
-        headers: dict[str, str],
-        params: dict[str, str] | None,
-        raw_content: bytes | None,
-        json_payload: JsonValue | None,
-    ) -> httpx.Response:
-        response = await self._send_authenticated_request(
-            target_conn_id=target_conn_id,
-            resolved=resolved,
-            method=method,
-            target_url=target_url,
-            audited_target_url=audited_target_url,
-            headers=headers,
-            params=params,
-            raw_content=raw_content,
-            json_payload=json_payload,
-        )
-        if response.status_code != 401 or resolved.auth_type not in (
-            AuthType.OAUTH2,
-            AuthType.OAUTH2_CLIENT_CREDENTIALS,
-        ):
-            return response
-
-        logger.warning(
-            "outbound_http_delivery.oauth_token_rotated",
-            tenant_id=self._scope.tenant_id,
-            trace_id=self._scope.trace_id,
-            connection_id=target_conn_id,
-            http_method=method.upper(),
-        )
-        stale_token = str(resolved.credentials.get("access_token") or "")
-        rotated = await self._credentials_resolver.resolve(
-            tenant_id=self._scope.tenant_id,
-            connection_id=target_conn_id,
-            refresh_policy=TokenRefreshPolicy.FORCE_ROTATION,
-            stale_access_token=stale_token or None,
-        )
-        return await self._send_authenticated_request(
-            target_conn_id=target_conn_id,
-            resolved=rotated,
-            method=method,
-            target_url=target_url,
-            audited_target_url=audited_target_url,
-            headers=headers,
-            params=params,
-            raw_content=raw_content,
-            json_payload=json_payload,
-        )
-
-    async def _execute_request(
-        self,
-        *,
-        method: str,
-        path: str,
-        body: JsonValue | str | bytes | None,
-        headers: dict[str, str],
-        params: dict[str, str] | None,
-        connection_id: str | None,
-    ) -> DeliveryResult:
-        target_conn_id = (connection_id or self._scope.resource_scope_id or "").strip()
-        if not target_conn_id:
-            raise ValueError(
-                "OutboundHttpDelivery requires a target connection_id on scope or request."
-            )
-
-        _enforce_synced_connection_guards(
-            runtime_config_registry=self._runtime_config_registry,
-            tenant_id=self._scope.tenant_id,
-            connection_id=target_conn_id,
-        )
-
-        resolved = await self._credentials_resolver.resolve(
-            tenant_id=self._scope.tenant_id,
-            connection_id=target_conn_id,
-        )
-        base_url = str(
-            resolved.public_config.get("base_url") or resolved.public_config.get("endpoint") or ""
-        )
-        if not base_url:
-            raise ValueError(f"Connection '{target_conn_id}' has no configured base_url.")
-        target_url = _build_safe_target_url(base_url, path)
-        audited_target_url = redact_sensitive_query_params(target_url, params)
-
-        effective_headers = dict(headers)
-        idempotency_key = self._resolve_idempotency_key(effective_headers)
-        raw_content, json_payload = _split_http_body(body)
-        req_bytes, parsed_req_body = _serialize_request_audit_payload(body)
-
-        # Phase A: Short TX #1 — idempotency short-circuit, retry reuse, or fresh IN_FLIGHT intent.
-        staged = _unwrap_staged_or_raise(
-            await self._ledger.stage_in_flight(
-                StageOutboundIntentCommand(
-                    tenant_id=self._scope.tenant_id,
-                    connection_id=target_conn_id,
-                    app_id=resolved.app_id,
-                    stream_name=path.strip("/") or self._scope.handler_id,
-                    target_url=audited_target_url,
-                    http_method=method.upper(),
-                    operation=_resolve_http_write_operation(method),
-                    trace_id=self._scope.trace_id,
-                    correlation_id=self._scope.correlation_id,
-                    idempotency_key=idempotency_key,
-                    attempt_number=self._scope.retry_count + 1,
-                    request_headers=effective_headers,
-                    request_bytes=req_bytes,
-                    parsed_request_body=parsed_req_body,
-                )
-            )
-        )
-        if staged.short_circuited_delivery is not None:
-            return staged.short_circuited_delivery
-
-        # Phase B: External HTTP delivery with zero DB transaction held open.
-        started_at = time.monotonic()
-        try:
-            response = await self._send_with_oauth_retry(
-                target_conn_id=target_conn_id,
-                resolved=resolved,
-                method=method,
-                target_url=target_url,
-                audited_target_url=audited_target_url,
-                headers=effective_headers,
-                params=params,
-                raw_content=raw_content,
-                json_payload=json_payload,
-            )
-        except Exception as exc:
-            duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
-            logger.exception(
-                "outbound_http_delivery.transport_failed",
-                tenant_id=self._scope.tenant_id,
-                trace_id=self._scope.trace_id,
-                connection_id=target_conn_id,
-                outbound_record_id=staged.record.id,
-                duration_ms=duration_ms,
-            )
-            failure_category = (
-                OutboundFailureCategory.TRANSIENT
-                if isinstance(exc, RetryablePortError)
-                else OutboundFailureCategory.TERMINAL
-            )
-            await self._ledger.record_transport_failure_safe(
-                RecordDeliveryTransportFailureCommand(
-                    record=staged.record,
-                    error_message=str(exc),
-                    duration_ms=duration_ms,
-                    failure_category=failure_category,
-                    shard_info=staged.resolved_shard,
-                )
-            )
-            raise
-
-        # Phase C: Short TX #2 — persist received HTTP response and final delivery status.
-        duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
-        resp_bytes, parsed_resp_body = _parse_response_audit_payload(response)
-        req_id = response.headers.get("X-Request-Id") or response.headers.get("x-request-id")
-        return await self._ledger.record_http_outcome(
-            RecordHttpDeliveryOutcomeCommand(
-                record=staged.record,
-                target_url=audited_target_url,
-                status_code=response.status_code,
-                response_headers={str(k): str(v) for k, v in response.headers.items()},
-                response_bytes=resp_bytes,
-                parsed_response_body=parsed_resp_body,
-                duration_ms=duration_ms,
-                external_record_id=_extract_external_id(response),
-                retry_after=_extract_retry_after(response.headers, now=self._clock()),
-                request_id=req_id,
-                shard_info=staged.resolved_shard,
-            )
-        )
-
-    async def upsert(self, path: str, body: JsonDict) -> DeliveryResult:
-        return await self._execute_request(
-            method="POST",
-            path=path,
-            body=body,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            params=None,
-            connection_id=None,
-        )
-
-    async def send(self, request: JsonDict) -> DeliveryResult:
-        method = str(request.get("method", "POST"))
-        path = str(request.get("path", "/"))
-        raw_headers = request.get("headers")
-        headers = (
-            {str(k): str(v) for k, v in raw_headers.items()}
-            if isinstance(raw_headers, dict)
-            else {}
-        )
-        raw_params = request.get("params")
-        params = (
-            {str(k): str(v) for k, v in raw_params.items()}
-            if isinstance(raw_params, dict)
-            else None
-        )
-        raw_conn = request.get("connection_id")
-        conn_id = raw_conn.strip() if isinstance(raw_conn, str) and raw_conn.strip() else None
-        return await self._execute_request(
-            method=method,
-            path=path,
-            body=request.get("body"),
-            headers=headers,
-            params=params,
-            connection_id=conn_id,
-        )
-
-
 class OutboundKafkaDeliveryAdapter(AsyncKafkaProducerPort):
     """Layer-5 Kafka batch delivery adapter backed by the Two-Phase Outbound Intent Ledger."""
 
@@ -1040,13 +407,15 @@ class OutboundKafkaDeliveryAdapter(AsyncKafkaProducerPort):
         token_refresher: OAuth2TokenRefresherPort | None,
         kafka_connector: DestinationConnectorPort | None,
         credentials_resolver: ConnectionCredentialsResolverPort | None = None,
+        default_connection_id: str | None = None,
+        request_sequence: SharedRequestSequence | None = None,
     ) -> None:
         self._scope = scope
         self._ledger = ledger
         self._runtime_config_registry = runtime_config_registry
         self._credentials_resolver: ConnectionCredentialsResolverPort = (
             credentials_resolver
-            or _ControlPlaneCredentialsResolver(
+            or ControlPlaneCredentialsResolver(
                 db_router=db_router,
                 cp_uow_factory=cp_uow_factory,
                 cipher=cipher,
@@ -1055,7 +424,10 @@ class OutboundKafkaDeliveryAdapter(AsyncKafkaProducerPort):
             )
         )
         self._kafka_connector = kafka_connector
-        self._request_seq = 0
+        self._default_connection_id = (
+            default_connection_id.strip() if default_connection_id else None
+        )
+        self._request_sequence = request_sequence or SharedRequestSequence()
 
     async def _dispatch_kafka_commands(
         self,
@@ -1114,13 +486,19 @@ class OutboundKafkaDeliveryAdapter(AsyncKafkaProducerPort):
         records: Sequence[JsonDict],
         headers: JsonDict | None = None,
     ) -> DeliveryResult:
-        target_conn_id = (self._scope.resource_scope_id or "").strip()
+        target_conn_id = (
+            self._default_connection_id or self._scope.resource_scope_id or ""
+        ).strip()
         if not target_conn_id:
             raise ValueError("OutboundKafkaDelivery requires a target connection_id on scope.")
         if self._kafka_connector is None:
             raise ValueError("OutboundKafkaDelivery requires a configured kafka_connector.")
 
-        _enforce_synced_connection_guards(
+        enforce_authorized_connection_binding(
+            scope=self._scope,
+            target_connection_id=target_conn_id,
+        )
+        enforce_synced_connection_guards(
             runtime_config_registry=self._runtime_config_registry,
             tenant_id=self._scope.tenant_id,
             connection_id=target_conn_id,
@@ -1154,17 +532,21 @@ class OutboundKafkaDeliveryAdapter(AsyncKafkaProducerPort):
             for idx, rec in enumerate(records)
         ]
 
-        self._request_seq += 1
-        idempotency_key = _next_scoped_idempotency_key(self._scope, self._request_seq)
+        seq = self._request_sequence.next_seq()
+        idempotency_key = next_scoped_idempotency_key(
+            self._scope,
+            seq,
+            connection_id=target_conn_id if self._default_connection_id else None,
+        )
         audit_body: JsonDict = {
             "topic": topic,
             "partition_key_field": partition_key_field,
             "record_count": len(commands),
         }
-        req_bytes, parsed_req_body = _serialize_request_audit_payload(audit_body)
+        req_bytes, parsed_req_body = serialize_request_audit_payload(audit_body)
 
         # Phase A: Stage IN_FLIGHT intent (or short-circuit already DELIVERED batch).
-        staged = _unwrap_staged_or_raise(
+        staged = unwrap_staged_or_raise(
             await self._ledger.stage_in_flight(
                 StageOutboundIntentCommand(
                     tenant_id=self._scope.tenant_id,
@@ -1278,13 +660,15 @@ class OutboundSftpDeliveryAdapter(AsyncSftpClientPort):
         token_refresher: OAuth2TokenRefresherPort | None,
         sftp_connector: SftpConnector,
         credentials_resolver: ConnectionCredentialsResolverPort | None = None,
+        default_connection_id: str | None = None,
+        request_sequence: SharedRequestSequence | None = None,
     ) -> None:
         self._scope = scope
         self._ledger = ledger
         self._runtime_config_registry = runtime_config_registry
         self._credentials_resolver: ConnectionCredentialsResolverPort = (
             credentials_resolver
-            or _ControlPlaneCredentialsResolver(
+            or ControlPlaneCredentialsResolver(
                 db_router=db_router,
                 cp_uow_factory=cp_uow_factory,
                 cipher=cipher,
@@ -1293,13 +677,22 @@ class OutboundSftpDeliveryAdapter(AsyncSftpClientPort):
             )
         )
         self._sftp_connector = sftp_connector
-        self._request_seq = 0
+        self._default_connection_id = (
+            default_connection_id.strip() if default_connection_id else None
+        )
+        self._request_sequence = request_sequence or SharedRequestSequence()
 
     async def _resolve_target_credentials(self) -> tuple[str, ResolvedConnectionCredentialsDTO]:
-        target_conn_id = (self._scope.resource_scope_id or "").strip()
+        target_conn_id = (
+            self._default_connection_id or self._scope.resource_scope_id or ""
+        ).strip()
         if not target_conn_id:
             raise ValueError("OutboundSftpDelivery requires a target connection_id on scope.")
-        _enforce_synced_connection_guards(
+        enforce_authorized_connection_binding(
+            scope=self._scope,
+            target_connection_id=target_conn_id,
+        )
+        enforce_synced_connection_guards(
             runtime_config_registry=self._runtime_config_registry,
             tenant_id=self._scope.tenant_id,
             connection_id=target_conn_id,
@@ -1316,14 +709,18 @@ class OutboundSftpDeliveryAdapter(AsyncSftpClientPort):
         if not filename:
             raise ValueError("OutboundSftpDelivery.upload requires a non-empty 'filename'.")
 
-        self._request_seq += 1
-        idempotency_key = _next_scoped_idempotency_key(self._scope, self._request_seq)
+        seq = self._request_sequence.next_seq()
+        idempotency_key = next_scoped_idempotency_key(
+            self._scope,
+            seq,
+            connection_id=target_conn_id if self._default_connection_id else None,
+        )
         host = str(resolved.public_config.get("host") or target_conn_id)
         target_url = f"sftp://{host}/{filename.lstrip('/')}"
-        req_bytes, parsed_req_body = _serialize_request_audit_payload(bundle)
+        req_bytes, parsed_req_body = serialize_request_audit_payload(bundle)
 
         # Phase A: Stage IN_FLIGHT intent (or short-circuit already DELIVERED upload).
-        staged = _unwrap_staged_or_raise(
+        staged = unwrap_staged_or_raise(
             await self._ledger.stage_in_flight(
                 StageOutboundIntentCommand(
                     tenant_id=self._scope.tenant_id,
@@ -1533,6 +930,55 @@ class ManagedHandlerPortsFactory:
             self._owned_http_client = None
 
 
+_PortT = TypeVar("_PortT")
+
+
+def _resolve_port_override(
+    override: Callable[[HandlerExecutionScope], _PortT] | None,
+    scope: HandlerExecutionScope,
+    default_fn: Callable[[], _PortT],
+) -> _PortT:
+    return override(scope) if override is not None else default_fn()
+
+
+def _resolve_optional_lock(
+    token_refresh_lock: TokenRefreshLockPort | None,
+    db_router: DatabaseRouterPort | None,
+) -> TokenRefreshLockPort | None:
+    if token_refresh_lock is not None:
+        return token_refresh_lock
+    if db_router is not None:
+        return SqlAlchemyTokenRefreshLockAdapter(db_router=db_router)
+    return None
+
+
+def _resolve_shared_http_client(
+    http_client: AsyncShttpClient | None,
+    *,
+    allow_private_ips: bool,
+) -> tuple[AsyncShttpClient, AsyncShttpClient | None]:
+    if http_client is not None:
+        return http_client, None
+    owned = AsyncShttpClient(
+        client=create_http_client(),
+        backoff_handler=HttpBackoffHandler(max_retries=0),
+        allow_private_ips=allow_private_ips,
+        response_policy=PassThroughPolicy(),
+    )
+    return owned, owned
+
+
+def _resolve_transport_override(
+    override: Callable[[HandlerExecutionScope], _PortT] | None,
+    scope: HandlerExecutionScope,
+    conn_id: str | None,
+    default_fn: Callable[[], _PortT],
+) -> _PortT:
+    if override is not None and conn_id is None:
+        return override(scope)
+    return default_fn()
+
+
 def create_ip_handler_ports_factory(
     *,
     definition_registry: WorkflowDefinitionRegistryPort,
@@ -1549,20 +995,23 @@ def create_ip_handler_ports_factory(
     token_refresher: OAuth2TokenRefresherPort | None = None,
     credentials_resolver: ConnectionCredentialsResolverPort | None = None,
     http_client: AsyncShttpClient | None = None,
+    connectors: Mapping[str, DestinationConnectorPort] | None = None,
     kafka_connector: DestinationConnectorPort | None = None,
     sftp_connector: SftpConnector | None = None,
     payload_storage: PayloadStoragePort | None = None,
     payload_blob_store: PayloadBlobStorePort | None = None,
     tiered_storage: TieredStoragePort | None = None,
     ledger: OutboundDeliveryLedgerService | None = None,
+    max_causation_depth: int = DEFAULT_MAX_CAUSATION_DEPTH,
+    return_leg_policy: ReturnLegEmissionPolicyPort = NO_RETURN_LEG_POLICY,
     allow_private_ips: bool = False,
-    clock: ClockFn = _utc_now,
+    clock: ClockFn = utc_now,
     http_client_factory: Callable[[HandlerExecutionScope], AsyncHttpClientPort] | None = None,
     kafka_producer_factory: Callable[[HandlerExecutionScope], AsyncKafkaProducerPort] | None = None,
     sftp_client_factory: Callable[[HandlerExecutionScope], AsyncSftpClientPort] | None = None,
     blob_storage_factory: Callable[[HandlerExecutionScope], AsyncBlobStoragePort] | None = None,
     job_spawner_factory: Callable[[HandlerExecutionScope], AsyncJobSpawnerPort] | None = None,
-    gem_reader_factory: Callable[[HandlerExecutionScope], AsyncGemReaderPort] | None = None,
+    gem_client_factory: Callable[[HandlerExecutionScope], AsyncGemClientPort] | None = None,
     replica_reader_factory: Callable[[HandlerExecutionScope], AsyncReplicaReaderPort] | None = None,
     notification_sender_factory: Callable[[HandlerExecutionScope], AsyncNotificationSenderPort]
     | None = None,
@@ -1570,23 +1019,14 @@ def create_ip_handler_ports_factory(
     """Build a Composition-Root HandlerPortsFactory binding sync bridges to the active asyncio loop."""
     step_scheduler = WorkflowStepSchedulerService()
     resolved_auth_resolver = auth_resolver or AuthStrategyResolver()
-    resolved_lock = token_refresh_lock or (
-        SqlAlchemyTokenRefreshLockAdapter(db_router=db_router) if db_router is not None else None
-    )
+    resolved_lock = _resolve_optional_lock(token_refresh_lock, db_router)
     resolved_refresher = token_refresher or OAuth2StrategyTokenRefresher(
         allow_private_ips=allow_private_ips
     )
-    owned_http_client: AsyncShttpClient | None = None
-    if http_client is None:
-        owned_http_client = AsyncShttpClient(
-            client=create_http_client(),
-            backoff_handler=HttpBackoffHandler(max_retries=0),
-            allow_private_ips=allow_private_ips,
-            response_policy=PassThroughPolicy(),
-        )
-        shared_http_client = owned_http_client
-    else:
-        shared_http_client = http_client
+    shared_http_client, owned_http_client = _resolve_shared_http_client(
+        http_client,
+        allow_private_ips=allow_private_ips,
+    )
     resolved_sftp_connector = sftp_connector or SftpConnector(allow_local=allow_private_ips)
     shared_ledger = ledger or OutboundDeliveryLedgerService(
         dp_uow_provider=dp_uow_provider,
@@ -1598,99 +1038,147 @@ def create_ip_handler_ports_factory(
         loop = asyncio.get_running_loop()
         timeout_seconds = max(1.0, scope.timeout.total_seconds())
         cancel_event = scope.cancel_event
+        bindings = StitchBindingsView.from_context_metadata(scope.context_metadata)
+        shared_seq = SharedRequestSequence()
 
-        async_http = (
-            http_client_factory(scope)
-            if http_client_factory is not None
-            else OutboundHttpDeliveryAdapter(
-                scope=scope,
-                http_client=shared_http_client,
-                auth_resolver=resolved_auth_resolver,
-                ledger=shared_ledger,
-                runtime_config_registry=runtime_config_registry,
-                db_router=db_router,
-                cp_uow_factory=cp_uow_factory,
-                cipher=cipher,
-                token_refresh_lock=resolved_lock,
-                token_refresher=resolved_refresher,
-                credentials_resolver=credentials_resolver,
-                allow_private_ips=allow_private_ips,
-                clock=clock,
+        def _make_async_http(conn_id: str | None = None) -> AsyncHttpClientPort:
+            return _resolve_transport_override(
+                http_client_factory,
+                scope,
+                conn_id,
+                lambda: OutboundHttpDeliveryAdapter(
+                    scope=scope,
+                    http_client=shared_http_client,
+                    auth_resolver=resolved_auth_resolver,
+                    ledger=shared_ledger,
+                    runtime_config_registry=runtime_config_registry,
+                    db_router=db_router,
+                    cp_uow_factory=cp_uow_factory,
+                    cipher=cipher,
+                    token_refresh_lock=resolved_lock,
+                    token_refresher=resolved_refresher,
+                    credentials_resolver=credentials_resolver,
+                    connectors=connectors,
+                    payload=payload,
+                    max_causation_depth=max_causation_depth,
+                    return_leg_policy=return_leg_policy,
+                    allow_private_ips=allow_private_ips,
+                    clock=clock,
+                    default_connection_id=conn_id,
+                    request_sequence=shared_seq,
+                ),
             )
-        )
-        async_kafka = (
-            kafka_producer_factory(scope)
-            if kafka_producer_factory is not None
-            else OutboundKafkaDeliveryAdapter(
-                scope=scope,
-                ledger=shared_ledger,
-                runtime_config_registry=runtime_config_registry,
-                db_router=db_router,
-                cp_uow_factory=cp_uow_factory,
-                cipher=cipher,
-                token_refresh_lock=resolved_lock,
-                token_refresher=resolved_refresher,
-                kafka_connector=kafka_connector,
-                credentials_resolver=credentials_resolver,
+
+        def _make_async_kafka(conn_id: str | None = None) -> AsyncKafkaProducerPort:
+            return _resolve_transport_override(
+                kafka_producer_factory,
+                scope,
+                conn_id,
+                lambda: OutboundKafkaDeliveryAdapter(
+                    scope=scope,
+                    ledger=shared_ledger,
+                    runtime_config_registry=runtime_config_registry,
+                    db_router=db_router,
+                    cp_uow_factory=cp_uow_factory,
+                    cipher=cipher,
+                    token_refresh_lock=resolved_lock,
+                    token_refresher=resolved_refresher,
+                    kafka_connector=kafka_connector,
+                    credentials_resolver=credentials_resolver,
+                    default_connection_id=conn_id,
+                    request_sequence=shared_seq,
+                ),
             )
-        )
-        async_sftp = (
-            sftp_client_factory(scope)
-            if sftp_client_factory is not None
-            else OutboundSftpDeliveryAdapter(
-                scope=scope,
-                ledger=shared_ledger,
-                runtime_config_registry=runtime_config_registry,
-                db_router=db_router,
-                cp_uow_factory=cp_uow_factory,
-                cipher=cipher,
-                token_refresh_lock=resolved_lock,
-                token_refresher=resolved_refresher,
-                sftp_connector=resolved_sftp_connector,
-                credentials_resolver=credentials_resolver,
+
+        def _make_async_sftp(conn_id: str | None = None) -> AsyncSftpClientPort:
+            return _resolve_transport_override(
+                sftp_client_factory,
+                scope,
+                conn_id,
+                lambda: OutboundSftpDeliveryAdapter(
+                    scope=scope,
+                    ledger=shared_ledger,
+                    runtime_config_registry=runtime_config_registry,
+                    db_router=db_router,
+                    cp_uow_factory=cp_uow_factory,
+                    cipher=cipher,
+                    token_refresh_lock=resolved_lock,
+                    token_refresher=resolved_refresher,
+                    sftp_connector=resolved_sftp_connector,
+                    credentials_resolver=credentials_resolver,
+                    default_connection_id=conn_id,
+                    request_sequence=shared_seq,
+                ),
             )
+
+        def _http_for(conn_id: str) -> HttpClient:
+            return SyncHttpClientBridge(
+                _make_async_http(conn_id),
+                loop,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            )
+
+        def _sftp_for(conn_id: str) -> SftpClient:
+            return SyncSftpClientBridge(
+                _make_async_sftp(conn_id),
+                loop,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            )
+
+        def _kafka_for(conn_id: str) -> KafkaProducer:
+            return SyncKafkaProducerBridge(
+                _make_async_kafka(conn_id),
+                loop,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            )
+
+        async_http = _make_async_http()
+        async_kafka = _make_async_kafka()
+        async_sftp = _make_async_sftp()
+        async_blobs = _resolve_port_override(
+            blob_storage_factory,
+            scope,
+            lambda: _PayloadBlobStorageAdapter(storage=payload_storage),
         )
-        async_blobs = (
-            blob_storage_factory(scope)
-            if blob_storage_factory is not None
-            else _PayloadBlobStorageAdapter(storage=payload_storage)
-        )
-        async_jobs = (
-            job_spawner_factory(scope)
-            if job_spawner_factory is not None
-            else _WorkflowJobSpawnerAdapter(
+        async_jobs = _resolve_port_override(
+            job_spawner_factory,
+            scope,
+            lambda: _WorkflowJobSpawnerAdapter(
                 scope=scope,
                 uow_factory_resolver=uow_factory_resolver,
                 definition_registry=definition_registry,
                 step_scheduler=step_scheduler,
                 payload_blob_store=payload_blob_store,
                 clock=clock,
-            )
+            ),
         )
-        async_gem = (
-            gem_reader_factory(scope)
-            if gem_reader_factory is not None
-            else _EntityMapGemReaderAdapter(
+        async_gem = _resolve_port_override(
+            gem_client_factory,
+            scope,
+            lambda: EntityMapGemClientAdapter(
                 scope=scope,
                 payload=payload,
                 dp_uow_provider=dp_uow_provider,
-            )
+            ),
         )
-        async_replicas = (
-            replica_reader_factory(scope)
-            if replica_reader_factory is not None
-            else _ReplicaReaderAdapter(
+        async_replicas = _resolve_port_override(
+            replica_reader_factory,
+            scope,
+            lambda: _ReplicaReaderAdapter(
                 scope=scope,
                 replica_lookup=replica_lookup,
-            )
+            ),
         )
-        async_notify = (
-            notification_sender_factory(scope)
-            if notification_sender_factory is not None
-            else _NotificationSenderAdapter(
+        async_notify = _resolve_port_override(
+            notification_sender_factory,
+            scope,
+            lambda: _NotificationSenderAdapter(
                 scope=scope,
                 notification_outbox=notification_outbox,
-            )
+            ),
         )
 
         return HandlerPorts(
@@ -1700,7 +1188,7 @@ def create_ip_handler_ports_factory(
                 timeout_seconds=timeout_seconds,
                 cancel_event=cancel_event,
             ),
-            gem=SyncGemReaderBridge(
+            gem=SyncGemClientBridge(
                 async_gem,
                 loop,
                 timeout_seconds=timeout_seconds,
@@ -1746,6 +1234,10 @@ def create_ip_handler_ports_factory(
                 tenant_id=scope.tenant_id,
                 runtime_config_registry=runtime_config_registry,
             ),
+            bindings=bindings,
+            _http_for_fn=_http_for,
+            _sftp_for_fn=_sftp_for,
+            _kafka_for_fn=_kafka_for,
         )
 
     return ManagedHandlerPortsFactory(
@@ -1758,6 +1250,7 @@ __all__ = [
     "ClockFn",
     "ConnectionCredentialsResolverPort",
     "ControlPlaneUowFromSession",
+    "EntityMapGemClientAdapter",
     "ManagedHandlerPortsFactory",
     "OutboundHttpDeliveryAdapter",
     "OutboundKafkaDeliveryAdapter",

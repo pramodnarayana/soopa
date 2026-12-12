@@ -22,6 +22,11 @@ from ip.engine.domain.dispatch.enums import HttpWriteOperation
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.enums import PipelineStage
 from ip.engine.domain.exceptions import IpErrorCode
+from ip.engine.domain.normalization.enums import NormalizationOutcome
+from ip.engine.domain.normalization.ledger import (
+    NormalizationLedgerEntry,
+    ProducedCanonicalRef,
+)
 from ip.engine.domain.normalization.normalized_record import NormalizedRecord
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord
@@ -76,6 +81,24 @@ async def _seed_pipeline_trace_records(uow: InMemoryDataPlaneUoW) -> None:
     await uow.inbound_records.save(inb)
     await uow.replica_records.save(rep)
     await uow.normalized_records.save(nrm)
+    await uow.normalization_ledger.record_entry(
+        NormalizationLedgerEntry.create(
+            tenant_id="ten_01",
+            replica_record_id=rep.id,
+            replica_version=1,
+            normalizer_id="norm.records_alpha",
+            produced_canonical_refs=(
+                ProducedCanonicalRef(
+                    canonical_type=nrm.canonical_type,
+                    record_id=nrm.id,
+                    source_id=nrm.source_id,
+                ),
+            ),
+            outcome=NormalizationOutcome.NORMALIZED,
+            trace_id="ip_trc_root",
+            correlation_id="REC-100",
+        )
+    )
     await uow.outbound_records.save(out)
 
 
@@ -341,3 +364,87 @@ async def test_bulk_replay_stage_use_case_deduplicates_traces_with_partial_failu
     assert len(bulk_dto.new_trace_ids) == 2
     assert len(bulk_dto.failed_items) == 1
     assert bulk_dto.failed_items[0].trace_id == "ip_trc_nonexistent"
+
+
+@pytest.mark.asyncio
+async def test_modify_replay_stitch_targets_requested_record_preserving_replica_version() -> None:
+    uow = InMemoryDataPlaneUoW()
+    await _seed_pipeline_trace_records(uow)
+    second_norm = NormalizedRecord.create(
+        tenant_id="ten_01",
+        connection_id="conn_01",
+        canonical_type="canonical.record_alpha",
+        source_id="REC-002",
+        canonical_data={"record_id": "REC-002", "quantity": 99.0},
+        trace_id="ip_trc_root",
+        correlation_id="REC-001",
+    )
+    await uow.normalized_records.save(second_norm)
+    existing_ledger = uow.normalization_ledger.entries[0]
+    existing_ref = existing_ledger.produced_canonical_refs[0]
+    await uow.normalization_ledger.record_entry(
+        NormalizationLedgerEntry.create(
+            tenant_id="ten_01",
+            replica_record_id=existing_ledger.replica_record_id,
+            replica_version=1,
+            normalizer_id=existing_ledger.normalizer_id,
+            produced_canonical_refs=(
+                existing_ref,
+                ProducedCanonicalRef(
+                    canonical_type=second_norm.canonical_type,
+                    record_id=second_norm.id,
+                    source_id=second_norm.source_id,
+                ),
+            ),
+            outcome=NormalizationOutcome.NORMALIZED,
+            trace_id="ip_trc_root",
+            correlation_id="REC-001",
+        )
+    )
+
+    modify_uc = ModifyAndReplayUseCase(
+        uow_provider=InMemoryDataPlaneUoWProvider(uow),
+        stage_processors=create_default_stage_replay_processors(),
+    )
+    res = await modify_uc.execute(
+        ModifyAndReplayCommand(
+            tenant_id="ten_01",
+            trace_id="ip_trc_root",
+            stage=ReplayStage.RETRY_STITCH,
+            modified_payload={"record_id": "REC-001", "quantity": 123.0},
+            actor="ops@soopa.io",
+            target_record_id=existing_ref.record_id,
+        )
+    )
+    assert res.is_ok
+    dto = res.unwrap()
+    replayed_entries = await uow.normalization_ledger.list_by_trace_id(
+        tenant_id="ten_01", trace_id=dto.new_trace_id
+    )
+    assert len(replayed_entries) == 1
+    assert [r.record_id for r in replayed_entries[0].produced_canonical_refs] == [
+        existing_ref.record_id
+    ]
+    assert replayed_entries[0].replica_version == 1
+
+
+@pytest.mark.asyncio
+async def test_modify_replay_stitch_rejects_unmatched_target_record_id() -> None:
+    uow = InMemoryDataPlaneUoW()
+    await _seed_pipeline_trace_records(uow)
+    modify_uc = ModifyAndReplayUseCase(
+        uow_provider=InMemoryDataPlaneUoWProvider(uow),
+        stage_processors=create_default_stage_replay_processors(),
+    )
+    res = await modify_uc.execute(
+        ModifyAndReplayCommand(
+            tenant_id="ten_01",
+            trace_id="ip_trc_root",
+            stage=ReplayStage.RETRY_STITCH,
+            modified_payload={"record_id": "REC-001", "quantity": 123.0},
+            actor="ops@soopa.io",
+            target_record_id="ip_norm_nonexistent",
+        )
+    )
+    assert res.is_err
+    assert res.unwrap_err().code == IpErrorCode.REPLAY_STAGE_NOT_AVAILABLE

@@ -43,6 +43,7 @@ class LandisMeterReadingNormalizer(StreamNormalizerPort):
         payload = replica.data
         meter_serial = str(
             payload.get("meter_serial")
+            or payload.get("meter_serial_number")
             or payload.get("meter_id")
             or payload.get("serial_number")
             or ""
@@ -98,7 +99,11 @@ class LandisMeterReadingNormalizer(StreamNormalizerPort):
         voltage_avg = to_optional_finite_float(payload.get("voltage_avg"))
         net_kwh = to_optional_finite_float(round(kwh_delivered - kwh_received, 4))
         interval_minutes = to_finite_int(payload.get("interval_minutes"), 15)
-        quality_flag = str(payload.get("quality") or MeterReadingQualityFlag.VALIDATED.value)
+        quality_flag = str(
+            payload.get("quality")
+            or payload.get("quality_flag")
+            or MeterReadingQualityFlag.VALIDATED.value
+        )
         sp_id_raw = payload.get("service_point_id") or payload.get("spid")
         sp_id = str(sp_id_raw).strip() if sp_id_raw is not None and str(sp_id_raw).strip() else None
 
@@ -129,6 +134,7 @@ class LandisMeterReadingNormalizer(StreamNormalizerPort):
                         "quality_flag": quality_flag,
                     },
                     references=references,
+                    natural_key=meter_serial,
                 ),
             )
         )

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import ClassVar
 
+from seedwork.domain.types import JsonDict, JsonValue
 from seedwork.utils import generate_id
 from strace.domain import TracedAggregateRoot, TraceReplayMetadata
 
@@ -20,6 +23,22 @@ from ip.engine.domain.trace.enums import IpTraceEventType, PipelineStage, TraceE
 from ip.engine.domain.trace.trace_event import IpTraceEvent
 
 __all__ = ["GlobalEntityMap", "NormalizedRecord"]
+
+
+def _coerce_decimal_value(value: object) -> JsonValue:
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _coerce_decimal_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_coerce_decimal_value(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _coerce_canonical_json_dict(data: Mapping[str, object]) -> JsonDict:
+    return {str(k): _coerce_decimal_value(v) for k, v in data.items()}
 
 
 @dataclass(kw_only=True, eq=False)
@@ -337,6 +356,11 @@ class NormalizedRecord(TracedAggregateRoot):
                 ),
             )
         )
+        event_canonical_data: JsonDict | None = (
+            _coerce_canonical_json_dict(modified_canonical_data)
+            if modified_canonical_data is not None
+            else None
+        )
         cloned.add_domain_event(
             NormalizedRecordCreatedEvent(
                 record_id=resolved_id,
@@ -349,6 +373,7 @@ class NormalizedRecord(TracedAggregateRoot):
                 parent_trace_id=resolved_parent_id,
                 original_trace_id=root_trace_id,
                 replay_count=next_replay_count,
+                canonical_data=event_canonical_data,
             )
         )
         return cloned

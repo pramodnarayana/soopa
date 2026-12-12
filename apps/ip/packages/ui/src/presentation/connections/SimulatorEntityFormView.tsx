@@ -20,13 +20,19 @@ import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import {
   useCreateSimulatorEntityMutation,
+  useSimulatorCanonicalPresetsQuery,
   useSimulatorEntitiesQuery,
   useUpdateSimulatorEntityMutation,
 } from '../../application/use-simulator-queries';
 import { IpCapability } from '../../domain/capabilities';
-import { type SimulatorEntity, SimulatorVelocityMode } from '../../domain/simulator';
+import {
+  type SimulatorCanonicalPreset,
+  type SimulatorEntity,
+  SimulatorVelocityMode,
+} from '../../domain/simulator';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
+import { SimulatorCanonicalPresetPicker } from './SimulatorCanonicalPresetPicker';
 import { SimulatorPushCadenceFields } from './SimulatorPushCadenceFields';
 import {
   buildSimulatorPushConfig,
@@ -54,23 +60,48 @@ export function SimulatorEntityFormView({
   onEntitySaved,
 }: SimulatorEntityFormViewProps): React.JSX.Element {
   const { hasCapability } = useIpWorkspace();
+  const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
   const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
   const blueprintLabelId = useId();
   const isEditing = Boolean(editingEntity);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [selectedPresetType, setSelectedPresetType] = useState<string | null>(null);
 
   const form = useForm<SimulatorEntityFormValues>({
     resolver: zodResolver(simulatorEntityFormSchema),
     defaultValues: createInitialSimulatorFormValues(editingEntity),
   });
 
-  const existingEntitiesView = useSimulatorEntitiesQuery(canWriteFlows ? connectionId : '');
+  const canReadSimulatorMetadata = canReadFlows && canWriteFlows;
+  const existingEntitiesView = useSimulatorEntitiesQuery(
+    canReadSimulatorMetadata ? connectionId : '',
+  );
+  const canonicalPresetsView = useSimulatorCanonicalPresetsQuery(
+    canReadSimulatorMetadata && !isEditing ? connectionId : '',
+    canReadSimulatorMetadata && !isEditing,
+  );
   const createMutation = useCreateSimulatorEntityMutation(connectionId);
   const updateMutation = useUpdateSimulatorEntityMutation(connectionId);
   const isSubmitting = createMutation.isPending || updateMutation.isPending;
 
   const pushMode = form.watch('pushMode');
+  const presets = canonicalPresetsView.data ?? [];
+  const selectedPreset = presets.find((p) => p.canonicalType === selectedPresetType) ?? null;
+
+  const handleSelectPreset = (preset: SimulatorCanonicalPreset | null): void => {
+    setLocalError(null);
+    if (!preset) {
+      setSelectedPresetType(null);
+      return;
+    }
+    setSelectedPresetType(preset.canonicalType);
+    form.setValue('entityName', preset.streamName, { shouldValidate: true });
+    form.setValue('primaryKeyField', preset.primaryKey, { shouldValidate: true });
+    form.setValue('jsonContent', JSON.stringify(preset.samplePayload, null, 2), {
+      shouldValidate: true,
+    });
+  };
 
   if (!canWriteFlows) {
     return (
@@ -152,7 +183,7 @@ export function SimulatorEntityFormView({
             entityName: values.entityName,
             sampleBlueprint: blueprintOutcome.parsed,
             primaryKeyField: normalizedPrimaryKey,
-            cursorField: null,
+            cursorField: selectedPreset?.cursorField ?? null,
             pushMode: values.pushMode,
             pushConfig: pushOutcome.config,
             velocityMode: effectiveVelocityMode,
@@ -220,8 +251,19 @@ export function SimulatorEntityFormView({
 
           <FormSection
             title="Entity Identity & Delivery Cadence"
-            description="Configure the simulated stream identity and webhook emission pattern."
+            description="Select a predefined normalized table or configure a custom Replica-Only stream."
           >
+            {!isEditing ? (
+              <SimulatorCanonicalPresetPicker
+                presets={presets}
+                selectedPresetType={selectedPresetType}
+                isLoading={canonicalPresetsView.isLoading}
+                problemMessage={canonicalPresetsView.problem?.message ?? null}
+                disabled={isSubmitting}
+                onSelectPreset={handleSelectPreset}
+              />
+            ) : null}
+
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <FormField
                 control={form.control}
@@ -232,6 +274,15 @@ export function SimulatorEntityFormView({
                     <FormControl>
                       <Input
                         {...field}
+                        onChange={(e) => {
+                          field.onChange(e);
+                          if (
+                            selectedPreset &&
+                            e.target.value.trim() !== selectedPreset.streamName
+                          ) {
+                            setSelectedPresetType(null);
+                          }
+                        }}
                         name="entity_name"
                         placeholder="orders"
                         autoCorrect="off"
@@ -325,6 +376,7 @@ export function SimulatorEntityFormView({
                         },
                         onFileAccepted: (file) => {
                           setUploadedFileName(file.name);
+                          setSelectedPresetType(null);
                           setLocalError(null);
                           const currentName = form.getValues('entityName').trim();
                           if (!currentName) {

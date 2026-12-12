@@ -56,7 +56,7 @@ from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
     InMemoryStitchCatalogRegistry,
 )
 from ip.engine.domain.enums import IP_CONFIG_APP_ID
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 from seedwork.domain.types import JsonDict
 from seedwork.infra.config import load_settings_safely
 
@@ -72,9 +72,9 @@ def _make_entity(
         "id": entity_id,
         "tenant_id": tenant_id,
         "canonical_event_type": "order.created",
-        "target_workflow_id": "wf_fulfill",
+        "blueprint_id": "wf_fulfill",
         "name": "Fulfill Order",
-        "is_active": True,
+        "status": StitchStatus.ACTIVE.value,
     }
     return ConfigEntityRecord(
         entity_type=entity_type,
@@ -100,9 +100,9 @@ def _make_delta(
         "id": entity_id,
         "tenant_id": tenant_id,
         "canonical_event_type": "order.created",
-        "target_workflow_id": "wf_fulfill",
+        "blueprint_id": "wf_fulfill",
         "name": f"Stitch v{version}",
-        "is_active": True,
+        "status": StitchStatus.ACTIVE.value,
     }
     return ConfigDeltaEvent(
         event_id=f"evt_{version}",
@@ -388,9 +388,9 @@ async def test_stream_watch_use_case_streams_chunked_snapshot_dedups_and_catches
             "id": f"st_{i}",
             "tenant_id": "ten_1",
             "canonical_event_type": "order.created",
-            "target_workflow_id": "wf_fulfill",
+            "blueprint_id": "wf_fulfill",
             "name": f"Stitch {i}",
-            "is_active": True,
+            "status": StitchStatus.ACTIVE.value,
         }
         provider.seed_entity(
             tenant_id="ten_1",
@@ -506,9 +506,9 @@ async def test_ip_stitch_catalog_sink_enforces_strict_tenant_isolation(
             id="st_shared_id",
             tenant_id=PLATFORM_TENANT_ID,
             canonical_event_type="order.created",
-            target_workflow_id="wf_platform",
+            blueprint_id="wf_platform",
             name="Platform Stitch",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
     registry.register_stitch(
@@ -516,9 +516,9 @@ async def test_ip_stitch_catalog_sink_enforces_strict_tenant_isolation(
             id="st_shared_id",
             tenant_id="ten_other",
             canonical_event_type="order.created",
-            target_workflow_id="wf_other",
+            blueprint_id="wf_other",
             name="Other Tenant Stitch",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
 
@@ -569,9 +569,9 @@ async def test_ip_stitch_catalog_sink_enforces_strict_tenant_isolation(
                 "id": "st_spoofed",
                 "tenant_id": "ten_other",
                 "canonical_event_type": "order.created",
-                "target_workflow_id": "wf_spoofed",
+                "blueprint_id": "wf_spoofed",
                 "name": "Spoofed",
-                "is_active": True,
+                "status": StitchStatus.ACTIVE.value,
             },
         )
     )
@@ -592,9 +592,9 @@ async def test_fastapi_sse_watch_router_fail_closed_auth_and_first_class_client_
         "id": "st_initial",
         "tenant_id": "ten_42",
         "canonical_event_type": "order.created",
-        "target_workflow_id": "wf_fulfill",
+        "blueprint_id": "wf_fulfill",
         "name": "Initial Stitch",
-        "is_active": True,
+        "status": StitchStatus.ACTIVE.value,
     }
     provider.seed_entity(
         tenant_id="ten_42",

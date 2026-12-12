@@ -9,7 +9,11 @@ from typing import Protocol
 
 from seedwork.domain.types import JsonDict
 
-from strace.domain.enums import TraceStatus
+from strace.domain.enums import (
+    DEAD_LETTERED_TRACE_STATUS,
+    TERMINAL_FAILURE_TRACE_STATUSES,
+    TraceStatus,
+)
 
 
 class HasTraceLineageFields(Protocol):
@@ -109,26 +113,59 @@ def extract_deepest_lineage_context(
     )
 
 
+_FAILED_STATUS = TraceStatus.FAILED.value
+
+
+def _resolve_merged_status(
+    *,
+    existing: TraceLineageItemDTO | None,
+    row: TraceStageAttemptRow,
+) -> TraceStatus | str:
+    if row.status is None:
+        return existing.status if existing is not None else TraceStatus.UNKNOWN
+    if existing is None:
+        return row.status
+    existing_status = str(existing.status)
+    incoming_status = str(row.status)
+    # Within the same pipeline stage, terminal failures dominate healthy sibling rows
+    # (e.g. a batch with 1 FAILED outbound followed by 1 DELIVERED outbound remains FAILED).
+    if (
+        existing.primary_layer == row.primary_layer
+        and existing_status in TERMINAL_FAILURE_TRACE_STATUSES
+        and incoming_status not in TERMINAL_FAILURE_TRACE_STATUSES
+    ):
+        return existing.status
+    # Preserve DEAD_LETTERED over generic FAILED within the same stage.
+    if (
+        existing.primary_layer == row.primary_layer
+        and existing_status == DEAD_LETTERED_TRACE_STATUS
+        and incoming_status == _FAILED_STATUS
+    ):
+        return existing.status
+    return row.status
+
+
 def aggregate_trace_lineage_attempts(
     *,
     stage_batches_in_pipeline_order: Sequence[Sequence[TraceStageAttemptRow]],
     fallback_root_trace_id: str | None = None,
 ) -> list[TraceLineageItemDTO]:
-    """Merges stage rows in pipeline order by trace_id."""
+    """Merges stage rows in pipeline order by trace_id with failure-dominant status and monotonic replay_count."""
     by_trace: dict[str, TraceLineageItemDTO] = {}
 
     for stage_rows in stage_batches_in_pipeline_order:
         for row in stage_rows:
             existing = by_trace.get(row.trace_id)
-            resolved_status: TraceStatus | str = (
-                row.status
-                if row.status is not None
-                else (existing.status if existing is not None else TraceStatus.UNKNOWN)
-            )
+            resolved_status = _resolve_merged_status(existing=existing, row=row)
             resolved_created_at = (
                 existing.created_at
                 if existing is not None and existing.created_at is not None
                 else row.created_at
+            )
+            resolved_replay_count = (
+                max(existing.replay_count, row.replay_count)
+                if existing is not None
+                else row.replay_count
             )
             by_trace[row.trace_id] = TraceLineageItemDTO(
                 trace_id=row.trace_id,
@@ -137,7 +174,7 @@ def aggregate_trace_lineage_attempts(
                 status=resolved_status,
                 primary_layer=row.primary_layer or (existing.primary_layer if existing else ""),
                 created_at=resolved_created_at,
-                replay_count=row.replay_count,
+                replay_count=resolved_replay_count,
                 parent_trace_id=row.parent_trace_id
                 or (existing.parent_trace_id if existing else None),
                 original_trace_id=row.original_trace_id

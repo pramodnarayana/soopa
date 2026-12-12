@@ -13,7 +13,7 @@ import { ArrowRight, CheckCircle2, ChevronRight } from 'lucide-react';
 import React, { useId, useMemo, useState } from 'react';
 import { PipelineLayer } from '../../domain/enums';
 import type { IpTraceLineageItem } from '../../domain/trace';
-import { LayerTagBadge } from '../shared/FiveLayerStagePill';
+import { LayerTagBadge } from '../shared/LayerTagBadge';
 import { formatRelativeTimestamp, mapTraceStatusTone } from '../shared/status-mapping';
 
 type ActivityFeedTab = 'attention' | 'recent';

@@ -23,8 +23,9 @@ import {
   usePreviewMappingSpecMutation,
   useSaveMappingSpecMutation,
 } from '../../application/use-mapping-spec-queries';
-import { useHandlersQuery, useRegisterStitchMutation } from '../../application/use-stitch-queries';
+import { useRegisterStitchMutation } from '../../application/use-stitch-queries';
 import { IpCapability } from '../../domain/capabilities';
+import { BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID, StitchStatus } from '../../domain/enums';
 import {
   applyFieldMappings,
   autoMapFields,
@@ -43,7 +44,6 @@ import { MapperLivePreviewCard } from './MapperLivePreviewCard';
 import { MapperPipelineConfigCard } from './MapperPipelineConfigCard';
 import { MapperWorkspaceTabs } from './MapperWorkspaceTabs';
 import {
-  BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID,
   buildCanonicalModelFromEntityFields,
   buildTargetFieldsFromEntityFields,
   CUSTOM_SCHEMA_SENTINEL,
@@ -72,7 +72,6 @@ export function IpStitchFieldMapperPage({
 
   const connectionsView = useConnectionsQuery(undefined, canQueryFlowMetadata);
   const catalogAppsById = useCatalogAppLookup(canQueryFlowMetadata);
-  const handlersView = useHandlersQuery(canQueryFlowMetadata);
   const registerStitchMutation = useRegisterStitchMutation();
   const saveMappingSpecMutation = useSaveMappingSpecMutation();
   const previewMappingSpecMutation = usePreviewMappingSpecMutation();
@@ -447,11 +446,12 @@ export function IpStitchFieldMapperPage({
     setProblem(null);
 
     try {
-      const workflowId =
-        activeCanonicalModel.targetWorkflowId ||
-        handlersView.data?.[0]?.id ||
-        BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID;
       const effectiveName = stitchName.trim() || `${streamName} ➔ ${targetTopic} Wire Stitch`;
+      const sourceEntity = sourceEntitiesView.data?.find((e) => e.streamName === streamName);
+      const eventType =
+        sourceEntity && !sourceEntity.canonicalEntityType
+          ? `entity:${sourceEntity.entityId}`
+          : activeCanonicalModel.canonicalEventType;
 
       let mappingSpecId = deployedMappingSpecId;
       if (!mappingSpecId) {
@@ -459,8 +459,8 @@ export function IpStitchFieldMapperPage({
 
         const specRes = await saveMappingSpecMutation.mutateAsync({
           name: `${effectiveName} Field Mapping`,
-          description: `Declarative translation rules from ${activeCanonicalModel.canonicalEventType} to ${targetTopic}`,
-          sourceType: activeCanonicalModel.canonicalEventType,
+          description: `Declarative translation rules from ${eventType} to ${targetTopic}`,
+          sourceType: eventType,
           targetConnectionId,
           targetEntityName: targetTopic,
           rules: specRules,
@@ -477,14 +477,17 @@ export function IpStitchFieldMapperPage({
       }
 
       const res = await registerStitchMutation.mutateAsync({
+        blueprintId: BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID,
         name: effectiveName,
-        targetConnectionId: targetConnectionId || null,
+        description: `Syncs ${streamName} to ${targetTopic}.`,
+        bindings: { destination: [targetConnectionId] },
+        sourceConnectionEntityId: sourceEntity?.entityId ?? null,
         mappingSpecId,
-        workflowId,
-        canonicalEventType: activeCanonicalModel.canonicalEventType,
-        idempotencyKeyField: activeCanonicalModel.idempotencyKeyField || 'event_id',
-        concurrencyKeyField: activeCanonicalModel.concurrencyKeyField ?? null,
-        isActive: true,
+        config: {
+          target_path: targetTopic,
+          write_operation: 'UPSERT',
+        },
+        status: StitchStatus.ACTIVE,
       });
 
       if (!res.ok) {
@@ -533,11 +536,7 @@ export function IpStitchFieldMapperPage({
   }
 
   const pageProblem =
-    problem ??
-    connectionsView.problem ??
-    handlersView.problem ??
-    sourceEntitiesView.problem ??
-    targetEntitiesView.problem;
+    problem ?? connectionsView.problem ?? sourceEntitiesView.problem ?? targetEntitiesView.problem;
 
   return (
     <div className="space-y-5">
@@ -591,7 +590,6 @@ export function IpStitchFieldMapperPage({
         onRetry={() => {
           setProblem(null);
           void connectionsView.refetch();
-          void handlersView.refetch();
           if (sourceConnectionId) void sourceEntitiesView.refetch();
           if (targetConnectionId) void targetEntitiesView.refetch();
         }}
@@ -621,11 +619,11 @@ export function IpStitchFieldMapperPage({
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => navigation.toStitches()}
+                  onClick={() => navigation.toStitchDetail(deployedStitchId)}
                   className="gap-1.5 text-xs"
                 >
                   <Workflow className="h-3.5 w-3.5" />
-                  <span>View in Stitches Canvas</span>
+                  <span>Open Stitch</span>
                 </Button>
               </div>
             </div>

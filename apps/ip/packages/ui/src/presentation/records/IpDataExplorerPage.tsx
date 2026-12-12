@@ -13,7 +13,7 @@ import {
 } from '@soopa/ui';
 import { useQueryClient } from '@tanstack/react-query';
 import { Filter, RefreshCw } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ipQueryKeys } from '../../application/query-keys';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
 import { IpCapability } from '../../domain/capabilities';
@@ -40,7 +40,7 @@ export function IpDataExplorerPage({
   onEntityChange,
   onTabChange,
 }: IpDataExplorerPageProps = {}) {
-  const { tenantId, navigation, hasCapability } = useIpWorkspace();
+  const { tenantId, hasCapability } = useIpWorkspace();
   const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
   const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
   const queryClient = useQueryClient();
@@ -61,6 +61,12 @@ export function IpDataExplorerPage({
     setActiveTab(initialTab ?? 'records');
   }
 
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const connectionNamesById = useMemo(
+    () => new Map(connections.map((c) => [c.id, c.name || c.id])),
+    [connections],
+  );
+
   if (!canReadCanonical) {
     return (
       <div className="space-y-6">
@@ -73,8 +79,6 @@ export function IpDataExplorerPage({
       </div>
     );
   }
-
-  const connections = connectionsQuery.data ?? [];
 
   const handleRefresh = () => {
     if (canReadFlows) {
@@ -155,13 +159,9 @@ export function IpDataExplorerPage({
         <TabsContent value="records" className="pt-1">
           <DataExplorer
             connectionId={selectedConnectionId === 'all' ? undefined : selectedConnectionId}
+            connectionNamesById={connectionNamesById}
             initialEntityKey={initialEntityKey}
             onEntityChange={onEntityChange}
-            onOpenTraceStitches={
-              canReadFlows && navigation.toTraceStitches
-                ? (traceId) => navigation.toTraceStitches?.(traceId)
-                : undefined
-            }
           />
         </TabsContent>
 

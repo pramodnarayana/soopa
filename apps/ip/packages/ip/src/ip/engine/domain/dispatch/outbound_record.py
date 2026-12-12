@@ -71,6 +71,7 @@ class OutboundRecord(TracedAggregateRoot):
     retry_after_seconds: int | None = None
     error_message: str | None = None
     causation_depth: int = 0
+    in_flight_started_at: datetime | None = None
     sent_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @classmethod
@@ -105,6 +106,12 @@ class OutboundRecord(TracedAggregateRoot):
         record_id = generate_id(cls.ID_PREFIX)
         size_bytes = len(payload_bytes)
         sha256_hash = compute_request_sha256(payload_bytes)
+        bounded_stream = stream_name[:MAX_OUTBOUND_STREAM_NAME_LENGTH]
+        bounded_target_url = target_url[:MAX_OUTBOUND_TARGET_URL_LENGTH]
+        bounded_http_method = http_method[:MAX_OUTBOUND_HTTP_METHOD_LENGTH]
+        bounded_idempotency_key = (idempotency_key or record_id)[
+            :MAX_OUTBOUND_IDEMPOTENCY_KEY_LENGTH
+        ]
 
         record = cls(
             id=record_id,
@@ -116,12 +123,12 @@ class OutboundRecord(TracedAggregateRoot):
             replay_count=replay_count,
             connection_id=connection_id,
             app_id=app_id,
-            stream_name=stream_name,
+            stream_name=bounded_stream,
             operation=operation,
-            idempotency_key=idempotency_key or record_id,
+            idempotency_key=bounded_idempotency_key,
             external_record_id=external_record_id,
-            target_url=target_url,
-            http_method=http_method,
+            target_url=bounded_target_url,
+            http_method=bounded_http_method,
             request_headers=redact_sensitive_headers(request_headers),
             request_body=request_body if is_inlined else None,
             request_s3_key=request_s3_key if not is_inlined else None,
@@ -142,7 +149,7 @@ class OutboundRecord(TracedAggregateRoot):
                 event_type=IpTraceEventType.DISPATCH_PENDING.value,
                 stage=PipelineStage.DELIVER,
                 status=TraceEventStatus.SUCCESS,
-                summary_message=f"Staged outbound dispatch to {http_method} {target_url}.",
+                summary_message=f"Staged outbound dispatch to {bounded_http_method} {bounded_target_url}.",
             )
         )
 
@@ -160,7 +167,7 @@ class OutboundRecord(TracedAggregateRoot):
                 parent_trace_id=parent_trace_id,
                 original_trace_id=original_trace_id,
                 replay_count=replay_count,
-                stream_name=stream_name,
+                stream_name=bounded_stream,
                 status=str(status),
                 response_status_code=None,
                 dispatch_headers={str(k): str(v) for k, v in sanitized_dispatch.items()},
@@ -214,6 +221,7 @@ class OutboundRecord(TracedAggregateRoot):
             else None
         )
 
+        resolved_sent_at = sent_at or datetime.now(UTC)
         record = cls(
             id=record_id,
             tenant_id=tenant_id,
@@ -239,7 +247,8 @@ class OutboundRecord(TracedAggregateRoot):
             conflict_strategy=conflict_strategy,
             causation_depth=causation_depth,
             status=OutboundDispatchStatus.IN_FLIGHT,
-            sent_at=sent_at or datetime.now(UTC),
+            in_flight_started_at=resolved_sent_at,
+            sent_at=resolved_sent_at,
         )
 
         record.add_trace_event(
@@ -276,10 +285,12 @@ class OutboundRecord(TracedAggregateRoot):
         self,
         *,
         attempt_number: int,
+        started_at: datetime | None = None,
     ) -> None:
-        """Marks an existing OutboundRecord as IN_FLIGHT prior to wire dispatch without re-emitting outbox events."""
+        """Marks an existing OutboundRecord as IN_FLIGHT and advances non-PK `in_flight_started_at`."""
         self.status = OutboundDispatchStatus.IN_FLIGHT
         self.attempt_number = max(attempt_number, self.attempt_number)
+        self.in_flight_started_at = started_at or datetime.now(UTC)
 
     def mark_rate_limited(
         self,
@@ -461,7 +472,10 @@ class OutboundRecord(TracedAggregateRoot):
         resolved_parent_id = parent_trace_id or self.trace_id
         root_trace_id = original_trace_id or self.original_trace_id or self.trace_id
         next_replay_count = replay_count if replay_count is not None else self.replay_count + 1
-        fresh_idempotency_key = f"{resolved_trace_id}:{self.stream_name}:{self.operation}"
+        fresh_idempotency_key = f"{resolved_trace_id}:{self.stream_name}:{self.operation}"[
+            :MAX_OUTBOUND_IDEMPOTENCY_KEY_LENGTH
+        ]
+        redacted_headers = redact_sensitive_headers(self.request_headers)
 
         cloned = OutboundRecord(
             id=resolved_id,
@@ -473,13 +487,13 @@ class OutboundRecord(TracedAggregateRoot):
             replay_count=next_replay_count,
             connection_id=self.connection_id,
             app_id=self.app_id,
-            stream_name=self.stream_name,
+            stream_name=self.stream_name[:MAX_OUTBOUND_STREAM_NAME_LENGTH],
             operation=self.operation,
             idempotency_key=fresh_idempotency_key,
             external_record_id=self.external_record_id,
-            target_url=self.target_url,
-            http_method=self.http_method,
-            request_headers=redact_sensitive_headers(self.request_headers),
+            target_url=self.target_url[:MAX_OUTBOUND_TARGET_URL_LENGTH],
+            http_method=self.http_method[:MAX_OUTBOUND_HTTP_METHOD_LENGTH],
+            request_headers=redacted_headers,
             request_body=dict(self.request_body) if self.request_body is not None else None,
             request_s3_key=self.request_s3_key,
             request_size_bytes=self.request_size_bytes,
@@ -500,7 +514,7 @@ class OutboundRecord(TracedAggregateRoot):
                 stage=PipelineStage.DELIVER,
                 status=TraceEventStatus.RETRIED,
                 summary_message=(
-                    f"Replayed outbound delivery to {self.http_method} {self.target_url} "
+                    f"Replayed outbound delivery to {cloned.http_method} {cloned.target_url} "
                     f"from '{resolved_parent_id}' (attempt #{next_replay_count})."
                 ),
                 replay_metadata=TraceReplayMetadata(
@@ -521,10 +535,10 @@ class OutboundRecord(TracedAggregateRoot):
                 parent_trace_id=resolved_parent_id,
                 original_trace_id=root_trace_id,
                 replay_count=next_replay_count,
-                stream_name=self.stream_name,
+                stream_name=cloned.stream_name,
                 status=OutboundDispatchStatus.PENDING.value,
                 response_status_code=None,
-                dispatch_headers={str(k): str(v) for k, v in self.request_headers.items()},
+                dispatch_headers={str(k): str(v) for k, v in cloned.request_headers.items()},
                 conflict_strategy=self.conflict_strategy,
             )
         )

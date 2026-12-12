@@ -21,7 +21,9 @@ from ip.engine.application.use_cases.ingestion.run_sync_use_case import (
     RunSyncResultDTO,
     RunSyncUseCase,
 )
-from ip.engine.application.use_cases.ingestion.sync_run_control_plane_use_cases import (
+from ip.engine.application.use_cases.ingestion.sync_run_use_cases import (
+    CancelSyncRunCommand,
+    CancelSyncRunUseCase,
     GetSyncRunQuery,
     GetSyncRunUseCase,
     ListSyncRunsQuery,
@@ -32,6 +34,8 @@ from ip.engine.application.use_cases.ingestion.sync_run_control_plane_use_cases 
 )
 
 __all__ = [
+    "CancelSyncRunCommand",
+    "CancelSyncRunUseCase",
     "FetchRecordCommand",
     "FetchRecordResultDTO",
     "FetchRecordUseCase",

@@ -60,6 +60,7 @@ class ClaimedStepDTO:
     attempt_id: str
     trigger_id: str | None = None
     resource_scope_id: str | None = None
+    context_metadata: JsonDict = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -394,6 +395,7 @@ class ClaimStepsUseCase:
             attempt_id=attempt.id,
             trigger_id=run.trigger_id,
             resource_scope_id=run.resource_scope_id,
+            context_metadata=dict(run.context_metadata),
         )
 
     @staticmethod

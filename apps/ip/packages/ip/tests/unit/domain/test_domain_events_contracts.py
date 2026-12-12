@@ -242,8 +242,8 @@ def test_normalization_dispatch_control_plane_events_expose_routing_headers() ->
         stitch_id="st_1",
         tenant_id="t_1",
         canonical_event_type="canonical.v1",
-        target_workflow_id="wf_1",
-        is_active=True,
+        blueprint_id="wf_1",
+        status="ACTIVE",
     )
     assert stitch_evt.event_name == IpEventType.STITCH_REGISTERED
     assert stitch_evt.get_routing_tenant_id() == "t_1"
@@ -254,7 +254,7 @@ def test_stitch_aggregate_evaluates_condition_tree() -> None:
     stitch = Stitch(
         id="st_1",
         tenant_id="t_1",
-        target_workflow_id="wf_1",
+        blueprint_id="wf_1",
         canonical_event_type="canonical.v1",
         condition=ConditionGroup(
             all=(

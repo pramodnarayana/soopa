@@ -1,5 +1,6 @@
 import {
   type ApiProblem,
+  Badge,
   Button,
   ConfirmActionDialog,
   cn,
@@ -8,6 +9,7 @@ import {
   Skeleton,
   StatusBadge,
 } from '@soopa/ui';
+import { Workflow } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { useCatalogAppSpecQuery } from '../../application/use-catalog-queries';
@@ -17,12 +19,17 @@ import {
   useRelinkConnectionMutation,
   useUpdateConnectionMutation,
 } from '../../application/use-connection-queries';
+import { useStitchesQuery } from '../../application/use-stitch-queries';
 import { IpCapability } from '../../domain/capabilities';
 import type { Connection } from '../../domain/connection';
 import { ConnectionStatus, ConnectorPropertyKey } from '../../domain/enums';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ConnectorIcon } from '../shared/ConnectorIcon';
-import { formatRelativeTimestamp, mapConnectionStatusTone } from '../shared/status-mapping';
+import {
+  formatRelativeTimestamp,
+  mapConnectionStatusTone,
+  mapStitchStatusTone,
+} from '../shared/status-mapping';
 import {
   isPropertyVisible,
   isSecretConnectorProperty,
@@ -44,14 +51,20 @@ export function ConnectionOverviewTab({
   onDeactivated,
   onDeleted,
 }: ConnectionOverviewTabProps) {
-  const { tenantSlug, baseUrl, hasCapability } = useIpWorkspace();
+  const { tenantSlug, baseUrl, hasCapability, navigation } = useIpWorkspace();
   const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
+  const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
   const [name, setName] = useState(connection.name);
   const [deactivateDialogOpen, setDeactivateDialogOpen] = useState(false);
   const [deactivateError, setDeactivateError] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const specView = useCatalogAppSpecQuery(connection.appId);
+  const boundStitchesView = useStitchesQuery(
+    { connectionId: connection.id },
+    canReadFlows && Boolean(connection.id),
+  );
+  const boundStitches = boundStitchesView.data ?? [];
   const relinkMutation = useRelinkConnectionMutation(connection.id);
   const updateMutation = useUpdateConnectionMutation(connection.id);
   const deactivateMutation = useDeactivateConnectionMutation(connection.id);
@@ -204,7 +217,11 @@ export function ConnectionOverviewTab({
     setDeleteError(null);
     const res = await deleteMutation.mutateAsync(connection.id);
     if (!res.ok) {
-      setDeleteError(res.error.message);
+      const isInUse = res.error.status === 409 || String(res.error.code) === 'CONNECTION_IN_USE';
+      const friendlyMessage = isInUse
+        ? 'This connection is bound to one or more Stitches. Unbind or delete those Stitches first before removing this connection.'
+        : res.error.message;
+      setDeleteError(friendlyMessage);
       onProblem(res.error);
       return;
     }
@@ -365,6 +382,45 @@ export function ConnectionOverviewTab({
           ) : null}
         </div>
       </form>
+
+      {canReadFlows ? (
+        <div className="mt-6 space-y-3 border-t border-border pt-5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Workflow aria-hidden="true" className="h-4 w-4 text-brand-ink" />
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-foreground">
+                Used by {boundStitches.length} {boundStitches.length === 1 ? 'Stitch' : 'Stitches'}
+              </h4>
+            </div>
+            {boundStitches.length > 0 ? (
+              <Badge variant="outline" className="text-[10px]">
+                Protected from deletion
+              </Badge>
+            ) : null}
+          </div>
+          {boundStitches.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No Stitches are currently bound to this connection.
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {boundStitches.map((stitch) => (
+                <Button
+                  key={stitch.id}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigation.toStitchDetail(stitch.id)}
+                  className="h-8 gap-2 text-xs"
+                >
+                  <span className="font-medium">{stitch.name || stitch.id}</span>
+                  <StatusBadge label={stitch.status} tone={mapStitchStatusTone(stitch.status)} />
+                </Button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
 
       <ConfirmActionDialog
         open={deactivateDialogOpen}

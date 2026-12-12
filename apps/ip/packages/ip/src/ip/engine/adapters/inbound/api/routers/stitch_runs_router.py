@@ -9,7 +9,9 @@ from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
 from identity.domain.identity_context import IdentityContext
 from ip.engine.adapters.inbound.api.dependencies import (
+    get_diagnostic_stitch_shard_gateway,
     get_effective_ucp_tenant_id,
+    get_ip_control_plane_uow,
     get_stitch_shard_gateway,
     require_flows_read,
     require_flows_write,
@@ -31,6 +33,7 @@ from ip.engine.application.use_cases.stitch import (
     TriggerStitchEventUseCase,
 )
 from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchShardGatewayPort
+from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 from orchestration.domain.constants import RunStatus
 
 logger = structlog.get_logger(__name__)
@@ -47,6 +50,7 @@ def to_run_http_response(dto: StitchRunSummaryDTO) -> StitchRunHttpResponse:
         tenant_id=dto.tenant_id,
         workflow_id=dto.workflow_id,
         workflow_version=dto.workflow_version,
+        stitch_id=dto.stitch_id,
         status=dto.status,
         priority=dto.priority,
         concurrency_key=dto.concurrency_key,
@@ -86,18 +90,21 @@ async def dispatch_stitch_event(
     body: TriggerStitchEventHttpRequest,
     effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
     _identity: Annotated[IdentityContext, Depends(require_flows_write)],
-    shard_gateway: Annotated[StitchShardGatewayPort, Depends(get_stitch_shard_gateway)],
+    shard_gateway: Annotated[StitchShardGatewayPort, Depends(get_diagnostic_stitch_shard_gateway)],
+    uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
 ) -> TriggerStitchEventHttpResponse | JSONResponse:
-    """Dispatches a canonical event to matching Stitches on the tenant Data Plane shard."""
+    """Dispatches a diagnostic event to a specific Stitch or matching Stitches on the tenant shard."""
     logger.info(
         "http_dispatch_stitch_event.received",
         tenant_id=effective_tenant_id,
+        stitch_id=body.stitch_id,
         canonical_event_type=body.canonical_event_type,
     )
-    use_case = TriggerStitchEventUseCase(shard_gateway=shard_gateway)
+    use_case = TriggerStitchEventUseCase(shard_gateway=shard_gateway, uow=uow)
     res = await use_case.execute(
         TriggerStitchEventCommand(
             tenant_id=effective_tenant_id,
+            stitch_id=body.stitch_id,
             canonical_event_type=body.canonical_event_type,
             payload=body.payload,
             event_id=body.event_id,
@@ -110,6 +117,7 @@ async def dispatch_stitch_event(
         logger.error(
             "http_dispatch_stitch_event.failed",
             tenant_id=effective_tenant_id,
+            stitch_id=body.stitch_id,
             canonical_event_type=body.canonical_event_type,
             error_code=err.code.value,
         )
@@ -136,6 +144,7 @@ async def list_stitch_runs(
     _identity: Annotated[IdentityContext, Depends(require_flows_read)],
     shard_gateway: Annotated[StitchShardGatewayPort, Depends(get_stitch_shard_gateway)],
     workflow_id: Annotated[str | None, Query()] = None,
+    stitch_id: Annotated[str | None, Query()] = None,
     status_filter: Annotated[RunStatus | None, Query(alias="status")] = None,
     trace_id: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
@@ -145,6 +154,7 @@ async def list_stitch_runs(
         "http_list_stitch_runs.received",
         tenant_id=effective_tenant_id,
         workflow_id=workflow_id,
+        stitch_id=stitch_id,
         status=status_filter.value if status_filter is not None else None,
         trace_id=trace_id,
         limit=limit,
@@ -154,6 +164,7 @@ async def list_stitch_runs(
         ListStitchRunsQuery(
             tenant_id=effective_tenant_id,
             workflow_id=workflow_id,
+            stitch_id=stitch_id,
             status=status_filter,
             trace_id=trace_id,
             limit=limit,

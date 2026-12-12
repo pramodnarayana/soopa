@@ -6,6 +6,7 @@ from abc import abstractmethod
 from collections.abc import Sequence
 from typing import Protocol
 
+from ip.engine.domain.dispatch.enums import OutboundDispatchStatus
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 
 
@@ -18,7 +19,26 @@ class OutboundRecordRepositoryPort(Protocol):
         ...
 
     @abstractmethod
-    async def get_by_id(self, record_id: str, tenant_id: str) -> OutboundRecord | None:
+    async def save_fenced(
+        self,
+        record: OutboundRecord,
+        *,
+        expected_attempt_number: int,
+        expected_status: str = OutboundDispatchStatus.IN_FLIGHT.value,
+    ) -> bool:
+        """Conditionally updates an IN_FLIGHT record only when (attempt_number, status) still match.
+
+        Returns True when the fenced update succeeded (1 row updated), False when another worker
+        already advanced the attempt or committed a terminal outcome.
+        """
+        ...
+
+    @abstractmethod
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str,
+    ) -> OutboundRecord | None:
         """Retrieves an outbound record by primary key scoped to tenant."""
         ...
 
@@ -28,9 +48,9 @@ class OutboundRecordRepositoryPort(Protocol):
         trace_id: str,
         tenant_id: str,
         *,
-        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[OutboundRecord]:
-        """Retrieves all outbound records associated with a trace ID."""
+        """Retrieves outbound records associated with a trace ID."""
         ...
 
     async def get_by_idempotency_key(
@@ -52,7 +72,6 @@ class OutboundRecordRepositoryPort(Protocol):
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        hydrate_payloads: bool = False,
     ) -> Sequence[OutboundRecord]:
         """Lists Layer 5 outbound records filtered by connection, app, stream, or status."""
         return ()

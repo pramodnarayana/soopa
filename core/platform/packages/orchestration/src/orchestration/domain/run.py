@@ -239,6 +239,7 @@ class WorkflowRun(AggregateRoot):
     priority: Priority
     trigger_id: str | None = None
     resource_scope_id: str | None = None
+    context_metadata: JsonDict = field(default_factory=dict)
     concurrency_key: str | None = None
     idempotency_key: str
     parent_run_id: str | None = None
@@ -273,6 +274,7 @@ class WorkflowRun(AggregateRoot):
         parent_step_run_id: str | None = None,
         trigger_id: str | None = None,
         resource_scope_id: str | None = None,
+        context_metadata: JsonDict | None = None,
         now: datetime | None = None,
     ) -> WorkflowRun:
         timestamp = now or datetime.now(UTC)
@@ -317,6 +319,7 @@ class WorkflowRun(AggregateRoot):
             priority=resolved_priority,
             trigger_id=trigger_id,
             resource_scope_id=resource_scope_id,
+            context_metadata=dict(context_metadata) if context_metadata is not None else {},
             concurrency_key=concurrency_key,
             idempotency_key=idempotency_key,
             parent_run_id=parent_run_id,

@@ -1,37 +1,29 @@
-"""Unit tests for Energy and TMS Hub-and-Spoke L4 handler and Stitch registry assembly."""
+"""Unit tests for Energy and TMS Hub-and-Spoke L4 handler and Blueprint registry assembly."""
 
 from __future__ import annotations
 
-from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
-    InMemoryStitchCatalogRegistry,
+from ip.engine.domain.constants import BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID
+from ip.engine.domain.stitch.blueprint import (
+    BlueprintTriggerMode,
+    BlueprintVisibility,
+    ProcessingLane,
 )
-from ip.engine.domain.stitch.stitch import Stitch
-from ip.solutions.domains.energy.canonical import EnergyEntityType
-from ip.solutions.domains.energy.handlers import (
-    EnergyEventType,
-    EnergyHandlerId,
-    build_energy_stitches,
-)
-from ip.solutions.domains.tms.canonical import TmsEntityType
-from ip.solutions.domains.tms.stitches import (
-    TMS_LOAD_TENDER_ERP_SYNC_HANDLER_ID,
-    build_load_tender_erp_sync_stitch,
-    build_tms_stitches,
-)
+from ip.solutions.domains.energy.handlers import EnergyEventType, EnergyHandlerId
+from ip.solutions.domains.tms.stitches import TMS_LOAD_TENDER_ERP_SYNC_HANDLER_ID
 from ip.solutions.registry_loader import (
-    build_default_stitches,
     create_default_workflow_definition_registry,
-    create_solution_handler_registry,
-    register_default_stitches,
+    create_solution_registries,
 )
 from orchestration.application.services import InMemoryWorkflowDefinitionRegistry
 from orchestration.domain.constants import Priority
 
 
-def test_energy_domain_registers_handlers_with_stitches() -> None:
-    """Verify Energy domain registers plain sync handlers and declarative Hub-and-Spoke Stitches."""
+def test_energy_domain_registers_handlers_with_blueprint_manifests() -> None:
+    """Verify Energy domain registers plain sync handlers and PUBLIC/INTERNAL Blueprint manifests."""
     def_registry = InMemoryWorkflowDefinitionRegistry()
-    handler_registry = create_solution_handler_registry(definition_registry=def_registry)
+    handler_registry, blueprint_registry = create_solution_registries(
+        definition_registry=def_registry
+    )
 
     for handler_id in EnergyHandlerId:
         spec_res = handler_registry.get(handler_id.value)
@@ -46,62 +38,67 @@ def test_energy_domain_registers_handlers_with_stitches() -> None:
     extract_def = def_registry.get_latest(EnergyHandlerId.MDM_HES_EXTRACT.value).unwrap()
     assert extract_def.default_priority == Priority.BULK
 
-    energy_stitches = build_energy_stitches()
-    assert len(energy_stitches) == 5
-    by_id = {s.id: s for s in energy_stitches}
+    mdm_manifest = blueprint_registry.get_public(EnergyHandlerId.MDM_HES_EXTRACT.value)
+    assert mdm_manifest is not None
+    assert mdm_manifest.processing_lane is ProcessingLane.GEAR_2_BATCH_COLUMNAR
+    assert mdm_manifest.trigger_mode is BlueprintTriggerMode.INBOUND_COMMAND
+    route_events = {r.canonical_event_type for r in mdm_manifest.event_routes}
+    assert route_events == {
+        EnergyEventType.COMMAND_MDM_HES_EXTRACT.value,
+        EnergyEventType.INTERVAL_BATCH_PROCESSED.value,
+    }
+    assert {s.key for s in mdm_manifest.connection_slots} == {
+        "mdm",
+        "hes_sources",
+        "pickup_channels",
+    }
 
-    extract_stitch = by_id["ip_stch_energy_mdm_hes_extract"]
-    assert extract_stitch.canonical_event_type == EnergyEventType.COMMAND_MDM_HES_EXTRACT.value
-    assert extract_stitch.target_workflow_id == EnergyHandlerId.MDM_HES_EXTRACT.value
+    # Internal child handlers are never returned from public catalog
+    assert blueprint_registry.get_public(EnergyHandlerId.DISPATCH_HES_SLICE.value) is None
+    assert blueprint_registry.get_public(EnergyHandlerId.DELIVER_GEAR2_BATCH_TO_MDM.value) is None
+    assert blueprint_registry.get_public(EnergyHandlerId.CHECK_OUTAGE_ESCALATION.value) is None
 
-    kafka_stitch = by_id["ip_stch_energy_intervals_to_kafka"]
-    assert kafka_stitch.canonical_event_type == EnergyEventType.INTERVALS_NORMALIZED.value
-    assert kafka_stitch.target_workflow_id == EnergyHandlerId.PUBLISH_INTERVALS_KAFKA.value
-    assert kafka_stitch.matches_payload({"valid_count": 10}) is True
-    assert kafka_stitch.matches_payload({"valid_count": 0}) is False
-
-    reading_stitch = by_id["ip_stch_energy_reading_erp_sync"]
-    assert isinstance(reading_stitch, Stitch)
-    assert reading_stitch.target_workflow_id == EnergyHandlerId.SYNC_METER_READING_ERP.value
-    assert reading_stitch.canonical_event_type == EnergyEntityType.MDM_METER_READING.value
-    assert reading_stitch.is_active is False
-
-    for stitch in energy_stitches:
-        assert stitch.id.startswith("ip_stch_")
-        assert handler_registry.get(stitch.target_workflow_id).is_ok
+    internal_slice = blueprint_registry.get_any(EnergyHandlerId.DISPATCH_HES_SLICE.value)
+    assert internal_slice is not None
+    assert internal_slice.visibility is BlueprintVisibility.INTERNAL
 
 
-def test_tms_domain_registers_handler_with_stitch_instance() -> None:
-    """Verify TMS domain registers handler definition and trigger stitch."""
-    def_registry = create_default_workflow_definition_registry()
+def test_tms_domain_registers_public_blueprint_manifest() -> None:
+    """Verify TMS domain registers handler definition and PUBLIC Blueprint manifest."""
+    def_registry = InMemoryWorkflowDefinitionRegistry()
+    _, blueprint_registry = create_solution_registries(definition_registry=def_registry)
     tms_def_res = def_registry.get_latest(TMS_LOAD_TENDER_ERP_SYNC_HANDLER_ID)
     assert tms_def_res.is_ok
     assert tms_def_res.unwrap().default_priority == Priority.REALTIME
     assert len(tms_def_res.unwrap().nodes) == 1
 
-    tms_stitch = build_load_tender_erp_sync_stitch()
-    assert isinstance(tms_stitch, Stitch)
-    assert tms_stitch.target_workflow_id == TMS_LOAD_TENDER_ERP_SYNC_HANDLER_ID
-    assert tms_stitch.canonical_event_type == TmsEntityType.TMS_LOAD.value
-    assert len(build_tms_stitches()) == 1
+    manifest = blueprint_registry.get_public(TMS_LOAD_TENDER_ERP_SYNC_HANDLER_ID)
+    assert manifest is not None
+    assert manifest.visibility is BlueprintVisibility.PUBLIC
+    assert manifest.slot_by_key("destination") is not None
 
 
-def test_default_solution_registry_loader_registers_all_handlers() -> None:
-    """Verify solution registry loader registers all vertical handlers and platform stitches."""
+def test_default_solution_registry_loader_exposes_only_public_blueprints() -> None:
+    """Verify solution registry loader registers all handlers and filters INTERNAL out of public catalog."""
     def_registry = create_default_workflow_definition_registry()
-    all_defs = def_registry.list_definitions()
-    workflow_ids = {d.workflow_id for d in all_defs}
+    workflow_ids = {d.workflow_id for d in def_registry.list_definitions()}
+    assert BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID in workflow_ids
     assert EnergyHandlerId.MDM_HES_EXTRACT.value in workflow_ids
     assert EnergyHandlerId.DISPATCH_HES_SLICE.value in workflow_ids
-    assert EnergyHandlerId.PUBLISH_INTERVALS_KAFKA.value in workflow_ids
+    assert EnergyHandlerId.DELIVER_GEAR2_BATCH_TO_MDM.value in workflow_ids
     assert EnergyHandlerId.HANDLE_OUTAGE_DETECTED.value in workflow_ids
     assert EnergyHandlerId.HANDLE_OUTAGE_RESTORED.value in workflow_ids
     assert EnergyHandlerId.CHECK_OUTAGE_ESCALATION.value in workflow_ids
     assert EnergyHandlerId.SYNC_METER_READING_ERP.value in workflow_ids
     assert TMS_LOAD_TENDER_ERP_SYNC_HANDLER_ID in workflow_ids
 
-    catalog = InMemoryStitchCatalogRegistry()
-    register_default_stitches(catalog)
-    default_stitches = build_default_stitches()
-    assert len(default_stitches) == 8
-    assert all(stitch.id.startswith("ip_stch_") for stitch in default_stitches)
+    _, blueprint_registry = create_solution_registries(
+        definition_registry=InMemoryWorkflowDefinitionRegistry()
+    )
+    public_ids = {b.id for b in blueprint_registry.list_public()}
+    assert BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID in public_ids
+    assert EnergyHandlerId.MDM_HES_EXTRACT.value in public_ids
+    assert TMS_LOAD_TENDER_ERP_SYNC_HANDLER_ID in public_ids
+    assert EnergyHandlerId.DISPATCH_HES_SLICE.value not in public_ids
+    assert EnergyHandlerId.CHECK_OUTAGE_ESCALATION.value not in public_ids
+    assert EnergyHandlerId.DELIVER_GEAR2_BATCH_TO_MDM.value not in public_ids

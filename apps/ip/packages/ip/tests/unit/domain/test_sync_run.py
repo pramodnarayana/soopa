@@ -48,9 +48,9 @@ def test_sync_run_create_initial() -> None:
     assert run.kind == SyncRunKind.INITIAL
     assert run.status == SyncRunStatus.PENDING
     assert run.generation_id == 1
-    assert run.pages_synced == 0
-    assert run.records_synced == 0
-    assert run.bytes_synced == 0
+    assert run.pages_count == 0
+    assert run.records_count == 0
+    assert run.bytes_count == 0
     assert len(run.domain_events) == 0
 
 
@@ -111,10 +111,6 @@ def test_sync_run_invalid_transitions_return_result_fail() -> None:
     assert succeed_res.is_err
     assert succeed_res.unwrap_err().code == IpErrorCode.INVALID_SYNC_RUN_STATE
 
-    complete_res = run.complete()
-    assert complete_res.is_err
-    assert complete_res.unwrap_err().code == IpErrorCode.INVALID_SYNC_RUN_STATE
-
     page_res = run.record_page(records_in_page=10, bytes_size=128)
     assert page_res.is_err
     assert page_res.unwrap_err().code == IpErrorCode.INVALID_SYNC_RUN_STATE
@@ -133,9 +129,9 @@ def test_sync_run_record_page() -> None:
     assert run.record_page(records_in_page=100, bytes_size=10240, next_checkpoint="c1").is_ok
     assert run.record_page(records_in_page=50, bytes_size=5120, next_checkpoint="c2").is_ok
 
-    assert run.pages_synced == 2
-    assert run.records_synced == 150
-    assert run.bytes_synced == 15360
+    assert run.pages_count == 2
+    assert run.records_count == 150
+    assert run.bytes_count == 15360
     assert run.end_checkpoint == "c2"
 
 
@@ -152,8 +148,8 @@ def test_sync_run_succeed_full_refresh_emits_generation_completed() -> None:
     assert run.record_page(
         records_in_page=200, bytes_size=20480, next_checkpoint="cursor_final"
     ).is_ok
-    complete_res = run.complete(end_checkpoint="cursor_final")
-    assert complete_res.is_ok
+    succeed_res = run.succeed(end_checkpoint="cursor_final")
+    assert succeed_res.is_ok
 
     assert run.status == SyncRunStatus.SUCCEEDED
     assert run.finished_at is not None

@@ -135,7 +135,7 @@ class IpConfigCatalogProvider(ConfigCatalogProviderPort):
 
         if entity_type == IpConfigEntityType.STITCH:
             # Strict include_shared=False: tenant shards receive ONLY tenant-owned Stitch rows.
-            stitches = await uow.stitches.list_owned_by_tenant(tenant_id=tenant_id)
+            stitches = await uow.stitches.list_by_tenant(tenant_id=tenant_id)
             return [
                 self._wrap_entity(
                     entity_type,

@@ -1,14 +1,36 @@
 import {
   type CreateSimulatorEntityInput,
+  PushCadenceMode,
   SIMULATOR_STREAM_LIMITS,
   SimulatedPushDeliveryStyle,
   type SimulatePushInput,
   type SimulatePushResult,
+  type SimulatorCanonicalPreset,
   type SimulatorEntity,
   SimulatorVelocityMode,
   type UpdateSimulatorEntityInput,
 } from '../../../domain/simulator';
-import type { SimulatePushWire, SimulatorEntityWire } from '../schemas/simulator.schema';
+import type {
+  SimulatePushWire,
+  SimulatorCanonicalPresetWire,
+  SimulatorEntityWire,
+} from '../schemas/simulator.schema';
+
+export function mapSimulatorCanonicalPresetFromWire(
+  wire: SimulatorCanonicalPresetWire,
+): SimulatorCanonicalPreset {
+  return {
+    canonicalType: wire.canonical_type,
+    displayName: wire.display_name,
+    domain: wire.domain,
+    tableName: wire.table_name,
+    streamName: wire.stream_name,
+    primaryKey: wire.primary_key,
+    cursorField: wire.cursor_field,
+    description: wire.description,
+    samplePayload: wire.sample_payload,
+  };
+}
 
 export function mapSimulatorEntityFromWire(wire: SimulatorEntityWire): SimulatorEntity {
   return {
@@ -40,7 +62,7 @@ export function mapCreateSimulatorEntityToWire(
     sample_blueprint: input.sampleBlueprint,
     primary_key_field: input.primaryKeyField ?? null,
     cursor_field: input.cursorField ?? null,
-    push_mode: input.pushMode ?? 'RANDOM_BURST',
+    push_mode: input.pushMode ?? PushCadenceMode.RANDOM_BURST,
     push_config: input.pushConfig ?? {},
     records_per_pull: input.recordsPerPull ?? SIMULATOR_STREAM_LIMITS.DEFAULT_RECORDS_PER_PULL,
     cursor_step_seconds:

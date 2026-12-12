@@ -64,11 +64,18 @@ class IpErrorCode(StrEnum):
     MAPPING_PROJECTION_FAILED = "MAPPING_PROJECTION_FAILED"
     GEM_CROSSWALK_CONFLICT = "GEM_CROSSWALK_CONFLICT"
     GEM_ENTRY_NOT_FOUND = "GEM_ENTRY_NOT_FOUND"
+    RECORD_NOT_FOUND = "RECORD_NOT_FOUND"
     REPLICA_RECORD_NOT_FOUND = "REPLICA_RECORD_NOT_FOUND"
     NORMALIZATION_FAILED = "NORMALIZATION_FAILED"
-    STITCH_DEFINITION_NOT_FOUND = "STITCH_DEFINITION_NOT_FOUND"
-    HANDLER_NOT_FOUND = "HANDLER_NOT_FOUND"
     STITCH_NOT_FOUND = "STITCH_NOT_FOUND"
+    BLUEPRINT_NOT_FOUND = "BLUEPRINT_NOT_FOUND"
+    BLUEPRINT_INTERNAL_NOT_SELECTABLE = "BLUEPRINT_INTERNAL_NOT_SELECTABLE"
+    BLUEPRINT_IMMUTABLE = "BLUEPRINT_IMMUTABLE"
+    INVALID_STITCH_BINDINGS = "INVALID_STITCH_BINDINGS"
+    INVALID_STITCH_CONFIG = "INVALID_STITCH_CONFIG"
+    MAPPING_SPEC_NOT_SUPPORTED = "MAPPING_SPEC_NOT_SUPPORTED"
+    SOURCE_ENTITY_NOT_FOUND = "SOURCE_ENTITY_NOT_FOUND"
+    CONNECTION_IN_USE = "CONNECTION_IN_USE"
     MAPPING_SPEC_NOT_FOUND = "MAPPING_SPEC_NOT_FOUND"
     MAPPING_SPEC_IN_USE = "MAPPING_SPEC_IN_USE"
     MAPPING_SPEC_CONFLICT = "MAPPING_SPEC_CONFLICT"
@@ -729,47 +736,192 @@ class NormalizerNotRegisteredError(IpError):
 
 
 @dataclass(frozen=True, kw_only=True)
-class StitchDefinitionNotFoundError(IpError):
-    """Returned when a requested stitch WorkflowDefinition cannot be found."""
+class BlueprintNotFoundError(IpError):
+    """Returned when a requested Integration Blueprint is not registered or not public."""
 
-    workflow_id: str = ""
-    version: int | None = None
-    code: IpErrorCode = IpErrorCode.STITCH_DEFINITION_NOT_FOUND
+    blueprint_id: str = ""
+    code: IpErrorCode = IpErrorCode.BLUEPRINT_NOT_FOUND
     disposition: FailureDisposition = FailureDisposition.FAIL
     http_status: int = 404
     remediation: str | None = (
-        "Verify the workflow_id against /api/v1/tenants/{tenant_id}/ip/stitches/definitions."
+        "Query GET /api/v1/tenants/{tenant_id}/ip/blueprints to inspect available Blueprints."
     )
 
     @classmethod
-    def for_workflow(
-        cls, workflow_id: str, version: int | None = None
-    ) -> StitchDefinitionNotFoundError:
-        suffix = f" version {version}" if version is not None else ""
+    def for_id(cls, blueprint_id: str) -> BlueprintNotFoundError:
         return cls(
-            workflow_id=workflow_id,
-            version=version,
-            message=f"Stitch workflow definition '{workflow_id}'{suffix} was not found.",
-            details={"workflow_id": workflow_id, "version": version},
+            blueprint_id=blueprint_id,
+            message=f"Integration blueprint '{blueprint_id}' was not found.",
+            details={"blueprint_id": blueprint_id},
         )
 
 
 @dataclass(frozen=True, kw_only=True)
-class HandlerNotFoundError(IpError):
-    """Returned when a requested Hub-and-Spoke integration handler is not registered."""
+class BlueprintInternalNotSelectableError(IpError):
+    """Returned when a client attempts to activate an INTERNAL child handler directly."""
 
-    handler_id: str = ""
-    code: IpErrorCode = IpErrorCode.HANDLER_NOT_FOUND
+    blueprint_id: str = ""
+    code: IpErrorCode = IpErrorCode.BLUEPRINT_INTERNAL_NOT_SELECTABLE
     disposition: FailureDisposition = FailureDisposition.FAIL
-    http_status: int = 404
-    remediation: str | None = "Query GET /ip/handlers to inspect registered integration handlers."
+    http_status: int = 422
+    remediation: str | None = "Select a PUBLIC Blueprint from GET /ip/blueprints."
 
     @classmethod
-    def for_id(cls, handler_id: str) -> HandlerNotFoundError:
+    def for_id(cls, blueprint_id: str) -> BlueprintInternalNotSelectableError:
         return cls(
-            handler_id=handler_id,
-            message=f"Integration handler '{handler_id}' was not found.",
-            details={"handler_id": handler_id},
+            blueprint_id=blueprint_id,
+            message=(
+                f"Blueprint '{blueprint_id}' is an internal step handler and cannot be "
+                "activated directly as a Stitch."
+            ),
+            details={"blueprint_id": blueprint_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class BlueprintImmutableError(IpError):
+    """Returned when PATCH /stitches/{id} attempts to change a Stitch's blueprint_id."""
+
+    stitch_id: str = ""
+    blueprint_id: str = ""
+    code: IpErrorCode = IpErrorCode.BLUEPRINT_IMMUTABLE
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 422
+    remediation: str | None = "Create a new Stitch to activate a different Blueprint."
+
+    @classmethod
+    def for_stitch(cls, stitch_id: str, blueprint_id: str) -> BlueprintImmutableError:
+        return cls(
+            stitch_id=stitch_id,
+            blueprint_id=blueprint_id,
+            message=(
+                f"Cannot change blueprint_id on Stitch '{stitch_id}'; "
+                f"it is permanently bound to '{blueprint_id}'."
+            ),
+            details={"stitch_id": stitch_id, "blueprint_id": blueprint_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvalidStitchBindingsError(IpError):
+    """Returned when Stitch connection slot bindings violate the Blueprint contract."""
+
+    code: IpErrorCode = IpErrorCode.INVALID_STITCH_BINDINGS
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 422
+    remediation: str | None = (
+        "Bind active, compatible tenant connections to every required Blueprint slot."
+    )
+
+    @classmethod
+    def missing_required_slot(cls, stitch_id: str, slot_key: str) -> InvalidStitchBindingsError:
+        return cls(
+            message=f"Required connection slot '{slot_key}' is not bound on Stitch '{stitch_id}'.",
+            details={"stitch_id": stitch_id, "slot_key": slot_key},
+        )
+
+    @classmethod
+    def for_reason(
+        cls,
+        message: str,
+        *,
+        slot_key: str | None = None,
+        connection_id: str | None = None,
+    ) -> InvalidStitchBindingsError:
+        details: JsonDict = {}
+        if slot_key is not None:
+            details["slot_key"] = slot_key
+        if connection_id is not None:
+            details["connection_id"] = connection_id
+        return cls(message=message, details=details)
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvalidStitchConfigError(IpError):
+    """Returned when Stitch config parameters violate BlueprintManifest.config_fields."""
+
+    code: IpErrorCode = IpErrorCode.INVALID_STITCH_CONFIG
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 422
+    remediation: str | None = "Provide valid typed config values matching the Blueprint fields."
+
+    @classmethod
+    def for_field(cls, field_key: str, message: str) -> InvalidStitchConfigError:
+        return cls(message=message, details={"field_key": field_key})
+
+
+@dataclass(frozen=True, kw_only=True)
+class MappingSpecNotSupportedError(IpError):
+    """Returned when a MappingSpec is attached to a Blueprint that does not support mapping."""
+
+    blueprint_id: str = ""
+    code: IpErrorCode = IpErrorCode.MAPPING_SPEC_NOT_SUPPORTED
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 422
+    remediation: str | None = "Remove mapping_spec_id or select a Blueprint that supports mappings."
+
+    @classmethod
+    def for_blueprint(cls, blueprint_id: str) -> MappingSpecNotSupportedError:
+        return cls(
+            blueprint_id=blueprint_id,
+            message=f"Blueprint '{blueprint_id}' does not support attaching a MappingSpec.",
+            details={"blueprint_id": blueprint_id},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SourceEntityNotFoundError(IpError):
+    """Returned when a HUB_ENTITY_PICKER Stitch references a missing Hub entity."""
+
+    code: IpErrorCode = IpErrorCode.SOURCE_ENTITY_NOT_FOUND
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 404
+    remediation: str | None = "Verify the Hub Entity exists in GET /ip/entities for this tenant."
+
+    @classmethod
+    def for_entity(cls, entity_ref: str) -> SourceEntityNotFoundError:
+        return cls(
+            message=f"Hub source entity '{entity_ref}' was not found for this tenant.",
+            details={"entity_ref": entity_ref},
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConnectionInUseError(IpError):
+    """Returned when deleting a Connection that is actively bound to one or more Stitches."""
+
+    connection_id: str = ""
+    stitch_ids: tuple[str, ...] = ()
+    slot_keys: tuple[str, ...] = ()
+    code: IpErrorCode = IpErrorCode.CONNECTION_IN_USE
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 409
+    remediation: str | None = (
+        "Unbind or delete all referencing Stitches before deleting this connection."
+    )
+
+    @classmethod
+    def for_stitches(
+        cls,
+        connection_id: str,
+        stitch_ids: Sequence[str],
+        slot_keys: Sequence[str] = (),
+    ) -> ConnectionInUseError:
+        ids_tuple = tuple(stitch_ids)
+        slots_tuple = tuple(slot_keys)
+        return cls(
+            connection_id=connection_id,
+            stitch_ids=ids_tuple,
+            slot_keys=slots_tuple,
+            message=(
+                f"Connection '{connection_id}' cannot be deleted because it is bound to "
+                f"{len(ids_tuple)} stitch(es): {', '.join(ids_tuple)}."
+            ),
+            details={
+                "connection_id": connection_id,
+                "stitch_ids": list(ids_tuple),
+                "slot_keys": list(slots_tuple),
+            },
         )
 
 
@@ -978,6 +1130,24 @@ class IntervalMalformedBatchError(IpError):
 
 
 @dataclass(frozen=True, kw_only=True)
+class RecordNotFoundError(IpError):
+    """Returned when a requested Data Plane record does not exist or belongs to another tenant."""
+
+    record_id: str = ""
+    code: IpErrorCode = IpErrorCode.RECORD_NOT_FOUND
+    disposition: FailureDisposition = FailureDisposition.FAIL
+    http_status: int = 404
+    remediation: str | None = "Verify the record_id exists and belongs to the active tenant."
+
+    @classmethod
+    def for_id(cls, record_id: str, *, layer: str = "record") -> RecordNotFoundError:
+        return cls(
+            record_id=record_id,
+            message=f"{layer.capitalize()} '{record_id}' was not found.",
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class IntervalRollupQueryError(IpError):
     """Returned when an interval rollup repository operation or query fails."""
 
@@ -990,11 +1160,15 @@ class IntervalRollupQueryError(IpError):
 __all__ = [
     "ActiveSyncRunAlreadyExistsError",
     "AuthenticationFailedError",
+    "BlueprintImmutableError",
+    "BlueprintInternalNotSelectableError",
+    "BlueprintNotFoundError",
     "CatalogDiscoveryError",
     "ConnectionCheckError",
     "ConnectionDeactivatedError",
     "ConnectionEntityDisabledError",
     "ConnectionEntityNotFoundError",
+    "ConnectionInUseError",
     "ConnectionNotFoundError",
     "ConnectionPendingAuthError",
     "ConnectionPolicyNotFoundError",
@@ -1004,7 +1178,6 @@ __all__ = [
     "FailureDisposition",
     "GemCrosswalkConflictError",
     "GemEntryNotFoundError",
-    "HandlerNotFoundError",
     "InboundPayloadDecodeError",
     "InboundVerificationFailedError",
     "IntervalBatchNotFoundError",
@@ -1016,6 +1189,8 @@ __all__ = [
     "InvalidCredentialsError",
     "InvalidEndpointError",
     "InvalidReplayPayloadError",
+    "InvalidStitchBindingsError",
+    "InvalidStitchConfigError",
     "InvalidSyncRunStateError",
     "IpError",
     "IpErrorCode",
@@ -1025,14 +1200,16 @@ __all__ = [
     "MappingSpecConflictError",
     "MappingSpecInUseError",
     "MappingSpecNotFoundError",
+    "MappingSpecNotSupportedError",
     "NormalizationFailedError",
     "NormalizerNotRegisteredError",
     "PayloadNotFoundError",
+    "RecordNotFoundError",
     "ReplayStageNotAvailableError",
     "ReplicaRecordNotFoundError",
     "Result",
     "SftpConnectionError",
-    "StitchDefinitionNotFoundError",
+    "SourceEntityNotFoundError",
     "StitchNotFoundError",
     "StitchRunNotFoundError",
     "StreamNotFoundError",

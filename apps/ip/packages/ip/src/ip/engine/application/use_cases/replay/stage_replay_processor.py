@@ -26,6 +26,7 @@ class StageReplayRequest:
     stage_label: str
     actor: str = "SYSTEM"
     modified_payload: JsonDict | None = None
+    target_record_id: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

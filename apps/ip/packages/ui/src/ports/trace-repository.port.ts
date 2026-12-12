@@ -27,6 +27,7 @@ export interface TraceRepositoryPort {
     traceId: string,
     hydratePayloads?: boolean,
     signal?: AbortSignal,
+    stageLimit?: number,
   ): Promise<Result<IpTrace, ApiProblem>>;
 
   getTraceLineage(
@@ -46,6 +47,7 @@ export interface TraceRepositoryPort {
     traceId: string,
     stage: ReplayStageValue,
     modifiedPayload: JsonRecord,
+    targetRecordId?: string,
   ): Promise<Result<ReplayTransactionResult, ApiProblem>>;
 
   bulkReplayTransactions(

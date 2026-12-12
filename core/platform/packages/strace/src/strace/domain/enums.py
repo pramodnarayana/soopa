@@ -28,4 +28,21 @@ class TraceEventType(StrEnum):
     REPLAY_TRIGGERED = "REPLAY_TRIGGERED"
 
 
-__all__ = ["TraceEventType", "TraceStatus"]
+DEAD_LETTERED_TRACE_STATUS = "DEAD_LETTERED"
+REJECTED_TRACE_STATUS = "REJECTED"
+TERMINAL_FAILURE_TRACE_STATUSES: frozenset[str] = frozenset(
+    {
+        TraceStatus.FAILED.value,
+        DEAD_LETTERED_TRACE_STATUS,
+        REJECTED_TRACE_STATUS,
+    }
+)
+
+
+__all__ = [
+    "DEAD_LETTERED_TRACE_STATUS",
+    "REJECTED_TRACE_STATUS",
+    "TERMINAL_FAILURE_TRACE_STATUSES",
+    "TraceEventType",
+    "TraceStatus",
+]

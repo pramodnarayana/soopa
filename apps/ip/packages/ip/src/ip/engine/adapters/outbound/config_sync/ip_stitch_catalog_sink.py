@@ -8,8 +8,9 @@ from ip.engine.domain.connection.stream_schema import StreamField
 from ip.engine.domain.enums import IpConfigEntityType
 from ip.engine.domain.mapping.enums import MappingRuleType
 from ip.engine.domain.replication.enums import SyncMode
+from ip.engine.domain.stitch.blueprint import BlueprintEventRoute
 from ip.engine.domain.stitch.filter_predicate import ConditionGroup, StitchCondition
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 from ip.engine.ports.outbound.runtime_config_registry_port import (
     IpRuntimeConfigRegistryPort,
     SyncedConnectionEntityDTO,
@@ -69,32 +70,142 @@ def _parse_condition(
     return _FAIL_CLOSED_CONDITION
 
 
+def _parse_bindings(
+    raw: object,
+    *,
+    stitch_id: str,
+    tenant_id: str,
+) -> tuple[dict[str, tuple[str, ...]], bool]:
+    if raw is None:
+        return {}, True
+    if not isinstance(raw, dict):
+        logger.error(
+            "stitch_bindings_corrupted_fail_closed",
+            tenant_id=tenant_id,
+            stitch_id=stitch_id,
+            raw_type=type(raw).__name__,
+        )
+        return {}, False
+    parsed: dict[str, tuple[str, ...]] = {}
+    for slot_key, raw_ids in raw.items():
+        if not isinstance(slot_key, str) or not isinstance(raw_ids, list):
+            logger.error(
+                "stitch_bindings_slot_corrupted_fail_closed",
+                tenant_id=tenant_id,
+                stitch_id=stitch_id,
+                slot_key=str(slot_key),
+            )
+            return {}, False
+        clean_ids: list[str] = []
+        for item in raw_ids:
+            if not isinstance(item, str) or not item.strip():
+                logger.error(
+                    "stitch_bindings_entry_corrupted_fail_closed",
+                    tenant_id=tenant_id,
+                    stitch_id=stitch_id,
+                    slot_key=slot_key,
+                )
+                return {}, False
+            clean_ids.append(item.strip())
+        if clean_ids:
+            parsed[slot_key.strip()] = tuple(clean_ids)
+    return parsed, True
+
+
+def _parse_event_routes(
+    raw: object,
+    *,
+    stitch_id: str,
+    tenant_id: str,
+) -> tuple[BlueprintEventRoute, ...]:
+    if not isinstance(raw, list):
+        return ()
+    routes: list[BlueprintEventRoute] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            logger.error(
+                "stitch_event_route_corrupted",
+                tenant_id=tenant_id,
+                stitch_id=stitch_id,
+            )
+            continue
+        ev = item.get("canonical_event_type")
+        handler = item.get("target_handler_id")
+        if isinstance(ev, str) and ev.strip() and isinstance(handler, str) and handler.strip():
+            idem = item.get("idempotency_key_field")
+            conc = item.get("concurrency_key_field")
+            routes.append(
+                BlueprintEventRoute(
+                    canonical_event_type=ev.strip(),
+                    target_handler_id=handler.strip(),
+                    idempotency_key_field=idem.strip() if isinstance(idem, str) else "",
+                    concurrency_key_field=conc.strip() if isinstance(conc, str) else "",
+                )
+            )
+    return tuple(routes)
+
+
 def _payload_to_stitch(entity_id: str, tenant_id: str, payload: JsonDict) -> Stitch:
-    raw_target_conn = payload.get("target_connection_id")
     raw_mapping_spec = payload.get("mapping_spec_id")
-    raw_linked = payload.get("linked_stitch_id")
-    raw_active = payload.get("is_active", True)
+    raw_source_entity = payload.get("source_connection_entity_id")
+    raw_source_ct = payload.get("source_canonical_type")
+    raw_config = payload.get("config")
     # Envelope identity is authoritative; inner payload must never override tenant or entity scope.
     resolved_id = entity_id
     resolved_tenant = tenant_id
+    parsed_bindings, bindings_ok = _parse_bindings(
+        payload.get("bindings"),
+        stitch_id=resolved_id,
+        tenant_id=resolved_tenant,
+    )
+    raw_status = payload.get("status")
+    try:
+        parsed_status = (
+            StitchStatus(raw_status) if isinstance(raw_status, str) else StitchStatus.PAUSED
+        )
+    except ValueError:
+        logger.error(
+            "stitch_status_corrupted_fail_closed",
+            tenant_id=resolved_tenant,
+            stitch_id=resolved_id,
+            raw_status=str(raw_status),
+        )
+        parsed_status = StitchStatus.PAUSED
+    if not bindings_ok:
+        parsed_status = StitchStatus.PAUSED
+
+    raw_version = payload.get("blueprint_version", 1)
+    blueprint_version = (
+        raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else 1
+    )
     return Stitch(
         id=resolved_id,
         tenant_id=resolved_tenant,
+        blueprint_id=str(payload.get("blueprint_id", "")),
+        blueprint_version=blueprint_version,
         canonical_event_type=str(payload.get("canonical_event_type", "")),
-        target_workflow_id=str(payload.get("target_workflow_id", "")),
+        status=parsed_status,
         name=str(payload.get("name", "")),
         description=str(payload.get("description", "")),
-        target_connection_id=raw_target_conn if isinstance(raw_target_conn, str) else None,
+        bindings=parsed_bindings,
+        source_connection_entity_id=(
+            raw_source_entity if isinstance(raw_source_entity, str) else None
+        ),
+        source_canonical_type=raw_source_ct if isinstance(raw_source_ct, str) else None,
         mapping_spec_id=raw_mapping_spec if isinstance(raw_mapping_spec, str) else None,
         condition=_parse_condition(
             payload.get("condition"),
             stitch_id=resolved_id,
             tenant_id=resolved_tenant,
         ),
-        is_active=bool(raw_active) if isinstance(raw_active, bool) else True,
+        config=dict(raw_config) if isinstance(raw_config, dict) else {},
         idempotency_key_field=str(payload.get("idempotency_key_field", "")),
         concurrency_key_field=str(payload.get("concurrency_key_field", "")),
-        linked_stitch_id=raw_linked if isinstance(raw_linked, str) else None,
+        event_routes=_parse_event_routes(
+            payload.get("event_routes"),
+            stitch_id=resolved_id,
+            tenant_id=resolved_tenant,
+        ),
     )
 
 

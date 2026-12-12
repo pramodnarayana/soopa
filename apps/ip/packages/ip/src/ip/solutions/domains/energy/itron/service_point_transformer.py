@@ -44,10 +44,10 @@ class ItronServicePointNormalizer(StreamNormalizerPort):
                 )
             )
 
-        serial_number = payload.get("serial_number")
-        customer_ref = payload.get("customer_ref")
-        address = payload.get("address")
-        grid_zone = payload.get("grid_zone")
+        serial_number = str(payload.get("serial_number") or "").strip() or None
+        customer_ref = str(payload.get("customer_ref") or "").strip() or None
+        address = str(payload.get("address") or "").strip() or None
+        grid_zone = str(payload.get("grid_zone") or "").strip() or None
 
         return TransformationResult(
             drafts=(
@@ -56,14 +56,13 @@ class ItronServicePointNormalizer(StreamNormalizerPort):
                     source_id=premise_id,
                     fields={
                         "service_point_external_id": premise_id,
-                        "meter_serial_number": str(serial_number).strip()
-                        if serial_number
-                        else None,
-                        "customer_external_id": str(customer_ref).strip() if customer_ref else None,
-                        "service_address": str(address).strip() if address else None,
-                        "grid_region": str(grid_zone).strip() if grid_zone else None,
+                        "meter_serial_number": serial_number,
+                        "customer_external_id": customer_ref,
+                        "service_address": address,
+                        "grid_region": grid_zone,
                         "status": str(payload.get("status") or ServicePointStatus.ACTIVE.value),
                     },
+                    natural_key=serial_number or premise_id,
                 ),
             )
         )

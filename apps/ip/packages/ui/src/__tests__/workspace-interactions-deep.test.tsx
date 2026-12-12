@@ -16,7 +16,7 @@ import { IpGemCrosswalkPanel } from '../presentation/gem/IpGemCrosswalkPanel';
 import { IpIntervalStreamsPage } from '../presentation/intervals/IpIntervalStreamsPage';
 import { DestinationSchemaMonacoEditor } from '../presentation/stitch-mapper/DestinationSchemaMonacoEditor';
 import { IpStitchFieldMapperPage } from '../presentation/stitch-mapper/IpStitchFieldMapperPage';
-import { IpStitchDefinitionPage } from '../presentation/stitches/IpStitchDefinitionPage';
+import { IpStitchDetailPage } from '../presentation/stitches/IpStitchDetailPage';
 import { IpStitchesPage } from '../presentation/stitches/IpStitchesPage';
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
@@ -99,24 +99,25 @@ function renderDeep(
   };
 }
 
-describe('IpStitchesPage with IpStitchDefinitionPage workflows', () => {
+describe('IpStitchesPage with IpStitchDetailPage workflows', () => {
   it('filters stitches by lifecycle state on IpStitchesPage', async () => {
     const user = userEvent.setup();
     renderDeep(<IpStitchesPage />);
 
     await screen.findByRole('heading', { name: /^Stitches$/i });
     await user.click(screen.getByRole('button', { name: /^Active \(/i }));
+    await user.click(screen.getByRole('button', { name: /^Draft \(/i }));
     await user.click(screen.getByRole('button', { name: /^Paused \(/i }));
     await user.click(screen.getByRole('button', { name: /^All \(/i }));
-    expect(screen.getByText(SEED_STITCH.canonicalEventType)).toBeTruthy();
+    expect(screen.getByText(SEED_STITCH.name)).toBeTruthy();
   });
 
-  it('navigates to stitch registration route from IpStitchesPage', async () => {
+  it('navigates to stitch creation route from IpStitchesPage', async () => {
     const user = userEvent.setup();
     const { harness } = renderDeep(<IpStitchesPage />);
 
     await screen.findByRole('heading', { name: /^Stitches$/i });
-    await user.click(screen.getByRole('button', { name: /Register Stitch/i }));
+    await user.click(screen.getByRole('button', { name: /Create Stitch/i }));
     expect(harness.navigation.visited).toContain('/tenant/ip/stitches/new');
   });
 
@@ -125,7 +126,7 @@ describe('IpStitchesPage with IpStitchDefinitionPage workflows', () => {
     const { harness } = renderDeep(<IpStitchesPage />);
 
     await screen.findByRole('heading', { name: /^Stitches$/i });
-    await user.click(screen.getByRole('button', { name: /Stitch & Field Mapper/i }));
+    await user.click(screen.getByRole('button', { name: /Field Mapper/i }));
     expect(harness.navigation.visited).toContain('/tenant/ip/stitches/mapper');
   });
 
@@ -134,8 +135,8 @@ describe('IpStitchesPage with IpStitchDefinitionPage workflows', () => {
     renderDeep(<IpStitchesPage />);
 
     await screen.findByRole('heading', { name: /^Stitches$/i });
-    await user.click(screen.getByRole('button', { name: /Test Event Dispatch/i }));
-    await screen.findByRole('button', { name: /Dispatch Canonical Event/i });
+    await user.click(screen.getByRole('button', { name: /Test Dispatch/i }));
+    await screen.findByRole('button', { name: /Dispatch Test Event/i });
     const closeBtns = screen.getAllByRole('button', { name: /Close/i });
     await user.click(closeBtns[0]!);
 
@@ -143,12 +144,10 @@ describe('IpStitchesPage with IpStitchDefinitionPage workflows', () => {
     await screen.findByLabelText(/Durable Stitch Runs/i);
   });
 
-  it('switches tabs on IpStitchDefinitionPage (Canvas, Executions, Data)', async () => {
+  it('switches tabs on IpStitchDetailPage (Pipeline, Executions, Data)', async () => {
     const user = userEvent.setup();
     const onTabChange = vi.fn();
-    renderDeep(
-      <IpStitchDefinitionPage workflowId={SEED_STITCH.workflowId} onTabChange={onTabChange} />,
-    );
+    renderDeep(<IpStitchDetailPage stitchId={SEED_STITCH.id} onTabChange={onTabChange} />);
 
     const execTab = await screen.findByRole('tab', { name: /Executions/i });
     await user.click(execTab);
@@ -438,13 +437,14 @@ describe('Stitch Field Mapper, Sync Batch Trigger, Settlement Receipt workflows'
       expect(registerStitchSpy).toHaveBeenCalledWith(
         SEED_TENANT_ID,
         expect.objectContaining({
-          targetConnectionId: SEED_CONNECTION_ID,
+          blueprintId: 'platform.entity_destination_sync',
+          bindings: { destination: [SEED_CONNECTION_ID] },
           mappingSpecId: expect.any(String),
-          isActive: true,
+          status: 'ACTIVE',
         }),
       );
     });
-    expect(await screen.findByText(/View in Stitches Canvas/i)).toBeTruthy();
+    expect(await screen.findByText(/Open Stitch/i)).toBeTruthy();
   });
 
   it('shows unresolved GEM banner after server preview in IpStitchFieldMapperPage', async () => {
@@ -504,13 +504,12 @@ describe('Stitch Field Mapper, Sync Batch Trigger, Settlement Receipt workflows'
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       { harness },
     );
 
-    await screen.findByText('records_alpha');
+    await screen.findByRole('button', { name: /Inspect records_alpha/i });
     const syncBtn = await screen.findByRole('button', { name: /Sync Selected \(1\)/i });
     await user.click(syncBtn);
     await waitFor(() => {

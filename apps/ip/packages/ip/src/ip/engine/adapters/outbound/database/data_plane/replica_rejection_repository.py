@@ -56,6 +56,8 @@ class SqlAlchemyReplicaRejectionRepository(
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        limit: int | None = None,
     ) -> Sequence[ReplicaRejection]:
         stmt = (
             select(ReplicaRejectionModel)
@@ -65,5 +67,7 @@ class SqlAlchemyReplicaRejectionRepository(
             )
             .order_by(ReplicaRejectionModel.created_at.asc())
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         res = await self._session.execute(stmt)
         return [self._to_domain_model(r) for r in res.scalars().all()]

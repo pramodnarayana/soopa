@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 
 import pytest
+from helpers.trace_fakes import DummyEntityMapRepo
 from ip.engine.adapters.outbound.config_sync.runtime_config_registry import (
     InMemoryIpRuntimeConfigRegistry,
 )
@@ -32,6 +33,7 @@ from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
     PendingReferenceEntry,
+    ProducedCanonicalRef,
 )
 from ip.engine.domain.normalization.normalized_record import NormalizedRecord
 from ip.engine.domain.normalization.policies import DefaultNormalizationErrorPolicy
@@ -403,10 +405,44 @@ class _FakeNormalizedRepo(NormalizedRecordRepositoryPort):
             self._outbox.extend(record.domain_events)
         record.clear_domain_events()
 
-    async def get_by_id(self, record_id: str, tenant_id: str) -> NormalizedRecord | None:
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str,
+        *,
+        canonical_type: str | None = None,
+    ) -> NormalizedRecord | None:
         merged = {**self.committed, **self.staged}
         rec = merged.get(record_id)
-        return rec if rec and rec.tenant_id == tenant_id else None
+        if rec is None or rec.tenant_id != tenant_id:
+            return None
+        if canonical_type is not None and rec.canonical_type != canonical_type:
+            return None
+        return rec
+
+    async def get_by_ids(
+        self,
+        tenant_id: str,
+        *,
+        refs_by_type: Mapping[str, Sequence[str]],
+        connection_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Sequence[NormalizedRecord]:
+        merged = {**self.committed, **self.staged}
+        matched: list[NormalizedRecord] = []
+        for canonical_type, ids in refs_by_type.items():
+            id_set = set(ids)
+            for rec in merged.values():
+                if (
+                    rec.tenant_id == tenant_id
+                    and rec.canonical_type == canonical_type
+                    and rec.id in id_set
+                    and (connection_id is None or rec.connection_id == connection_id)
+                ):
+                    matched.append(rec)
+        sliced = matched[offset:]
+        return sliced[:limit] if limit is not None else sliced
 
     async def list_by_source(
         self,
@@ -506,10 +542,48 @@ class _TransactionalLedgerRepo(NormalizationLedgerRepositoryPort):
         tenant_id: str,
         replica_record_id: str,
         normalizer_id: str,
-    ) -> tuple[tuple[str, str], ...]:
+    ) -> tuple[ProducedCanonicalRef, ...]:
         merged = {**self.committed, **self.staged}
         entry = merged.get((tenant_id, replica_record_id, normalizer_id))
         return entry.produced_canonical_refs if entry else ()
+
+    async def list_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        limit: int | None = None,
+    ) -> Sequence[NormalizationLedgerEntry]:
+        merged = {**self.committed, **self.staged}
+        items = [e for e in merged.values() if e.tenant_id == tenant_id and e.trace_id == trace_id]
+        return items[:limit] if limit is not None else items
+
+    async def list_canonical_types_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> tuple[str, ...]:
+        merged = {**self.committed, **self.staged}
+        seen: dict[str, None] = {}
+        for e in merged.values():
+            if e.tenant_id == tenant_id and e.trace_id == trace_id:
+                for ref in e.produced_canonical_refs:
+                    seen[ref.canonical_type] = None
+        return tuple(seen.keys())
+
+    async def list_canonical_refs_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> tuple[ProducedCanonicalRef, ...]:
+        merged = {**self.committed, **self.staged}
+        refs: list[ProducedCanonicalRef] = []
+        for e in merged.values():
+            if e.tenant_id == tenant_id and e.trace_id == trace_id:
+                refs.extend(e.produced_canonical_refs)
+        return tuple(refs)
 
     async def record_entry(self, entry: NormalizationLedgerEntry) -> None:
         key = (
@@ -569,6 +643,7 @@ class _TransactionalDataPlaneUoW(IpDataPlaneUnitOfWorkPort):
         self.replica_records = _TransactionalReplicaRepo(self.staged_outbox, self.staged_traces)
         self.replica_rejections = _FakeRejectionRepo()
         self.normalized_records = _FakeNormalizedRepo(self.staged_outbox)
+        self.entity_maps = DummyEntityMapRepo()
         self.normalization_ledger = _TransactionalLedgerRepo(self.staged_outbox, self.staged_traces)
         self.normalization_rejections = _FakeNormRejectionRepo()
         self.pending_references = _FakePendingRefRepo()
@@ -653,6 +728,9 @@ class _FakeEntityRepo(ConnectionEntityRepositoryPort):
     async def list_by_tenant(self, tenant_id: str) -> Sequence[ConnectionEntity]:
         return [e for (tid, _, _), e in self.entities.items() if tid == tenant_id]
 
+    async def list_scheduled_enabled(self) -> Sequence[ConnectionEntity]:
+        return ()
+
     async def save(self, entity: ConnectionEntity) -> None:
         self.entities[(entity.tenant_id, entity.connection_id, entity.stream_name)] = entity
 
@@ -728,6 +806,10 @@ class _OrderCanonicalWriter(CanonicalWriterPort):
     def canonical_type(self) -> str:
         return "canonical.order.v1"
 
+    @property
+    def id_prefix(self) -> str:
+        return "ip_ord"
+
     async def upsert(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -745,7 +827,8 @@ class _OrderCanonicalWriter(CanonicalWriterPort):
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
-    ) -> None:
+        canonical_id: str | None = None,
+    ) -> str:
         _ = (
             extensions,
             normalizer_id,
@@ -764,8 +847,11 @@ class _OrderCanonicalWriter(CanonicalWriterPort):
             trace_id=trace_id,
             correlation_id=correlation_id,
         )
+        if canonical_id:
+            norm.id = canonical_id
         await uow.normalized_records.save(norm)
         self.staged_rows[source_id] = dict(fields)
+        return norm.id
 
     async def soft_delete(
         self,
@@ -975,6 +1061,64 @@ async def test_process_inbound_range_short_circuits_on_l2_hash_match() -> None:
     assert transformer.call_count == 1
     saved_rep = next(iter(dp_uow.replica_records.committed.values()))
     assert saved_rep.last_seen_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_process_inbound_range_recovers_produced_canonical_refs_on_noop_replay() -> None:
+    dp_uow, _, _, fused_uc = _build_fused_harness()
+    payload: JsonDict = {"id": "ORD-NOOP-REPLAY", "total": 120.0}
+    raw_bytes = json.dumps(payload).encode("utf-8")
+
+    first = InboundRecord.create(
+        tenant_id="ten_01",
+        connection_id="conn_01",
+        app_id="crm_source",
+        stream_name="orders",
+        payload_bytes=raw_bytes,
+        is_inlined=True,
+        request_body=payload,
+        trace_id="ip_trc_orig_noop",
+    )
+    await dp_uow.inbound_records.save(first)
+    first_res = await fused_uc.execute(
+        ProcessInboundRangeCommand(
+            tenant_id="ten_01",
+            connection_id="conn_01",
+            stream="orders",
+            batch_id=first.batch_id,
+            range_start=first.id,
+            range_end=first.id,
+            count=1,
+            generation_id=1,
+            trace_id="ip_trc_orig_noop",
+        )
+    )
+    assert first_res.is_ok
+
+    replayed = first.clone_for_replay(new_trace_id="ip_trc_replay_noop", actor="ops@soopa.io")
+    await dp_uow.inbound_records.save(replayed)
+    replay_res = await fused_uc.execute(
+        ProcessInboundRangeCommand(
+            tenant_id="ten_01",
+            connection_id="conn_01",
+            stream="orders",
+            batch_id=replayed.batch_id,
+            range_start=replayed.id,
+            range_end=replayed.id,
+            count=1,
+            generation_id=1,
+            trace_id="ip_trc_replay_noop",
+        )
+    )
+    assert replay_res.is_ok
+    dto = replay_res.unwrap()
+    assert dto.replication_summary.noop_count == 1
+    assert len(dto.canonical_changes) == 1
+    recovered_refs = await dp_uow.normalization_ledger.list_canonical_refs_by_trace_id(
+        tenant_id="ten_01", trace_id="ip_trc_replay_noop"
+    )
+    assert len(recovered_refs) == 1
+    assert recovered_refs[0].source_id == "ORD-NOOP-REPLAY"
 
 
 @pytest.mark.asyncio

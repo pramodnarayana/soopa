@@ -10,7 +10,10 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
-from ip.engine.adapters.outbound.database.isolation import apply_tenant_isolation
+from ip.engine.adapters.outbound.database.isolation import (
+    TenantIsolationMode,
+    apply_tenant_isolation,
+)
 from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
@@ -25,7 +28,6 @@ _ENGINE_TABLES: tuple[str, ...] = (
     "quarantine_records",
     "replica_records",
     "replica_rejections",
-    "normalized_records",
     "global_entity_map",
     "normalization_ledger",
     "normalization_rejections",
@@ -36,6 +38,8 @@ _ENGINE_TABLES: tuple[str, ...] = (
     "ip_batch_manifests",
     "ip_replay_ledger",
     "ip_stitch_routing_decisions",
+    "sync_runs",
+    "stream_sync_state",
 )
 
 _ORCHESTRATION_TABLES_RLS: tuple[str, ...] = (
@@ -68,10 +72,10 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("connection_id", sa.String(length=64), nullable=False),
         sa.Column("app_id", sa.String(length=64), server_default="", nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("stream_name", sa.String(length=128), nullable=False),
         sa.Column("batch_id", sa.String(length=64), server_default="", nullable=False),
@@ -110,6 +114,12 @@ def upgrade() -> None:
         ["tenant_id", "batch_id", "batch_seq", "id"],
     )
     op.create_index("idx_inbound_trace", "inbound_records", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_inbound_orig_trace",
+        "inbound_records",
+        ["tenant_id", "original_trace_id"],
+        postgresql_where=sa.text("original_trace_id IS NOT NULL"),
+    )
     op.create_index("idx_inbound_corr", "inbound_records", ["tenant_id", "correlation_id"])
     op.create_index("idx_inbound_conn", "inbound_records", ["tenant_id", "connection_id"])
     op.create_index("idx_inbound_app", "inbound_records", ["tenant_id", "app_id"])
@@ -133,10 +143,10 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("connection_id", sa.String(length=64), nullable=False),
         sa.Column("app_id", sa.String(length=64), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("stream_name", sa.String(length=128), nullable=False),
         sa.Column("operation", sa.String(length=32), server_default="CREATE", nullable=False),
@@ -171,10 +181,17 @@ def upgrade() -> None:
         sa.Column("retry_after_seconds", sa.Integer(), nullable=True),
         sa.Column("error_message", sa.Text(), nullable=True),
         sa.Column("causation_depth", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("in_flight_started_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("sent_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id", "sent_at"),
     )
     op.create_index("idx_outbound_trace", "outbound_records", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_outbound_orig_trace",
+        "outbound_records",
+        ["tenant_id", "original_trace_id"],
+        postgresql_where=sa.text("original_trace_id IS NOT NULL"),
+    )
     op.create_index("idx_outbound_corr", "outbound_records", ["tenant_id", "correlation_id"])
     op.create_index("idx_outbound_conn", "outbound_records", ["tenant_id", "connection_id"])
     op.create_index("idx_outbound_app", "outbound_records", ["tenant_id", "app_id"])
@@ -198,7 +215,7 @@ def upgrade() -> None:
         sa.Column("outbound_record_id", sa.String(length=64), nullable=False),
         sa.Column("stream_name", sa.String(length=128), nullable=False),
         sa.Column("idempotency_key", sa.String(length=255), nullable=True),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
         sa.Column("failure_category", sa.String(length=64), nullable=False),
         sa.Column("error_code", sa.String(length=64), nullable=True),
@@ -266,11 +283,22 @@ def upgrade() -> None:
     op.create_index("idx_replica_tenant_stream", "replica_records", ["tenant_id", "stream"])
     op.create_index("idx_replica_data_hash", "replica_records", ["tenant_id", "data_hash"])
     op.create_index("idx_replica_trace", "replica_records", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_replica_orig_trace",
+        "replica_records",
+        ["tenant_id", "original_trace_id"],
+        postgresql_where=sa.text("original_trace_id IS NOT NULL"),
+    )
     op.create_index("idx_replica_corr", "replica_records", ["tenant_id", "correlation_id"])
     op.create_index(
         "idx_replica_gen",
         "replica_records",
         ["tenant_id", "connection_id", "stream", "last_seen_generation"],
+    )
+    op.create_index(
+        "idx_replica_tenant_conn_stream_updated",
+        "replica_records",
+        ["tenant_id", "connection_id", "stream", sa.text("updated_at DESC")],
     )
     op.create_index(
         "idx_replica_tenant_updated_at",
@@ -307,54 +335,15 @@ def upgrade() -> None:
         ["tenant_id", sa.text("created_at DESC")],
     )
 
-    # 4. Layer 3: normalized_records & global_entity_map & ip_trace_events
-    op.create_table(
-        "normalized_records",
-        sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("connection_id", sa.String(length=64), nullable=False),
-        sa.Column("canonical_type", sa.String(length=128), nullable=False),
-        sa.Column("source_id", sa.String(length=255), nullable=False),
-        sa.Column("canonical_data", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
-        sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
-        sa.Column("normalized_at", sa.DateTime(timezone=True), nullable=False),
-        sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index(
-        "idx_norm_tenant_type",
-        "normalized_records",
-        ["tenant_id", "canonical_type"],
-    )
-    op.create_index(
-        "idx_norm_source_id",
-        "normalized_records",
-        ["tenant_id", "canonical_type", "source_id"],
-    )
-    op.create_index("idx_norm_trace", "normalized_records", ["tenant_id", "trace_id"])
-    op.create_index("idx_norm_corr", "normalized_records", ["tenant_id", "correlation_id"])
-    op.create_index(
-        "idx_norm_tenant_normalized_at",
-        "normalized_records",
-        ["tenant_id", sa.text("normalized_at DESC")],
-    )
-    op.create_index(
-        "idx_norm_tenant_conn_type_ts",
-        "normalized_records",
-        ["tenant_id", "connection_id", "canonical_type", sa.text("normalized_at DESC"), "id"],
-    )
-
+    # 4. Layer 3: global_entity_map & ip_trace_events (L3 data lives in entity-specific vertical tables)
     op.create_table(
         "global_entity_map",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("entity_domain", sa.String(length=128), nullable=False),
         sa.Column("canonical_id", sa.String(length=64), nullable=False),
@@ -421,21 +410,28 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("outcome", sa.String(length=32), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
             "tenant_id",
             "replica_record_id",
+            "replica_version",
             "normalizer_id",
-            name="uq_ip_norm_ledger_replica_normalizer",
+            "trace_id",
+            name="uq_ip_norm_ledger_execution",
         ),
     )
     op.create_index(
         "idx_norm_ledger_replica", "normalization_ledger", ["tenant_id", "replica_record_id"]
     )
     op.create_index("idx_norm_ledger_trace", "normalization_ledger", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_norm_ledger_tenant_created_at",
+        "normalization_ledger",
+        ["tenant_id", sa.text("created_at DESC")],
+    )
 
     # Layer 3: normalization_rejections
     op.create_table(
@@ -448,7 +444,7 @@ def upgrade() -> None:
         sa.Column("reason_code", sa.String(length=64), nullable=False),
         sa.Column("field_path", sa.String(length=255), nullable=True),
         sa.Column("detail", sa.Text(), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
@@ -477,7 +473,7 @@ def upgrade() -> None:
         sa.Column("referencing_source_id", sa.String(length=255), nullable=False),
         sa.Column("referencing_field", sa.String(length=128), nullable=False),
         sa.Column("status", sa.String(length=32), server_default="PENDING", nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("resolved_at", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("id"),
@@ -493,10 +489,10 @@ def upgrade() -> None:
         "ip_trace_events",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
         sa.Column("event_type", sa.String(length=100), nullable=False),
-        sa.Column("actor", sa.String(length=128), server_default="SYSTEM", nullable=False),
+        sa.Column("actor", sa.String(length=255), server_default="SYSTEM", nullable=False),
         sa.Column("metadata_", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id", "created_at"),
@@ -632,10 +628,10 @@ def upgrade() -> None:
         ),
         sa.Column("delivery_receipt_id", sa.String(length=128), nullable=True),
         sa.Column("error_message", sa.Text(), nullable=True),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
@@ -666,6 +662,12 @@ def upgrade() -> None:
         "ip_batch_manifests",
         ["tenant_id", "trace_id"],
     )
+    op.create_index(
+        "idx_ip_batch_manifests_orig_trace",
+        "ip_batch_manifests",
+        ["tenant_id", "original_trace_id"],
+        postgresql_where=sa.text("original_trace_id IS NOT NULL"),
+    )
 
     # 16. Layer 4: ip_replay_ledger (Universal Replay Audit Ledger)
     op.create_table(
@@ -676,11 +678,11 @@ def upgrade() -> None:
         sa.Column("target_type", sa.String(length=32), nullable=False),
         sa.Column("target_id", sa.String(length=64), nullable=False),
         sa.Column("target_stage", sa.String(length=32), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=False),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=False),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("actor", sa.String(length=64), nullable=False),
+        sa.Column("actor", sa.String(length=255), nullable=False),
         sa.Column("reason", sa.Text(), nullable=False),
         sa.Column("payload_override", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("affected_records", sa.Integer(), nullable=False),
@@ -723,14 +725,20 @@ def upgrade() -> None:
         sa.Column("priority", sa.SmallInteger(), server_default=sa.text("2"), nullable=False),
         sa.Column("trigger_id", sa.String(length=64), nullable=True),
         sa.Column("resource_scope_id", sa.String(length=64), nullable=True),
+        sa.Column(
+            "context_metadata",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'{}'::jsonb"),
+            nullable=False,
+        ),
         sa.Column("concurrency_key", sa.String(length=255), nullable=True),
         sa.Column("idempotency_key", sa.String(length=255), nullable=False),
         sa.Column("parent_run_id", sa.String(length=64), nullable=True),
         sa.Column("parent_step_run_id", sa.String(length=64), nullable=True),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("failure_code", sa.String(length=64), nullable=True),
         sa.Column("failure_detail", sa.Text(), nullable=True),
@@ -1037,7 +1045,7 @@ def upgrade() -> None:
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
         sa.Column("stitch_id", sa.String(length=64), nullable=False),
         sa.Column("canonical_event_type", sa.String(length=128), nullable=False),
@@ -1062,9 +1070,129 @@ def upgrade() -> None:
         ["tenant_id", sa.text("created_at DESC")],
     )
 
-    # Enable Row-Level Security (RLS) across all tenant-scoped Engine Data Plane tables
+    # 31. Data Plane Pull Sync Runs (`sync_runs`)
+    op.create_table(
+        "sync_runs",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
+        sa.Column("connection_id", sa.String(length=64), nullable=False),
+        sa.Column("stream", sa.String(length=128), nullable=False),
+        sa.Column("kind", sa.String(length=32), nullable=False),
+        sa.Column("generation_id", sa.Integer(), server_default=sa.text("1"), nullable=False),
+        sa.Column(
+            "status",
+            sa.String(length=32),
+            server_default="PENDING",
+            nullable=False,
+        ),
+        sa.Column("start_checkpoint", sa.Text(), nullable=True),
+        sa.Column("end_checkpoint", sa.Text(), nullable=True),
+        sa.Column("pages_synced", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("records_synced", sa.BigInteger(), server_default=sa.text("0"), nullable=False),
+        sa.Column("bytes_synced", sa.BigInteger(), server_default=sa.text("0"), nullable=False),
+        sa.Column("retries_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("error_code", sa.String(length=64), nullable=True),
+        sa.Column("error_message", sa.Text(), nullable=True),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
+        sa.Column("correlation_id", sa.String(length=255), nullable=True),
+        sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    op.create_index(
+        "uq_ip_sync_runs_active_stream",
+        "sync_runs",
+        ["tenant_id", "connection_id", "stream"],
+        unique=True,
+        postgresql_where=sa.text("status IN ('PENDING', 'RUNNING')"),
+    )
+    op.create_index(
+        "idx_ip_sync_runs_tenant_conn_created",
+        "sync_runs",
+        ["tenant_id", "connection_id", sa.text("created_at DESC")],
+    )
+    op.create_index(
+        "idx_ip_sync_runs_trace",
+        "sync_runs",
+        ["tenant_id", "trace_id"],
+    )
+    op.create_index(
+        "idx_ip_sync_runs_status_updated",
+        "sync_runs",
+        ["tenant_id", "status", "updated_at"],
+    )
+    op.create_index(
+        "idx_ip_sync_runs_stream_generation",
+        "sync_runs",
+        ["tenant_id", "connection_id", "stream", sa.text("generation_id DESC")],
+    )
+    op.create_index(
+        "idx_ip_sync_runs_active_watchdog",
+        "sync_runs",
+        ["tenant_id", "status", "updated_at", "created_at"],
+        postgresql_where=sa.text("status IN ('PENDING', 'RUNNING')"),
+    )
+    op.create_index(
+        "idx_ip_sync_runs_tenant_created_at",
+        "sync_runs",
+        ["tenant_id", sa.text("created_at DESC")],
+    )
+    op.create_index(
+        "idx_ip_sync_runs_corr",
+        "sync_runs",
+        ["tenant_id", "correlation_id"],
+    )
+
+    # 32. Data Plane Runtime Sync Watermarks (`stream_sync_state`)
+    op.create_table(
+        "stream_sync_state",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
+        sa.Column("connection_id", sa.String(length=64), nullable=False),
+        sa.Column("stream_name", sa.String(length=128), nullable=False),
+        sa.Column("cursor_value", sa.Text(), nullable=True),
+        sa.Column(
+            "records_synced_count", sa.BigInteger(), server_default=sa.text("0"), nullable=False
+        ),
+        sa.Column("latest_generation_id", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("last_synced_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("consecutive_failures", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("last_error_code", sa.String(length=64), nullable=True),
+        sa.Column("last_error_message", sa.Text(), nullable=True),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "tenant_id",
+            "connection_id",
+            "stream_name",
+            name="uq_ip_stream_sync_state_stream",
+        ),
+    )
+    op.create_index(
+        "idx_ip_stream_sync_state_tenant_conn",
+        "stream_sync_state",
+        ["tenant_id", "connection_id"],
+    )
+
+    # Enable Row-Level Security (RLS) across all tenant-scoped Engine Data Plane tables.
+    # Cross-tenant shard relay/worker tables keep force=False so shard sessions can drain outbox/workflows.
+    _shard_polled_tables = frozenset(
+        {
+            "ip_outbox",
+            "ip_processed_events",
+            "ip_trace_events",
+            *_ORCHESTRATION_TABLES_RLS,
+        }
+    )
     for table_name in (*_ENGINE_TABLES, *_ORCHESTRATION_TABLES_RLS):
-        apply_tenant_isolation(op, table_name)
+        mode = (
+            TenantIsolationMode.SHARD_WORKER_BYPASS
+            if table_name in _shard_polled_tables
+            else TenantIsolationMode.STRICT_FORCE
+        )
+        apply_tenant_isolation(op, table_name, mode=mode)
 
 
 def downgrade() -> None:

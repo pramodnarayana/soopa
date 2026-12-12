@@ -43,8 +43,10 @@ from ip.engine.domain.exceptions import (
     StitchRunNotFoundError,
     TenantShardNotFoundError,
 )
+from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 from ip.engine.domain.stitch.routing_decision import StitchRoutingDecision
 from ip.engine.ports.outbound.entity_map_repository_port import GlobalEntityMapRepositoryPort
+from ip.engine.ports.outbound.runtime_config_registry_port import IpRuntimeConfigRegistryPort
 from ip.engine.ports.outbound.stitch_catalog_registry_port import (
     StitchCatalogRegistryPort,
     StitchShardGatewayPort,
@@ -86,6 +88,7 @@ from orchestration.ports.outbound.repository_ports import (
     WorkflowRunRepositoryPort,
 )
 from seedwork.domain.types import JsonDict
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger(__name__)
@@ -215,6 +218,7 @@ class _TenantSessionRoutingDecisionRepository(StitchRoutingDecisionRepositoryPor
         *,
         tenant_id: str,
         trace_id: str,
+        limit: int | None = None,
     ) -> Sequence[StitchRoutingDecision]:
         async with contextlib.aclosing(
             self._db_router.get_tenant_session(tenant_id, self._shard_id, self._shard_dsn)
@@ -223,6 +227,7 @@ class _TenantSessionRoutingDecisionRepository(StitchRoutingDecisionRepositoryPor
                 return await self._repo_factory(session).list_by_trace_id(
                     tenant_id=tenant_id,
                     trace_id=trace_id,
+                    limit=limit,
                 )
         return ()
 
@@ -261,6 +266,7 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
         routing_decision_repo_factory: Callable[[AsyncSession], StitchRoutingDecisionRepositoryPort]
         | None = None,
         payload_blob_store: PayloadBlobStorePort | None = None,
+        runtime_config_registry: IpRuntimeConfigRegistryPort | None = None,
     ) -> None:
         self._db_router = db_router
         self._dp_uow_provider = dp_uow_provider
@@ -269,6 +275,7 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
         self._workflow_uow_factory = workflow_uow_factory
         self._routing_decision_repo_factory = routing_decision_repo_factory
         self._payload_blob_store = payload_blob_store
+        self._runtime_config_registry = runtime_config_registry
         self._scheduler = WorkflowStepSchedulerService()
 
     async def get_run(
@@ -300,6 +307,7 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
         *,
         tenant_id: str,
         workflow_id: str | None = None,
+        stitch_id: str | None = None,
         status: RunStatus | None = None,
         trace_id: str | None = None,
         limit: int = 50,
@@ -307,6 +315,7 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
         bound = logger.bind(
             tenant_id=tenant_id,
             workflow_id=workflow_id,
+            stitch_id=stitch_id,
             status=status.value if status is not None else None,
             trace_id=trace_id,
             limit=limit,
@@ -334,14 +343,19 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
                         workflow_id=workflow_id,
                         status=status,
                         trace_id=trace_id,
-                        limit=limit,
+                        limit=limit * 3 if stitch_id else limit,
+                    )
+                    filtered_runs = (
+                        tuple(r for r in runs if r.trigger_id == stitch_id)[:limit]
+                        if stitch_id
+                        else tuple(runs)
                     )
                     bound.info(
                         "ip_stitch_adapter.list_runs_completed",
                         shard_id=shard_id,
-                        count=len(runs),
+                        count=len(filtered_runs),
                     )
-                    return Result.ok(tuple(runs))
+                    return Result.ok(filtered_runs)
 
         bound.error("ip_stitch_adapter.session_unavailable", shard_id=shard_id)
         return Result.err(TenantShardNotFoundError.for_tenant(tenant_id))
@@ -355,6 +369,7 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
         payload: JsonDict,
         trace_id: str,
         correlation_id: str | None = None,
+        target_stitch_id: str | None = None,
     ) -> Result[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], IpError]:
         shard_res = await self._dp_uow_provider.resolve_shard_info(tenant_id)
         if shard_res.is_err:
@@ -367,6 +382,7 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
                 payload=payload,
                 trace_id=trace_id,
                 correlation_id=correlation_id,
+                target_stitch_id=target_stitch_id,
             )
         )
         if res.is_err:
@@ -436,6 +452,7 @@ class IpStitchCanonicalDispatcherAdapter(IpStitchCanonicalDispatcherPort, Stitch
             stitch_catalog=self._stitch_catalog,
             orchestrator=orchestrator,
             routing_decision_repo=routing_decision_repo,
+            runtime_config_registry=self._runtime_config_registry,
         )
         dispatch_res = await use_case.execute(command)
         return _to_dispatch_workflow_result(dispatch_res)
@@ -548,6 +565,127 @@ class _SingleSessionGemTxScope(GemWorkflowTransactionScope):
         await self._workflow.commit()
 
 
+class _TenantRlsScopedEntityMapRepository(GlobalEntityMapRepositoryPort):
+    """Binds transaction-local PostgreSQL RLS tenant GUC before every GEM query on shard sessions."""
+
+    def __init__(
+        self,
+        *,
+        session: AsyncSession,
+        inner: GlobalEntityMapRepositoryPort,
+    ) -> None:
+        self._session = session
+        self._inner = inner
+
+    async def _bind_tenant(self, tenant_id: str) -> None:
+        await self._session.execute(
+            text("SELECT set_config('platform.current_tenant_id', :tenant_id, true)"),
+            {"tenant_id": tenant_id},
+        )
+
+    async def save(self, entity_map: GlobalEntityMap) -> None:
+        await self._bind_tenant(entity_map.tenant_id)
+        await self._inner.save(entity_map)
+
+    async def get_by_id(self, tenant_id: str, gem_id: str) -> GlobalEntityMap | None:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.get_by_id(tenant_id, gem_id)
+
+    async def get_by_source(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+    ) -> GlobalEntityMap | None:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.get_by_source(
+            tenant_id, entity_domain, source_connection_id, source_entity_id
+        )
+
+    async def get_by_source_and_dest(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+        dest_connection_id: str,
+    ) -> GlobalEntityMap | None:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.get_by_source_and_dest(
+            tenant_id,
+            entity_domain,
+            source_connection_id,
+            source_entity_id,
+            dest_connection_id,
+        )
+
+    async def get_by_canonical_id(
+        self,
+        tenant_id: str,
+        canonical_id: str,
+    ) -> Sequence[GlobalEntityMap]:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.get_by_canonical_id(tenant_id, canonical_id)
+
+    async def list_by_natural_key(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        natural_key: str,
+    ) -> Sequence[GlobalEntityMap]:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.list_by_natural_key(tenant_id, entity_domain, natural_key)
+
+    async def list_entries(
+        self,
+        tenant_id: str,
+        *,
+        entity_domain: str | None = None,
+        source_connection_id: str | None = None,
+        dest_connection_id: str | None = None,
+        match_status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Sequence[GlobalEntityMap]:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.list_entries(
+            tenant_id,
+            entity_domain=entity_domain,
+            source_connection_id=source_connection_id,
+            dest_connection_id=dest_connection_id,
+            match_status=match_status,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def list_by_source_ids(
+        self,
+        tenant_id: str,
+        *,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_ids: Sequence[str],
+    ) -> Sequence[GlobalEntityMap]:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.list_by_source_ids(
+            tenant_id,
+            entity_domain=entity_domain,
+            source_connection_id=source_connection_id,
+            source_entity_ids=source_entity_ids,
+        )
+
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+        *,
+        limit: int | None = None,
+    ) -> Sequence[GlobalEntityMap]:
+        await self._bind_tenant(tenant_id)
+        return await self._inner.get_by_trace_id(trace_id, tenant_id, limit=limit)
+
+
 @dataclass(frozen=True)
 class _ShardTickOutcome:
     completed: tuple[str, ...]
@@ -614,7 +752,10 @@ class IpStitchWorkerTickAdapter(IpStitchWorkerTickExecutorPort):
 
         def _repo_from_uow(uow: WorkflowUnitOfWorkPort) -> GlobalEntityMapRepositoryPort:
             if isinstance(uow, _PerPhaseShardWorkflowUow) and uow.active_session is not None:
-                return repo_factory(uow.active_session)
+                return _TenantRlsScopedEntityMapRepository(
+                    session=uow.active_session,
+                    inner=repo_factory(uow.active_session),
+                )
             raise RuntimeError("Expected _PerPhaseShardWorkflowUow with active AsyncSession.")
 
         @asynccontextmanager

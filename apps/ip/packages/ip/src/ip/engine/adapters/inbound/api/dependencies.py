@@ -12,7 +12,7 @@ from database.provider import DatabaseProvider
 from database.router import DatabaseRouterPort
 from fastapi import Depends, HTTPException, Path, Request, status
 from identity.adapters.inbound.http.require_authorization import http_status_for_authz_reason
-from identity.domain.constants import CANONICAL_TENANT_ID_PREFIXES, AuthzReasonCode
+from identity.domain.constants import CANONICAL_TENANT_ID_PREFIXES
 from identity.domain.dtos import AuthzRequest, PrincipalContext
 from identity.domain.identity_context import IdentityContext
 from identity.ports.outbound.authorization_engine_port import AuthzRuntimePort
@@ -38,14 +38,16 @@ from ip.engine.application.use_cases.ingestion.receive_push_use_case import (
     ReceivePushExecutorPort,
     ReceivePushUseCase,
 )
-from ip.engine.application.use_cases.ingestion.sync_run_control_plane_use_cases import (
+from ip.engine.application.use_cases.ingestion.sync_run_use_cases import (
+    CancelSyncRunUseCase,
     GetSyncRunUseCase,
     ListSyncRunsUseCase,
     TriggerSyncRunUseCase,
 )
 from ip.engine.application.use_cases.replay.stage_replay_processor import StageReplayProcessorPort
-from ip.engine.domain.authorization import IP_APP_SLUG, IpPermission, has_ip_permission
+from ip.engine.domain.authorization import IP_APP_SLUG, IpPermission
 from ip.engine.domain.enums import PipelineStage
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
 from ip.engine.ports.outbound.catalog_registry_port import (
     CatalogConnectorMapping,
     CatalogRegistryPort,
@@ -278,16 +280,28 @@ async def resolve_tenant_id_by_slug(
             )
         )
     ):
-        logger.error(
-            "ip_tenant_slug_authorization_failed",
-            requested_tenant_slug=tenant_slug,
-            context_tenant_id=identity.tenant_id,
-            authorized_tenants=sorted(identity.authorized_tenants),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"User does not belong to tenant '{tenant_slug}'.",
-        )
+        has_hierarchical_access = False
+        if resolved_id is not None:
+            candidate_tid = str(identity.tenant_mapping.get(resolved_id, resolved_id))
+            authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
+            if authz_runtime is not None and db_provider is not None:
+                async with db_provider.session() as session:
+                    has_hierarchical_access = await authz_runtime.has_hierarchical_tenant_access(
+                        session=session,
+                        user_id=identity.subject,
+                        target_tenant_id=candidate_tid,
+                    )
+        if not has_hierarchical_access:
+            logger.error(
+                "ip_tenant_slug_authorization_failed",
+                requested_tenant_slug=tenant_slug,
+                context_tenant_id=identity.tenant_id,
+                authorized_tenants=sorted(identity.authorized_tenants),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"User does not belong to tenant '{tenant_slug}'.",
+            )
 
     if resolved_id is None:
         logger.error("ip_tenant_slug_not_found", requested_tenant_slug=tenant_slug)
@@ -310,96 +324,143 @@ def require_ip_permission(
 ) -> Callable[[Request, IdentityContext, str], Awaitable[IdentityContext]]:
     """FastAPI dependency factory enforcing a specific discrete IP resource permission.
 
-    Delegates to the host shell's 4-Layer Local PDP (`app_slug="ip"`) when available,
-    enforcing IP app subscription gating, token revocation, hierarchical ltree RBAC,
-    explicit DENY, Step-Up MFA, ABAC, and ReBAC. Falls back to pure `has_ip_permission`
-    in isolated router tests without a host authz runtime.
+    Delegates strictly to the host shell's 4-Layer Local PDP (`app_slug="ip"`), enforcing
+    IP app subscription gating, token revocation, hierarchical ltree RBAC, explicit DENY,
+    Step-Up MFA, ABAC, and ReBAC. Fails closed with `503 Service Unavailable` whenever
+    the PDP runtime is unavailable.
     """
 
     async def _dependency(
         request: Request,
         identity: Annotated[IdentityContext, Depends(require_tenant_member)],
-        tenant_id: str,
+        effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
     ) -> IdentityContext:
-        try:
-            resolved_tid: object = request.state.ucp_tenant_id
-        except AttributeError:
-            resolved_tid = None
-        canonical_tenant_id = (
-            resolved_tid.strip()
-            if isinstance(resolved_tid, str) and resolved_tid.strip()
-            else tenant_id
+        return await enforce_ip_permission(
+            request=request,
+            identity=identity,
+            canonical_tenant_id=effective_tenant_id,
+            permission=permission,
         )
-
-        authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
-        principal = _resolve_principal(request)
-        if authz_runtime is not None:
-            if db_provider is None or principal is None:
-                logger.error(
-                    "ip_authz_pdp_runtime_incomplete",
-                    path=request.url.path,
-                    tenant_id=canonical_tenant_id,
-                    required_permission=permission.value,
-                    has_db_provider=db_provider is not None,
-                    has_principal=principal is not None,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={
-                        "code": AuthzReasonCode.DENIED_UNAUTHENTICATED.value,
-                        "obligations": [],
-                    },
-                )
-            client_ip = request.client.host if request.client is not None else None
-            async with db_provider.session() as session:
-                engine = authz_runtime.build_engine(session)
-                decision = await engine.evaluate(
-                    AuthzRequest(
-                        principal=principal,
-                        app_slug=IP_APP_SLUG,
-                        action=permission.value,
-                        tenant_id=canonical_tenant_id,
-                        client_ip=client_ip,
-                    )
-                )
-            if not decision.is_allowed:
-                status_code = http_status_for_authz_reason(decision.reason_code)
-                headers = (
-                    {"WWW-Authenticate": "Bearer"}
-                    if status_code == status.HTTP_401_UNAUTHORIZED
-                    else None
-                )
-                raise HTTPException(
-                    status_code=status_code,
-                    detail={
-                        "code": decision.reason_code.value,
-                        "obligations": [ob.value for ob in decision.obligations],
-                    },
-                    headers=headers,
-                )
-            return identity
-
-        logger.debug(
-            "ip_authz_standalone_fallback",
-            tenant_id=canonical_tenant_id,
-            required_permission=permission.value,
-        )
-
-        if not has_ip_permission(identity, permission, tenant_id=canonical_tenant_id):
-            logger.error(
-                "ip_permission_denied",
-                subject=identity.subject,
-                tenant_id=canonical_tenant_id,
-                required_permission=permission.value,
-                roles=list(identity.roles),
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"FORBIDDEN: Missing required permission '{permission.value}'.",
-            )
-        return identity
 
     return _dependency
+
+
+async def enforce_ip_permission(
+    request: Request,
+    identity: IdentityContext,
+    canonical_tenant_id: str,
+    permission: IpPermission,
+) -> IdentityContext:
+    """Enforces an IP capability via the 4-Layer Local PDP (strict fail-closed 503/401/403)."""
+    authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
+    principal = _resolve_principal(request)
+    if authz_runtime is None or db_provider is None or principal is None:
+        logger.error(
+            "ip_authz_pdp_unavailable",
+            path=request.url.path,
+            tenant_id=canonical_tenant_id,
+            required_permission=permission.value,
+            has_authz_runtime=authz_runtime is not None,
+            has_db_provider=db_provider is not None,
+            has_principal=principal is not None,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "AUTHZ_UNAVAILABLE",
+                "obligations": [],
+            },
+        )
+    client_ip = request.client.host if request.client is not None else None
+    async with db_provider.session() as session:
+        engine = authz_runtime.build_engine(session)
+        decision = await engine.evaluate(
+            AuthzRequest(
+                principal=principal,
+                app_slug=IP_APP_SLUG,
+                action=permission.value,
+                tenant_id=canonical_tenant_id,
+                client_ip=client_ip,
+            )
+        )
+    if not decision.is_allowed:
+        status_code = http_status_for_authz_reason(decision.reason_code)
+        headers = (
+            {"WWW-Authenticate": "Bearer"} if status_code == status.HTTP_401_UNAUTHORIZED else None
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail={
+                "code": decision.reason_code.value,
+                "obligations": [ob.value for ob in decision.obligations],
+            },
+            headers=headers,
+        )
+    return identity
+
+
+async def evaluate_ip_permission(
+    request: Request,
+    identity: IdentityContext,
+    canonical_tenant_id: str,
+    permission: IpPermission,
+) -> bool:
+    """Evaluates whether the current caller holds an optional IP permission (strict fail-closed)."""
+    _ = identity
+    authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
+    principal = _resolve_principal(request)
+    if authz_runtime is None or db_provider is None or principal is None:
+        logger.error(
+            "ip_authz_pdp_unavailable_for_optional_capability",
+            path=request.url.path,
+            tenant_id=canonical_tenant_id,
+            permission=permission.value,
+            has_authz_runtime=authz_runtime is not None,
+            has_db_provider=db_provider is not None,
+            has_principal=principal is not None,
+        )
+        return False
+    client_ip = request.client.host if request.client is not None else None
+    async with db_provider.session() as session:
+        engine = authz_runtime.build_engine(session)
+        decision = await engine.evaluate(
+            AuthzRequest(
+                principal=principal,
+                app_slug=IP_APP_SLUG,
+                action=permission.value,
+                tenant_id=canonical_tenant_id,
+                client_ip=client_ip,
+            )
+        )
+    return bool(decision.is_allowed)
+
+
+async def resolve_has_raw_records_read(
+    request: Request,
+    identity: Annotated[IdentityContext, Depends(require_tenant_member)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+) -> bool:
+    """FastAPI dependency returning whether the caller may inspect raw wire headers, bodies, and L2 replicas."""
+    return await evaluate_ip_permission(
+        request,
+        identity,
+        effective_tenant_id,
+        IpPermission.IP_RECORDS_RAW_READ,
+    )
+
+
+async def resolve_has_canonical_records_read(
+    request: Request,
+    identity: Annotated[IdentityContext, Depends(require_tenant_member)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+) -> bool:
+    """FastAPI dependency returning whether the caller may inspect L3 normalized canonical records."""
+    return await evaluate_ip_permission(
+        request,
+        identity,
+        effective_tenant_id,
+        IpPermission.IP_RECORDS_CANONICAL_READ,
+    )
 
 
 require_raw_records_read = require_ip_permission(IpPermission.IP_RECORDS_RAW_READ)
@@ -494,37 +555,67 @@ def get_token_manager(
 
 def get_list_connection_entities_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> ListConnectionEntitiesUseCase:
-    """Resolves ListConnectionEntitiesUseCase bound to the request Control Plane UoW."""
-    return ListConnectionEntitiesUseCase(control_plane_uow=cp_uow)
+    """Resolves ListConnectionEntitiesUseCase hydrated with Data Plane watermarks."""
+    return ListConnectionEntitiesUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_add_connection_entity_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> AddConnectionEntityUseCase:
-    """Resolves AddConnectionEntityUseCase bound to the request Control Plane UoW."""
-    return AddConnectionEntityUseCase(control_plane_uow=cp_uow)
+    """Resolves AddConnectionEntityUseCase bound to Control Plane UoW and Data Plane hydration."""
+    return AddConnectionEntityUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_update_connection_entity_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> UpdateConnectionEntityUseCase:
-    """Resolves UpdateConnectionEntityUseCase bound to the request Control Plane UoW."""
-    return UpdateConnectionEntityUseCase(control_plane_uow=cp_uow)
+    """Resolves UpdateConnectionEntityUseCase bound to Control Plane UoW and Data Plane hydration."""
+    return UpdateConnectionEntityUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_remove_connection_entity_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> RemoveConnectionEntityUseCase:
-    """Resolves RemoveConnectionEntityUseCase bound to the request Control Plane UoW."""
-    return RemoveConnectionEntityUseCase(control_plane_uow=cp_uow)
+    """Resolves RemoveConnectionEntityUseCase with Data Plane active-run guard."""
+    return RemoveConnectionEntityUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_reset_connection_entity_checkpoint_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> ResetConnectionEntityCheckpointUseCase:
-    """Resolves ResetConnectionEntityCheckpointUseCase bound to the request Control Plane UoW."""
-    return ResetConnectionEntityCheckpointUseCase(control_plane_uow=cp_uow)
+    """Resolves ResetConnectionEntityCheckpointUseCase targeting Data Plane sync watermarks."""
+    return ResetConnectionEntityCheckpointUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_discover_catalog_use_case(
@@ -546,23 +637,54 @@ def get_discover_catalog_use_case(
 
 def get_trigger_sync_run_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> TriggerSyncRunUseCase:
-    """Resolves TriggerSyncRunUseCase bound to the request Control Plane UoW."""
-    return TriggerSyncRunUseCase(control_plane_uow=cp_uow)
+    """Resolves TriggerSyncRunUseCase queuing runs strictly in the Tenant Data Plane."""
+    return TriggerSyncRunUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_list_sync_runs_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> ListSyncRunsUseCase:
-    """Resolves ListSyncRunsUseCase bound to the request Control Plane UoW."""
-    return ListSyncRunsUseCase(control_plane_uow=cp_uow)
+    """Resolves ListSyncRunsUseCase reading runs from the Tenant Data Plane."""
+    return ListSyncRunsUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_get_sync_run_use_case(
     cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
 ) -> GetSyncRunUseCase:
-    """Resolves GetSyncRunUseCase bound to the request Control Plane UoW."""
-    return GetSyncRunUseCase(control_plane_uow=cp_uow)
+    """Resolves GetSyncRunUseCase reading a run from the Tenant Data Plane."""
+    return GetSyncRunUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
+
+
+def get_cancel_sync_run_use_case(
+    cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
+) -> CancelSyncRunUseCase:
+    """Resolves CancelSyncRunUseCase cancelling active Data Plane runs."""
+    return CancelSyncRunUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_uow_provider,
+    )
 
 
 def get_receive_push_executor_factory(
@@ -655,6 +777,19 @@ def get_handler_registry(request: Request) -> HandlerRegistryPort:
     return registry
 
 
+def get_blueprint_registry(request: Request) -> BlueprintRegistryPort:
+    """Provides the app-scoped BlueprintRegistryPort from application state."""
+    state = request.app.state
+    try:
+        registry: BlueprintRegistryPort | None = state.ip_blueprint_registry
+    except AttributeError:
+        registry = None
+    if registry is None:
+        registry = _get_api_provider(request).create_blueprint_registry()
+        state.ip_blueprint_registry = registry
+    return registry
+
+
 def get_stitch_shard_gateway(
     request: Request,
     dp_uow_provider: Annotated[
@@ -671,6 +806,39 @@ def get_stitch_shard_gateway(
         db_router=db_router,
         dp_uow_provider=dp_uow_provider,
         stitch_catalog=stitch_catalog,
+        definition_registry=definition_registry,
+    )
+
+
+async def get_diagnostic_stitch_shard_gateway(
+    request: Request,
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+    dp_uow_provider: Annotated[
+        IpDataPlaneUnitOfWorkProviderPort, Depends(get_ip_data_plane_uow_provider)
+    ],
+    definition_registry: Annotated[
+        WorkflowDefinitionRegistryPort, Depends(get_workflow_definition_registry)
+    ],
+) -> StitchShardGatewayPort:
+    """Provides a shard gateway hydrated from Control Plane Stitches for diagnostic dispatch."""
+    api_provider = _get_api_provider(request)
+    diagnostic_catalog = api_provider.create_stitch_catalog_registry()
+    for existing in diagnostic_catalog.list_stitches(tenant_id=effective_tenant_id):
+        diagnostic_catalog.unregister_stitch(
+            tenant_id=effective_tenant_id,
+            stitch_id=existing.id,
+        )
+    async with uow:
+        stitches = await uow.stitches.list_by_tenant(tenant_id=effective_tenant_id)
+    for stitch in stitches:
+        diagnostic_catalog.register_stitch(stitch)
+
+    db_router: DatabaseRouterPort = request.app.state.db_router
+    return api_provider.create_stitch_shard_gateway(
+        db_router=db_router,
+        dp_uow_provider=dp_uow_provider,
+        stitch_catalog=diagnostic_catalog,
         definition_registry=definition_registry,
     )
 
@@ -729,11 +897,15 @@ def get_payload_storage(request: Request) -> PayloadStoragePort:
 
 
 __all__ = [
+    "enforce_ip_permission",
+    "evaluate_ip_permission",
     "get_add_connection_entity_use_case",
+    "get_cancel_sync_run_use_case",
     "get_catalog_registry",
     "get_cipher",
     "get_columnar_batch_processor",
     "get_connectors",
+    "get_diagnostic_stitch_shard_gateway",
     "get_discover_catalog_use_case",
     "get_effective_ucp_tenant_id",
     "get_get_sync_run_use_case",
@@ -773,5 +945,7 @@ __all__ = [
     "require_sync_trigger",
     "require_tenant_member",
     "require_traces_read",
+    "resolve_has_canonical_records_read",
+    "resolve_has_raw_records_read",
     "resolve_tenant_id_by_slug",
 ]

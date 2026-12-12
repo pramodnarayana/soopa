@@ -183,14 +183,11 @@ def test_control_plane_repository_bidirectional_mappers() -> None:
         primary_key=("id",),
         fields=(StreamField(name="id", data_type="string", nullable=False),),
         cursor_field="updated_at",
-        cursor_value="2026-11-02T00:00:00Z",
-        records_synced_count=25,
-        last_synced_at=now,
         created_at=now,
         updated_at=now,
     )
     entity_orm = SqlAlchemyConnectionEntityRepository._to_orm_model(entity)
     restored_entity = SqlAlchemyConnectionEntityRepository._to_domain_model(entity_orm)
-    assert restored_entity.records_synced_count == 25
+    assert restored_entity.cursor_field == "updated_at"
     assert restored_entity.schedule == EntitySyncSchedule.HOURLY
     assert restored_entity.fields[0].name == "id"

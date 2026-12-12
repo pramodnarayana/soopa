@@ -9,64 +9,84 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-async def test_stitches_definitions_subscriptions_dispatch_and_run_inspection(
+async def test_blueprints_stitches_dispatch_and_run_inspection(
     auth_client: httpx.AsyncClient,
     seeded_api_token: dict[str, str],
 ) -> None:
     tenant_id = seeded_api_token["tenant_id"]
 
-    # 1. List registered Stitch WorkflowDefinition DAGs
-    defs_res = await auth_client.get(f"/api/v1/tenants/{tenant_id}/ip/stitches/definitions")
-    assert defs_res.status_code == 200, defs_res.text
-    defs = defs_res.json()
-    assert len(defs) >= 3
-    workflow_ids = {d["workflow_id"] for d in defs}
-    assert "energy.handle_outage_detected" in workflow_ids
-    assert "energy.mdm_hes_extract" in workflow_ids
-    assert "energy.publish_intervals_kafka" in workflow_ids
-    assert "energy.sync_meter_reading_erp" in workflow_ids
-    assert "tms.load_tender_erp_sync_stitch" in workflow_ids
+    # 1. List registered PUBLIC Workflow Blueprints
+    bp_res = await auth_client.get(f"/api/v1/tenants/{tenant_id}/ip/blueprints")
+    assert bp_res.status_code == 200, bp_res.text
+    blueprints = bp_res.json()
+    assert len(blueprints) >= 5
+    blueprint_ids = {b["id"] for b in blueprints}
+    assert "energy.handle_outage_detected" in blueprint_ids
+    assert "energy.mdm_hes_extract" in blueprint_ids
+    assert "energy.sync_meter_reading_erp" in blueprint_ids
+    assert "tms.load_tender_erp_sync" in blueprint_ids
+    assert "workflow.shopify_orders_to_sap" in blueprint_ids
+    assert "workflow.sync_alpha_to_sink" in blueprint_ids
+    assert "platform.entity_destination_sync" in blueprint_ids
 
-    # 2. Get specific Stitch Handler definition
-    get_def_res = await auth_client.get(
-        f"/api/v1/tenants/{tenant_id}/ip/stitches/definitions/energy.handle_outage_detected"
+    # 2. Get specific Blueprint manifest
+    get_bp_res = await auth_client.get(
+        f"/api/v1/tenants/{tenant_id}/ip/blueprints/energy.handle_outage_detected"
     )
-    assert get_def_res.status_code == 200, get_def_res.text
-    outage_def = get_def_res.json()
-    assert outage_def["workflow_id"] == "energy.handle_outage_detected"
-    assert outage_def["version"] == 1
-    assert [n["node_key"] for n in outage_def["nodes"]] == ["execute"]
+    assert get_bp_res.status_code == 200, get_bp_res.text
+    outage_bp = get_bp_res.json()
+    assert outage_bp["id"] == "energy.handle_outage_detected"
+    assert outage_bp["version"] == 1
+    assert [s["handler_id"] for s in outage_bp["steps"]] == [
+        "energy.handle_outage_detected",
+        "energy.check_outage_escalation",
+    ]
 
     # 3. Fresh tenant starts with zero tenant-owned Stitches (strict tenant isolation)
     subs_res = await auth_client.get(f"/api/v1/tenants/{tenant_id}/ip/stitches")
     assert subs_res.status_code == 200, subs_res.text
-    subs = subs_res.json()
-    assert subs == []
+    assert subs_res.json() == []
 
-    # 4. Register a tenant-specific Stitch
+    # 4. Provision target connection required by Blueprint destination slot
+    conn_res = await auth_client.post(
+        f"/api/v1/tenants/{tenant_id}/ip/connections",
+        json={
+            "app_id": "http",
+            "name": "VIP Load Tender Target ERP",
+            "auth_type": "NO_AUTH",
+            "public_config": {"base_url": "https://erp.vip-tms.example.com"},
+            "raw_credentials": {},
+        },
+    )
+    assert conn_res.status_code == 201, conn_res.text
+    conn_id = conn_res.json()["id"]
+
+    # 5. Activate a tenant-specific Stitch from the Blueprint
     create_sub_res = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/ip/stitches",
         json={
-            "stitch_id": "sub_tenant_load_tender_v1",
-            "target_workflow_id": "tms.load_tender_erp_sync_stitch",
-            "canonical_event_type": "canonical.vip_load_tender.normalized",
-            "idempotency_key_field": "load_id",
-            "concurrency_key_field": "carrier_id",
+            "blueprint_id": "tms.load_tender_erp_sync",
+            "name": "Tenant Load Tender v1",
+            "bindings": {"destination": [conn_id]},
+            "status": "ACTIVE",
         },
     )
     assert create_sub_res.status_code == 201, create_sub_res.text
     created_sub = create_sub_res.json()
-    assert created_sub["id"] == "sub_tenant_load_tender_v1"
+    assert created_sub["id"].startswith("ip_stch_")
     assert created_sub["tenant_id"] == tenant_id
+    assert created_sub["blueprint_id"] == "tms.load_tender_erp_sync"
+    assert created_sub["canonical_event_type"] == "TMS_LOAD"
+    assert created_sub["bindings"] == {"destination": [conn_id]}
 
-    # 5. Dispatch canonical event to trigger durable Stitch run on tenant Data Plane shard
+    # 6. Dispatch canonical event to trigger durable Stitch run on tenant Data Plane shard
     dispatch_res = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/ip/stitches/dispatch",
         json={
-            "canonical_event_type": "canonical.vip_load_tender.normalized",
+            "canonical_event_type": "TMS_LOAD",
             "payload": {
-                "load_id": "VIP-LD-900",
-                "carrier_id": "CAR-VIP-01",
+                "event_id": "VIP-LD-900",
+                "load_reference_number": "CAR-VIP-01",
                 "rate_usd": 3500.0,
             },
             "correlation_id": "VIP-LD-900",
@@ -78,14 +98,14 @@ async def test_stitches_definitions_subscriptions_dispatch_and_run_inspection(
     run_id = dispatch_data["started_run_ids"][0]
     assert run_id.startswith("wf_run_")
 
-    # 6. Duplicate dispatch with same idempotency key is deduplicated
+    # 7. Duplicate dispatch with same idempotency key is deduplicated
     dup_res = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/ip/stitches/dispatch",
         json={
-            "canonical_event_type": "canonical.vip_load_tender.normalized",
+            "canonical_event_type": "TMS_LOAD",
             "payload": {
-                "load_id": "VIP-LD-900",
-                "carrier_id": "CAR-VIP-01",
+                "event_id": "VIP-LD-900",
+                "load_reference_number": "CAR-VIP-01",
                 "rate_usd": 3500.0,
             },
             "correlation_id": "VIP-LD-900",
@@ -96,13 +116,13 @@ async def test_stitches_definitions_subscriptions_dispatch_and_run_inspection(
     assert dup_data["started_run_ids"] == []
     assert dup_data["deduplicated_run_ids"] == [run_id]
 
-    # 7. Inspect the persisted WorkflowRun and StepRuns on the tenant shard
+    # 8. Inspect the persisted WorkflowRun and StepRuns on the tenant shard
     run_res = await auth_client.get(f"/api/v1/tenants/{tenant_id}/ip/stitches/runs/{run_id}")
     assert run_res.status_code == 200, run_res.text
     run_data = run_res.json()
     assert run_data["run_id"] == run_id
     assert run_data["tenant_id"] == tenant_id
-    assert run_data["workflow_id"] == "tms.load_tender_erp_sync_stitch"
+    assert run_data["workflow_id"] == "tms.load_tender_erp_sync"
     assert run_data["correlation_id"] == "VIP-LD-900"
     assert len(run_data["steps"]) == 1
     step_keys = {s["node_key"] for s in run_data["steps"]}
@@ -110,25 +130,24 @@ async def test_stitches_definitions_subscriptions_dispatch_and_run_inspection(
 
 
 @pytest.mark.asyncio
-async def test_handlers_catalog_endpoint_lists_registered_handlers(
+async def test_blueprints_and_stitch_validation_guards(
     auth_client: httpx.AsyncClient,
     seeded_api_token: dict[str, str],
 ) -> None:
     tenant_id = seeded_api_token["tenant_id"]
 
-    list_res = await auth_client.get(f"/api/v1/tenants/{tenant_id}/ip/handlers")
+    list_res = await auth_client.get(f"/api/v1/tenants/{tenant_id}/ip/blueprints")
     assert list_res.status_code == 200, list_res.text
-    handlers = list_res.json()
-    by_id = {h["id"]: h for h in handlers}
+    blueprints = list_res.json()
+    by_id = {b["id"]: b for b in blueprints}
     assert "energy.mdm_hes_extract" in by_id
     assert "energy.handle_outage_detected" in by_id
     assert "workflow.shopify_orders_to_sap" in by_id
-    assert by_id["energy.mdm_hes_extract"]["priority"] == "BULK"
-    assert by_id["energy.handle_outage_detected"]["priority"] == "REALTIME"
-    assert by_id["energy.handle_outage_detected"]["timeout_seconds"] > 0
+    assert by_id["energy.mdm_hes_extract"]["processing_lane"] == "GEAR_2_BATCH_COLUMNAR"
+    assert by_id["energy.handle_outage_detected"]["processing_lane"] == "GEAR_1_TRANSACTIONAL"
 
     get_res = await auth_client.get(
-        f"/api/v1/tenants/{tenant_id}/ip/handlers/workflow.shopify_orders_to_sap"
+        f"/api/v1/tenants/{tenant_id}/ip/blueprints/workflow.shopify_orders_to_sap"
     )
     assert get_res.status_code == 200, get_res.text
     detail = get_res.json()
@@ -136,31 +155,29 @@ async def test_handlers_catalog_endpoint_lists_registered_handlers(
     assert "ip.gem" in detail["tags"]
 
     missing_res = await auth_client.get(
-        f"/api/v1/tenants/{tenant_id}/ip/handlers/nonexistent.handler"
+        f"/api/v1/tenants/{tenant_id}/ip/blueprints/nonexistent.blueprint"
     )
     assert missing_res.status_code == 404
-    assert missing_res.json()["code"] == "HANDLER_NOT_FOUND"
+    assert missing_res.json()["code"] == "BLUEPRINT_NOT_FOUND"
 
-    bad_handler_stitch_res = await auth_client.post(
+    bad_bp_stitch_res = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/ip/stitches",
         json={
-            "name": "Unknown Handler",
-            "target_workflow_id": "nonexistent.handler",
-            "canonical_event_type": "canonical.phase4_order.v1",
-            "idempotency_key_field": "order_id",
+            "name": "Unknown Blueprint",
+            "blueprint_id": "nonexistent.blueprint",
+            "status": "DRAFT",
         },
     )
-    assert bad_handler_stitch_res.status_code == 404
-    assert bad_handler_stitch_res.json()["code"] == "HANDLER_NOT_FOUND"
+    assert bad_bp_stitch_res.status_code == 404
+    assert bad_bp_stitch_res.json()["code"] == "BLUEPRINT_NOT_FOUND"
 
     bad_cond_res = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/ip/stitches",
         json={
             "name": "Bad Condition",
-            "target_workflow_id": "workflow.sync_alpha_to_sink",
-            "canonical_event_type": "canonical.phase4_order.v1",
+            "blueprint_id": "workflow.sync_alpha_to_sink",
             "condition": {"field": "status", "op": "NOT_A_REAL_OP", "value": "X"},
-            "idempotency_key_field": "order_id",
+            "status": "DRAFT",
         },
     )
     assert bad_cond_res.status_code == 422, bad_cond_res.text
@@ -201,17 +218,16 @@ async def test_stitch_crud_persists_recursive_condition_with_connection_delete_g
         f"/api/v1/tenants/{tenant_id}/ip/stitches",
         json={
             "name": "Phase 4 Conditional ERP Sync",
-            "target_workflow_id": "workflow.sync_alpha_to_sink",
-            "canonical_event_type": "canonical.phase4_order.v1",
-            "target_connection_id": conn_id,
+            "blueprint_id": "workflow.sync_alpha_to_sink",
+            "bindings": {"destination": [conn_id]},
             "condition": recursive_condition,
-            "idempotency_key_field": "order_id",
+            "status": "ACTIVE",
         },
     )
     assert create_res.status_code == 201, create_res.text
     stitch = create_res.json()
     stitch_id = stitch["id"]
-    assert stitch["target_connection_id"] == conn_id
+    assert stitch["bindings"] == {"destination": [conn_id]}
     assert stitch["condition"] == recursive_condition
 
     # Permanent delete of a connection referenced by a Stitch MUST fail with 409 Conflict.
@@ -220,14 +236,14 @@ async def test_stitch_crud_persists_recursive_condition_with_connection_delete_g
     )
     assert conflict_res.status_code == 409, conflict_res.text
 
-    # Clearing target_connection_id and condition via PATCH succeeds and unblocks deletion.
+    # Clearing bindings and condition via PATCH (moving to DRAFT) succeeds and unblocks deletion.
     patch_res = await auth_client.patch(
         f"/api/v1/tenants/{tenant_id}/ip/stitches/{stitch_id}",
-        json={"target_connection_id": None, "condition": None},
+        json={"bindings": {}, "condition": None, "status": "DRAFT"},
     )
     assert patch_res.status_code == 200, patch_res.text
     patched = patch_res.json()
-    assert patched["target_connection_id"] is None
+    assert patched["bindings"] == {}
     assert patched["condition"] is None
 
     delete_conn_res = await auth_client.delete(
@@ -235,7 +251,7 @@ async def test_stitch_crud_persists_recursive_condition_with_connection_delete_g
     )
     assert delete_conn_res.status_code == 204, delete_conn_res.text
 
-    # Binding a deactivated connection MUST fail with 422 Validation Failed.
+    # Binding a deactivated connection in ACTIVE status MUST fail with 422 Validation Failed.
     inactive_conn_res = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/ip/connections",
         json={
@@ -256,10 +272,9 @@ async def test_stitch_crud_persists_recursive_condition_with_connection_delete_g
         f"/api/v1/tenants/{tenant_id}/ip/stitches",
         json={
             "name": "Should Reject Inactive Connection",
-            "target_workflow_id": "workflow.sync_alpha_to_sink",
-            "canonical_event_type": "canonical.phase4_inactive.v1",
-            "target_connection_id": inactive_conn_id,
-            "idempotency_key_field": "order_id",
+            "blueprint_id": "workflow.sync_alpha_to_sink",
+            "bindings": {"destination": [inactive_conn_id]},
+            "status": "ACTIVE",
         },
     )
     assert bind_inactive_res.status_code == 422, bind_inactive_res.text
@@ -271,17 +286,30 @@ async def test_trace_detail_returns_stitch_routing_decisions_for_matched_filtere
     seeded_api_token: dict[str, str],
 ) -> None:
     tenant_id = seeded_api_token["tenant_id"]
-    event_type = "canonical.phase4_routing_audit.v1"
+    event_type = "canonical.record_alpha.v1"
     trace_id = "ip_trc_phase4_routing_audit_01"
+
+    conn_res = await auth_client.post(
+        f"/api/v1/tenants/{tenant_id}/ip/connections",
+        json={
+            "app_id": "http",
+            "name": "Phase 4 Trace Target Sink",
+            "auth_type": "NO_AUTH",
+            "public_config": {"base_url": "https://sink.phase4.example.com"},
+            "raw_credentials": {},
+        },
+    )
+    assert conn_res.status_code == 201, conn_res.text
+    conn_id = conn_res.json()["id"]
 
     matched_create = await auth_client.post(
         f"/api/v1/tenants/{tenant_id}/ip/stitches",
         json={
             "name": "Approved Route",
-            "target_workflow_id": "workflow.sync_alpha_to_sink",
-            "canonical_event_type": event_type,
+            "blueprint_id": "workflow.sync_alpha_to_sink",
+            "bindings": {"destination": [conn_id]},
             "condition": {"field": "status", "op": "EQ", "value": "APPROVED"},
-            "idempotency_key_field": "order_id",
+            "status": "ACTIVE",
         },
     )
     assert matched_create.status_code == 201, matched_create.text
@@ -291,10 +319,10 @@ async def test_trace_detail_returns_stitch_routing_decisions_for_matched_filtere
         f"/api/v1/tenants/{tenant_id}/ip/stitches",
         json={
             "name": "Attachment Archive Route",
-            "target_workflow_id": "workflow.shopify_orders_to_sap",
-            "canonical_event_type": event_type,
+            "blueprint_id": "workflow.sync_alpha_to_sink",
+            "bindings": {"destination": [conn_id]},
             "condition": {"field": "attachments.length", "op": "GT", "value": 0},
-            "idempotency_key_field": "order_id",
+            "status": "ACTIVE",
         },
     )
     assert filtered_create.status_code == 201, filtered_create.text
@@ -307,7 +335,8 @@ async def test_trace_detail_returns_stitch_routing_decisions_for_matched_filtere
             "trace_id": trace_id,
             "correlation_id": "ORD-P4-001",
             "payload": {
-                "order_id": "ORD-P4-001",
+                "event_id": "ORD-P4-001",
+                "record_id": "ORD-P4-001",
                 "status": "APPROVED",
                 "attachments": [],
             },

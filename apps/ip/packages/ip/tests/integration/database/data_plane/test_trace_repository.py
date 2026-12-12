@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
 from database.types import TenantSession
 from ip.engine.application.use_cases.trace.get_ip_trace_use_case import (
@@ -13,18 +15,137 @@ from ip.engine.domain.dispatch.enums import HttpWriteOperation
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.enums import PipelineStage
 from ip.engine.domain.exceptions import PayloadNotFoundError, Result
+from ip.engine.domain.normalization.enums import NormalizationOutcome
+from ip.engine.domain.normalization.ledger import (
+    NormalizationLedgerEntry,
+    ProducedCanonicalRef,
+)
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
+from ip.engine.domain.normalization.registries import CanonicalReaderRegistry
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord
 from ip.engine.domain.trace.enums import IpTraceStatus
+from ip.engine.ports.outbound.canonical_reader_port import CanonicalReaderPort
 from ip.engine.ports.outbound.tiered_storage_port import (
     TieredStoragePort,
     TieredStorageResultDTO,
 )
 from seedwork.domain.types import JsonValue
+from sqlalchemy import text
 
 pytestmark = pytest.mark.integration
+
+
+class _TraceStubCanonicalReader(CanonicalReaderPort):
+    def __init__(self, canonical_type: str, records: list[NormalizedRecord]) -> None:
+        self._canonical_type = canonical_type
+        self._records = records
+
+    @property
+    def canonical_type(self) -> str:
+        return self._canonical_type
+
+    async def get_by_id(
+        self, session: object, *, tenant_id: str, record_id: str
+    ) -> NormalizedRecord | None:
+        _ = session
+        return next(
+            (r for r in self._records if r.tenant_id == tenant_id and r.id == record_id),
+            None,
+        )
+
+    async def get_by_ids(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        record_ids: Sequence[str],
+        connection_id: str | None = None,
+    ) -> Sequence[NormalizedRecord]:
+        _ = session
+        wanted = set(record_ids)
+        return [
+            r
+            for r in self._records
+            if r.tenant_id == tenant_id
+            and r.id in wanted
+            and (connection_id is None or r.connection_id == connection_id)
+        ]
+
+    async def list_by_source(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        source_id: str,
+        connection_id: str | None = None,
+    ) -> list[NormalizedRecord]:
+        _ = session
+        return [
+            r
+            for r in self._records
+            if r.tenant_id == tenant_id
+            and r.source_id == source_id
+            and (connection_id is None or r.connection_id == connection_id)
+        ]
+
+    async def list_latest_by_connection_chunk(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        connection_id: str,
+        after_source_id: str | None = None,
+        limit: int = 200,
+    ) -> list[NormalizedRecord]:
+        _ = (session, after_source_id)
+        return [
+            r
+            for r in self._records
+            if r.tenant_id == tenant_id and r.connection_id == connection_id
+        ][:limit]
+
+    async def find_dest_ids_by_natural_keys(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        connection_id: str,
+        natural_key_field: str,
+        natural_keys: Sequence[str],
+    ) -> dict[str, str]:
+        _ = (session, tenant_id, connection_id, natural_key_field, natural_keys)
+        return {}
+
+    async def list_records(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        connection_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[NormalizedRecord]:
+        _ = session
+        return [
+            r
+            for r in self._records
+            if r.tenant_id == tenant_id
+            and (connection_id is None or r.connection_id == connection_id)
+        ][offset : offset + limit]
+
+    async def get_by_trace_id(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        limit: int | None = None,
+    ) -> list[NormalizedRecord]:
+        _ = session
+        items = [r for r in self._records if r.tenant_id == tenant_id and r.trace_id == trace_id]
+        return items[:limit] if limit is not None else items
 
 
 class InMemoryTieredStorageAdapter(TieredStoragePort):
@@ -52,6 +173,10 @@ async def test_trace_repository_hydrates_upstream_waterfall_with_ordered_lineage
     tenant_session: TenantSession,
 ) -> None:
     tenant_id = "ten_dp_trace_01"
+    await tenant_session.execute(
+        text("SELECT set_config('platform.current_tenant_id', :tid, true)"),
+        {"tid": tenant_id},
+    )
     root_trace_id = "ip_trc_int_root_01"
     child_trace_id = "ip_trc_int_child_01"
 
@@ -60,7 +185,14 @@ async def test_trace_repository_hydrates_upstream_waterfall_with_ordered_lineage
             "s3://ip-payloads/ten_dp_trace_01/inb_01.json": b'{"record_id":"REC-500","quantity":88.2}',
         }
     )
-    uow = create_ip_data_plane_uow(tenant_session, storage=storage)
+    canonical_store: list[NormalizedRecord] = []
+    reader_registry: CanonicalReaderRegistry[CanonicalReaderPort] = CanonicalReaderRegistry()
+    reader_registry.register(_TraceStubCanonicalReader("canonical.record_alpha", canonical_store))
+    uow = create_ip_data_plane_uow(
+        tenant_session,
+        storage=storage,
+        reader_registry=reader_registry,
+    )
 
     # 1. Seed full 5-layer root trace (which fails at L5)
     inb = InboundRecord.create(
@@ -100,7 +232,26 @@ async def test_trace_repository_hydrates_upstream_waterfall_with_ordered_lineage
         trace_id=root_trace_id,
         correlation_id="REC-500",
     )
+    canonical_store.append(nrm)
     await uow.normalized_records.save(nrm)
+    await uow.normalization_ledger.record_entry(
+        NormalizationLedgerEntry.create(
+            tenant_id=tenant_id,
+            replica_record_id=rep.id,
+            replica_version=1,
+            normalizer_id="norm.record_alpha",
+            produced_canonical_refs=(
+                ProducedCanonicalRef(
+                    canonical_type=nrm.canonical_type,
+                    record_id=nrm.id,
+                    source_id=nrm.source_id,
+                ),
+            ),
+            outcome=NormalizationOutcome.NORMALIZED,
+            trace_id=root_trace_id,
+            correlation_id="REC-500",
+        )
+    )
 
     gem = GlobalEntityMap.create(
         tenant_id=tenant_id,
@@ -167,7 +318,7 @@ async def test_trace_repository_hydrates_upstream_waterfall_with_ordered_lineage
     assert child_waterfall.inbound_record.request_headers["Authorization"] == REDACTED_SECRET_VALUE
     assert child_waterfall.inbound_record.request_body == {"record_id": "REC-500", "quantity": 88.2}
     assert len(child_waterfall.replica_records) == 1
-    assert len(child_waterfall.normalized_records) == 1
+    assert len(child_waterfall.canonical_refs) == 1
     assert len(child_waterfall.outbound_records) == 1
     assert child_waterfall.outbound_records[0].id == out_child.id
 
