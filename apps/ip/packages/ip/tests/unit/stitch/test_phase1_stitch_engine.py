@@ -19,20 +19,24 @@ from ip.engine.adapters.outbound.config_sync.ip_stitch_catalog_sink import IpSti
 from ip.engine.adapters.outbound.config_sync.runtime_config_registry import (
     InMemoryIpRuntimeConfigRegistry,
 )
+from ip.engine.adapters.outbound.stitches.delivery_support import (
+    enforce_synced_connection_guards as _enforce_synced_connection_guards,
+)
 from ip.engine.adapters.outbound.stitches.ip_handler_ports_adapter import (
-    _build_safe_target_url,
-    _enforce_synced_connection_guards,
-    _extract_retry_after,
     _NotificationSenderAdapter,
 )
 from ip.engine.adapters.outbound.stitches.ip_handler_registry import IpHandlerRegistry
+from ip.engine.adapters.outbound.stitches.outbound_http_delivery_adapter import (
+    _build_safe_target_url,
+    _extract_retry_after,
+)
 from ip.engine.adapters.outbound.stitches.stitch_catalog_registry import (
     InMemoryStitchCatalogRegistry,
 )
 from ip.engine.adapters.outbound.stitches.sync_port_bridge import (
-    AsyncGemReaderPort,
+    AsyncGemClientPort,
     AsyncHttpClientPort,
-    SyncGemReaderBridge,
+    SyncGemClientBridge,
     SyncHttpClientBridge,
 )
 from ip.engine.application.use_cases.stitch.gem_dependency_coordinator import (
@@ -64,7 +68,7 @@ from ip.engine.ports.outbound.entity_map_repository_port import GlobalEntityMapR
 from ip.engine.ports.outbound.handler_ports import (
     BlobStorage,
     DeliveryResult,
-    GemReader,
+    GemClient,
     HandlerPorts,
     HandlerTag,
     HttpClient,
@@ -145,6 +149,11 @@ class _FakeGemRepo(GlobalEntityMapRepositoryPort):
         self.entries: dict[tuple[str, str, str, str, str], GlobalEntityMap] = {}
 
     async def save(self, entity_map: GlobalEntityMap) -> None:
+        self.entries = {
+            existing_key: existing_val
+            for existing_key, existing_val in self.entries.items()
+            if existing_val.id != entity_map.id
+        }
         key = (
             entity_map.tenant_id,
             str(entity_map.entity_domain),
@@ -249,7 +258,14 @@ class _StubAsyncHttp(AsyncHttpClientPort):
         self._response = response or DeliveryResult(external_id="EXT_BILL_552", status_code=200)
         self._delay = delay
 
-    async def upsert(self, path: str, body: JsonDict) -> DeliveryResult:
+    async def upsert(
+        self,
+        path: str,
+        body: JsonDict,
+        *,
+        response_id_path: str | None = None,
+    ) -> DeliveryResult:
+        _ = response_id_path
         if self._delay > 0:
             await asyncio.sleep(self._delay)
         self.posted.append((path, body))
@@ -260,7 +276,7 @@ class _StubAsyncHttp(AsyncHttpClientPort):
         return DeliveryResult(external_id=None, status_code=202)
 
 
-class _StubAsyncGem(AsyncGemReaderPort):
+class _StubAsyncGem(AsyncGemClientPort):
     def __init__(self, repo: _FakeGemRepo, tenant_id: str, dest_conn: str) -> None:
         self._repo = repo
         self._tenant_id = tenant_id
@@ -272,15 +288,41 @@ class _StubAsyncGem(AsyncGemReaderPort):
         source_id: str,
         *,
         source_connection_id: str = "",
+        dest_connection_id: str = "",
     ) -> str | None:
         rec = await self._repo.get_by_source_and_dest(
             tenant_id=self._tenant_id,
             entity_domain=entity,
             source_connection_id=source_connection_id,
             source_entity_id=source_id,
-            dest_connection_id=self._dest_conn,
+            dest_connection_id=dest_connection_id or self._dest_conn,
         )
         return rec.dest_entity_id if rec is not None else None
+
+    async def link(
+        self,
+        entity: str,
+        source_id: str,
+        dest_id: str,
+        *,
+        source_connection_id: str = "",
+        dest_connection_id: str = "",
+        natural_key: str | None = None,
+        canonical_id: str | None = None,
+    ) -> str:
+        entry = GlobalEntityMap.create(
+            tenant_id=self._tenant_id,
+            trace_id="trc_stub_link",
+            entity_domain=entity,
+            canonical_id=canonical_id or f"ip_norm_{source_id}",
+            source_connection_id=source_connection_id,
+            source_entity_id=source_id,
+            dest_connection_id=dest_connection_id or self._dest_conn,
+            dest_entity_id=dest_id,
+            natural_key=natural_key,
+        )
+        await self._repo.save(entry)
+        return entry.id
 
 
 class _UnusedSftp(SftpClient):
@@ -446,16 +488,16 @@ def test_stitch_idempotency_key_isolates_multiple_stitches_targeting_same_handle
         id="ip_stch_us",
         tenant_id="t1",
         canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.upsert_bill",
-        target_connection_id="ip_conn_us",
+        blueprint_id="erp.upsert_bill",
+        bindings={"destination": ("ip_conn_us",)},
         idempotency_key_field="source_id",
     )
     st_ca = Stitch(
         id="ip_stch_ca",
         tenant_id="t1",
         canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.upsert_bill",
-        target_connection_id="ip_conn_ca",
+        blueprint_id="erp.upsert_bill",
+        bindings={"destination": ("ip_conn_ca",)},
         idempotency_key_field="source_id",
     )
     payload: JsonDict = {"source_id": "INV-900"}
@@ -522,7 +564,7 @@ async def test_ip_handler_registry_maps_non_2xx_delivery_results_to_retry_or_ter
         _ = (scope, payload)
         return HandlerPorts(
             http=SyncHttpClientBridge(_StubAsyncHttp(), loop),
-            gem=SyncGemReaderBridge(_StubAsyncGem(_FakeGemRepo(), "t1", "c1"), loop),
+            gem=SyncGemClientBridge(_StubAsyncGem(_FakeGemRepo(), "t1", "c1"), loop),
             sftp=_UnusedSftp(),
             kafka=_UnusedKafka(),
             blobs=_UnusedStorage(),
@@ -622,7 +664,7 @@ async def test_plain_sync_handlers_auto_link_gem_waking_dependents_atomically() 
         return DeliveryResult(external_id=f"EXT_V_{payload['source_id']}", status_code=200)
 
     def upsert_bill(
-        invoice: _SampleInvoiceDTO, gem: GemReader, http: HttpClient
+        invoice: _SampleInvoiceDTO, gem: GemClient, http: HttpClient
     ) -> DeliveryResult | WaitForGem | RetryLater:
         vendor_id = gem.get_id(
             "vendor",
@@ -656,7 +698,7 @@ async def test_plain_sync_handlers_auto_link_gem_waking_dependents_atomically() 
             http=SyncHttpClientBridge(async_http, loop),
             sftp=_UnusedSftp(),
             kafka=_UnusedKafka(),
-            gem=SyncGemReaderBridge(async_gem, loop),
+            gem=SyncGemClientBridge(async_gem, loop),
             blobs=_UnusedStorage(),
             jobs=_UnusedSpawner(),
             replicas=_UnusedReplica(),
@@ -1016,12 +1058,12 @@ def test_stitch_update_metadata_clears_mapping_spec_id_to_none() -> None:
         id="ip_stch_clear_1",
         tenant_id="t1",
         canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.sync_bill",
+        blueprint_id="erp.sync_bill",
         mapping_spec_id="ip_ms_old",
     )
-    stitch.update_metadata(name="Renamed")
+    stitch.update_activation(name="Renamed")
     assert stitch.mapping_spec_id == "ip_ms_old"
-    stitch.update_metadata(mapping_spec_id=None)
+    stitch.update_activation(mapping_spec_id=None)
     assert stitch.mapping_spec_id is None
 
 
@@ -1035,9 +1077,9 @@ async def test_ip_stitch_catalog_sink_fails_closed_on_corrupted_condition() -> N
         "id": "ip_stch_corrupt",
         "tenant_id": "t1",
         "canonical_event_type": "erp.invoice.upserted",
-        "target_workflow_id": "erp.sync_bill",
+        "blueprint_id": "erp.sync_bill",
         "condition": {"invalid_key": 123},
-        "is_active": True,
+        "status": "ACTIVE",
     }
     corrupt_entity = ConfigEntityRecord(
         entity_type=IpConfigEntityType.STITCH.value,
@@ -1276,7 +1318,7 @@ async def test_ip_handler_registry_maps_value_error_to_validation_rejected() -> 
         _ = (scope, payload)
         return HandlerPorts(
             http=SyncHttpClientBridge(_StubAsyncHttp(), loop),
-            gem=SyncGemReaderBridge(_StubAsyncGem(_FakeGemRepo(), "t1", "c1"), loop),
+            gem=SyncGemClientBridge(_StubAsyncGem(_FakeGemRepo(), "t1", "c1"), loop),
             sftp=_UnusedSftp(),
             kafka=_UnusedKafka(),
             blobs=_UnusedStorage(),
@@ -1309,7 +1351,7 @@ async def test_ip_handler_registry_redacts_secret_keys_from_success_metadata() -
         _ = (scope, payload)
         return HandlerPorts(
             http=SyncHttpClientBridge(_StubAsyncHttp(), loop),
-            gem=SyncGemReaderBridge(_StubAsyncGem(_FakeGemRepo(), "t1", "c1"), loop),
+            gem=SyncGemClientBridge(_StubAsyncGem(_FakeGemRepo(), "t1", "c1"), loop),
             sftp=_UnusedSftp(),
             kafka=_UnusedKafka(),
             blobs=_UnusedStorage(),
@@ -1358,3 +1400,63 @@ def test_resolve_gem_source_connection_id_extracts_payload_fallback() -> None:
         "ip_conn_legacy"
     )
     assert resolve_gem_source_connection_id("", {}) == ""
+
+
+@pytest.mark.asyncio
+async def test_gem_auto_link_promotes_unmatched_l3_source_row_preserving_canonical_id() -> None:
+    gem_repo = _FakeGemRepo()
+    wf_uow = InMemoryWorkflowUnitOfWork()
+    l3_source_gem = GlobalEntityMap.create(
+        tenant_id="t1",
+        trace_id="trc_l3",
+        entity_domain="canonical.record",
+        canonical_id="ip_norm_stable_77",
+        source_connection_id="ip_conn_src",
+        source_entity_id="SRC-77",
+        natural_key="NK-77",
+    )
+    await gem_repo.save(l3_source_gem)
+
+    @asynccontextmanager
+    async def _tx_scope() -> AsyncIterator[GemWorkflowTransactionScope]:
+        yield _InMemoryGemTxScope(wf_uow, gem_repo)
+
+    coordinator = GemDependencyCoordinator(
+        tx_scope_factory=_tx_scope,
+        match_resolver=ResolveMatchConditionsUseCase(
+            uow_factory=lambda: wf_uow,
+            definition_registry=InMemoryWorkflowDefinitionRegistry(),
+            step_scheduler=WorkflowStepSchedulerService(),
+        ),
+        entity_map_repo_from_uow=lambda _uow: gem_repo,
+    )
+    scope = HandlerExecutionScope(
+        tenant_id="t1",
+        run_id="wf_run_1",
+        step_run_id="wf_step_1",
+        handler_id="ip.deliver_mapped_record",
+        trace_id="trc_l5",
+        resource_scope_id="ip_conn_dest",
+        tags=(HandlerTag.GEM_LINK.value,),
+    )
+
+    res = await coordinator.on_completed_in_uow(
+        uow=wf_uow,
+        scope=scope,
+        completed=HandlerCompleted(output={}, external_id="DEST-77"),
+        input_payload={
+            "canonical_type": "canonical.record",
+            "source_connection_id": "ip_conn_src",
+            "source_id": "SRC-77",
+        },
+        now=datetime.now(UTC),
+    )
+
+    assert res.is_ok
+    assert len(gem_repo.entries) == 1
+    promoted = next(iter(gem_repo.entries.values()))
+    assert promoted.id == l3_source_gem.id
+    assert promoted.canonical_id == "ip_norm_stable_77"
+    assert promoted.natural_key == "NK-77"
+    assert promoted.dest_connection_id == "ip_conn_dest"
+    assert promoted.dest_entity_id == "DEST-77"

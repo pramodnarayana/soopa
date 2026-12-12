@@ -90,6 +90,8 @@ class GlobalEntityMapRepositoryPort(Protocol):
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        limit: int | None = None,
     ) -> Sequence[GlobalEntityMap]:
-        """Resolves all GlobalEntityMap entries created or updated under a trace ID."""
+        """Resolves GlobalEntityMap entries created or updated under a trace ID."""
         ...

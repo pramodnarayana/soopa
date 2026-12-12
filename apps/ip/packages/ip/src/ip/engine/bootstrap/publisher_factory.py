@@ -27,11 +27,13 @@ IP_ORCHESTRATOR_DP_EVENT_TYPES: tuple[str, ...] = (
     IpEventType.FEEDER_OUTAGE_DETECTED.value,
     IpEventType.GEM_MAPPING_RESOLVED.value,
     IpEventType.STREAM_BACKFILL_REQUESTED.value,
+    IpEventType.GENERATION_COMPLETED.value,
 )
 
 IP_DELIVERY_DP_EVENT_TYPES: tuple[str, ...] = (
     IpEventType.OUTBOUND_RECORD_CREATED.value,
     IpEventType.FETCH_RECORD_REQUESTED.value,
+    IpEventType.SYNC_RUN_REQUESTED.value,
 )
 
 
@@ -113,15 +115,18 @@ def build_ip_cp_outbox_router(
     notification_publisher: OutboxPublisherPort,
     events_topic_publisher: OutboxPublisherPort,
 ) -> EventTypeOutboxRouter:
-    """Assembles the Two-Lane EventTypeOutboxRouter for IP Control Plane (`ip.outbox`)."""
+    """Assembles the EventTypeOutboxRouter for IP Control Plane (`ip.outbox`).
+
+    Data Plane execution events (`GENERATION_COMPLETED`, `SYNC_RUN_REQUESTED`) are exclusively
+    emitted and routed in Tenant Data Plane (`public.ip_outbox`), never from Control Plane.
+    """
+    _ = (
+        orchestrator_realtime_publisher,
+        orchestrator_bulk_publisher,
+        delivery_realtime_publisher,
+        delivery_bulk_publisher,
+    )
     routes: dict[RouteKey, OutboxPublisherPort] = {
-        (
-            IpEventType.GENERATION_COMPLETED,
-            EventProcessingLane.REALTIME,
-        ): orchestrator_realtime_publisher,
-        (IpEventType.GENERATION_COMPLETED, EventProcessingLane.BULK): orchestrator_bulk_publisher,
-        (IpEventType.SYNC_RUN_REQUESTED, EventProcessingLane.REALTIME): delivery_realtime_publisher,
-        (IpEventType.SYNC_RUN_REQUESTED, EventProcessingLane.BULK): delivery_bulk_publisher,
         NOTIFICATION_TRIGGERED_EVENT_TYPE: notification_publisher,
     }
     return EventTypeOutboxRouter(
@@ -217,6 +222,22 @@ def build_ip_dp_outbox_router(
             IpEventType.STREAM_BACKFILL_REQUESTED,
             EventProcessingLane.BULK,
         ): orchestrator_bulk_publisher,
+        (
+            IpEventType.GENERATION_COMPLETED,
+            EventProcessingLane.REALTIME,
+        ): orchestrator_realtime_publisher,
+        (
+            IpEventType.GENERATION_COMPLETED,
+            EventProcessingLane.BULK,
+        ): orchestrator_bulk_publisher,
+        (
+            IpEventType.SYNC_RUN_REQUESTED,
+            EventProcessingLane.REALTIME,
+        ): delivery_realtime_publisher,
+        (
+            IpEventType.SYNC_RUN_REQUESTED,
+            EventProcessingLane.BULK,
+        ): delivery_bulk_publisher,
         NOTIFICATION_TRIGGERED_EVENT_TYPE: notification_publisher,
     }
     return EventTypeOutboxRouter(

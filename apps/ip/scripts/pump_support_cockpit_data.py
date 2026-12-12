@@ -5,16 +5,16 @@ Idempotently pumps rich, enterprise-grade test data across:
    - Connections (Shopify, SAP S/4HANA, Oracle MDM, Acme API)
    - Connection Entities (orders, invoices, interval_readings)
    - Connection Policies (rate limits, concurrency windows)
-   - Sync Runs (completed incremental syncs with telemetry)
    - Mapping Specs (Shopify Invoices to SAP BAPI)
    - Stitches (Shopify to SAP, AMI Interval Settlement, Partner EDI)
    - Stitch Task Configs (DAG node execution policies)
    - Transformations (Active & Shadow versions)
 
 2. Data Plane transactional records in ip_shard (public schema):
+   - Sync Runs & Stream Sync State (Data Plane pull sync history & watermarks)
    - Inbound Records (Layer 1 raw wire payloads)
    - Replica Records (Layer 2 parsed JSON replicas with versioning)
-   - Normalized Records (Layer 3 universal canonical index)
+   - Typed L3 Canonical Domain Tables (e.g. mdm_meter_readings, mdm_billing_readings)
    - Global Entity Map (Layer 4 identity crosswalk between Shopify and SAP)
    - Outbound Records (Layer 5 egress records with failed 503 transient error and replay)
    - Trace Events (Full audit timeline from received to delivery failure and replay)
@@ -273,22 +273,21 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
             ),
         ]
 
-        for ent_id, c_id, s_name, sync_mode, sched, cnt, pk, cursor in entities:
+        for ent_id, c_id, s_name, sync_mode, sched, _cnt, pk, cursor in entities:
             await conn.execute(
                 """
                 INSERT INTO ip.connection_entities (
                     id, tenant_id, connection_id, stream_name, sync_mode,
                     schedule, sync_from, is_enabled, primary_key, fields_schema,
-                    cursor_field, cursor_value, records_synced_count, last_synced_at,
-                    created_at, updated_at
+                    cursor_field, created_at, updated_at
                 )
                 VALUES (
                     $1, $2, $3, $4, $5, $6, 'all', true, $7::jsonb, '[]'::jsonb,
-                    $8, '2026-11-23T11:00:00Z', $9, $10, $10, $10
+                    $8, $9, $9
                 )
                 ON CONFLICT (tenant_id, connection_id, stream_name) DO UPDATE SET
-                    records_synced_count = EXCLUDED.records_synced_count,
-                    last_synced_at = EXCLUDED.last_synced_at,
+                    sync_mode = EXCLUDED.sync_mode,
+                    schedule = EXCLUDED.schedule,
                     updated_at = EXCLUDED.updated_at;
                 """,
                 ent_id,
@@ -299,14 +298,68 @@ async def _seed_connection_entities(conn: asyncpg.Connection, now: datetime) -> 
                 sched,
                 json.dumps(pk),
                 cursor,
-                cnt,
                 now,
             )
         logger.info("control_plane_connection_entities_seeded", tenant_id=t_id, count=len(entities))
 
 
+async def _bind_tenant_rls(conn: asyncpg.Connection, tenant_id: str) -> None:
+    await conn.execute("SELECT set_config('platform.current_tenant_id', $1, false)", tenant_id)
+
+
+async def _seed_stream_sync_states(conn: asyncpg.Connection, now: datetime) -> None:
+    for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
+        shopify_conn = (
+            "conn_shopify_source_01"
+            if t_id == ACTIVE_TENANT_ID
+            else f"conn_shopify_source_01_{t_id[:8]}"
+        )
+        oracle_conn = (
+            "conn_oracle_mdm_01" if t_id == ACTIVE_TENANT_ID else f"conn_oracle_mdm_01_{t_id[:8]}"
+        )
+        acme_conn = (
+            "conn_acme_source_01" if t_id == ACTIVE_TENANT_ID else f"conn_acme_source_01_{t_id[:8]}"
+        )
+        states = [
+            (f"strm_orders_{t_id[:8]}", shopify_conn, "orders", 148200, 12),
+            (f"strm_invoices_{t_id[:8]}", shopify_conn, "invoices", 84350, 14),
+            (f"strm_customers_{t_id[:8]}", shopify_conn, "customers", 52100, 8),
+            (f"strm_intervals_{t_id[:8]}", oracle_conn, "interval_readings", 2450000, 20),
+            (f"strm_shipments_{t_id[:8]}", acme_conn, "shipment_loads", 18400, 6),
+        ]
+        for st_id, c_id, s_name, cnt, gen in states:
+            await conn.execute(
+                """
+                INSERT INTO public.stream_sync_state (
+                    id, tenant_id, connection_id, stream_name, cursor_value,
+                    records_synced_count, latest_generation_id, last_synced_at,
+                    consecutive_failures, updated_at
+                )
+                VALUES (
+                    $1, $2, $3, $4, '2026-11-23T11:00:00Z',
+                    $5, $6, $7, 0, $7
+                )
+                ON CONFLICT (tenant_id, connection_id, stream_name) DO UPDATE SET
+                    records_synced_count = EXCLUDED.records_synced_count,
+                    latest_generation_id = EXCLUDED.latest_generation_id,
+                    last_synced_at = EXCLUDED.last_synced_at,
+                    updated_at = EXCLUDED.updated_at;
+                """,
+                st_id,
+                t_id,
+                c_id,
+                s_name,
+                cnt,
+                gen,
+                now,
+            )
+        logger.info("data_plane_stream_sync_states_seeded", tenant_id=t_id, count=len(states))
+
+
 async def _seed_sync_runs(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         shopify_conn = (
             "conn_shopify_source_01"
             if t_id == ACTIVE_TENANT_ID
@@ -339,21 +392,22 @@ async def _seed_sync_runs(conn: asyncpg.Connection, now: datetime) -> None:
         for run_id, c_id, stream, kind, gen, status, rec_cnt, byte_cnt, trc in sync_runs:
             await conn.execute(
                 """
-                INSERT INTO ip.sync_runs (
+                INSERT INTO public.sync_runs (
                     id, tenant_id, connection_id, stream, kind, generation_id,
                     status, start_checkpoint, end_checkpoint, pages_synced,
                     records_synced, bytes_synced, retries_count, trace_id,
-                    started_at, finished_at, created_at
+                    started_at, finished_at, created_at, updated_at
                 )
                 VALUES (
                     $1, $2, $3, $4, $5, $6, $7,
                     '2026-11-23T10:00:00Z', '2026-11-23T11:00:00Z', 4,
                     $8, $9, 0, $10,
-                    $11, $11, $11
+                    $11, $11, $11, $11
                 )
                 ON CONFLICT (id) DO UPDATE SET
                     records_synced = EXCLUDED.records_synced,
-                    bytes_synced = EXCLUDED.bytes_synced;
+                    bytes_synced = EXCLUDED.bytes_synced,
+                    updated_at = EXCLUDED.updated_at;
                 """,
                 run_id,
                 t_id,
@@ -367,7 +421,7 @@ async def _seed_sync_runs(conn: asyncpg.Connection, now: datetime) -> None:
                 trc,
                 now - timedelta(minutes=15),
             )
-        logger.info("control_plane_sync_runs_seeded", tenant_id=t_id, count=len(sync_runs))
+        logger.info("data_plane_sync_runs_seeded", tenant_id=t_id, count=len(sync_runs))
 
 
 async def _seed_mapping_specs(conn: asyncpg.Connection, now: datetime) -> None:
@@ -446,43 +500,44 @@ async def _seed_stitches_and_configs(conn: asyncpg.Connection, now: datetime) ->
             (
                 f"stc_ami_interval_settlement_{t_id[:8]}",
                 "canonical.device.telemetry.reading",
-                "energy.meter_reading_erp_sync_stitch",
+                "energy.sync_meter_reading_erp",
                 "AMI 15-Minute Interval Settlement & Billing",
                 "Aggregates 96-window interval readings, reconciles TOU tariff blocks, and pushes settlement rollups.",
                 None,
             ),
             (
                 f"stc_partner_edi_sync_{t_id[:8]}",
-                "canonical.order.v1",
-                "tms.load_tender_erp_sync_stitch",
+                "TMS_LOAD",
+                "tms.load_tender_erp_sync",
                 "B2B Partner EDI 850 Order Sync",
                 "Translates incoming purchase orders into standard carrier transport tenders.",
                 None,
             ),
         ]
-        for s_id, event_type, wf_id, name, desc, m_id in stitches:
+        for s_id, event_type, blueprint_id, name, desc, m_id in stitches:
             await conn.execute(
                 """
                 INSERT INTO ip.stitches (
-                    id, tenant_id, canonical_event_type, target_workflow_id,
+                    id, tenant_id, blueprint_id, canonical_event_type, status,
                     name, description, mapping_spec_id, condition,
-                    is_active, created_at, updated_at
+                    created_at, updated_at
                 )
                 VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, NULL, true, $8, $8
+                    $1, $2, $3, $4, 'ACTIVE', $5, $6, $7, NULL, $8, $8
                 )
                 ON CONFLICT (id, tenant_id) DO UPDATE SET
                     name = EXCLUDED.name,
                     description = EXCLUDED.description,
                     mapping_spec_id = EXCLUDED.mapping_spec_id,
-                    target_workflow_id = EXCLUDED.target_workflow_id,
-                    is_active = true,
+                    blueprint_id = EXCLUDED.blueprint_id,
+                    canonical_event_type = EXCLUDED.canonical_event_type,
+                    status = 'ACTIVE',
                     updated_at = EXCLUDED.updated_at;
                 """,
                 s_id,
                 t_id,
+                blueprint_id,
                 event_type,
-                wf_id,
                 name,
                 desc,
                 m_id,
@@ -499,7 +554,6 @@ async def pump_global_control_plane(conn: asyncpg.Connection) -> None:
     await _seed_tenants_and_shards(conn, naive_now)
     await _seed_connections(conn, now)
     await _seed_connection_entities(conn, now)
-    await _seed_sync_runs(conn, now)
     await _seed_mapping_specs(conn, now)
     await _seed_stitches_and_configs(conn, now)
     logger.info("control_plane_seeding_completed")
@@ -507,20 +561,32 @@ async def pump_global_control_plane(conn: asyncpg.Connection) -> None:
 
 async def _cleanup_tenant_data(conn: asyncpg.Connection) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         await conn.execute("DELETE FROM public.ip_batch_manifests WHERE tenant_id = $1", t_id)
         await conn.execute("DELETE FROM public.workflow_step_runs WHERE tenant_id = $1", t_id)
         await conn.execute("DELETE FROM public.workflow_runs WHERE tenant_id = $1", t_id)
         await conn.execute("DELETE FROM public.ip_trace_events WHERE tenant_id = $1", t_id)
         await conn.execute("DELETE FROM public.outbound_records WHERE tenant_id = $1", t_id)
+        await conn.execute(
+            "DELETE FROM public.ip_stitch_routing_decisions WHERE tenant_id = $1", t_id
+        )
+        await conn.execute("DELETE FROM public.normalization_rejections WHERE tenant_id = $1", t_id)
+        await conn.execute("DELETE FROM public.normalization_ledger WHERE tenant_id = $1", t_id)
         await conn.execute("DELETE FROM public.global_entity_map WHERE tenant_id = $1", t_id)
-        await conn.execute("DELETE FROM public.normalized_records WHERE tenant_id = $1", t_id)
         await conn.execute("DELETE FROM public.replica_records WHERE tenant_id = $1", t_id)
         await conn.execute("DELETE FROM public.inbound_records WHERE tenant_id = $1", t_id)
+        await conn.execute("DELETE FROM public.sync_runs WHERE tenant_id = $1", t_id)
+        await conn.execute("DELETE FROM public.stream_sync_state WHERE tenant_id = $1", t_id)
+        if await conn.fetchval("SELECT to_regclass('public.mdm_meter_readings')") is not None:
+            await conn.execute("DELETE FROM public.mdm_meter_readings WHERE tenant_id = $1", t_id)
+        if await conn.fetchval("SELECT to_regclass('public.tms_loads')") is not None:
+            await conn.execute("DELETE FROM public.tms_loads WHERE tenant_id = $1", t_id)
         logger.info("data_plane_tenant_cleaned", tenant_id=t_id)
 
 
 async def _seed_inbound_records(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         shopify_conn = (
             "conn_shopify_source_01"
             if t_id == ACTIVE_TENANT_ID
@@ -809,6 +875,7 @@ async def _seed_inbound_records(conn: asyncpg.Connection, now: datetime) -> None
 
 async def _seed_replica_records(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         shopify_conn = (
             "conn_shopify_source_01"
             if t_id == ACTIVE_TENANT_ID
@@ -1024,283 +1091,104 @@ async def _seed_replica_records(conn: asyncpg.Connection, now: datetime) -> None
         logger.info("data_plane_replica_records_seeded", tenant_id=t_id, count=len(replica_records))
 
 
-async def _seed_normalized_records(conn: asyncpg.Connection, now: datetime) -> None:
+async def _seed_normalization_ledger(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
-        shopify_conn = (
-            "conn_shopify_source_01"
-            if t_id == ACTIVE_TENANT_ID
-            else f"conn_shopify_source_01_{t_id[:8]}"
-        )
-        oracle_conn = (
-            "conn_oracle_mdm_01" if t_id == ACTIVE_TENANT_ID else f"conn_oracle_mdm_01_{t_id[:8]}"
-        )
-        acme_conn = (
-            "conn_acme_source_01" if t_id == ACTIVE_TENANT_ID else f"conn_acme_source_01_{t_id[:8]}"
-        )
-        normalized_records = [
-            # Invoices (Shopify)
+        await _bind_tenant_rls(conn, t_id)
+        ledger_rows = [
             (
-                f"nrm_inv_99882_{t_id[:8]}",
-                shopify_conn,
+                f"nldg_inv_99882_{t_id[:8]}",
+                f"rep_inv_99882_{t_id[:8]}",
+                "norm.invoice",
                 "canonical.invoice.v1",
+                f"ip_norm_inv_99882_{t_id[:8]}",
                 "INV-99882",
-                json.dumps(
-                    {
-                        "invoiceNumber": "INV-99882",
-                        "orderNumber": "ORD-7719",
-                        "currency": "USD",
-                        "subtotal": 1450.00,
-                        "tax": 0.00,
-                        "total": 1450.00,
-                        "customerRef": "CUST-8841",
-                        "customerName": "Acme Industrial Technologies",
-                        "customerEmail": "billing@acmeindustrial.com",
-                        "issueDate": (now - timedelta(days=3)).strftime("%Y-%m-%d"),
-                        "dueDate": (now + timedelta(days=27)).strftime("%Y-%m-%d"),
-                        "paymentTerms": "Net 30",
-                        "status": "APPROVED",
-                        "itemCount": 2,
-                        "items": [
-                            {
-                                "sku": "HW-SENS-01",
-                                "description": "Industrial Smart Telemetry Sensor Module",
-                                "quantity": 2,
-                                "unitPrice": 600.00,
-                                "total": 1200.00,
-                            },
-                            {
-                                "sku": "SRV-CALIB",
-                                "description": "Precision Factory Calibration & Certification",
-                                "quantity": 1,
-                                "unitPrice": 250.00,
-                                "total": 250.00,
-                            },
-                        ],
-                    }
-                ),
                 "trc_inv_99882_err",
                 "INV-99882",
                 now - timedelta(minutes=29),
             ),
             (
-                f"nrm_inv_99881_{t_id[:8]}",
-                shopify_conn,
+                f"nldg_inv_99881_{t_id[:8]}",
+                f"rep_inv_99881_{t_id[:8]}",
+                "norm.invoice",
                 "canonical.invoice.v1",
+                f"ip_norm_inv_99881_{t_id[:8]}",
                 "INV-99881",
-                json.dumps(
-                    {
-                        "invoiceNumber": "INV-99881",
-                        "orderNumber": "ORD-7718",
-                        "currency": "USD",
-                        "subtotal": 850.00,
-                        "tax": 0.00,
-                        "total": 850.00,
-                        "customerRef": "CUST-1022",
-                        "customerName": "Global Energy Grid Ltd",
-                        "customerEmail": "invoices@globalenergygrid.com",
-                        "issueDate": (now - timedelta(days=4)).strftime("%Y-%m-%d"),
-                        "dueDate": (now + timedelta(days=26)).strftime("%Y-%m-%d"),
-                        "paymentTerms": "Net 30",
-                        "status": "APPROVED",
-                        "itemCount": 1,
-                        "items": [
-                            {
-                                "sku": "SUB-SAAS-ENT",
-                                "description": "Enterprise Telemetry Stream Processing (Monthly)",
-                                "quantity": 1,
-                                "unitPrice": 850.00,
-                                "total": 850.00,
-                            },
-                        ],
-                    }
-                ),
                 "trc_inv_99881_ok",
                 "INV-99881",
                 now - timedelta(minutes=44),
             ),
-            # Orders (Shopify)
             (
-                f"nrm_ord_7719_{t_id[:8]}",
-                shopify_conn,
+                f"nldg_ord_7719_{t_id[:8]}",
+                f"rep_ord_7719_{t_id[:8]}",
+                "norm.order",
                 "canonical.order.v1",
+                f"ip_norm_ord_7719_{t_id[:8]}",
                 "ORD-7719",
-                json.dumps(
-                    {
-                        "orderNumber": "ORD-7719",
-                        "customerRef": "CUST-8841",
-                        "customer": "Atlas Logistics Corp",
-                        "email": "orders@atlaslogistics.com",
-                        "total": 3450.00,
-                        "currency": "USD",
-                        "financial_status": "PAID",
-                        "fulfillment_status": "UNFULFILLED",
-                        "line_items_count": 3,
-                    }
-                ),
                 "trc_ord_7719_ok",
                 "ORD-7719",
-                now - timedelta(minutes=35),
+                now - timedelta(minutes=80),
             ),
             (
-                f"nrm_ord_7720_{t_id[:8]}",
-                shopify_conn,
-                "canonical.order.v1",
-                "ORD-7720",
-                json.dumps(
-                    {
-                        "orderNumber": "ORD-7720",
-                        "customerRef": "CUST-1022",
-                        "customer": "Summit Global Trade",
-                        "email": "billing@summitglobal.org",
-                        "total": 1820.50,
-                        "currency": "USD",
-                        "financial_status": "PAID",
-                        "fulfillment_status": "FULFILLED",
-                        "line_items_count": 2,
-                    }
-                ),
-                "trc_ord_7720_ok",
-                "ORD-7720",
-                now - timedelta(minutes=50),
-            ),
-            (
-                f"nrm_ord_7721_{t_id[:8]}",
-                shopify_conn,
-                "canonical.order.v1",
-                "ORD-7721",
-                json.dumps(
-                    {
-                        "orderNumber": "ORD-7721",
-                        "customerRef": "CUST-9904",
-                        "customer": "Meridian Dynamics",
-                        "email": "procurement@meridian.io",
-                        "total": 490.00,
-                        "currency": "USD",
-                        "financial_status": "PENDING",
-                        "fulfillment_status": "UNFULFILLED",
-                        "line_items_count": 1,
-                    }
-                ),
-                "trc_ord_7721_err",
-                "ORD-7721",
-                now - timedelta(minutes=65),
-            ),
-            # Interval Readings (Oracle MDM)
-            (
-                f"nrm_read_1001_{t_id[:8]}",
-                oracle_conn,
-                "canonical.energy.interval_reading.v1",
-                "READ-MTR-1001",
-                json.dumps(
-                    {
-                        "meter_id": "MTR-GLK-9901",
-                        "reading_value": 48.75,
-                        "uom": "kWh",
-                        "interval_start": "2026-11-23T11:00:00Z",
-                        "interval_end": "2026-11-23T11:15:00Z",
-                        "quality": "ACTUAL",
-                        "settlement_status": "SETTLED",
-                    }
-                ),
-                "trc_read_1001_ok",
-                "READ-MTR-1001",
-                now - timedelta(minutes=15),
-            ),
-            (
-                f"nrm_read_1002_{t_id[:8]}",
-                oracle_conn,
-                "canonical.energy.interval_reading.v1",
-                "READ-MTR-1002",
-                json.dumps(
-                    {
-                        "meter_id": "MTR-GLK-9902",
-                        "reading_value": 62.10,
-                        "uom": "kWh",
-                        "interval_start": "2026-11-23T11:00:00Z",
-                        "interval_end": "2026-11-23T11:15:00Z",
-                        "quality": "ACTUAL",
-                        "settlement_status": "SETTLED",
-                    }
-                ),
-                "trc_read_1002_ok",
-                "READ-MTR-1002",
-                now - timedelta(minutes=15),
-            ),
-            # Shipment Loads (Acme TMS)
-            (
-                f"nrm_load_4401_{t_id[:8]}",
-                acme_conn,
-                "canonical.tms.shipment_load.v1",
-                "LOAD-4401",
-                json.dumps(
-                    {
-                        "tender_id": "TND-88201",
-                        "load_id": "LOAD-4401",
-                        "origin_city": "Chicago, IL",
-                        "destination_city": "Atlanta, GA",
-                        "carrier": "Schneider Freight",
-                        "equipment_type": "53FT_DRY_VAN",
-                        "weight_lbs": 38400,
-                        "status": "DISPATCHED",
-                    }
-                ),
-                "trc_load_4401_ok",
-                "LOAD-4401",
-                now - timedelta(minutes=20),
-            ),
-            (
-                f"nrm_load_4402_{t_id[:8]}",
-                acme_conn,
-                "canonical.tms.shipment_load.v1",
+                f"nldg_load_4402_{t_id[:8]}",
+                f"rep_load_4402_{t_id[:8]}",
+                "tms.mercury_gate_load",
+                "TMS_LOAD",
+                f"ip_tmsl_4402_{t_id[:8]}",
                 "LOAD-4402",
-                json.dumps(
-                    {
-                        "tender_id": "TND-88202",
-                        "load_id": "LOAD-4402",
-                        "origin_city": "Dallas, TX",
-                        "destination_city": "Denver, CO",
-                        "carrier": "Swift Logistics",
-                        "equipment_type": "REEFER",
-                        "weight_lbs": 42100,
-                        "status": "DELIVERED",
-                    }
-                ),
                 "trc_load_4402_err",
                 "LOAD-4402",
                 now - timedelta(minutes=55),
             ),
         ]
-
-        for nrm_id, c_id, can_type, src_id, c_data, trc, corr, norm_at in normalized_records:
+        for (
+            ledger_id,
+            rep_id,
+            normalizer_id,
+            canonical_type,
+            record_id,
+            source_id,
+            trc,
+            corr,
+            created_at,
+        ) in ledger_rows:
+            produced_refs = json.dumps(
+                [
+                    {
+                        "canonical_type": canonical_type,
+                        "record_id": record_id,
+                        "source_id": source_id,
+                    }
+                ]
+            )
             await conn.execute(
                 """
-                INSERT INTO public.normalized_records (
-                    id, tenant_id, connection_id, canonical_type, source_id,
-                    canonical_data, normalized_at, trace_id, correlation_id,
-                    parent_trace_id, original_trace_id, replay_count
+                INSERT INTO public.normalization_ledger (
+                    id, tenant_id, replica_record_id, replica_version, normalizer_id,
+                    produced_canonical_refs, outcome, trace_id, correlation_id, created_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, NULL, $8, 0)
-                ON CONFLICT (id) DO UPDATE SET
-                    canonical_data = EXCLUDED.canonical_data,
-                    normalized_at = EXCLUDED.normalized_at;
+                VALUES ($1, $2, $3, 1, $4, $5::jsonb, 'NORMALIZED', $6, $7, $8)
+                ON CONFLICT (tenant_id, replica_record_id, replica_version, normalizer_id, trace_id)
+                DO UPDATE SET
+                    produced_canonical_refs = EXCLUDED.produced_canonical_refs,
+                    outcome = EXCLUDED.outcome;
                 """,
-                nrm_id,
+                ledger_id,
                 t_id,
-                c_id,
-                can_type,
-                src_id,
-                c_data,
-                norm_at,
+                rep_id,
+                normalizer_id,
+                produced_refs,
                 trc,
                 corr,
+                created_at,
             )
         logger.info(
-            "data_plane_normalized_records_seeded", tenant_id=t_id, count=len(normalized_records)
+            "data_plane_normalization_ledger_seeded", tenant_id=t_id, count=len(ledger_rows)
         )
 
 
 async def _seed_gem_records(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         shopify_conn = (
             "conn_shopify_source_01"
             if t_id == ACTIVE_TENANT_ID
@@ -1443,6 +1331,7 @@ async def _seed_gem_records(conn: asyncpg.Connection, now: datetime) -> None:
 
 async def _seed_outbound_records(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         sap_conn = (
             "conn_sap_dest_01" if t_id == ACTIVE_TENANT_ID else f"conn_sap_dest_01_{t_id[:8]}"
         )
@@ -1739,7 +1628,7 @@ async def _seed_outbound_records(conn: asyncpg.Connection, now: datetime) -> Non
                 30020,
                 1,
                 "FAILED",
-                "TIMEOUT",
+                "TRANSIENT",
                 60,
                 "504 Gateway Timeout: SAP Sales Order service did not respond within 30000ms",
                 now - timedelta(minutes=64),
@@ -1775,7 +1664,7 @@ async def _seed_outbound_records(conn: asyncpg.Connection, now: datetime) -> Non
                 210,
                 1,
                 "FAILED",
-                "FATAL",
+                "TERMINAL",
                 None,
                 "500 Internal Server Error: SAP TM Carrier validation failed for Swift Logistics",
                 now - timedelta(minutes=54),
@@ -1876,8 +1765,20 @@ async def _seed_outbound_records(conn: asyncpg.Connection, now: datetime) -> Non
         )
 
 
+_CANONICAL_TRACE_EVENT_TYPES: dict[str, str] = {
+    "RECEIVED": "INGEST_RECEIVED",
+    "REPLICATED": "REPLICA_CREATED",
+    "GEM_MAPPED": "GEM_CONFIRMED",
+    "DELIVERY_ATTEMPTED": "DISPATCH_PENDING",
+    "DELIVERY_FAILED": "DISPATCH_FAILED",
+    "REPLAY_REQUESTED": "REPLAY_TRIGGERED",
+    "DELIVERED": "DISPATCH_DELIVERED",
+}
+
+
 async def _seed_trace_events(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         trace_events = [
             (
                 f"tev_01_{t_id[:8]}",
@@ -2278,14 +2179,15 @@ async def _seed_trace_events(conn: asyncpg.Connection, now: datetime) -> None:
                 "IP_OUTBOUND_DISPATCHER",
                 {
                     "status_code": 500,
-                    "failure_category": "FATAL",
+                    "failure_category": "TERMINAL",
                     "error": "500 Internal Server Error: SAP TM Carrier validation failed for Swift Logistics",
                 },
                 now - timedelta(minutes=53, seconds=45),
             ),
         ]
 
-        for tev_id, trc, corr, evt_type, actor, meta, ts in trace_events:
+        for tev_id, trc, corr, raw_evt_type, actor, meta, ts in trace_events:
+            evt_type = _CANONICAL_TRACE_EVENT_TYPES.get(raw_evt_type, raw_evt_type)
             await conn.execute(
                 """
                 INSERT INTO public.ip_trace_events (
@@ -2311,6 +2213,7 @@ async def _seed_trace_events(conn: asyncpg.Connection, now: datetime) -> None:
 
 async def _seed_workflow_runs(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         wf_runs = [
             (
                 f"run_inv_99882_{t_id[:8]}",
@@ -2531,6 +2434,7 @@ async def _seed_workflow_runs(conn: asyncpg.Connection, now: datetime) -> None:
 
 async def _seed_batch_manifests(conn: asyncpg.Connection, now: datetime) -> None:
     for t_id in TARGET_TENANTS:
+        await _bind_tenant_rls(conn, t_id)
         oracle_conn = (
             "conn_oracle_mdm_01" if t_id == ACTIVE_TENANT_ID else f"conn_oracle_mdm_01_{t_id[:8]}"
         )
@@ -2675,17 +2579,22 @@ async def _seed_batch_manifests(conn: asyncpg.Connection, now: datetime) -> None
 
 async def pump_tenant_data_plane(conn: asyncpg.Connection) -> None:
     logger.info("data_plane_seeding_started")
-    await _cleanup_tenant_data(conn)
-    now = datetime(2026, 11, 23, 12, 0, 0, tzinfo=UTC)
+    try:
+        await _cleanup_tenant_data(conn)
+        now = datetime(2026, 11, 23, 12, 0, 0, tzinfo=UTC)
 
-    await _seed_inbound_records(conn, now)
-    await _seed_replica_records(conn, now)
-    await _seed_normalized_records(conn, now)
-    await _seed_gem_records(conn, now)
-    await _seed_outbound_records(conn, now)
-    await _seed_trace_events(conn, now)
-    await _seed_workflow_runs(conn, now)
-    await _seed_batch_manifests(conn, now)
+        await _seed_stream_sync_states(conn, now)
+        await _seed_sync_runs(conn, now)
+        await _seed_inbound_records(conn, now)
+        await _seed_replica_records(conn, now)
+        await _seed_normalization_ledger(conn, now)
+        await _seed_gem_records(conn, now)
+        await _seed_outbound_records(conn, now)
+        await _seed_trace_events(conn, now)
+        await _seed_workflow_runs(conn, now)
+        await _seed_batch_manifests(conn, now)
+    finally:
+        await conn.execute("SELECT set_config('platform.current_tenant_id', '', false)")
     logger.info("data_plane_seeding_completed")
 
 

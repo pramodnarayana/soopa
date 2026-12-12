@@ -258,7 +258,7 @@ def test_derive_overall_status_maps_in_flight_outbound_record_to_pending() -> No
     status = GetIpTraceUseCase.derive_overall_status(
         outbound_records=[in_flight_record],
         normalization_rejections=[],
-        normalized_records=[],
+        canonical_refs=[],
         replica_rejections=[],
         replica_records=[],
         inbound_record=None,
@@ -278,7 +278,7 @@ def test_derive_overall_status_maps_failed_stitch_routing_decision_to_failed() -
     status = GetIpTraceUseCase.derive_overall_status(
         outbound_records=[],
         normalization_rejections=[],
-        normalized_records=[],
+        canonical_refs=[],
         replica_rejections=[],
         replica_records=[],
         inbound_record=None,

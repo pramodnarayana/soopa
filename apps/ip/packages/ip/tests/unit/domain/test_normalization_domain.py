@@ -22,6 +22,7 @@ from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
     PendingReferenceEntry,
+    ProducedCanonicalRef,
 )
 from ip.engine.domain.trace.enums import IpTraceEventType
 from seedwork.domain.types import JsonDict
@@ -131,12 +132,17 @@ def test_quality_rule_evaluation() -> None:
 
 
 def test_normalization_ledger_entry_factory() -> None:
+    ref = ProducedCanonicalRef(
+        canonical_type="canonical.record_alpha",
+        record_id="ip_rec_1",
+        source_id="rec_1",
+    )
     entry = NormalizationLedgerEntry.create(
         tenant_id="tenant_123",
         replica_record_id="rep_999",
         replica_version=2,
         normalizer_id="synthetic.record_alpha",
-        produced_canonical_refs=(("canonical.record_alpha", "rec_1"),),
+        produced_canonical_refs=(ref,),
         outcome=NormalizationOutcome.NORMALIZED,
         trace_id="trc_abc",
         correlation_id="corr_xyz",
@@ -145,7 +151,7 @@ def test_normalization_ledger_entry_factory() -> None:
     assert entry.replica_record_id == "rep_999"
     assert entry.replica_version == 2
     assert entry.normalizer_id == "synthetic.record_alpha"
-    assert entry.produced_canonical_refs == (("canonical.record_alpha", "rec_1"),)
+    assert entry.produced_canonical_refs == (ref,)
     assert entry.outcome == NormalizationOutcome.NORMALIZED
     assert entry.trace_id == "trc_abc"
 
@@ -201,6 +207,7 @@ def test_normalization_ledger_entry_traced_aggregate_transitions() -> None:
     ledger.record_canonical_upsert(
         connection_id="conn_1",
         canonical_type="canonical.record_alpha",
+        record_id="ip_rec_10",
         source_id="rec_10",
         changed_fields=("metric_value", "record_serial"),
     )
@@ -219,7 +226,13 @@ def test_normalization_ledger_entry_traced_aggregate_transitions() -> None:
 
     assert outcome == NormalizationOutcome.NORMALIZED
     assert ledger.outcome == NormalizationOutcome.NORMALIZED
-    assert ledger.produced_canonical_refs == (("canonical.record_alpha", "rec_10"),)
+    assert ledger.produced_canonical_refs == (
+        ProducedCanonicalRef(
+            canonical_type="canonical.record_alpha",
+            record_id="ip_rec_10",
+            source_id="rec_10",
+        ),
+    )
 
     domain_events = [e for e in ledger.domain_events if isinstance(e, CanonicalRecordChangedEvent)]
     assert len(domain_events) == 2

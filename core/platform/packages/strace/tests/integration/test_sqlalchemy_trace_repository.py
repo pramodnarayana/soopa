@@ -102,6 +102,10 @@ _EVENT_SPEC: TraceEventSpec[_TraceEventOrm] = TraceEventSpec(
 _STAGE_SPECS: tuple[TraceStageSpecPort, ...] = (
     TraceStageSpec(
         model_cls=_Stage1Orm,
+        tenant_id_col=_Stage1Orm.tenant_id,
+        trace_id_col=_Stage1Orm.trace_id,
+        original_trace_id_col=_Stage1Orm.original_trace_id,
+        replay_count_col=_Stage1Orm.replay_count,
         timestamp_col=_Stage1Orm.created_at,
         status_col=_Stage1Orm.status,
         correlation_cols=(_Stage1Orm.correlation_id,),
@@ -118,6 +122,10 @@ _STAGE_SPECS: tuple[TraceStageSpecPort, ...] = (
     ),
     TraceStageSpec(
         model_cls=_Stage2Orm,
+        tenant_id_col=_Stage2Orm.tenant_id,
+        trace_id_col=_Stage2Orm.trace_id,
+        original_trace_id_col=_Stage2Orm.original_trace_id,
+        replay_count_col=_Stage2Orm.replay_count,
         timestamp_col=_Stage2Orm.created_at,
         status_col=_Stage2Orm.status,
         to_attempt_row=lambda r: TraceStageAttemptRow(
@@ -173,7 +181,7 @@ async def pg_session(pg_connection: AsyncConnection) -> AsyncGenerator[AsyncSess
 
 
 @pytest.mark.asyncio
-async def test_sqlalchemy_trace_repository_events_lineage_and_correlation_round_trip(
+async def test_sqlalchemy_trace_repository_round_trips_events_lineage_correlation(
     pg_session: AsyncSession,
 ) -> None:
     repo = SqlAlchemyTraceRepository(
@@ -415,7 +423,7 @@ async def test_sqlalchemy_trace_repository_events_lineage_and_correlation_round_
 
 
 @pytest.mark.asyncio
-async def test_sqlalchemy_trace_repository_without_specs_returns_empty_and_noops(
+async def test_sqlalchemy_trace_repository_without_specs_returns_empty_results(
     pg_session: AsyncSession,
 ) -> None:
     empty_repo = SqlAlchemyTraceRepository(pg_session)

@@ -50,6 +50,9 @@ from ip.solutions.connectors.sandbox.universal.ports import (
     SimulatorEntityReaderPort,
     SimulatorUnitOfWorkPort,
 )
+from ip.solutions.connectors.sandbox.universal.presets import (
+    SimulatorCanonicalPresetDTO,
+)
 from ip.solutions.connectors.sandbox.universal.repository import (
     SqlAlchemySimulatorRepository,
     SqlAlchemySimulatorUnitOfWork,
@@ -60,6 +63,7 @@ from ip.solutions.connectors.sandbox.universal.router import (
 from ip.solutions.connectors.sandbox.universal.session_reader import (
     SessionScopedSimulatorEntityReader,
 )
+from ip.solutions.domains.energy.canonical import EnergyEntityType
 from ip.solutions.domains.energy.ports import (
     ENERGY_DOMAIN_REPOSITORY_KEY,
     EnergyDomainRepositoryPort,
@@ -70,11 +74,13 @@ from ip.solutions.domains.energy.router import (
     router as energy_meter_readings_router,
 )
 from ip.solutions.domains.energy.writers import create_default_canonical_writer_registry
-from ip.solutions.domains.tms.ports import TMS_DOMAIN_REPOSITORY_KEY
+from ip.solutions.domains.tms.canonical import TmsEntityType
+from ip.solutions.domains.tms.ports import TMS_DOMAIN_REPOSITORY_KEY, TmsDomainRepositoryPort
+from ip.solutions.domains.tms.readers import register_tms_canonical_readers
 from ip.solutions.domains.tms.repository import SqlAlchemyTmsDomainRepository
+from ip.solutions.domains.tms.writers import register_tms_canonical_writers
 from ip.solutions.registry_loader import (
-    create_solution_handler_registry,
-    register_default_stitches,
+    create_solution_registries,
 )
 from ip.solutions.transformers.registry_loader import create_default_normalizer_registry
 
@@ -82,6 +88,119 @@ SOLUTION_DOMAIN_REPOSITORY_FACTORIES: Mapping[str, DomainRepositoryFactory] = {
     ENERGY_DOMAIN_REPOSITORY_KEY.name: SqlAlchemyEnergyDomainRepository,
     TMS_DOMAIN_REPOSITORY_KEY.name: SqlAlchemyTmsDomainRepository,
 }
+
+
+SOLUTION_SIMULATOR_CANONICAL_PRESETS: tuple[SimulatorCanonicalPresetDTO, ...] = (
+    SimulatorCanonicalPresetDTO(
+        canonical_type=EnergyEntityType.MDM_METER_READING.value,
+        display_name="MDM Meter Readings (Landis+Gyr / AMI)",
+        domain="energy",
+        table_name="mdm_meter_readings",
+        stream_name="meter_readings",
+        primary_key="reading_id",
+        cursor_field="reading_timestamp",
+        description=(
+            "Interval smart-meter kWh consumption & voltage readings normalized into "
+            "public.mdm_meter_readings."
+        ),
+        sample_payload={
+            "reading_id": "LG-RD-1001",
+            "meter_serial_number": "MTR-LG-9001",
+            "service_point_id": "SP-1001",
+            "reading_timestamp": "2026-12-05T10:00:00Z",
+            "interval_minutes": 15,
+            "kwh_delivered": 14.75,
+            "kwh_received": 0.0,
+            "voltage_avg": 240.2,
+            "quality_flag": "VALIDATED",
+        },
+    ),
+    SimulatorCanonicalPresetDTO(
+        canonical_type=EnergyEntityType.MDM_SERVICE_POINT.value,
+        display_name="MDM Service Points (Utility Premise / Meter)",
+        domain="energy",
+        table_name="mdm_service_points",
+        stream_name="service_points",
+        primary_key="service_point_id",
+        cursor_field="updated_at",
+        description=(
+            "Master utility service point & meter installation metadata normalized into "
+            "public.mdm_service_points."
+        ),
+        sample_payload={
+            "service_point_id": "SP-1001",
+            "meter_serial_number": "MTR-LG-9001",
+            "customer_external_id": "CUST-5001",
+            "service_address": "100 Grid Way, Austin, TX 78701",
+            "grid_region": "ERCOT-SOUTH",
+            "status": "ACTIVE",
+            "updated_at": "2026-12-05T10:00:00Z",
+        },
+    ),
+    SimulatorCanonicalPresetDTO(
+        canonical_type=EnergyEntityType.MDM_BILLING_READING.value,
+        display_name="MDM Billing Readings (SAP IS-U Target)",
+        domain="energy",
+        table_name="mdm_billing_readings",
+        stream_name="billing_readings",
+        primary_key="reading_id",
+        cursor_field="reading_timestamp",
+        description=(
+            "Utility billing determinant meter readings for SAP IS-U normalized into "
+            "public.mdm_billing_readings."
+        ),
+        sample_payload={
+            "reading_id": "SAP-BR-2001",
+            "meter_serial_number": "MTR-LG-9001",
+            "service_point_id": "SP-1001",
+            "reading_timestamp": "2026-12-05T10:00:00Z",
+            "kwh_delivered": 14.75,
+            "quality_flag": "VALIDATED",
+        },
+    ),
+    SimulatorCanonicalPresetDTO(
+        canonical_type=TmsEntityType.TMS_LOAD.value,
+        display_name="TMS Loads (Freight Shipment)",
+        domain="tms",
+        table_name="tms_loads",
+        stream_name="loads",
+        primary_key="load_id",
+        cursor_field="updated_at",
+        description="Freight load and shipment records normalized into public.tms_loads.",
+        sample_payload={
+            "load_id": "LD-4001",
+            "reference_number": "BOL-2026-4001",
+            "status": "IN_TRANSIT",
+            "carrier_scac": "SOOP",
+            "origin_city": "Dallas",
+            "origin_state": "TX",
+            "destination_city": "Chicago",
+            "destination_state": "IL",
+            "total_weight_lbs": 18500.0,
+            "freight_charge_usd": 2450.0,
+            "updated_at": "2026-12-05T10:00:00Z",
+        },
+    ),
+    SimulatorCanonicalPresetDTO(
+        canonical_type=TmsEntityType.TMS_CARRIER.value,
+        display_name="TMS Carriers (Freight Carrier)",
+        domain="tms",
+        table_name="tms_carriers",
+        stream_name="carriers",
+        primary_key="scac_code",
+        cursor_field="updated_at",
+        description="Freight carrier master records normalized into public.tms_carriers.",
+        sample_payload={
+            "carrier_id": "CAR-101",
+            "scac_code": "SOOP",
+            "carrier_name": "Soopa Freight Lines",
+            "mc_number": "MC-998877",
+            "dot_number": "DOT-112233",
+            "status": "ACTIVE",
+            "updated_at": "2026-12-05T10:00:00Z",
+        },
+    ),
+)
 
 
 class SolutionSimulatorApiProvider(SimulatorApiProviderPort[AsyncSession]):
@@ -95,6 +214,9 @@ class SolutionSimulatorApiProvider(SimulatorApiProviderPort[AsyncSession]):
 
     def get_entity_reader(self, global_session: AsyncSession) -> SimulatorEntityReaderPort:
         return SqlAlchemySimulatorRepository(global_session)
+
+    def list_canonical_presets(self) -> tuple[SimulatorCanonicalPresetDTO, ...]:
+        return SOLUTION_SIMULATOR_CANONICAL_PRESETS
 
 
 class SolutionDatabaseRuntime:
@@ -139,6 +261,13 @@ def resolve_energy_domain_repo(
     return uow.resolve_domain_repository(ENERGY_DOMAIN_REPOSITORY_KEY)
 
 
+def resolve_tms_domain_repo(
+    uow: IpDataPlaneUnitOfWorkPort,
+) -> TmsDomainRepositoryPort | None:
+    """Resolves TmsDomainRepositoryPort from IpDataPlaneUnitOfWorkPort without downcasting."""
+    return uow.resolve_domain_repository(TMS_DOMAIN_REPOSITORY_KEY)
+
+
 def create_solution_catalog_registry(
     allow_private_ips: bool = False,
     *,
@@ -155,20 +284,22 @@ def create_solution_catalog_registry(
 
 
 def create_solution_stitch_catalog() -> InMemoryStitchCatalogRegistry:
-    """Creates an InMemoryStitchCatalogRegistry populated with built-in vertical stitches."""
-    registry = InMemoryStitchCatalogRegistry()
-    register_default_stitches(registry)
-    return registry
+    """Creates a clean tenant-only InMemoryStitchCatalogRegistry populated via Config Sync."""
+    return InMemoryStitchCatalogRegistry()
 
 
 def create_solution_canonical_writer_registry() -> CanonicalWriterRegistry[CanonicalWriterPort]:
     """Creates a CanonicalWriterRegistry populated with built-in vertical domain writers."""
-    return create_default_canonical_writer_registry(repo_factory=resolve_energy_domain_repo)
+    registry = create_default_canonical_writer_registry(repo_factory=resolve_energy_domain_repo)
+    register_tms_canonical_writers(registry, repo_factory=resolve_tms_domain_repo)
+    return registry
 
 
 def create_solution_canonical_reader_registry() -> CanonicalReaderRegistry[CanonicalReaderPort]:
     """Creates a CanonicalReaderRegistry populated with built-in vertical domain readers."""
-    return create_default_canonical_reader_registry()
+    registry = create_default_canonical_reader_registry()
+    register_tms_canonical_readers(registry)
+    return registry
 
 
 def create_solution_data_plane_uow(
@@ -222,11 +353,13 @@ def configure_solution_container(container: Container) -> Container:
             auth_resolver=container.auth_resolver(),
             token_refresh_lock=container.token_refresh_lock(),
             token_refresher=container.oauth2_token_refresher(),
+            connectors=container.connector_mapping(),
+            max_causation_depth=int(container.config.max_causation_depth()),
             allow_private_ips=bool(container.config.allow_private_ips()),
         )
     )
 
-    solution_handler_registry = create_solution_handler_registry(
+    solution_handler_registry, solution_blueprint_registry = create_solution_registries(
         definition_registry=wf_def_registry,
         ports_factory=managed_runtime_ports_factory,
     )
@@ -237,6 +370,7 @@ def configure_solution_container(container: Container) -> Container:
         providers.Object(managed_runtime_ports_factory)
     )
     container.job_handler_registry.override(providers.Object(solution_handler_registry))
+    container.blueprint_registry.override(providers.Object(solution_blueprint_registry))
     return container
 
 
@@ -254,7 +388,7 @@ def create_solution_api_provider(
         else None
     )
     wf_def_registry = create_empty_workflow_definition_registry()
-    solution_handler_registry = create_solution_handler_registry(
+    solution_handler_registry, solution_blueprint_registry = create_solution_registries(
         definition_registry=wf_def_registry,
     )
     return IpApiProvider(
@@ -267,6 +401,7 @@ def create_solution_api_provider(
         stitch_catalog_factory=create_solution_stitch_catalog,
         workflow_definition_registry_factory=lambda: wf_def_registry,
         handler_registry_factory=lambda: solution_handler_registry,
+        blueprint_registry_factory=lambda: solution_blueprint_registry,
         domain_repository_factories=SOLUTION_DOMAIN_REPOSITORY_FACTORIES,
     )
 
@@ -320,6 +455,7 @@ class IpSolutionDeliveryWorkerModule(IpDeliveryWorkerModule):
 
 __all__ = [
     "SOLUTION_DOMAIN_REPOSITORY_FACTORIES",
+    "SOLUTION_SIMULATOR_CANONICAL_PRESETS",
     "IpSolutionDeliveryWorkerModule",
     "IpSolutionOrchestratorWorkerModule",
     "SolutionDatabaseRuntime",
@@ -333,4 +469,5 @@ __all__ = [
     "create_solution_stitch_catalog",
     "register_solution_routes",
     "resolve_energy_domain_repo",
+    "resolve_tms_domain_repo",
 ]

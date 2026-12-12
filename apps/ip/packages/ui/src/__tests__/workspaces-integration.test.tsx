@@ -10,7 +10,6 @@ import {
   CatalogAppCategory,
   ConnectionStatus,
   ConnectorRuntimeArchitecture,
-  PipelineLayer,
 } from '../domain/enums';
 import {
   DeviceLoadCurveLineageDrawer,
@@ -19,7 +18,7 @@ import {
   IpGemCrosswalkPanel,
   IpIntervalStreamsPage,
   IpOverviewPage,
-  IpStitchDefinitionPage,
+  IpStitchDetailPage,
   IpStitchesPage,
   IpStitchRunPage,
   IpTracesTimelinePage,
@@ -29,9 +28,10 @@ import {
 import { ConnectionEntitiesSyncTab } from '../presentation/connections/ConnectionEntitiesSyncTab';
 import { ConnectionOverviewTab } from '../presentation/connections/ConnectionOverviewTab';
 import { ApiProblemBanner } from '../presentation/shared/ApiProblemBanner';
-import { TraceWaterfallStageContent } from '../presentation/traces/TraceWaterfallStages';
 import {
   createInMemoryIpWorkspaceSeed,
+  SEED_BLUEPRINT,
+  SEED_BLUEPRINTS,
   SEED_CATALOG_APPS,
   SEED_CONNECTION,
   SEED_CONNECTION_ENTITY,
@@ -47,17 +47,15 @@ import {
   SEED_RUN_ID,
   SEED_SERVICE_DATE,
   SEED_STITCH,
-  SEED_STITCH_DEFINITION,
   SEED_STITCH_RUN,
   SEED_SYNC_RUN,
+  SEED_TENANT_HUB_ENTITIES,
   SEED_TENANT_ID,
   SEED_TRACE,
   SEED_TRACE_ID,
   SEED_TRACE_LINEAGE,
   SEED_WORKFLOW_ID,
 } from '../testing';
-
-const SEED_CHILD_TRACE_MARKER = 'trc_2b3c4d5e6f7a8b9c0d1e2f3a';
 
 function createHydratedQueryClient(): QueryClient {
   const qc = new QueryClient({
@@ -87,16 +85,18 @@ function createHydratedQueryClient(): QueryClient {
     ipQueryKeys.syncRuns.list(SEED_TENANT_ID, SEED_CONNECTION_ID, 50),
     ok([SEED_SYNC_RUN]),
   );
-  qc.setQueryData(ipQueryKeys.stitches.definitions(SEED_TENANT_ID), ok([SEED_STITCH_DEFINITION]));
+  qc.setQueryData(ipQueryKeys.stitches.blueprints(SEED_TENANT_ID), ok(SEED_BLUEPRINTS));
   qc.setQueryData(
-    ipQueryKeys.stitches.definition(SEED_TENANT_ID, SEED_WORKFLOW_ID, undefined),
-    ok(SEED_STITCH_DEFINITION),
+    ipQueryKeys.stitches.blueprint(SEED_TENANT_ID, SEED_WORKFLOW_ID),
+    ok(SEED_BLUEPRINT),
   );
-  qc.setQueryData(
-    ipQueryKeys.stitches.definition(SEED_TENANT_ID, SEED_WORKFLOW_ID, 1),
-    ok(SEED_STITCH_DEFINITION),
-  );
+  qc.setQueryData(ipQueryKeys.stitches.hubEntities(SEED_TENANT_ID), ok(SEED_TENANT_HUB_ENTITIES));
   qc.setQueryData(ipQueryKeys.stitches.list(SEED_TENANT_ID), ok([SEED_STITCH]));
+  qc.setQueryData(ipQueryKeys.stitches.detail(SEED_TENANT_ID, SEED_STITCH.id), ok(SEED_STITCH));
+  qc.setQueryData(
+    ipQueryKeys.stitches.runs(SEED_TENANT_ID, { stitchId: SEED_STITCH.id }),
+    ok([SEED_STITCH_RUN]),
+  );
   qc.setQueryData(ipQueryKeys.stitches.runs(SEED_TENANT_ID, undefined), ok([SEED_STITCH_RUN]));
   qc.setQueryData(ipQueryKeys.stitches.runs(SEED_TENANT_ID, { limit: 8 }), ok([SEED_STITCH_RUN]));
   qc.setQueryData(ipQueryKeys.stitches.runs(SEED_TENANT_ID, { limit: 15 }), ok([SEED_STITCH_RUN]));
@@ -205,64 +205,13 @@ describe('IP Presentation Workspaces Narrow Integration', () => {
     expect(timelineHtml).toContain(SEED_TRACE_ID);
   });
 
-  it('renders IpTraceWaterfallPage across all 5 pipeline stages', () => {
+  it('renders IpTraceWaterfallPage with Run Summary, Synced Records, Pipeline tabs', () => {
     const qc = createHydratedQueryClient();
 
     const waterfallHtml = renderInIpWorkspace(<IpTraceWaterfallPage traceId={SEED_TRACE_ID} />, qc);
     expect(waterfallHtml).toContain('REC-77410');
-    expect(waterfallHtml).toContain('acme_source');
-    expect(waterfallHtml).toContain(SEED_CHILD_TRACE_MARKER);
-
-    const l2Html = renderInIpWorkspace(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L2_REPLICA}
-        trace={SEED_TRACE}
-        hasUnhydratedS3={false}
-        onHydrateS3={() => undefined}
-        onOpenStitches={() => undefined}
-      />,
-      qc,
-    );
-    expect(l2Html).toContain('records_alpha');
-
-    const l3RosettaHtml = renderInIpWorkspace(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L3_NORMALIZE}
-        trace={SEED_TRACE}
-        hasUnhydratedS3={false}
-        onHydrateS3={() => undefined}
-        onOpenStitches={() => undefined}
-      />,
-      qc,
-    );
-    expect(l3RosettaHtml).toContain('GLX-ENT-44910');
-    expect(l3RosettaHtml).toContain('gem_rec_99887766');
-
-    const l4Html = renderInIpWorkspace(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L4_STITCH}
-        trace={SEED_TRACE}
-        hasUnhydratedS3={false}
-        onHydrateS3={() => undefined}
-        onOpenStitches={() => undefined}
-      />,
-      qc,
-    );
-    expect(l4Html).toContain('DELIVERY_FAILED');
-    expect(l4Html).toContain('IP_OUTBOUND_WORKER');
-
-    const l5Html = renderInIpWorkspace(
-      <TraceWaterfallStageContent
-        activeLayer={PipelineLayer.L5_DELIVER}
-        trace={SEED_TRACE}
-        hasUnhydratedS3={false}
-        onHydrateS3={() => undefined}
-        onOpenStitches={() => undefined}
-      />,
-      qc,
-    );
-    expect(l5Html).toContain('Retry-After: 30s');
-    expect(l5Html).toContain('POST 502');
+    expect(waterfallHtml).toContain('Run Summary');
+    expect(waterfallHtml).toContain('Synced Records');
   });
 
   it('renders IpConnectionsPage with active connection tabs', () => {
@@ -322,14 +271,11 @@ describe('IP Presentation Workspaces Narrow Integration', () => {
     const qc = createHydratedQueryClient();
 
     const stitchesHtml = renderInIpWorkspace(<IpStitchesPage />, qc);
-    expect(stitchesHtml).toContain(SEED_WORKFLOW_ID);
+    expect(stitchesHtml).toContain(SEED_STITCH.name);
 
-    const dagHtml = renderInIpWorkspace(
-      <IpStitchDefinitionPage workflowId={SEED_WORKFLOW_ID} />,
-      qc,
-    );
-    expect(dagHtml).toContain('validate_payload');
-    expect(dagHtml).toContain('deliver_globex_sink');
+    const dagHtml = renderInIpWorkspace(<IpStitchDetailPage stitchId={SEED_STITCH.id} />, qc);
+    expect(dagHtml).toContain('Validate Canonical Record');
+    expect(dagHtml).toContain('Deliver to Globex Sink');
 
     const runHtml = renderInIpWorkspace(<IpStitchRunPage runId={SEED_RUN_ID} />, qc);
     expect(runHtml).toContain('app:0 · sys:1');
@@ -412,12 +358,11 @@ describe('IP Presentation Workspaces Narrow Integration', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
     );
-    expect(entitiesTabHtml).toContain('Discover Entities...');
+    expect(entitiesTabHtml).toContain('Discover Entities');
     expect(entitiesTabHtml).toContain('records_alpha');
     expect(entitiesTabHtml).toContain('Sync Selected (1)');
   });

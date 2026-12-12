@@ -424,3 +424,45 @@ def test_canonical_replay_outcome_dtos_preserve_lineage_fields() -> None:
     )
     assert bulk.replayed_count == 1
     assert bulk.failed_items[0].error_code == "TRACE_NOT_FOUND"
+
+
+def test_aggregate_trace_lineage_preserves_failure_over_healthy_sibling() -> None:
+    t0 = datetime.now(UTC)
+    stage_rows = [
+        TraceStageAttemptRow(
+            trace_id="trc_batch",
+            status=TraceStatus.FAILED,
+            primary_layer="L5_DELIVER",
+            created_at=t0,
+        ),
+        TraceStageAttemptRow(
+            trace_id="trc_batch",
+            status=TraceStatus.COMPLETED,
+            primary_layer="L5_DELIVER",
+            created_at=t0 + timedelta(seconds=1),
+        ),
+    ]
+    merged = aggregate_trace_lineage_attempts(stage_batches_in_pipeline_order=(stage_rows,))
+    assert len(merged) == 1
+    assert merged[0].status == TraceStatus.FAILED
+
+
+def test_aggregate_trace_lineage_preserves_dead_lettered_over_failed() -> None:
+    t0 = datetime.now(UTC)
+    stage_rows = [
+        TraceStageAttemptRow(
+            trace_id="trc_dlq",
+            status="DEAD_LETTERED",
+            primary_layer="L5_DELIVER",
+            created_at=t0,
+        ),
+        TraceStageAttemptRow(
+            trace_id="trc_dlq",
+            status=TraceStatus.FAILED,
+            primary_layer="L5_DELIVER",
+            created_at=t0 + timedelta(seconds=1),
+        ),
+    ]
+    merged = aggregate_trace_lineage_attempts(stage_batches_in_pipeline_order=(stage_rows,))
+    assert len(merged) == 1
+    assert merged[0].status == "DEAD_LETTERED"

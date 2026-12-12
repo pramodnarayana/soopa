@@ -36,12 +36,16 @@ export class HttpTraceRepository implements TraceRepositoryPort {
     filter?: ListRecentTracesFilter,
     signal?: AbortSignal,
   ): Promise<Result<readonly IpTraceLineageItem[], ApiProblem>> {
+    const minReplayCount =
+      filter?.minReplayCount !== undefined && filter.minReplayCount >= 1
+        ? filter.minReplayCount
+        : undefined;
     const raw = await this.httpClient.get<unknown>(
       `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/traces`,
       {
         params: {
           status: filter?.status,
-          min_replay_count: filter?.minReplayCount,
+          min_replay_count: minReplayCount,
           limit: filter?.limit ?? 50,
         },
         signal,
@@ -84,13 +88,14 @@ export class HttpTraceRepository implements TraceRepositoryPort {
   public async getTrace(
     tenantId: string,
     traceId: string,
-    hydratePayloads = true,
+    hydratePayloads = false,
     signal?: AbortSignal,
+    stageLimit = 200,
   ): Promise<Result<IpTrace, ApiProblem>> {
     const raw = await this.httpClient.get<unknown>(
       `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/traces/${encodeURIComponent(traceId)}`,
       {
-        params: { hydrate_payloads: hydratePayloads },
+        params: { hydrate_payloads: hydratePayloads, stage_limit: stageLimit },
         signal,
       },
     );
@@ -144,12 +149,14 @@ export class HttpTraceRepository implements TraceRepositoryPort {
     traceId: string,
     stage: ReplayStageValue,
     modifiedPayload: JsonRecord,
+    targetRecordId?: string,
   ): Promise<Result<ReplayTransactionResult, ApiProblem>> {
     const raw = await this.httpClient.post<unknown>(
       `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/traces/${encodeURIComponent(traceId)}/modify-and-replay`,
       {
         stage,
         modified_payload: modifiedPayload,
+        ...(targetRecordId ? { target_record_id: targetRecordId } : {}),
       },
     );
     return parseAndMapResult(

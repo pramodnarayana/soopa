@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from typing import TypeVar
 
 from database.router import DatabaseRouterPort
 from orchestration.ports.inbound.handler_registry_port import HandlerRegistryPort
@@ -23,11 +24,11 @@ from ip.engine.bootstrap.container import (
     create_engine_catalog_registry,
     create_ip_columnar_batch_processor,
     create_ip_control_plane_uow,
+    create_ip_handler_and_blueprint_registries,
     create_ip_inbound_ack,
     create_ip_inbound_decoder,
     create_ip_inbound_verifier,
     create_ip_interval_rollup_repository,
-    create_ip_job_handler_registry,
     create_ip_scoped_tenant_repository,
     create_ip_stitch_dispatcher,
     create_ip_tenant_repository,
@@ -38,6 +39,7 @@ from ip.engine.bootstrap.container import (
     create_ip_token_refresher,
 )
 from ip.engine.domain.enums import PipelineStage
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
 from ip.engine.ports.outbound.canonical_reader_port import CanonicalReaderRegistryPort
 from ip.engine.ports.outbound.catalog_registry_port import CatalogRegistryPort
 from ip.engine.ports.outbound.columnar_batch_processor_port import ColumnarBatchProcessorPort
@@ -63,6 +65,14 @@ from ip.engine.ports.outbound.uow import (
 )
 from ip.engine.settings import get_ip_engine_settings
 
+_T = TypeVar("_T")
+
+
+def _require_non_none(value: _T | None, name: str) -> _T:
+    if value is None:
+        raise RuntimeError(f"Default {name} was not initialized.")
+    return value
+
 
 class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
     """Domain-agnostic Composition Root implementation of IpApiProviderPort."""
@@ -77,6 +87,7 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
         workflow_definition_registry_factory: Callable[[], WorkflowDefinitionRegistryPort]
         | None = None,
         handler_registry_factory: Callable[[], HandlerRegistryPort] | None = None,
+        blueprint_registry_factory: Callable[[], BlueprintRegistryPort] | None = None,
         domain_repository_factories: Mapping[str, DomainRepositoryFactory] | None = None,
         columnar_batch_processor: ColumnarBatchProcessorPort | None = None,
         interval_rollup_repository: IntervalRollupRepositoryPort | None = None,
@@ -95,10 +106,17 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
         self._workflow_definition_registry_factory = workflow_definition_registry_factory or (
             lambda: default_wf_defs
         )
-        self._handler_registry_factory = handler_registry_factory or (
-            lambda: create_ip_job_handler_registry(
+        default_handler_reg: HandlerRegistryPort | None = None
+        default_blueprint_reg: BlueprintRegistryPort | None = None
+        if handler_registry_factory is None or blueprint_registry_factory is None:
+            default_handler_reg, default_blueprint_reg = create_ip_handler_and_blueprint_registries(
                 definition_registry=default_wf_defs,
             )
+        self._handler_registry_factory = handler_registry_factory or (
+            lambda: _require_non_none(default_handler_reg, "handler_registry")
+        )
+        self._blueprint_registry_factory = blueprint_registry_factory or (
+            lambda: _require_non_none(default_blueprint_reg, "blueprint_registry")
         )
         self._domain_repository_factories = domain_repository_factories
         self._columnar_batch_processor = (
@@ -184,6 +202,9 @@ class IpApiProvider(IpApiProviderPort[AsyncSession, DatabaseRouterPort]):
 
     def create_handler_registry(self) -> HandlerRegistryPort:
         return self._handler_registry_factory()
+
+    def create_blueprint_registry(self) -> BlueprintRegistryPort:
+        return self._blueprint_registry_factory()
 
     def create_stitch_shard_gateway(
         self,

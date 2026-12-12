@@ -1,42 +1,41 @@
 import type { ApiProblem, Result } from '@soopa/ui';
 import type {
-  HandlerSpecSummary,
+  BlueprintSummary,
+  ListBlueprintsFilter,
+  ListStitchesFilter,
   ListStitchRunsFilter,
+  ListTenantHubEntitiesFilter,
   RegisterStitchInput,
   Stitch,
-  StitchDefinition,
   StitchRun,
+  TenantHubEntity,
   TriggerStitchEventInput,
   TriggerStitchEventResult,
   UpdateStitchInput,
 } from '../domain/stitch';
 
 export interface StitchRepositoryPort {
-  listHandlers(
+  listBlueprints(
     tenantId: string,
+    filter?: ListBlueprintsFilter,
     signal?: AbortSignal,
-  ): Promise<Result<readonly HandlerSpecSummary[], ApiProblem>>;
+  ): Promise<Result<readonly BlueprintSummary[], ApiProblem>>;
 
-  getHandler(
+  getBlueprint(
     tenantId: string,
-    handlerId: string,
+    blueprintId: string,
     signal?: AbortSignal,
-  ): Promise<Result<HandlerSpecSummary, ApiProblem>>;
+  ): Promise<Result<BlueprintSummary, ApiProblem>>;
 
-  listDefinitions(
+  listTenantHubEntities(
     tenantId: string,
+    filter?: ListTenantHubEntitiesFilter,
     signal?: AbortSignal,
-  ): Promise<Result<readonly StitchDefinition[], ApiProblem>>;
-
-  getDefinition(
-    tenantId: string,
-    workflowId: string,
-    version?: number,
-    signal?: AbortSignal,
-  ): Promise<Result<StitchDefinition, ApiProblem>>;
+  ): Promise<Result<readonly TenantHubEntity[], ApiProblem>>;
 
   listStitches(
     tenantId: string,
+    filter?: ListStitchesFilter,
     signal?: AbortSignal,
   ): Promise<Result<readonly Stitch[], ApiProblem>>;
 
@@ -52,12 +51,6 @@ export interface StitchRepositoryPort {
     tenantId: string,
     stitchId: string,
     input: UpdateStitchInput,
-  ): Promise<Result<Stitch, ApiProblem>>;
-
-  toggleStitchState(
-    tenantId: string,
-    stitchId: string,
-    isActive: boolean,
   ): Promise<Result<Stitch, ApiProblem>>;
 
   deleteStitch(tenantId: string, stitchId: string): Promise<Result<void, ApiProblem>>;

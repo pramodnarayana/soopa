@@ -1,30 +1,33 @@
-"""SQLAlchemy repository adapter for Layer 3 NormalizedRecord aggregates."""
+"""SQLAlchemy canonical record projection repository delegating strictly to entity-specific CanonicalReaderPorts."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from decimal import Decimal
 
 from ip.engine.adapters.outbound.database.base_repository import TenantSqlAlchemyRepository
-from ip.engine.adapters.outbound.database.data_plane.mappers import normalized_record_to_domain
-from ip.engine.adapters.outbound.database.models.data_plane import NormalizedRecordModel
 from ip.engine.domain.normalization.normalized_record import NormalizedRecord
 from ip.engine.ports.outbound.canonical_reader_port import (
+    CanonicalReaderPort,
     CanonicalReaderRegistryPort,
 )
 from ip.engine.ports.outbound.normalized_record_repository_port import (
     NormalizedRecordRepositoryPort,
 )
-from seedwork.domain.types import JsonValue
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+MAX_CROSS_VERTICAL_FETCH_WINDOW = 2000
 
 
 class SqlAlchemyNormalizedRecordRepository(
     TenantSqlAlchemyRepository, NormalizedRecordRepositoryPort
 ):
-    """Repository persisting and retrieving NormalizedRecord aggregates with transactional outbox draining."""
+    """Unified L3 canonical read facade querying entity-specific domain tables via `CanonicalReaderRegistryPort`.
+
+    Clean V1: There is no generic `public.normalized_records` JSONB table. All Tier A canonical
+    entities live in predefined typed domain tables accessed through registered
+    `CanonicalReaderPort` adapters.
+    """
 
     def __init__(
         self,
@@ -35,47 +38,8 @@ class SqlAlchemyNormalizedRecordRepository(
         super().__init__(session)
         self._reader_registry = reader_registry
 
-    @staticmethod
-    def _to_domain_model(orm: NormalizedRecordModel) -> NormalizedRecord:
-        return normalized_record_to_domain(orm)
-
-    @staticmethod
-    def _sanitize_for_json(val: object) -> JsonValue:
-        if isinstance(val, Decimal):
-            return float(val)
-        if isinstance(val, dict):
-            return {
-                str(k): SqlAlchemyNormalizedRecordRepository._sanitize_for_json(v)
-                for k, v in val.items()
-            }
-        if isinstance(val, list):
-            return [SqlAlchemyNormalizedRecordRepository._sanitize_for_json(item) for item in val]
-        if isinstance(val, (str, int, float, bool)) or val is None:
-            return val
-        return str(val)
-
-    @staticmethod
-    def _to_orm_model(domain: NormalizedRecord) -> NormalizedRecordModel:
-        sanitized = SqlAlchemyNormalizedRecordRepository._sanitize_for_json(domain.canonical_data)
-        canonical_dict = sanitized if isinstance(sanitized, dict) else {}
-        return NormalizedRecordModel(
-            id=domain.id,
-            tenant_id=domain.tenant_id,
-            trace_id=domain.trace_id,
-            correlation_id=domain.correlation_id,
-            parent_trace_id=domain.parent_trace_id,
-            original_trace_id=domain.original_trace_id,
-            replay_count=domain.replay_count,
-            connection_id=domain.connection_id,
-            canonical_type=str(domain.canonical_type),
-            source_id=domain.source_id,
-            canonical_data=canonical_dict,
-            normalized_at=domain.normalized_at,
-        )
-
     async def save(self, record: NormalizedRecord) -> None:
-        orm = self._to_orm_model(record)
-        self._session.add(orm)
+        """Drains trace & replay outbox events for L4 Stitch replay without writing a generic JSONB row."""
         self._drain_trace_events(record)
         if record.replay_count > 0:
             self._drain_events(record, default_tenant_id=record.tenant_id)
@@ -83,25 +47,39 @@ class SqlAlchemyNormalizedRecordRepository(
             record.clear_domain_events()
         await self._session.flush()
 
-    async def get_by_id(self, record_id: str, tenant_id: str) -> NormalizedRecord | None:
-        stmt = select(NormalizedRecordModel).where(
-            NormalizedRecordModel.id == record_id,
-            NormalizedRecordModel.tenant_id == tenant_id,
-        )
-        result = await self._session.execute(stmt)
-        orm = result.scalar_one_or_none()
-        if orm is not None:
-            return self._to_domain_model(orm)
-
-        if self._reader_registry is not None:
-            for reader in self._reader_registry.all_readers():
-                found = await reader.get_by_id(
-                    self._session,
-                    tenant_id=tenant_id,
-                    record_id=record_id,
-                )
-                if found is not None:
-                    return found
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str,
+        *,
+        canonical_type: str | None = None,
+    ) -> NormalizedRecord | None:
+        if self._reader_registry is None:
+            return None
+        if canonical_type is not None:
+            targeted_reader = self._reader_registry.get(canonical_type)
+            if targeted_reader is None:
+                return None
+            return await targeted_reader.get_by_id(
+                self._session,
+                tenant_id=tenant_id,
+                record_id=record_id,
+            )
+        prefix_reader = self._reader_registry.get_by_record_id(record_id)
+        if prefix_reader is not None:
+            return await prefix_reader.get_by_id(
+                self._session,
+                tenant_id=tenant_id,
+                record_id=record_id,
+            )
+        for reader in self._reader_registry.all_readers():
+            found = await reader.get_by_id(
+                self._session,
+                tenant_id=tenant_id,
+                record_id=record_id,
+            )
+            if found is not None:
+                return found
         return None
 
     async def list_by_source(
@@ -111,43 +89,22 @@ class SqlAlchemyNormalizedRecordRepository(
         source_id: str,
         connection_id: str | None = None,
     ) -> Sequence[NormalizedRecord]:
-        conditions = [
-            NormalizedRecordModel.tenant_id == tenant_id,
-            NormalizedRecordModel.canonical_type == str(canonical_type),
-            NormalizedRecordModel.source_id == source_id,
-        ]
-        if connection_id is not None:
-            conditions.append(NormalizedRecordModel.connection_id == connection_id)
-        stmt = (
-            select(NormalizedRecordModel)
-            .where(*conditions)
-            .order_by(NormalizedRecordModel.normalized_at.desc())
-        )
-        result = await self._session.execute(stmt)
-        records = [self._to_domain_model(orm) for orm in result.scalars().all()]
         if self._reader_registry is None:
-            return records
-
+            return ()
         reader = self._reader_registry.get(canonical_type)
         if reader is None:
-            return records
-        domain_recs = await reader.list_by_source(
-            self._session,
-            tenant_id=tenant_id,
-            source_id=source_id,
-            connection_id=connection_id,
+            return ()
+        domain_recs = list(
+            await reader.list_by_source(
+                self._session,
+                tenant_id=tenant_id,
+                source_id=source_id,
+                connection_id=connection_id,
+            )
         )
-        if not domain_recs:
-            return records
-        seen_ids = {r.id for r in records}
-        merged = list(records)
-        for rec in domain_recs:
-            if rec.id not in seen_ids:
-                seen_ids.add(rec.id)
-                merged.append(rec)
         epoch_min = datetime.min.replace(tzinfo=UTC)
-        merged.sort(key=lambda r: (r.normalized_at or epoch_min, r.id), reverse=True)
-        return merged
+        domain_recs.sort(key=lambda r: (r.normalized_at or epoch_min, r.id), reverse=True)
+        return domain_recs
 
     async def list_latest_by_connection_chunk(
         self,
@@ -158,40 +115,18 @@ class SqlAlchemyNormalizedRecordRepository(
         after_source_id: str | None = None,
         limit: int = 200,
     ) -> Sequence[NormalizedRecord]:
-        if self._reader_registry is not None:
-            reader = self._reader_registry.get(canonical_type)
-            if reader is not None:
-                reader_recs = await reader.list_latest_by_connection_chunk(
-                    self._session,
-                    tenant_id=tenant_id,
-                    connection_id=connection_id,
-                    after_source_id=after_source_id,
-                    limit=limit,
-                )
-                if reader_recs:
-                    return reader_recs
-
-        conditions = [
-            NormalizedRecordModel.tenant_id == tenant_id,
-            NormalizedRecordModel.connection_id == connection_id,
-            NormalizedRecordModel.canonical_type == str(canonical_type),
-        ]
-        if after_source_id is not None:
-            conditions.append(NormalizedRecordModel.source_id > after_source_id)
-
-        stmt = (
-            select(NormalizedRecordModel)
-            .distinct(NormalizedRecordModel.source_id)
-            .where(*conditions)
-            .order_by(
-                NormalizedRecordModel.source_id.asc(),
-                NormalizedRecordModel.normalized_at.desc(),
-                NormalizedRecordModel.id.asc(),
-            )
-            .limit(limit)
+        if self._reader_registry is None:
+            return ()
+        reader = self._reader_registry.get(canonical_type)
+        if reader is None:
+            return ()
+        return await reader.list_latest_by_connection_chunk(
+            self._session,
+            tenant_id=tenant_id,
+            connection_id=connection_id,
+            after_source_id=after_source_id,
+            limit=limit,
         )
-        result = await self._session.execute(stmt)
-        return [self._to_domain_model(orm) for orm in result.scalars().all()]
 
     async def find_dest_ids_by_natural_keys(
         self,
@@ -203,83 +138,18 @@ class SqlAlchemyNormalizedRecordRepository(
         natural_keys: Sequence[str],
     ) -> dict[str, str]:
         cleaned_keys = tuple({k.strip() for k in natural_keys if k and k.strip()})
-        if not cleaned_keys:
+        if not cleaned_keys or self._reader_registry is None:
             return {}
-
-        if self._reader_registry is not None:
-            reader = self._reader_registry.get(canonical_type)
-            if reader is not None:
-                reader_matches = await reader.find_dest_ids_by_natural_keys(
-                    self._session,
-                    tenant_id=tenant_id,
-                    connection_id=connection_id,
-                    natural_key_field=natural_key_field,
-                    natural_keys=cleaned_keys,
-                )
-                if reader_matches:
-                    return reader_matches
-
-        segments = [seg.strip() for seg in natural_key_field.split(".") if seg.strip()]
-        if not segments:
+        reader = self._reader_registry.get(canonical_type)
+        if reader is None:
             return {}
-        if len(segments) == 1:
-            raw_expr = NormalizedRecordModel.canonical_data[segments[0]].astext
-        else:
-            raw_expr = NormalizedRecordModel.canonical_data[segments].astext
-        key_expr = func.btrim(raw_expr)
-        stmt = (
-            select(key_expr.label("natural_key"), NormalizedRecordModel.source_id)
-            .distinct(key_expr)
-            .where(
-                NormalizedRecordModel.tenant_id == tenant_id,
-                NormalizedRecordModel.connection_id == connection_id,
-                NormalizedRecordModel.canonical_type == str(canonical_type),
-                key_expr.in_(cleaned_keys),
-            )
-            .order_by(
-                key_expr.asc(),
-                NormalizedRecordModel.normalized_at.desc(),
-                NormalizedRecordModel.id.asc(),
-            )
+        return await reader.find_dest_ids_by_natural_keys(
+            self._session,
+            tenant_id=tenant_id,
+            connection_id=connection_id,
+            natural_key_field=natural_key_field,
+            natural_keys=cleaned_keys,
         )
-        result = await self._session.execute(stmt)
-        matches: dict[str, str] = {}
-        for row_key, row_source_id in result.all():
-            if isinstance(row_key, str) and row_key.strip() and isinstance(row_source_id, str):
-                matches[row_key.strip()] = row_source_id
-        return matches
-
-    async def _fetch_from_readers(
-        self,
-        *,
-        tenant_id: str,
-        connection_id: str | None,
-        canonical_type: str | None,
-        fetch_window: int,
-        seen_ids: set[str],
-        domain_records: list[NormalizedRecord],
-    ) -> None:
-        if self._reader_registry is None:
-            return
-        readers = (
-            (self._reader_registry.get(canonical_type),)
-            if canonical_type is not None
-            else self._reader_registry.all_readers()
-        )
-        for reader in readers:
-            if reader is None:
-                continue
-            recs = await reader.list_records(
-                self._session,
-                tenant_id=tenant_id,
-                connection_id=connection_id,
-                limit=fetch_window,
-                offset=0,
-            )
-            for r in recs:
-                if r.id not in seen_ids:
-                    seen_ids.add(r.id)
-                    domain_records.append(r)
 
     async def list_records(
         self,
@@ -290,90 +160,138 @@ class SqlAlchemyNormalizedRecordRepository(
         limit: int = 50,
         offset: int = 0,
     ) -> Sequence[NormalizedRecord]:
-        fetch_window = offset + limit
-        stmt = select(NormalizedRecordModel).where(NormalizedRecordModel.tenant_id == tenant_id)
-        if connection_id is not None:
-            stmt = stmt.where(NormalizedRecordModel.connection_id == connection_id)
-        if canonical_type is not None:
-            stmt = stmt.where(NormalizedRecordModel.canonical_type == str(canonical_type))
-
         if self._reader_registry is None:
-            stmt = (
-                stmt.order_by(
-                    NormalizedRecordModel.normalized_at.desc(),
-                    NormalizedRecordModel.id.asc(),
-                )
-                .offset(offset)
-                .limit(limit)
+            return ()
+        if canonical_type is not None:
+            single_reader = self._reader_registry.get(canonical_type)
+            if single_reader is None:
+                return ()
+            return await single_reader.list_records(
+                self._session,
+                tenant_id=tenant_id,
+                connection_id=connection_id,
+                limit=limit,
+                offset=offset,
             )
-            result = await self._session.execute(stmt)
-            return [self._to_domain_model(orm) for orm in result.scalars().all()]
+        fetch_window = min(offset + limit, MAX_CROSS_VERTICAL_FETCH_WINDOW)
+        if offset >= MAX_CROSS_VERTICAL_FETCH_WINDOW:
+            return ()
+        seen_ids: set[str] = set()
+        domain_records: list[NormalizedRecord] = []
+        for reader in self._reader_registry.all_readers():
+            recs = await reader.list_records(
+                self._session,
+                tenant_id=tenant_id,
+                connection_id=connection_id,
+                limit=fetch_window,
+                offset=0,
+            )
+            for rec in recs:
+                if rec.id not in seen_ids:
+                    seen_ids.add(rec.id)
+                    domain_records.append(rec)
 
-        # Query normalized_records store up to fetch_window
-        stmt = (
-            stmt.order_by(
-                NormalizedRecordModel.normalized_at.desc(),
-                NormalizedRecordModel.id.asc(),
-            )
-            .offset(0)
-            .limit(fetch_window)
+        if not domain_records:
+            return ()
+        epoch_min = datetime.min.replace(tzinfo=UTC)
+        domain_records.sort(
+            key=lambda r: (r.normalized_at or epoch_min, r.id),
+            reverse=True,
         )
-        result = await self._session.execute(stmt)
-        domain_records: list[NormalizedRecord] = [
-            self._to_domain_model(orm) for orm in result.scalars().all()
-        ]
-        seen_ids: set[str] = {r.id for r in domain_records}
+        return domain_records[offset : min(offset + limit, MAX_CROSS_VERTICAL_FETCH_WINDOW)]
 
-        await self._fetch_from_readers(
-            tenant_id=tenant_id,
-            connection_id=connection_id,
-            canonical_type=canonical_type,
-            fetch_window=fetch_window,
-            seen_ids=seen_ids,
-            domain_records=domain_records,
-        )
+    def _resolve_readers_for_trace(
+        self,
+        canonical_types: Sequence[str] | None,
+    ) -> tuple[CanonicalReaderPort, ...]:
+        if self._reader_registry is None:
+            return ()
+        if canonical_types is None:
+            return tuple(self._reader_registry.all_readers())
+        targeted: list[CanonicalReaderPort] = []
+        seen_types: set[str] = set()
+        for raw_type in canonical_types:
+            ctype = raw_type.strip()
+            if not ctype or ctype in seen_types:
+                continue
+            seen_types.add(ctype)
+            reader = self._reader_registry.get(ctype)
+            if reader is not None:
+                targeted.append(reader)
+        return tuple(targeted)
 
-        if domain_records:
-            epoch_min = datetime.min.replace(tzinfo=UTC)
-            domain_records.sort(
-                key=lambda r: (r.normalized_at or epoch_min, r.id),
-                reverse=True,
+    async def get_by_ids(
+        self,
+        tenant_id: str,
+        *,
+        refs_by_type: Mapping[str, Sequence[str]],
+        connection_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Sequence[NormalizedRecord]:
+        if self._reader_registry is None or not refs_by_type:
+            return ()
+        seen_ids: set[str] = set()
+        domain_records: list[NormalizedRecord] = []
+        for canonical_type, record_ids in refs_by_type.items():
+            cleaned_ids = tuple(dict.fromkeys(rid.strip() for rid in record_ids if rid.strip()))
+            if not cleaned_ids:
+                continue
+            reader = self._reader_registry.get(canonical_type)
+            if reader is None:
+                continue
+            fetched = await reader.get_by_ids(
+                self._session,
+                tenant_id=tenant_id,
+                record_ids=cleaned_ids,
+                connection_id=connection_id,
             )
-            return domain_records[offset : offset + limit]
-        return ()
+            for rec in fetched:
+                if rec.id not in seen_ids:
+                    seen_ids.add(rec.id)
+                    domain_records.append(rec)
+        if not domain_records:
+            return ()
+        epoch_min = datetime.min.replace(tzinfo=UTC)
+        domain_records.sort(
+            key=lambda r: (r.normalized_at or epoch_min, r.id),
+            reverse=True,
+        )
+        sliced = domain_records[offset:]
+        if limit is not None:
+            return sliced[:limit]
+        return sliced
 
     async def get_by_trace_id(
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        canonical_types: Sequence[str] | None = None,
+        limit: int | None = None,
     ) -> Sequence[NormalizedRecord]:
-        stmt = (
-            select(NormalizedRecordModel)
-            .where(
-                NormalizedRecordModel.trace_id == trace_id,
-                NormalizedRecordModel.tenant_id == tenant_id,
-            )
-            .order_by(NormalizedRecordModel.normalized_at.asc())
-        )
-        result = await self._session.execute(stmt)
-        records = [self._to_domain_model(orm) for orm in result.scalars().all()]
         if self._reader_registry is None:
-            return records
-
-        seen_ids: set[str] = {r.id for r in records}
-        domain_records: list[NormalizedRecord] = list(records)
-        for reader in self._reader_registry.all_readers():
+            return ()
+        readers = self._resolve_readers_for_trace(canonical_types)
+        if not readers:
+            return ()
+        seen_ids: set[str] = set()
+        domain_records: list[NormalizedRecord] = []
+        for reader in readers:
             domain_recs = await reader.get_by_trace_id(
                 self._session,
                 tenant_id=tenant_id,
                 trace_id=trace_id,
+                limit=limit,
             )
             for rec in domain_recs:
                 if rec.id not in seen_ids:
                     seen_ids.add(rec.id)
                     domain_records.append(rec)
-        if domain_records:
-            epoch_min = datetime.min.replace(tzinfo=UTC)
-            domain_records.sort(key=lambda r: (r.normalized_at or epoch_min, r.id))
-            return domain_records
-        return ()
+        if not domain_records:
+            return ()
+        epoch_min = datetime.min.replace(tzinfo=UTC)
+        domain_records.sort(key=lambda r: (r.normalized_at or epoch_min, r.id), reverse=True)
+        if limit is not None:
+            return domain_records[:limit]
+        return domain_records

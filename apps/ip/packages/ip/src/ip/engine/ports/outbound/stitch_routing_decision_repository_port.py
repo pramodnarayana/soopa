@@ -19,6 +19,7 @@ class StitchRoutingDecisionRepositoryPort(Protocol):
         *,
         tenant_id: str,
         trace_id: str,
+        limit: int | None = None,
     ) -> Sequence[StitchRoutingDecision]: ...
 
     async def delete_older_than_batch(

@@ -30,9 +30,17 @@ class MercuryGateLoadNormalizer(StreamNormalizerPort):
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
         payload = replica.data
-        load_ref = str(
-            payload.get("load_id")
+        source_id = str(
+            replica.record_key
+            or payload.get("load_id")
             or payload.get("reference_number")
+            or payload.get("id")
+            or ""
+        ).strip()
+        load_ref = str(
+            payload.get("reference_number")
+            or payload.get("load_reference_number")
+            or payload.get("load_id")
             or payload.get("id")
             or replica.record_key
             or ""
@@ -70,7 +78,7 @@ class MercuryGateLoadNormalizer(StreamNormalizerPort):
             drafts=(
                 CanonicalDraft(
                     canonical_type=TmsEntityType.TMS_LOAD.value,
-                    source_id=load_ref,
+                    source_id=source_id or load_ref,
                     fields={
                         "load_reference_number": load_ref,
                         "carrier_scac": payload.get("carrier_scac"),
@@ -82,7 +90,10 @@ class MercuryGateLoadNormalizer(StreamNormalizerPort):
                         "status": str(payload.get("status") or "TENDERED"),
                         "total_weight_lbs": weight_lbs,
                         "freight_charge_usd": charge_usd,
+                        "pickup_scheduled_at": payload.get("pickup_scheduled_at"),
+                        "delivery_scheduled_at": payload.get("delivery_scheduled_at"),
                     },
+                    natural_key=load_ref,
                 ),
             )
         )
@@ -126,8 +137,10 @@ class MercuryGateCarrierNormalizer(StreamNormalizerPort):
                         "carrier_name": str(payload.get("carrier_name") or scac),
                         "dot_number": payload.get("dot_number"),
                         "mc_number": payload.get("mc_number"),
+                        "safety_rating": payload.get("safety_rating"),
                         "status": str(payload.get("status") or "ACTIVE"),
                     },
+                    natural_key=scac,
                 ),
             )
         )

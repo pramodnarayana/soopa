@@ -16,6 +16,11 @@ class CanonicalReaderPort(Protocol):
         """Canonical domain entity type handled by this reader (e.g. 'domain.entity_type')."""
         ...
 
+    @property
+    def id_prefix(self) -> str | None:
+        """Optional unique ID prefix owned exclusively by this reader for O(1) ID routing."""
+        return None
+
     async def get_by_id(
         self,
         session: object,
@@ -26,12 +31,24 @@ class CanonicalReaderPort(Protocol):
         """Fetch a single normalized record by canonical ID."""
         ...
 
+    async def get_by_ids(
+        self,
+        session: object,
+        *,
+        tenant_id: str,
+        record_ids: Sequence[str],
+        connection_id: str | None = None,
+    ) -> Sequence[NormalizedRecord]:
+        """Fetch normalized records by exact canonical IDs (and optional connection_id)."""
+        ...
+
     async def get_by_trace_id(
         self,
         session: object,
         *,
         tenant_id: str,
         trace_id: str,
+        limit: int | None = None,
     ) -> Sequence[NormalizedRecord]:
         """Fetch normalized records associated with a trace_id."""
         ...
@@ -94,6 +111,10 @@ class CanonicalReaderRegistryPort(Protocol):
     def get(self, canonical_type: str) -> CanonicalReaderPort | None:
         """Retrieve a registered reader for a canonical_type."""
         ...
+
+    def get_by_record_id(self, record_id: str) -> CanonicalReaderPort | None:
+        """Resolve the single owning reader from a unique prefix-based record_id in O(1)."""
+        return None
 
     def all_readers(self) -> Sequence[CanonicalReaderPort]:
         """Retrieve all registered readers."""

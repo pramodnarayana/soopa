@@ -6,27 +6,18 @@ from collections.abc import Sequence
 
 from ip.engine.adapters.outbound.database.base_repository import TenantSqlAlchemyRepository
 from ip.engine.adapters.outbound.database.data_plane.mappers import outbound_record_to_domain
-from ip.engine.adapters.outbound.database.data_plane.payload_hydration import (
-    hydrate_s3_json_payload,
-)
 from ip.engine.adapters.outbound.database.models.data_plane import OutboundRecordModel
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.ports.outbound.outbound_record_repository_port import OutboundRecordRepositoryPort
-from ip.engine.ports.outbound.tiered_storage_port import TieredStoragePort
-from sqlalchemy import select
+from sqlalchemy import CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class SqlAlchemyOutboundRecordRepository(TenantSqlAlchemyRepository, OutboundRecordRepositoryPort):
-    """Repository persisting and retrieving OutboundRecord audit entities."""
+    """Repository persisting and retrieving OutboundRecord audit entities (S3 hydration happens outside UoWs)."""
 
-    def __init__(
-        self,
-        session: AsyncSession,
-        storage: TieredStoragePort | None = None,
-    ) -> None:
+    def __init__(self, session: AsyncSession) -> None:
         super().__init__(session)
-        self._storage = storage
 
     @staticmethod
     def _to_domain_model(orm: OutboundRecordModel) -> OutboundRecord:
@@ -69,6 +60,7 @@ class SqlAlchemyOutboundRecordRepository(TenantSqlAlchemyRepository, OutboundRec
             retry_after_seconds=domain.retry_after_seconds,
             error_message=domain.error_message,
             causation_depth=domain.causation_depth,
+            in_flight_started_at=domain.in_flight_started_at,
             sent_at=domain.sent_at,
         )
 
@@ -79,7 +71,56 @@ class SqlAlchemyOutboundRecordRepository(TenantSqlAlchemyRepository, OutboundRec
         self._drain_events(record, default_tenant_id=record.tenant_id)
         await self._session.flush()
 
-    async def get_by_id(self, record_id: str, tenant_id: str) -> OutboundRecord | None:
+    async def save_fenced(
+        self,
+        record: OutboundRecord,
+        *,
+        expected_attempt_number: int,
+        expected_status: str = "IN_FLIGHT",
+    ) -> bool:
+        stmt = (
+            update(OutboundRecordModel)
+            .where(
+                OutboundRecordModel.tenant_id == record.tenant_id,
+                OutboundRecordModel.id == record.id,
+                OutboundRecordModel.sent_at == record.sent_at,
+                OutboundRecordModel.attempt_number == expected_attempt_number,
+                OutboundRecordModel.status == expected_status,
+            )
+            .values(
+                external_record_id=record.external_record_id,
+                target_url=record.target_url,
+                http_method=record.http_method,
+                request_headers=record.request_headers,
+                status=record.status.value,
+                response_status_code=record.response_status_code,
+                response_headers=record.response_headers,
+                response_body=record.response_body,
+                response_s3_key=record.response_s3_key,
+                duration_ms=record.duration_ms,
+                attempt_number=record.attempt_number,
+                failure_category=record.failure_category,
+                retry_after_seconds=record.retry_after_seconds,
+                error_message=record.error_message,
+                in_flight_started_at=record.in_flight_started_at,
+            )
+        )
+        result = await self._session.execute(stmt)
+        matched = isinstance(result, CursorResult) and result.rowcount == 1
+        if not matched:
+            record.clear_trace_events()
+            record.clear_domain_events()
+            return False
+        self._drain_trace_events(record)
+        self._drain_events(record, default_tenant_id=record.tenant_id)
+        await self._session.flush()
+        return True
+
+    async def get_by_id(
+        self,
+        record_id: str,
+        tenant_id: str,
+    ) -> OutboundRecord | None:
         stmt = (
             select(OutboundRecordModel)
             .where(
@@ -100,7 +141,7 @@ class SqlAlchemyOutboundRecordRepository(TenantSqlAlchemyRepository, OutboundRec
         trace_id: str,
         tenant_id: str,
         *,
-        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[OutboundRecord]:
         stmt = (
             select(OutboundRecordModel)
@@ -110,25 +151,10 @@ class SqlAlchemyOutboundRecordRepository(TenantSqlAlchemyRepository, OutboundRec
             )
             .order_by(OutboundRecordModel.sent_at.asc())
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         result = await self._session.execute(stmt)
-        records = [self._to_domain_model(orm) for orm in result.scalars().all()]
-        if hydrate_payloads and self._storage is not None:
-            for rec in records:
-                if rec.request_s3_key:
-                    rec.request_body = await hydrate_s3_json_payload(
-                        self._storage,
-                        s3_key=rec.request_s3_key,
-                        inline_body=rec.request_body,
-                        size_bytes=rec.request_size_bytes,
-                        sha256=rec.request_sha256,
-                    )
-                if rec.response_s3_key:
-                    rec.response_body = await hydrate_s3_json_payload(
-                        self._storage,
-                        s3_key=rec.response_s3_key,
-                        inline_body=rec.response_body,
-                    )
-        return records
+        return [self._to_domain_model(orm) for orm in result.scalars().all()]
 
     async def get_by_idempotency_key(
         self,
@@ -162,7 +188,6 @@ class SqlAlchemyOutboundRecordRepository(TenantSqlAlchemyRepository, OutboundRec
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        hydrate_payloads: bool = False,
     ) -> Sequence[OutboundRecord]:
         stmt = select(OutboundRecordModel).where(OutboundRecordModel.tenant_id == tenant_id)
         if connection_id is not None:
@@ -176,21 +201,4 @@ class SqlAlchemyOutboundRecordRepository(TenantSqlAlchemyRepository, OutboundRec
 
         stmt = stmt.order_by(OutboundRecordModel.sent_at.desc()).offset(offset).limit(limit)
         result = await self._session.execute(stmt)
-        records = [self._to_domain_model(orm) for orm in result.scalars().all()]
-        if hydrate_payloads and self._storage is not None:
-            for rec in records:
-                if rec.request_s3_key:
-                    rec.request_body = await hydrate_s3_json_payload(
-                        self._storage,
-                        s3_key=rec.request_s3_key,
-                        inline_body=rec.request_body,
-                        size_bytes=rec.request_size_bytes,
-                        sha256=rec.request_sha256,
-                    )
-                if rec.response_s3_key:
-                    rec.response_body = await hydrate_s3_json_payload(
-                        self._storage,
-                        s3_key=rec.response_s3_key,
-                        inline_body=rec.response_body,
-                    )
-        return records
+        return [self._to_domain_model(orm) for orm in result.scalars().all()]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 import structlog
@@ -32,20 +33,29 @@ from strace.application.clean_trace_retention_use_case import (
 )
 from strace.ports.retention_repository_port import TraceRetentionRepositoryPort
 
+from ip.engine.adapters.inbound.workers.ip_scheduled_sync_loop import (
+    IpScheduledSyncLoop,
+)
 from ip.engine.adapters.outbound.database.data_plane.stitch_routing_decision_repository import (
     SqlAlchemyStitchRoutingDecisionRepository,
 )
+from ip.engine.application.use_cases.ingestion.dispatch_due_scheduled_syncs_use_case import (
+    DispatchDueScheduledSyncsUseCase,
+)
 from ip.engine.bootstrap.container import (
+    create_ip_control_plane_uow,
     create_ip_dp_filtered_outbox_drain_repo,
     create_ip_dp_outbox_components,
     create_ip_dp_outbox_relay,
     create_ip_tenant_resolver,
+    create_ip_tenant_uow_provider,
 )
 from ip.engine.bootstrap.publisher_factory import (
     IP_DELIVERY_DP_EVENT_TYPES,
     IP_ORCHESTRATOR_DP_EVENT_TYPES,
 )
 from ip.engine.domain.enums import IpJobName
+from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 from ip.engine.settings import IpEngineSettings, get_ip_engine_settings
 
 logger = structlog.get_logger(__name__)
@@ -80,6 +90,7 @@ class IpDpJobsWorkerModule(LaunchableWorker):
         self.trace_retention_use_case: CleanTraceRetentionUseCase | None = None
         self.job_dispatcher: MessageDispatcher | None = None
         self.dp_jobs_manager: ConsumerManagerPort | None = None
+        self.scheduled_sync_loop: IpScheduledSyncLoop | None = None
 
     async def start(self) -> None:
         logger.info("ip_dp_jobs_worker_starting")
@@ -105,15 +116,22 @@ class IpDpJobsWorkerModule(LaunchableWorker):
             publisher=self._injected_publisher,
         )
 
-        if is_database_queue_uri(self.settings.ip_orchestrator_realtime_queue_url):
+        excluded_dp_types: list[str] = []
+        if is_database_queue_uri(self.settings.ip_orchestrator_realtime_queue_url) and (
+            is_database_queue_uri(self.settings.ip_orchestrator_bulk_queue_url)
+        ):
+            excluded_dp_types.extend(IP_ORCHESTRATOR_DP_EVENT_TYPES)
+        if is_database_queue_uri(self.settings.ip_delivery_realtime_queue_url) and (
+            is_database_queue_uri(self.settings.ip_delivery_bulk_queue_url)
+        ):
+            excluded_dp_types.extend(IP_DELIVERY_DP_EVENT_TYPES)
+
+        if excluded_dp_types:
             # Internal DP pipeline events are drained directly by orchestrator & delivery workers.
             # Bridge only cross-boundary shard events (e.g. `notification.triggered`, `ip-events-topic`).
             relay_repo = create_ip_dp_filtered_outbox_drain_repo(
                 db_router=self.db_router,
-                exclude_event_types=(
-                    *IP_ORCHESTRATOR_DP_EVENT_TYPES,
-                    *IP_DELIVERY_DP_EVENT_TYPES,
-                ),
+                exclude_event_types=tuple(excluded_dp_types),
             )
             self.dp_sweeper = LeaseOnlyOutboxSweeperUseCase(
                 repository=self.dp_outbox_repo,
@@ -146,7 +164,36 @@ class IpDpJobsWorkerModule(LaunchableWorker):
 
         self.dp_outbox_relay.start()
         self._wire_jobs_consumer(self.settings, retention_days=retention_days)
+        self._start_scheduled_sync_loop(self.settings)
         logger.info("ip_dp_jobs_worker_started")
+
+    def _start_scheduled_sync_loop(self, settings: IpEngineSettings) -> None:
+        if self.db_router is None:
+            return
+        db_router = self.db_router
+        resolver = create_ip_tenant_resolver(db_router)
+        dp_uow_provider = create_ip_tenant_uow_provider(
+            resolver=resolver,
+            db_router=db_router,
+        )
+
+        @contextlib.asynccontextmanager
+        async def _cp_uow_scope() -> AsyncIterator[IpControlPlaneUnitOfWorkPort]:
+            async with db_router.global_session_scope() as global_session:
+                yield create_ip_control_plane_uow(global_session)
+
+        use_case = DispatchDueScheduledSyncsUseCase(
+            control_plane_uow_factory=_cp_uow_scope,
+            data_plane_uow_provider=dp_uow_provider,
+            all_tenant_ids_provider=resolver.get_all_tenant_ids,
+        )
+        self.scheduled_sync_loop = IpScheduledSyncLoop(
+            use_case=use_case,
+            poll_interval_seconds=settings.scheduled_sync_poll_interval_sec,
+            pending_timeout_seconds=settings.sync_run_pending_timeout_sec,
+            running_timeout_seconds=settings.sync_run_stale_timeout_sec,
+        )
+        self.scheduled_sync_loop.start()
 
     async def _cleanup_routing_decisions_chunked(
         self,
@@ -251,10 +298,14 @@ class IpDpJobsWorkerModule(LaunchableWorker):
             tasks.extend(self.dp_outbox_relay.background_tasks())
         if self.dp_jobs_manager is not None:
             tasks.extend(self.dp_jobs_manager.background_tasks())
+        if self.scheduled_sync_loop is not None:
+            tasks.extend(self.scheduled_sync_loop.background_tasks())
         return tasks
 
     async def stop(self) -> None:
         logger.info("ip_dp_jobs_worker_stopping")
+        if self.scheduled_sync_loop is not None:
+            await self.scheduled_sync_loop.stop()
         if self.dp_jobs_manager is not None:
             await self.dp_jobs_manager.stop()
         if self.dp_outbox_relay is not None:

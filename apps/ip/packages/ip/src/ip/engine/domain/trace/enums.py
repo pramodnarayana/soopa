@@ -35,6 +35,11 @@ class IpTraceEventType(StrEnum):
     """Canonical trace event types recorded in the TracedAggregateRoot audit ledger."""
 
     # Ingest Stage
+    SYNC_RUN_REQUESTED = "SYNC_RUN_REQUESTED"
+    SYNC_RUN_STARTED = "SYNC_RUN_STARTED"
+    SYNC_RUN_COMPLETED = "SYNC_RUN_COMPLETED"
+    SYNC_RUN_FAILED = "SYNC_RUN_FAILED"
+    SYNC_RUN_CANCELLED = "SYNC_RUN_CANCELLED"
     INGEST_RECEIVED = "INGEST_RECEIVED"
     INGEST_FAILED = "INGEST_FAILED"
     PULL_PAGE_RECEIVED = "PULL_PAGE_RECEIVED"

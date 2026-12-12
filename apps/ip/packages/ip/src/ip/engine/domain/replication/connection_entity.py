@@ -26,8 +26,6 @@ from ip.engine.domain.replication.enums import (
     SyncRunKind,
 )
 from ip.engine.domain.replication.events import (
-    ConnectionEntityCheckpointedEvent,
-    ConnectionEntityCheckpointResetEvent,
     ConnectionEntityConfigurationUpdatedEvent,
     ConnectionEntitySubscribedEvent,
     ConnectionEntityUnsubscribedEvent,
@@ -48,7 +46,7 @@ class PlannedSyncExecution:
 
 @dataclass(kw_only=True, eq=False)
 class ConnectionEntity(AggregateRoot):
-    """Aggregate Root representing a tenant-subscribed entity on a connection and its sync watermark."""
+    """Control Plane config Aggregate Root representing a tenant-subscribed entity on a connection."""
 
     ID_PREFIX: ClassVar[str] = IpIdPrefix.CONNECTION_ENTITY.value
 
@@ -65,9 +63,6 @@ class ConnectionEntity(AggregateRoot):
     primary_key: tuple[str, ...] = ()
     fields: tuple[StreamField, ...] = ()
     cursor_field: str | None = None
-    cursor_value: str | None = None
-    records_synced_count: int = 0
-    last_synced_at: datetime | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
@@ -87,7 +82,6 @@ class ConnectionEntity(AggregateRoot):
         primary_key: Sequence[str] = (),
         fields: Sequence[StreamField] = (),
         cursor_field: str | None = None,
-        initial_cursor: str | None = None,
     ) -> Result[ConnectionEntity, InvalidConnectionConfigError]:
         """Validates invariants, constructs a new ConnectionEntity aggregate, and records subscription event."""
         normalized_tenant_id = tenant_id.strip()
@@ -148,9 +142,6 @@ class ConnectionEntity(AggregateRoot):
             primary_key=normalized_pk,
             fields=tuple(fields),
             cursor_field=normalized_cursor_field,
-            cursor_value=initial_cursor,
-            records_synced_count=0,
-            last_synced_at=None,
             created_at=now,
             updated_at=now,
         )
@@ -196,10 +187,11 @@ class ConnectionEntity(AggregateRoot):
         self,
         *,
         latest_generation_id: int,
+        current_cursor_value: str | None = None,
         forced_kind: SyncRunKind | None = None,
         now: datetime | None = None,
     ) -> Result[PlannedSyncExecution, IpError]:
-        """Enforces subscription policy (`is_enabled`, `sync_mode`, `sync_from`, `cursor_value`) to plan a sync run."""
+        """Enforces subscription policy (`is_enabled`, `sync_mode`, `sync_from`) + Data Plane cursor to plan a sync run."""
         if not self.is_enabled:
             return Result.fail(
                 ConnectionEntityDisabledError.for_stream(self.connection_id, self.stream_name)
@@ -224,7 +216,7 @@ class ConnectionEntity(AggregateRoot):
             return Result.ok(
                 PlannedSyncExecution(
                     kind=SyncRunKind.RECONCILIATION,
-                    start_checkpoint=self.cursor_value if self.cursor_value else floor_cursor,
+                    start_checkpoint=current_cursor_value if current_cursor_value else floor_cursor,
                     generation_id=base_generation,
                 )
             )
@@ -233,16 +225,16 @@ class ConnectionEntity(AggregateRoot):
             return Result.ok(
                 PlannedSyncExecution(
                     kind=forced_kind,
-                    start_checkpoint=self.cursor_value if self.cursor_value else floor_cursor,
+                    start_checkpoint=current_cursor_value if current_cursor_value else floor_cursor,
                     generation_id=base_generation,
                 )
             )
 
-        if self.cursor_value:
+        if current_cursor_value:
             return Result.ok(
                 PlannedSyncExecution(
                     kind=SyncRunKind.INCREMENTAL,
-                    start_checkpoint=self.cursor_value,
+                    start_checkpoint=current_cursor_value,
                     generation_id=base_generation,
                 )
             )
@@ -330,46 +322,6 @@ class ConnectionEntity(AggregateRoot):
             cleaned_type = canonical_entity_type.strip()
             self.canonical_entity_type = cleaned_type if cleaned_type else None
         self.updated_at = datetime.now(UTC)
-
-    def advance_checkpoint(
-        self,
-        new_cursor_value: str | None,
-        records_in_batch: int = 1,
-        synced_at: datetime | None = None,
-    ) -> None:
-        """Advances the entity sync watermark and increments synced record counters."""
-        now = synced_at or datetime.now(UTC)
-        self.records_synced_count += max(0, records_in_batch)
-        self.last_synced_at = now
-        self.updated_at = now
-
-        if new_cursor_value:
-            self.cursor_value = new_cursor_value
-            self.add_domain_event(
-                ConnectionEntityCheckpointedEvent(
-                    entity_id=self.id,
-                    tenant_id=self.tenant_id,
-                    connection_id=self.connection_id,
-                    stream_name=self.stream_name,
-                    cursor_value=new_cursor_value,
-                    records_synced_count=self.records_synced_count,
-                )
-            )
-
-    def reset_checkpoint(self) -> None:
-        """Resets sync cursor and counters to UNSYNCED while preserving entity subscription and schedule."""
-        self.cursor_value = None
-        self.records_synced_count = 0
-        self.last_synced_at = None
-        self.updated_at = datetime.now(UTC)
-        self.add_domain_event(
-            ConnectionEntityCheckpointResetEvent(
-                entity_id=self.id,
-                tenant_id=self.tenant_id,
-                connection_id=self.connection_id,
-                stream_name=self.stream_name,
-            )
-        )
 
     def mark_unsubscribed(self) -> None:
         """Records the unsubscribed lifecycle domain event prior to aggregate deletion."""

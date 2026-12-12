@@ -1,17 +1,17 @@
-"""Outbound repository port for Stitch persistence in the Control Plane."""
+"""Outbound repository port for tenant-owned Stitch persistence in the Control Plane."""
 
 from __future__ import annotations
 
 from typing import Protocol
 
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 
 
 class StitchRepositoryPort(Protocol):
-    """Port for persisting and querying Stitch records in the Control Plane (`ip.stitches`)."""
+    """Port for persisting and querying strictly tenant-owned Stitches (`ip.stitches`)."""
 
     async def save(self, stitch: Stitch) -> None:
-        """Upserts a Stitch record."""
+        """Upserts a Stitch aggregate and its normalized slot bindings atomically."""
         ...
 
     async def get_by_id(
@@ -20,31 +20,18 @@ class StitchRepositoryPort(Protocol):
         tenant_id: str,
         stitch_id: str,
     ) -> Stitch | None:
-        """Retrieves a Stitch by ID for a tenant (or platform-shared scope)."""
-        ...
-
-    async def get_by_id_global(
-        self,
-        *,
-        stitch_id: str,
-    ) -> Stitch | None:
-        """Retrieves a Stitch by ID across all tenants for cross-tenant collision detection."""
-        ...
-
-    async def list_owned_by_tenant(
-        self,
-        *,
-        tenant_id: str,
-    ) -> list[Stitch]:
-        """Lists strictly tenant-owned Stitches (excludes platform-shared blueprints)."""
+        """Retrieves a tenant-owned Stitch by ID (`include_shared=False`)."""
         ...
 
     async def list_by_tenant(
         self,
         *,
         tenant_id: str,
+        connection_id: str | None = None,
+        blueprint_id: str | None = None,
+        status: StitchStatus | None = None,
     ) -> list[Stitch]:
-        """Lists all Stitches visible to a tenant (tenant-specific and platform-shared)."""
+        """Lists strictly tenant-owned Stitches with optional filter predicates."""
         ...
 
     async def count_active_by_tenant(
@@ -52,7 +39,7 @@ class StitchRepositoryPort(Protocol):
         *,
         tenant_id: str,
     ) -> int:
-        """Counts active Stitches visible to a tenant after applying tenant overrides."""
+        """Counts ACTIVE Stitches owned by a tenant."""
         ...
 
     async def list_for_event(
@@ -61,7 +48,7 @@ class StitchRepositoryPort(Protocol):
         tenant_id: str,
         canonical_event_type: str,
     ) -> list[Stitch]:
-        """Lists all active Stitches matching a tenant (or platform-shared) and canonical_event_type."""
+        """Lists all ACTIVE tenant-owned Stitches matching an event type."""
         ...
 
     async def list_by_mapping_spec_id(
@@ -70,16 +57,29 @@ class StitchRepositoryPort(Protocol):
         tenant_id: str,
         mapping_spec_id: str,
     ) -> list[Stitch]:
-        """Lists all Stitches referencing a specific mapping_spec_id."""
+        """Lists all tenant-owned Stitches referencing a specific mapping_spec_id."""
         ...
 
-    async def delete(
+    async def list_by_connection_id(
         self,
         *,
         tenant_id: str,
-        stitch_id: str,
-    ) -> None:
-        """Deletes a Stitch record for a tenant."""
+        connection_id: str,
+    ) -> list[Stitch]:
+        """Lists all tenant-owned Stitches binding a connection in any slot or source entity."""
+        ...
+
+    async def list_by_source_connection_entity_id(
+        self,
+        *,
+        tenant_id: str,
+        connection_entity_id: str,
+    ) -> list[Stitch]:
+        """Lists all tenant-owned Stitches sourcing a specific ConnectionEntity."""
+        ...
+
+    async def delete(self, stitch: Stitch) -> None:
+        """Deletes a tenant-owned Stitch aggregate, draining domain events and changelog delta."""
         ...
 
 

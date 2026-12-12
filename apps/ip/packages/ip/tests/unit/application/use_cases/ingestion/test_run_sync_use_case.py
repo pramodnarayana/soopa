@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import inspect
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from types import TracebackType
@@ -23,15 +25,18 @@ from ip.engine.domain.exceptions import (
     DuplicateConnectionFingerprintError,
     PayloadNotFoundError,
     Result,
+    TenantShardNotFoundError,
 )
 from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.replication.enums import (
     EntitySyncFrom,
+    EntitySyncSchedule,
     IngestionMode,
     SyncRunKind,
     SyncRunStatus,
 )
 from ip.engine.domain.replication.inbound_record import InboundRecord
+from ip.engine.domain.replication.stream_sync_state import StreamSyncState
 from ip.engine.domain.replication.sync_run import SyncRun
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
@@ -57,6 +62,9 @@ from ip.engine.ports.outbound.replica_record_repository_port import ReplicaRecor
 from ip.engine.ports.outbound.replica_rejection_repository_port import (
     ReplicaRejectionRepositoryPort,
 )
+from ip.engine.ports.outbound.stream_sync_state_repository_port import (
+    StreamSyncStateRepositoryPort,
+)
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
 from ip.engine.ports.outbound.tiered_storage_port import (
     TieredStoragePort,
@@ -65,9 +73,28 @@ from ip.engine.ports.outbound.tiered_storage_port import (
 from ip.engine.ports.outbound.uow import (
     IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkPort,
+    IpDataPlaneUnitOfWorkProviderPort,
 )
 from security.ports.cipher_port import CipherPort
 from seedwork.domain.types import JsonDict, JsonValue
+
+
+class _FakeDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
+    def __init__(self, uow: IpDataPlaneUnitOfWorkPort) -> None:
+        self._uow = uow
+
+    async def resolve_shard_info(
+        self, tenant_id: str
+    ) -> Result[tuple[str, str], TenantShardNotFoundError]:
+        _ = tenant_id
+        return Result.ok(("shard_01", "in-memory://shard-01"))
+
+    @contextlib.asynccontextmanager
+    async def get_data_plane_uow(
+        self, tenant_id: str, shard_id: str, shard_dsn: str
+    ) -> AsyncIterator[IpDataPlaneUnitOfWorkPort]:
+        _ = (tenant_id, shard_id, shard_dsn)
+        yield self._uow
 
 
 class FakeConnectionRepository(ConnectionRepositoryPort):
@@ -119,6 +146,13 @@ class FakeConnectionEntityRepository(ConnectionEntityRepositoryPort):
     async def list_by_tenant(self, tenant_id: str) -> Sequence[ConnectionEntity]:
         return [e for e in self.entities.values() if e.tenant_id == tenant_id]
 
+    async def list_scheduled_enabled(self) -> Sequence[ConnectionEntity]:
+        return [
+            e
+            for e in self.entities.values()
+            if e.is_enabled and e.schedule != EntitySyncSchedule.MANUAL
+        ]
+
     async def delete(self, entity: ConnectionEntity) -> None:
         self.entities.pop((entity.tenant_id, entity.connection_id, entity.stream_name), None)
 
@@ -134,22 +168,59 @@ class FakeSyncRunRepository(SyncRunRepositoryPort):
         r = self.runs.get(run_id)
         return r if r and r.tenant_id == tenant_id else None
 
+    async def get_by_trace_id(self, trace_id: str, tenant_id: str) -> Sequence[SyncRun]:
+        return [
+            r for r in self.runs.values() if r.trace_id == trace_id and r.tenant_id == tenant_id
+        ]
+
     async def get_active_run(
         self,
+        tenant_id: str,
         connection_id: str,
         stream: str,
-        tenant_id: str | None = None,
-        for_update: bool = False,
     ) -> SyncRun | None:
         for r in self.runs.values():
             if (
-                (tenant_id is None or r.tenant_id == tenant_id)
+                r.tenant_id == tenant_id
                 and r.connection_id == connection_id
                 and r.stream == stream
                 and r.status in (SyncRunStatus.PENDING, SyncRunStatus.RUNNING)
             ):
                 return r
         return None
+
+    async def get_active_run_for_update(
+        self,
+        tenant_id: str,
+        connection_id: str,
+        stream: str,
+    ) -> SyncRun | None:
+        return await self.get_active_run(tenant_id, connection_id, stream)
+
+    async def list_active_by_tenant(self, tenant_id: str) -> Sequence[SyncRun]:
+        return [
+            r
+            for r in self.runs.values()
+            if r.tenant_id == tenant_id
+            and r.status in (SyncRunStatus.PENDING, SyncRunStatus.RUNNING)
+        ]
+
+    async def list_stale_active_runs(
+        self,
+        tenant_id: str,
+        *,
+        pending_before: datetime,
+        running_before: datetime,
+    ) -> Sequence[SyncRun]:
+        return [
+            r
+            for r in self.runs.values()
+            if r.tenant_id == tenant_id
+            and (
+                (r.status == SyncRunStatus.PENDING and r.created_at < pending_before)
+                or (r.status == SyncRunStatus.RUNNING and r.updated_at < running_before)
+            )
+        ]
 
     async def get_latest_generation_id(
         self, tenant_id: str, connection_id: str, stream: str
@@ -173,11 +244,48 @@ class FakeSyncRunRepository(SyncRunRepositoryPort):
         ][:limit]
 
 
+class FakeStreamSyncStateRepository(StreamSyncStateRepositoryPort):
+    def __init__(self) -> None:
+        self.states: dict[tuple[str, str, str], StreamSyncState] = {}
+
+    async def get_by_stream(
+        self,
+        tenant_id: str,
+        connection_id: str,
+        stream_name: str,
+    ) -> StreamSyncState | None:
+        return self.states.get((tenant_id, connection_id, stream_name))
+
+    async def list_by_connection(
+        self,
+        tenant_id: str,
+        connection_id: str,
+    ) -> Sequence[StreamSyncState]:
+        return [
+            s
+            for s in self.states.values()
+            if s.tenant_id == tenant_id and s.connection_id == connection_id
+        ]
+
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[StreamSyncState]:
+        return [s for s in self.states.values() if s.tenant_id == tenant_id]
+
+    async def save(self, state: StreamSyncState) -> None:
+        self.states[(state.tenant_id, state.connection_id, state.stream_name)] = state
+
+    async def delete_by_stream(
+        self,
+        tenant_id: str,
+        connection_id: str,
+        stream_name: str,
+    ) -> None:
+        self.states.pop((tenant_id, connection_id, stream_name), None)
+
+
 class FakeControlPlaneUnitOfWork(IpControlPlaneUnitOfWorkPort):
     def __init__(self) -> None:
         self.connections = FakeConnectionRepository()
         self.entities = FakeConnectionEntityRepository()
-        self.sync_runs = FakeSyncRunRepository()
         self.committed = False
 
     async def __aenter__(self) -> FakeControlPlaneUnitOfWork:
@@ -259,6 +367,8 @@ class FakeInboundRecordRepository(InboundRecordRepositoryPort):
 class FakeDataPlaneUnitOfWork(IpDataPlaneUnitOfWorkPort):
     def __init__(self) -> None:
         self.inbound_records = FakeInboundRecordRepository()
+        self.sync_runs = FakeSyncRunRepository()
+        self.stream_sync_states = FakeStreamSyncStateRepository()
         self.committed = False
 
     @property
@@ -440,7 +550,6 @@ def _seed_entity(
     sync_from: EntitySyncFrom = EntitySyncFrom.ALL,
     sync_from_at: datetime | None = None,
     is_enabled: bool = True,
-    initial_cursor: str | None = None,
 ) -> ConnectionEntity:
     entity_res = ConnectionEntity.try_create(
         tenant_id=tenant_id,
@@ -449,7 +558,6 @@ def _seed_entity(
         sync_from=sync_from,
         sync_from_at=sync_from_at,
         is_enabled=is_enabled,
-        initial_cursor=initial_cursor,
     )
     assert entity_res.is_ok and entity_res.value is not None
     return entity_res.value
@@ -483,7 +591,7 @@ async def test_run_sync_initial_pull() -> None:
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors=connectors,
@@ -503,11 +611,11 @@ async def test_run_sync_initial_pull() -> None:
     assert res.records_synced == 2
     assert res.end_checkpoint == "2026-10-23T10:01:00Z"
 
-    # Check Control Plane: Subscribed entity watermark updated
-    entity = await cp_uow.entities.get_by_stream("tenant_a", "conn_1", "records_alpha")
-    assert entity is not None
-    assert entity.cursor_value == "2026-10-23T10:01:00Z"
-    assert entity.records_synced_count == 2
+    # Check Data Plane: Runtime watermark updated in stream_sync_state (never Control Plane)
+    state = await dp_uow.stream_sync_states.get_by_stream("tenant_a", "conn_1", "records_alpha")
+    assert state is not None
+    assert state.cursor_value == "2026-10-23T10:01:00Z"
+    assert state.records_synced_count == 2
 
     # Check Data Plane: InboundRecord persisted with PULL_INITIAL
     assert len(dp_uow.inbound_records.records) == 1
@@ -533,7 +641,7 @@ async def test_run_sync_fails_when_entity_not_subscribed() -> None:
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=FakeTieredStorageAdapter(),
         cipher=FakeCipher(),
         connectors={"acme_source": FakePagingConnector([])},
@@ -567,7 +675,7 @@ async def test_run_sync_fails_when_entity_disabled() -> None:
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=FakeTieredStorageAdapter(),
         cipher=FakeCipher(),
         connectors={"acme_source": FakePagingConnector([])},
@@ -579,7 +687,7 @@ async def test_run_sync_fails_when_entity_disabled() -> None:
             stream_name="records_alpha",
         )
     )
-    assert res.status == "CONFLICT"
+    assert res.status == SyncRunStatus.FAILED.value
     assert res.error_code == "CONNECTION_ENTITY_DISABLED"
 
 
@@ -609,7 +717,7 @@ async def test_run_sync_initial_pull_applies_entity_sync_from_floor_cursor() -> 
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=FakeTieredStorageAdapter(),
         cipher=FakeCipher(),
         connectors={"acme_source": connector},
@@ -633,11 +741,17 @@ async def test_run_sync_incremental_with_lookback() -> None:
     cipher = FakeCipher()
     storage = FakeTieredStorageAdapter()
 
-    # Pre-seed existing subscribed entity watermark
-    existing_entity = _seed_entity(
-        initial_cursor="2026-10-23T10:05:00+00:00",
-    )
+    # Pre-seed subscribed entity config in Control Plane + runtime watermark in Data Plane
+    existing_entity = _seed_entity()
     await cp_uow.entities.save(existing_entity)
+    await dp_uow.stream_sync_states.save(
+        StreamSyncState.create(
+            tenant_id="tenant_a",
+            connection_id="conn_1",
+            stream_name="records_alpha",
+            initial_cursor="2026-10-23T10:05:00+00:00",
+        )
+    )
 
     connector = FakePagingConnector([])
     connectors = {"acme_source": connector}
@@ -655,7 +769,7 @@ async def test_run_sync_incremental_with_lookback() -> None:
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors=connectors,
@@ -692,11 +806,11 @@ async def test_run_sync_single_active_run_enforced() -> None:
         generation_id=1,
     )
     assert existing_run.start().is_ok
-    await cp_uow.sync_runs.save(existing_run)
+    await dp_uow.sync_runs.save(existing_run)
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={},
@@ -710,7 +824,7 @@ async def test_run_sync_single_active_run_enforced() -> None:
 
     res = await use_case.execute(cmd)
 
-    assert res.status == "CONFLICT"
+    assert res.status == SyncRunStatus.SKIPPED_ALREADY_ACTIVE.value
     assert res.error_code == "ACTIVE_SYNC_RUN_EXISTS"
     assert "already in state 'RUNNING'" in (res.error_message or "")
 
@@ -739,7 +853,7 @@ async def test_run_sync_full_refresh_fails_when_page_cap_reached() -> None:
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={"acme_source": connector},
@@ -785,7 +899,7 @@ async def test_run_sync_incremental_succeeds_when_page_cap_reached() -> None:
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={"acme_source": connector},
@@ -830,7 +944,7 @@ async def test_run_sync_full_refresh_succeeds_when_stream_ends_exactly_at_page_c
 
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={"acme_source": connector},
@@ -853,20 +967,9 @@ async def test_run_sync_full_refresh_succeeds_when_stream_ends_exactly_at_page_c
 
 
 def test_run_sync_use_case_requires_data_plane_dependency() -> None:
-    cp_uow = FakeControlPlaneUnitOfWork()
-    storage = FakeTieredStorageAdapter()
-    cipher = FakeCipher()
-    connector = FakePagingConnector([])
-
-    with pytest.raises(
-        ValueError, match=r"Either data_plane_uow or data_plane_uow_provider must be provided\."
-    ):
-        RunSyncUseCase(
-            control_plane_uow=cp_uow,
-            tiered_storage=storage,
-            cipher=cipher,
-            connectors={"acme_source": connector},
-        )
+    params = inspect.signature(RunSyncUseCase.__init__).parameters
+    assert "data_plane_uow" not in params
+    assert params["data_plane_uow_provider"].default is inspect.Parameter.empty
 
 
 @pytest.mark.asyncio
@@ -877,7 +980,7 @@ async def test_run_sync_does_not_save_when_sync_run_transition_fails() -> None:
     cipher = FakeCipher()
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_FakeDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={},
@@ -896,4 +999,4 @@ async def test_run_sync_does_not_save_when_sync_run_transition_fails() -> None:
     dto = await use_case._fail_run(terminal_run, "SOME_ERR", "Should not overwrite succeeded run")
     assert dto.status == SyncRunStatus.SUCCEEDED.value
     assert dto.error_code == "INVALID_SYNC_RUN_STATE"
-    assert terminal_run.id not in cp_uow.sync_runs.runs
+    assert terminal_run.id not in dp_uow.sync_runs.runs

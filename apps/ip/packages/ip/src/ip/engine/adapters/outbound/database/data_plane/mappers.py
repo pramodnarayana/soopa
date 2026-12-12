@@ -7,7 +7,6 @@ from ip.engine.adapters.outbound.database.models.data_plane import (
     InboundRecordModel,
     IpTraceEventModel,
     NormalizationRejectionModel,
-    NormalizedRecordModel,
     OutboundRecordModel,
     QuarantineRecordModel,
     ReplicaRecordModel,
@@ -19,7 +18,7 @@ from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.dispatch.quarantine_record import QuarantineRecord
 from ip.engine.domain.normalization.enums import GemMatchStatus
 from ip.engine.domain.normalization.ledger import NormalizationRejectionEntry
-from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
+from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord, ReplicaRejection
@@ -122,24 +121,6 @@ def replica_rejection_to_domain(orm: ReplicaRejectionModel) -> ReplicaRejection:
     )
 
 
-def normalized_record_to_domain(orm: NormalizedRecordModel) -> NormalizedRecord:
-    """Maps a NormalizedRecordModel ORM row to a NormalizedRecord domain aggregate."""
-    return NormalizedRecord(
-        id=orm.id,
-        tenant_id=orm.tenant_id,
-        trace_id=orm.trace_id,
-        correlation_id=orm.correlation_id,
-        parent_trace_id=orm.parent_trace_id,
-        original_trace_id=orm.original_trace_id,
-        replay_count=orm.replay_count,
-        connection_id=orm.connection_id,
-        canonical_type=orm.canonical_type,
-        source_id=orm.source_id,
-        canonical_data=dict(orm.canonical_data),
-        normalized_at=orm.normalized_at,
-    )
-
-
 def normalization_rejection_to_domain(
     orm: NormalizationRejectionModel,
 ) -> NormalizationRejectionEntry:
@@ -225,6 +206,7 @@ def outbound_record_to_domain(orm: OutboundRecordModel) -> OutboundRecord:
         retry_after_seconds=orm.retry_after_seconds,
         error_message=orm.error_message,
         causation_depth=orm.causation_depth,
+        in_flight_started_at=orm.in_flight_started_at,
         sent_at=orm.sent_at,
     )
 
@@ -271,7 +253,6 @@ __all__ = [
     "entity_map_to_domain",
     "inbound_record_to_domain",
     "normalization_rejection_to_domain",
-    "normalized_record_to_domain",
     "outbound_record_to_domain",
     "quarantine_record_to_domain",
     "replica_record_to_domain",

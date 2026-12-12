@@ -74,9 +74,6 @@ from ip.engine.adapters.outbound.database.control_plane.mapping_spec_repository 
 from ip.engine.adapters.outbound.database.control_plane.stitch_repository import (
     SqlAlchemyStitchRepository,
 )
-from ip.engine.adapters.outbound.database.control_plane.sync_run_repository import (
-    SqlAlchemySyncRunRepository,
-)
 from ip.engine.adapters.outbound.database.control_plane.tenant_repository import (
     SessionScopedTenantRepository,
     SqlAlchemyTenantRepository,
@@ -126,6 +123,12 @@ from ip.engine.adapters.outbound.database.data_plane.replica_rejection_repositor
 from ip.engine.adapters.outbound.database.data_plane.stitch_routing_decision_repository import (
     SqlAlchemyStitchRoutingDecisionRepository,
 )
+from ip.engine.adapters.outbound.database.data_plane.stream_sync_state_repository import (
+    SqlAlchemyStreamSyncStateRepository,
+)
+from ip.engine.adapters.outbound.database.data_plane.sync_run_repository import (
+    SqlAlchemySyncRunRepository,
+)
 from ip.engine.adapters.outbound.database.data_plane.tenant_lookup_adapters import (
     TenantAwareNotificationOutboxAdapter,
     TenantAwareReplicaLookupAdapter,
@@ -136,8 +139,7 @@ from ip.engine.adapters.outbound.database.data_plane.trace_dashboard_query impor
 )
 from ip.engine.adapters.outbound.database.data_plane.trace_specs import (
     IP_TRACE_EVENT_SPEC,
-    IP_TRACE_STAGE_SPECS,
-    build_workflow_trace_stage_spec,
+    build_ip_trace_stage_specs,
     stage_workflow_outbox_event,
 )
 from ip.engine.adapters.outbound.database.data_plane.uow import (
@@ -295,6 +297,7 @@ from ip.engine.domain.normalization.registries import (
     StreamNormalizerRegistry,
 )
 from ip.engine.ports.outbound.auth_resolver_port import AuthStrategyResolverPort
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
 from ip.engine.ports.outbound.canonical_reader_port import (
     CanonicalReaderPort,
     CanonicalReaderRegistryPort,
@@ -398,7 +401,6 @@ def create_ip_control_plane_uow(
         connections=SqlAlchemyConnectionRepository(global_session),
         connection_policies=SqlAlchemyConnectionPolicyRepository(global_session),
         entities=SqlAlchemyConnectionEntityRepository(global_session),
-        sync_runs=SqlAlchemySyncRunRepository(global_session),
         mapping_specs=SqlAlchemyMappingSpecRepository(global_session),
         stitches=SqlAlchemyStitchRepository(global_session),
         webhook_endpoints=SqlAlchemyWebhookEndpointRepository(global_session),
@@ -434,14 +436,14 @@ def create_ip_data_plane_uow(
     }
     return SqlAlchemyIpDataPlaneUnitOfWork(
         tenant_session,
-        inbound_records=SqlAlchemyInboundRecordRepository(tenant_session, storage=storage),
+        inbound_records=SqlAlchemyInboundRecordRepository(tenant_session),
         replica_records=SqlAlchemyReplicaRecordRepository(tenant_session),
         replica_rejections=SqlAlchemyReplicaRejectionRepository(tenant_session),
         normalized_records=SqlAlchemyNormalizedRecordRepository(
             tenant_session, reader_registry=reader_registry
         ),
         entity_maps=SqlAlchemyGlobalEntityMapRepository(tenant_session),
-        outbound_records=SqlAlchemyOutboundRecordRepository(tenant_session, storage=storage),
+        outbound_records=SqlAlchemyOutboundRecordRepository(tenant_session),
         quarantine_records=SqlAlchemyQuarantineRecordRepository(tenant_session),
         normalization_ledger=SqlAlchemyNormalizationLedgerRepository(tenant_session),
         normalization_rejections=SqlAlchemyNormalizationRejectionRepository(tenant_session),
@@ -449,7 +451,7 @@ def create_ip_data_plane_uow(
         traces=SqlAlchemyTraceRepository(
             tenant_session,
             event_spec=IP_TRACE_EVENT_SPEC,
-            stage_specs=(*IP_TRACE_STAGE_SPECS, build_workflow_trace_stage_spec(WorkflowRunModel)),
+            stage_specs=build_ip_trace_stage_specs(WorkflowRunModel),
         ),
         trace_dashboard=SqlAlchemyTraceDashboardQueryRepository(
             tenant_session,
@@ -468,6 +470,8 @@ def create_ip_data_plane_uow(
         batch_manifests=SqlAlchemyBatchManifestRepository(tenant_session),
         replay_ledger=SqlAlchemyReplayLedgerRepository(tenant_session),
         routing_decisions=SqlAlchemyStitchRoutingDecisionRepository(tenant_session),
+        sync_runs=SqlAlchemySyncRunRepository(tenant_session),
+        stream_sync_states=SqlAlchemyStreamSyncStateRepository(tenant_session),
         domain_repositories=resolved_domain_repos,
     )
 
@@ -556,18 +560,31 @@ def _unconfigured_engine_ports_factory(
     )
 
 
-def create_ip_job_handler_registry(
+def create_ip_handler_and_blueprint_registries(
     *,
     definition_registry: WorkflowDefinitionRegistryPort,
     ports_factory: HandlerPortsFactory | None = None,
-) -> HandlerRegistryPort:
-    """Composition root factory assembling InMemoryHandlerRegistry with engine built-in handlers."""
+) -> tuple[HandlerRegistryPort, BlueprintRegistryPort]:
+    """Composition root factory assembling synchronized HandlerRegistryPort and BlueprintRegistryPort."""
     base_registry = InMemoryHandlerRegistry(definition_registry=definition_registry)
     ip_registry = IpHandlerRegistry(
         registry=base_registry,
         ports_factory=ports_factory or _unconfigured_engine_ports_factory,
     )
     register_engine_built_in_handlers(ip_registry)
+    return base_registry, ip_registry
+
+
+def create_ip_job_handler_registry(
+    *,
+    definition_registry: WorkflowDefinitionRegistryPort,
+    ports_factory: HandlerPortsFactory | None = None,
+) -> HandlerRegistryPort:
+    """Composition root factory assembling InMemoryHandlerRegistry with engine built-in Blueprints."""
+    base_registry, _ = create_ip_handler_and_blueprint_registries(
+        definition_registry=definition_registry,
+        ports_factory=ports_factory,
+    )
     return base_registry
 
 
@@ -586,6 +603,7 @@ def create_ip_stitch_dispatcher(
     stitch_catalog: StitchCatalogRegistryPort,
     definition_registry: WorkflowDefinitionRegistryPort,
     payload_blob_store: PayloadBlobStorePort | None = None,
+    runtime_config_registry: IpRuntimeConfigRegistryPort | None = None,
 ) -> IpStitchCanonicalDispatcherAdapter:
     """Composition root factory assembling IpStitchCanonicalDispatcherAdapter."""
     return IpStitchCanonicalDispatcherAdapter(
@@ -600,6 +618,7 @@ def create_ip_stitch_dispatcher(
             if payload_blob_store is not None
             else create_ip_workflow_payload_blob_store()
         ),
+        runtime_config_registry=runtime_config_registry,
     )
 
 
@@ -683,6 +702,8 @@ def create_ip_runtime_handler_ports_factory(
     auth_resolver: AuthStrategyResolverPort[HttpRequestAuthenticator] | None = None,
     token_refresh_lock: TokenRefreshLockPort | None = None,
     token_refresher: OAuth2TokenRefresherPort | None = None,
+    connectors: Mapping[str, DestinationConnectorPort] | None = None,
+    max_causation_depth: int = DEFAULT_MAX_CAUSATION_DEPTH,
     allow_private_ips: bool = False,
 ) -> ManagedHandlerPortsFactory:
     """Assembles the live Composition-Root HandlerPortsFactory for plain sync Python handlers."""
@@ -704,12 +725,14 @@ def create_ip_runtime_handler_ports_factory(
         or SqlAlchemyTokenRefreshLockAdapter(db_router=db_router),
         token_refresher=token_refresher
         or OAuth2StrategyTokenRefresher(allow_private_ips=allow_private_ips),
+        connectors=connectors,
         kafka_connector=KafkaConnector(client_factory=ConfluentKafkaProducerClientFactory()),
         sftp_connector=SftpConnector(allow_local=allow_private_ips),
         payload_storage=payload_storage,
         payload_blob_store=create_ip_workflow_payload_blob_store(storage_client=payload_storage),
         tiered_storage=tiered_storage,
         ledger=ledger,
+        max_causation_depth=max_causation_depth,
         allow_private_ips=allow_private_ips,
     )
 
@@ -1059,7 +1082,7 @@ class Container(containers.DeclarativeContainer):
     runtime_handler_ports_factory = providers.Singleton(
         ManagedHandlerPortsFactory,
         lazy_builder=providers.Callable(
-            lambda db_router_p, dp_uow_p, wf_defs_p, cipher_p, payload_storage_p, tiered_storage_p, ledger_p, runtime_cfg_p, auth_resolver_p, token_lock_p, token_refresher_p, allow_private_p: (
+            lambda db_router_p, dp_uow_p, wf_defs_p, cipher_p, payload_storage_p, tiered_storage_p, ledger_p, runtime_cfg_p, auth_resolver_p, token_lock_p, token_refresher_p, connectors_p, max_causation_p, allow_private_p: (
                 lambda: create_ip_runtime_handler_ports_factory(
                     db_router=db_router_p(),
                     dp_uow_provider=dp_uow_p(),
@@ -1072,6 +1095,8 @@ class Container(containers.DeclarativeContainer):
                     auth_resolver=auth_resolver_p(),
                     token_refresh_lock=token_lock_p(),
                     token_refresher=token_refresher_p(),
+                    connectors=connectors_p(),
+                    max_causation_depth=int(max_causation_p()),
                     allow_private_ips=bool(allow_private_p()),
                 )
             ),
@@ -1086,13 +1111,23 @@ class Container(containers.DeclarativeContainer):
             auth_resolver.provider,
             token_refresh_lock.provider,
             oauth2_token_refresher.provider,
+            connector_mapping.provider,
+            config.max_causation_depth.provider,
             config.allow_private_ips.provider,
         ),
     )
-    job_handler_registry = providers.Singleton(
-        create_ip_job_handler_registry,
+    _handler_and_blueprint_registries = providers.Singleton(
+        create_ip_handler_and_blueprint_registries,
         definition_registry=workflow_definition_registry,
         ports_factory=runtime_handler_ports_factory,
+    )
+    job_handler_registry = providers.Callable(
+        lambda pair: pair[0],
+        _handler_and_blueprint_registries,
+    )
+    blueprint_registry = providers.Callable(
+        lambda pair: pair[1],
+        _handler_and_blueprint_registries,
     )
 
     # -----------------------------------------------------------------------
@@ -1141,6 +1176,7 @@ class Container(containers.DeclarativeContainer):
         storage=tiered_storage,
         columnar_processor=columnar_batch_processor,
         rollup_repository=interval_rollup_repository,
+        payload_storage=payload_storage,
     )
     get_batch_reconciliation_summary_use_case = providers.Factory(
         GetBatchReconciliationSummaryUseCase,
@@ -1186,6 +1222,7 @@ __all__ = [
     "create_ip_dp_outbox_components",
     "create_ip_dp_outbox_relay",
     "create_ip_gem_wakeup_executor",
+    "create_ip_handler_and_blueprint_registries",
     "create_ip_inbound_ack",
     "create_ip_inbound_decoder",
     "create_ip_inbound_verifier",

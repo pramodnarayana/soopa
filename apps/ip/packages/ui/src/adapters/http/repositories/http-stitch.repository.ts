@@ -1,36 +1,38 @@
 import type { ApiProblem, FrontendLoggerPort, HttpClientPort, Result } from '@soopa/ui';
 import type {
-  HandlerSpecSummary,
+  BlueprintSummary,
+  ListBlueprintsFilter,
+  ListStitchesFilter,
   ListStitchRunsFilter,
+  ListTenantHubEntitiesFilter,
   RegisterStitchInput,
   Stitch,
-  StitchDefinition,
   StitchRun,
+  TenantHubEntity,
   TriggerStitchEventInput,
   TriggerStitchEventResult,
   UpdateStitchInput,
 } from '../../../domain/stitch';
 import type { StitchRepositoryPort } from '../../../ports/stitch-repository.port';
 import {
-  mapHandlerFromWire,
+  mapBlueprintFromWire,
   mapRegisterStitchToWire,
-  mapStitchDefinitionFromWire,
   mapStitchFromWire,
   mapStitchRunFromWire,
+  mapTenantHubEntityFromWire,
   mapTriggerStitchEventFromWire,
   mapTriggerStitchEventToWire,
   mapUpdateStitchToWire,
 } from '../mappers/stitch.mapper';
 import { parseAndMapResult } from '../parse-wire';
 import {
-  HandlerListWireSchema,
-  HandlerWireSchema,
-  StitchDefinitionListWireSchema,
-  StitchDefinitionWireSchema,
+  BlueprintListWireSchema,
+  BlueprintWireSchema,
   StitchListWireSchema,
   StitchRunListWireSchema,
   StitchRunWireSchema,
   StitchWireSchema,
+  TenantHubEntityListWireSchema,
   TriggerStitchEventWireSchema,
 } from '../schemas/stitch.schema';
 
@@ -43,84 +45,88 @@ export class HttpStitchRepository implements StitchRepositoryPort {
     this.logger = logger;
   }
 
-  public async listHandlers(
+  public async listBlueprints(
     tenantId: string,
+    filter?: ListBlueprintsFilter,
     signal?: AbortSignal,
-  ): Promise<Result<readonly HandlerSpecSummary[], ApiProblem>> {
+  ): Promise<Result<readonly BlueprintSummary[], ApiProblem>> {
     const raw = await this.httpClient.get<unknown>(
-      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/handlers`,
-      { signal },
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/blueprints`,
+      {
+        params: {
+          category: filter?.category,
+          processing_lane: filter?.processingLane,
+          search: filter?.search,
+        },
+        signal,
+      },
     );
     return parseAndMapResult(
       raw,
-      HandlerListWireSchema,
-      (items) => items.map(mapHandlerFromWire),
-      'GET /ip/handlers',
+      BlueprintListWireSchema,
+      (items) => items.map(mapBlueprintFromWire),
+      'GET /ip/blueprints',
       this.logger,
     );
   }
 
-  public async getHandler(
+  public async getBlueprint(
     tenantId: string,
-    handlerId: string,
+    blueprintId: string,
     signal?: AbortSignal,
-  ): Promise<Result<HandlerSpecSummary, ApiProblem>> {
+  ): Promise<Result<BlueprintSummary, ApiProblem>> {
     const raw = await this.httpClient.get<unknown>(
-      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/handlers/${encodeURIComponent(handlerId)}`,
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/blueprints/${encodeURIComponent(blueprintId)}`,
       { signal },
     );
     return parseAndMapResult(
       raw,
-      HandlerWireSchema,
-      mapHandlerFromWire,
-      `GET /ip/handlers/${handlerId}`,
+      BlueprintWireSchema,
+      mapBlueprintFromWire,
+      `GET /ip/blueprints/${blueprintId}`,
       this.logger,
     );
   }
 
-  public async listDefinitions(
+  public async listTenantHubEntities(
     tenantId: string,
+    filter?: ListTenantHubEntitiesFilter,
     signal?: AbortSignal,
-  ): Promise<Result<readonly StitchDefinition[], ApiProblem>> {
+  ): Promise<Result<readonly TenantHubEntity[], ApiProblem>> {
     const raw = await this.httpClient.get<unknown>(
-      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/stitches/definitions`,
-      { signal },
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/entities`,
+      {
+        params: {
+          connection_id: filter?.connectionId,
+          enabled_only: filter?.enabledOnly,
+        },
+        signal,
+      },
     );
     return parseAndMapResult(
       raw,
-      StitchDefinitionListWireSchema,
-      (items) => items.map(mapStitchDefinitionFromWire),
-      'GET /ip/stitches/definitions',
-      this.logger,
-    );
-  }
-
-  public async getDefinition(
-    tenantId: string,
-    workflowId: string,
-    version?: number,
-    signal?: AbortSignal,
-  ): Promise<Result<StitchDefinition, ApiProblem>> {
-    const raw = await this.httpClient.get<unknown>(
-      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/stitches/definitions/${encodeURIComponent(workflowId)}`,
-      { params: { version }, signal },
-    );
-    return parseAndMapResult(
-      raw,
-      StitchDefinitionWireSchema,
-      mapStitchDefinitionFromWire,
-      `GET /ip/stitches/definitions/${workflowId}`,
+      TenantHubEntityListWireSchema,
+      (items) => items.map(mapTenantHubEntityFromWire),
+      'GET /ip/entities',
       this.logger,
     );
   }
 
   public async listStitches(
     tenantId: string,
+    filter?: ListStitchesFilter,
     signal?: AbortSignal,
   ): Promise<Result<readonly Stitch[], ApiProblem>> {
     const raw = await this.httpClient.get<unknown>(
       `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/stitches`,
-      { signal },
+      {
+        params: {
+          connection_id: filter?.connectionId,
+          blueprint_id: filter?.blueprintId,
+          status: filter?.status,
+        },
+        signal,
+      },
     );
     return parseAndMapResult(
       raw,
@@ -184,24 +190,6 @@ export class HttpStitchRepository implements StitchRepositoryPort {
     );
   }
 
-  public async toggleStitchState(
-    tenantId: string,
-    stitchId: string,
-    isActive: boolean,
-  ): Promise<Result<Stitch, ApiProblem>> {
-    const raw = await this.httpClient.patch<unknown>(
-      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/stitches/${encodeURIComponent(stitchId)}/state`,
-      { is_active: isActive },
-    );
-    return parseAndMapResult(
-      raw,
-      StitchWireSchema,
-      mapStitchFromWire,
-      `PATCH /ip/stitches/${stitchId}/state`,
-      this.logger,
-    );
-  }
-
   public async deleteStitch(tenantId: string, stitchId: string): Promise<Result<void, ApiProblem>> {
     const raw = await this.httpClient.delete<unknown>(
       `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/stitches/${encodeURIComponent(stitchId)}`,
@@ -239,6 +227,7 @@ export class HttpStitchRepository implements StitchRepositoryPort {
       {
         params: {
           workflow_id: filter?.workflowId,
+          stitch_id: filter?.stitchId,
           status: filter?.status,
           trace_id: filter?.traceId,
           limit: filter?.limit ?? 50,

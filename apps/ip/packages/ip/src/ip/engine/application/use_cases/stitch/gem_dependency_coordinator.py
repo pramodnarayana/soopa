@@ -38,6 +38,7 @@ from orchestration.ports.outbound.repository_ports import (
 from seedwork.domain.types import JsonDict
 from seedwork.utils import generate_id
 
+from ip.engine.domain.constants import IpIdPrefix
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 from ip.engine.ports.outbound.entity_map_repository_port import GlobalEntityMapRepositoryPort
 from ip.engine.ports.outbound.handler_ports import HandlerTag
@@ -78,6 +79,24 @@ def parse_gem_wait_key(wait_key: str) -> tuple[str, str, str, str] | None:
     )
 
 
+def format_gem_source_lock_key(
+    tenant_id: str,
+    entity_domain: str,
+    source_connection_id: str,
+    source_entity_id: str,
+) -> str:
+    """Deterministic 64-bit advisory lock key serializing source-side GEM promotion and L3 upserts."""
+    return ":".join(
+        (
+            tenant_id,
+            "gem_src",
+            quote(entity_domain, safe=""),
+            quote(source_connection_id, safe=""),
+            quote(source_entity_id, safe=""),
+        )
+    )
+
+
 def format_gem_lock_key(
     tenant_id: str,
     entity_domain: str,
@@ -90,6 +109,79 @@ def format_gem_lock_key(
         entity_domain, source_connection_id, source_entity_id, dest_connection_id
     )
     return f"{tenant_id}:{wait_key}"
+
+
+async def promote_or_create_gem_link(
+    entity_maps: GlobalEntityMapRepositoryPort,
+    *,
+    tenant_id: str,
+    entity_domain: str,
+    source_connection_id: str,
+    source_entity_id: str,
+    dest_connection_id: str,
+    dest_entity_id: str,
+    trace_id: str,
+    correlation_id: str | None = None,
+    natural_key: str | None = None,
+    canonical_id: str | None = None,
+) -> GlobalEntityMap:
+    """Single source of truth promoting an UNMATCHED source GEM row or creating a linked row.
+
+    Must be called inside an advisory-locked transaction keyed by `format_gem_lock_key(...)`:
+    - Updates an existing `(source, dest)` row in-place.
+    - Promotes an existing `dest_connection_id=None` (`UNMATCHED`) L3 source row in-place so no
+      orphaned unmatched rows remain and `canonical_id`/`natural_key` are preserved.
+    - On multi-target fan-out (source already linked to a different destination), inherits
+      `canonical_id` and `natural_key` into a fresh crosswalk row for the new destination.
+    """
+    existing = await entity_maps.get_by_source_and_dest(
+        tenant_id=tenant_id,
+        entity_domain=entity_domain,
+        source_connection_id=source_connection_id,
+        source_entity_id=source_entity_id,
+        dest_connection_id=dest_connection_id,
+    )
+    inherited_canonical_id: str | None = None
+    inherited_natural_key: str | None = None
+    if existing is None:
+        source_entry = await entity_maps.get_by_source(
+            tenant_id=tenant_id,
+            entity_domain=entity_domain,
+            source_connection_id=source_connection_id,
+            source_entity_id=source_entity_id,
+        )
+        if source_entry is not None:
+            if source_entry.dest_connection_id is None:
+                existing = source_entry
+            else:
+                inherited_canonical_id = source_entry.canonical_id
+                inherited_natural_key = source_entry.natural_key
+
+    if existing is not None:
+        existing.update_natural_key(natural_key)
+        existing.bind_destination(dest_connection_id, dest_entity_id)
+        return existing
+
+    resolved_canonical = (
+        (canonical_id.strip() if canonical_id and canonical_id.strip() else None)
+        or inherited_canonical_id
+        or generate_id(IpIdPrefix.NORMALIZED.value)
+    )
+    resolved_natural_key = (
+        natural_key.strip() if natural_key and natural_key.strip() else None
+    ) or inherited_natural_key
+    return GlobalEntityMap.create(
+        tenant_id=tenant_id,
+        trace_id=trace_id,
+        correlation_id=correlation_id,
+        entity_domain=entity_domain,
+        canonical_id=resolved_canonical,
+        source_connection_id=source_connection_id,
+        source_entity_id=source_entity_id,
+        dest_connection_id=dest_connection_id,
+        dest_entity_id=dest_entity_id,
+        natural_key=resolved_natural_key,
+    )
 
 
 class GemWorkflowTransactionScope(Protocol):
@@ -206,14 +298,20 @@ class GemDependencyCoordinator(DependencyReadinessPort, InTxCompletionHookPort):
         """Atomically upsert GEM & wake dependent waiting steps inside Phase 3 BEFORE COMMIT."""
         if self._entity_map_repo_from_uow is None or GEM_HANDLER_TAG not in scope.tags:
             return Result.ok(None)
-        if not completed.external_id or not scope.resource_scope_id:
+        raw_out_conn = completed.output.get("connection_id")
+        dest_conn = (
+            raw_out_conn.strip()
+            if isinstance(raw_out_conn, str) and raw_out_conn.strip()
+            else (scope.resource_scope_id or "").strip()
+        )
+        if not completed.external_id or not dest_conn:
             logger.error(
                 "gem_auto_link_missing_scope_or_external_id",
                 tenant_id=scope.tenant_id,
                 run_id=scope.run_id,
                 handler_id=scope.handler_id,
                 has_external_id=bool(completed.external_id),
-                has_resource_scope_id=bool(scope.resource_scope_id),
+                has_resource_scope_id=bool(dest_conn),
             )
             return Result.ok(None)
 
@@ -248,22 +346,36 @@ class GemDependencyCoordinator(DependencyReadinessPort, InTxCompletionHookPort):
             )
             return Result.ok(None)
 
-        entity_map = GlobalEntityMap.create(
+        entity_maps = self._entity_map_repo_from_uow(uow)
+        source_lock_key = format_gem_source_lock_key(
+            scope.tenant_id,
+            raw_domain,
+            raw_source_conn,
+            raw_source_id,
+        )
+        lock_key = format_gem_lock_key(
+            scope.tenant_id,
+            raw_domain,
+            raw_source_conn,
+            raw_source_id,
+            dest_conn,
+        )
+        await uow.acquire_advisory_xact_lock(source_lock_key)
+        await uow.acquire_advisory_xact_lock(lock_key)
+        entity_map = await promote_or_create_gem_link(
+            entity_maps,
             tenant_id=scope.tenant_id,
-            trace_id=scope.trace_id,
-            correlation_id=scope.correlation_id,
             entity_domain=raw_domain,
-            canonical_id=(
-                raw_canonical_id
-                if isinstance(raw_canonical_id, str) and raw_canonical_id
-                else raw_source_id
-            ),
             source_connection_id=raw_source_conn,
             source_entity_id=raw_source_id,
-            dest_connection_id=scope.resource_scope_id,
+            dest_connection_id=dest_conn,
             dest_entity_id=completed.external_id,
+            trace_id=scope.trace_id,
+            correlation_id=scope.correlation_id,
+            canonical_id=(
+                raw_canonical_id if isinstance(raw_canonical_id, str) and raw_canonical_id else None
+            ),
         )
-        entity_maps = self._entity_map_repo_from_uow(uow)
         wake_res = await self._upsert_and_wake_in_tx(
             uow=uow,
             entity_maps=entity_maps,
@@ -444,6 +556,12 @@ class GemDependencyCoordinator(DependencyReadinessPort, InTxCompletionHookPort):
             entity_map.source_entity_id,
             dest_conn,
         )
+        source_lock_key = format_gem_source_lock_key(
+            entity_map.tenant_id,
+            str(entity_map.entity_domain),
+            entity_map.source_connection_id,
+            entity_map.source_entity_id,
+        )
         lock_key = format_gem_lock_key(
             entity_map.tenant_id,
             str(entity_map.entity_domain),
@@ -452,6 +570,7 @@ class GemDependencyCoordinator(DependencyReadinessPort, InTxCompletionHookPort):
             dest_conn,
         )
 
+        await uow.acquire_advisory_xact_lock(source_lock_key)
         await uow.acquire_advisory_xact_lock(lock_key)
         await entity_maps.save(entity_map)
 
@@ -529,6 +648,35 @@ class GemDependencyCoordinator(DependencyReadinessPort, InTxCompletionHookPort):
                     dest_connection_id=dest_conn,
                 )
                 if existing is not None and existing.dest_entity_id:
+                    wake_res = await self._match_resolver.resolve_in_uow(
+                        uow=uow,
+                        initial_event=MatchEvent(
+                            tenant_id=match.tenant_id,
+                            condition_kind=ConditionKind.CANONICAL_EVENT,
+                            event_key=wait_key,
+                            resource_hint=None,
+                            payload={
+                                "gem_id": existing.id,
+                                "entity_domain": entity_domain,
+                                "source_connection_id": source_conn,
+                                "source_entity_id": source_id,
+                                "dest_connection_id": dest_conn,
+                                "dest_entity_id": existing.dest_entity_id,
+                            },
+                            occurred_at=timestamp,
+                        ),
+                        now=timestamp,
+                    )
+                    if wake_res.is_ok:
+                        await match_tx.commit()
+                    else:
+                        logger.error(
+                            "gem_timeout_late_arrival_wake_failed",
+                            tenant_id=match.tenant_id,
+                            run_id=match.run_id,
+                            node_key=match.node_key,
+                            error_code=wake_res.unwrap_err().code.value,
+                        )
                     return None
 
             satisfied_match = replace(
@@ -640,6 +788,8 @@ __all__ = [
     "UpsertGemAndWakeCommand",
     "UpsertGemAndWakeResultDTO",
     "format_gem_lock_key",
+    "format_gem_source_lock_key",
     "format_gem_wait_key",
     "parse_gem_wait_key",
+    "promote_or_create_gem_link",
 ]

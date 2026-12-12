@@ -8,6 +8,7 @@ export type JsonRecord = Readonly<Record<string, unknown>>;
 export const IP_PRODUCT_THEME_TOKEN = 'ip' as const;
 export const PLATFORM_TENANT_ID = 'ten_000000000000000000000000' as const;
 export const UNIVERSAL_SIMULATOR_APP_ID = 'universal_simulator' as const;
+export const BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID = 'platform.entity_destination_sync' as const;
 
 export const AuthType = {
   OAUTH2: 'OAUTH2',
@@ -104,13 +105,23 @@ export type ConnectionStatusValue =
   | (string & {});
 
 export const SyncRunKind = {
+  INITIAL: 'INITIAL',
   INCREMENTAL: 'INCREMENTAL',
   FULL_REFRESH: 'FULL_REFRESH',
+  RECONCILIATION: 'RECONCILIATION',
 } as const;
 export type SyncRunKindValue = (typeof SyncRunKind)[keyof typeof SyncRunKind];
 
+export const EntitySyncMode = {
+  FULL_REFRESH: 'FULL_REFRESH',
+  INCREMENTAL: 'INCREMENTAL',
+} as const;
+export type EntitySyncModeValue = (typeof EntitySyncMode)[keyof typeof EntitySyncMode];
+
 export const EntitySyncSchedule = {
   MANUAL: 'manual',
+  EVERY_30S: '30s',
+  EVERY_1M: '1m',
   EVERY_5M: '5m',
   EVERY_15M: '15m',
   HOURLY: '1h',
@@ -130,9 +141,10 @@ export const EntitySyncFrom = {
 export type EntitySyncFromValue = (typeof EntitySyncFrom)[keyof typeof EntitySyncFrom];
 
 export const SyncRunStatus = {
-  QUEUED: 'QUEUED',
+  PENDING: 'PENDING',
   RUNNING: 'RUNNING',
   SUCCEEDED: 'SUCCEEDED',
+  SKIPPED_ALREADY_ACTIVE: 'SKIPPED_ALREADY_ACTIVE',
   FAILED: 'FAILED',
   CANCELLED: 'CANCELLED',
 } as const;
@@ -152,6 +164,7 @@ export const PipelineLayer = {
   L2_REPLICA: 'L2_REPLICA',
   L3_NORMALIZE: 'L3_NORMALIZE',
   L4_STITCH: 'L4_STITCH',
+  L4_HYDRATE: 'L4_HYDRATE',
   L5_DELIVER: 'L5_DELIVER',
 } as const;
 export type PipelineLayerValue = (typeof PipelineLayer)[keyof typeof PipelineLayer];
@@ -165,6 +178,7 @@ export const ReplayStage = {
 export type ReplayStageValue = (typeof ReplayStage)[keyof typeof ReplayStage];
 
 export const ReplayDispatchStatus = {
+  ACCEPTED: 'ACCEPTED',
   QUEUED: 'QUEUED',
   COMPLETED: 'COMPLETED',
   PARTIAL: 'PARTIAL',
@@ -174,16 +188,79 @@ export type ReplayDispatchStatusValue =
   | (string & {});
 
 export const TraceStatus = {
+  RECEIVED: 'RECEIVED',
   INGESTED: 'INGESTED',
   REPLICATED: 'REPLICATED',
   NORMALIZED: 'NORMALIZED',
+  PROCESSED: 'PROCESSED',
   DELIVERED: 'DELIVERED',
   PENDING: 'PENDING',
-  RETRYING: 'RETRYING',
+  RETRY_SCHEDULED: 'RETRY_SCHEDULED',
   FAILED: 'FAILED',
   REJECTED: 'REJECTED',
+  DEAD_LETTERED: 'DEAD_LETTERED',
+  UNKNOWN: 'UNKNOWN',
 } as const;
 export type TraceStatusValue = (typeof TraceStatus)[keyof typeof TraceStatus] | (string & {});
+
+export const StitchStatus = {
+  DRAFT: 'DRAFT',
+  ACTIVE: 'ACTIVE',
+  PAUSED: 'PAUSED',
+} as const;
+export type StitchStatusValue = (typeof StitchStatus)[keyof typeof StitchStatus];
+
+export const BlueprintVisibility = {
+  PUBLIC: 'PUBLIC',
+  INTERNAL: 'INTERNAL',
+} as const;
+export type BlueprintVisibilityValue =
+  | (typeof BlueprintVisibility)[keyof typeof BlueprintVisibility]
+  | (string & {});
+
+export const ProcessingLane = {
+  GEAR_1_TRANSACTIONAL: 'GEAR_1_TRANSACTIONAL',
+  GEAR_2_BATCH_COLUMNAR: 'GEAR_2_BATCH_COLUMNAR',
+} as const;
+export type ProcessingLaneValue =
+  | (typeof ProcessingLane)[keyof typeof ProcessingLane]
+  | (string & {});
+
+export const BlueprintTriggerMode = {
+  FIXED_EVENT: 'FIXED_EVENT',
+  HUB_ENTITY_PICKER: 'HUB_ENTITY_PICKER',
+  INBOUND_COMMAND: 'INBOUND_COMMAND',
+  SCHEDULED: 'SCHEDULED',
+} as const;
+export type BlueprintTriggerModeValue =
+  | (typeof BlueprintTriggerMode)[keyof typeof BlueprintTriggerMode]
+  | (string & {});
+
+export const SlotCardinality = {
+  SINGLE: 'SINGLE',
+  MULTIPLE: 'MULTIPLE',
+} as const;
+export type SlotCardinalityValue =
+  | (typeof SlotCardinality)[keyof typeof SlotCardinality]
+  | (string & {});
+
+export const SlotRole = {
+  SOURCE: 'SOURCE',
+  DESTINATION: 'DESTINATION',
+  BIDIRECTIONAL: 'BIDIRECTIONAL',
+  TRANSPORT: 'TRANSPORT',
+} as const;
+export type SlotRoleValue = (typeof SlotRole)[keyof typeof SlotRole] | (string & {});
+
+export const ConfigFieldType = {
+  STRING: 'STRING',
+  INTEGER: 'INTEGER',
+  BOOLEAN: 'BOOLEAN',
+  SELECT: 'SELECT',
+} as const;
+export type ConfigFieldTypeValue =
+  | (typeof ConfigFieldType)[keyof typeof ConfigFieldType]
+  | (string & {});
 
 export const StitchNodeKind = {
   TASK: 'TASK',
@@ -234,14 +311,6 @@ export const FilterOperator = {
 } as const;
 export type FilterOperatorValue = (typeof FilterOperator)[keyof typeof FilterOperator];
 
-export const StagePosture = {
-  HEALTHY: 'HEALTHY',
-  WARNING: 'WARNING',
-  CRITICAL: 'CRITICAL',
-  SKIPPED: 'SKIPPED',
-} as const;
-export type StagePostureValue = (typeof StagePosture)[keyof typeof StagePosture];
-
 export const ConnectorRuntimeArchitecture = {
   DECLARATIVE_HTTP: 'DECLARATIVE_HTTP',
   GENERIC_HTTP: 'GENERIC_HTTP',
@@ -257,10 +326,11 @@ export type ConnectorRuntimeArchitectureValue =
 
 export const ConnectorRole = {
   OUTBOUND_CLIENT: 'OUTBOUND_CLIENT',
+  INBOUND_INGRESS: 'INBOUND_INGRESS',
   INBOUND_GATEWAY: 'INBOUND_GATEWAY',
   BIDIRECTIONAL: 'BIDIRECTIONAL',
 } as const;
-export type ConnectorRoleValue = (typeof ConnectorRole)[keyof typeof ConnectorRole];
+export type ConnectorRoleValue = (typeof ConnectorRole)[keyof typeof ConnectorRole] | (string & {});
 
 export const CatalogAppCategory = {
   API: 'API',

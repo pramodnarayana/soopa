@@ -74,6 +74,7 @@ async def list_catalog_apps(
             description=a.description,
             connector_type=a.connector_type,
             icon_url=a.icon_url,
+            role=a.role,
         )
         for a in apps
     ]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
@@ -24,9 +24,11 @@ class StartWorkflowRunCommand:
     correlation_id: str | None = None
     stitch_id: str | None = None
     target_connection_id: str | None = None
+    context_metadata: JsonDict = field(default_factory=dict)
     parent_run_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
+    replay_count: int = 0
     concurrency_key: str | None = None
     deduplicate_if_exists: bool = True
     now: datetime | None = None

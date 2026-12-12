@@ -35,6 +35,10 @@ class ConnectionEntityRepositoryPort(Protocol):
         """Lists all subscribed entities across all connections for a tenant."""
         ...
 
+    async def list_scheduled_enabled(self) -> Sequence[ConnectionEntity]:
+        """Lists all enabled subscribed entities across tenants with non-manual schedules."""
+        ...
+
     async def save(self, entity: ConnectionEntity) -> None:
         """Inserts or updates a ConnectionEntity aggregate and drains domain events."""
         ...

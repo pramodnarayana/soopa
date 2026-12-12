@@ -12,6 +12,7 @@ import pytest
 from database.router import DatabaseRouter
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute
+from helpers.pdp_fakes import wire_test_pdp_runtime
 from identity.adapters.outbound.cache.in_memory_global_authz_catalog import (
     InMemoryGlobalAuthzCatalog,
 )
@@ -37,6 +38,7 @@ from identity.ports.outbound.authorization_engine_port import AuthorizationEngin
 from identity.ports.outbound.tenant_entitlement_port import TenantEntitlementPort
 from identity.ports.outbound.tenant_hierarchy_port import AuthzDirectoryPort
 from ip.engine.adapters.inbound.api.dependencies import (
+    get_blueprint_registry,
     get_catalog_registry,
     get_cipher,
     get_connectors,
@@ -149,13 +151,19 @@ def _assert_connection_route_rbac(app: FastAPI) -> None:
     )
     _assert_route_dep(
         app,
-        "/api/v1/tenants/{tenant_id}/ip/handlers",
+        "/api/v1/tenants/{tenant_id}/ip/blueprints",
         "GET",
         require_flows_read,
     )
     _assert_route_dep(
         app,
-        "/api/v1/tenants/{tenant_id}/ip/handlers/{handler_id}",
+        "/api/v1/tenants/{tenant_id}/ip/blueprints/{blueprint_id}",
+        "GET",
+        require_flows_read,
+    )
+    _assert_route_dep(
+        app,
+        "/api/v1/tenants/{tenant_id}/ip/entities",
         "GET",
         require_flows_read,
     )
@@ -244,7 +252,11 @@ async def test_ip_api_module_registers_routes_with_rbac_guards() -> None:
         "/api/v1/tenants/{tenant_id}/ip/connections/{connection_id}/entities/{stream_name}/reset-checkpoint"
         in route_paths
     )
-    assert "/api/v1/tenants/{tenant_id}/ip/stitches/definitions" in route_paths
+    assert "/api/v1/tenants/{tenant_id}/ip/blueprints" in route_paths
+    assert "/api/v1/tenants/{tenant_id}/ip/blueprints/{blueprint_id}" in route_paths
+    assert "/api/v1/tenants/{tenant_id}/ip/entities" in route_paths
+    assert "/api/v1/tenants/{tenant_id}/ip/handlers" not in route_paths
+    assert "/api/v1/tenants/{tenant_id}/ip/stitches/definitions" not in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/stitches" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/stitches/dispatch" in route_paths
     assert "/api/v1/tenants/{tenant_id}/ip/stitches/runs/{run_id}" in route_paths
@@ -321,16 +333,29 @@ async def test_require_tenant_member_validates_federated_tenant_scope() -> None:
     )
     assert effective_id == "ten_01"
 
+    member_req.state.principal = wire_test_pdp_runtime(
+        app,
+        user_id="usr_01",
+        tenant_id=effective_id,
+        capabilities=(
+            IpPermission.IP_FLOWS_READ.value,
+            IpPermission.IP_SYNC_TRIGGER.value,
+        ),
+        attach_principal_middleware=False,
+    )
+
     flows_read_ctx = await require_flows_read(
-        request=member_req, identity=resolved, tenant_id=effective_id
+        request=member_req, identity=resolved, effective_tenant_id=effective_id
     )
     assert flows_read_ctx.subject == "usr_01"
     sync_ctx = await require_sync_trigger(
-        request=member_req, identity=resolved, tenant_id=effective_id
+        request=member_req, identity=resolved, effective_tenant_id=effective_id
     )
     assert sync_ctx.subject == "usr_01"
     with pytest.raises(HTTPException) as support_write_exc:
-        await require_flows_write(request=member_req, identity=resolved, tenant_id=effective_id)
+        await require_flows_write(
+            request=member_req, identity=resolved, effective_tenant_id=effective_id
+        )
     assert support_write_exc.value.status_code == 403
 
     other_req = _make_request(app, identity=member_identity)
@@ -346,7 +371,7 @@ async def test_require_tenant_member_validates_federated_tenant_scope() -> None:
 
 @pytest.mark.asyncio
 async def test_ip_permission_rbac_enforcement() -> None:
-    app = FastAPI()
+    support_app = FastAPI()
     support_identity = IdentityContext(
         subject="usr_support",
         claims={},
@@ -355,17 +380,28 @@ async def test_ip_permission_rbac_enforcement() -> None:
         roles=(IpRole.CUSTOMER_SUPPORT.value,),
         tenant_roles={"ten_01": (IpRole.CUSTOMER_SUPPORT.value,)},
     )
-    support_req = _make_request(app, identity=support_identity)
+    support_req = _make_request(support_app, identity=support_identity)
+    support_req.state.principal = wire_test_pdp_runtime(
+        support_app,
+        user_id="usr_support",
+        tenant_id="ten_01",
+        capabilities=(
+            IpPermission.IP_RECORDS_CANONICAL_READ.value,
+            IpPermission.IP_RECORDS_RAW_READ.value,
+        ),
+        attach_principal_middleware=False,
+    )
     res_canon = await require_canonical_records_read(
-        request=support_req, identity=support_identity, tenant_id="ten_01"
+        request=support_req, identity=support_identity, effective_tenant_id="ten_01"
     )
     assert res_canon.subject == "usr_support"
 
     res_raw = await require_raw_records_read(
-        request=support_req, identity=support_identity, tenant_id="ten_01"
+        request=support_req, identity=support_identity, effective_tenant_id="ten_01"
     )
     assert res_raw.subject == "usr_support"
 
+    customer_app = FastAPI()
     customer_identity = IdentityContext(
         subject="usr_customer",
         claims={},
@@ -374,31 +410,38 @@ async def test_ip_permission_rbac_enforcement() -> None:
         roles=(IpRole.CUSTOMER.value,),
         tenant_roles={"ten_01": (IpRole.CUSTOMER.value,)},
     )
-    customer_req = _make_request(app, identity=customer_identity)
+    customer_req = _make_request(customer_app, identity=customer_identity)
+    customer_req.state.principal = wire_test_pdp_runtime(
+        customer_app,
+        user_id="usr_customer",
+        tenant_id="ten_01",
+        capabilities=(IpPermission.IP_RECORDS_CANONICAL_READ.value,),
+        attach_principal_middleware=False,
+    )
     customer_canon = await require_canonical_records_read(
-        request=customer_req, identity=customer_identity, tenant_id="ten_01"
+        request=customer_req, identity=customer_identity, effective_tenant_id="ten_01"
     )
     assert customer_canon.subject == "usr_customer"
 
     with pytest.raises(HTTPException) as exc_info:
         await require_raw_records_read(
-            request=customer_req, identity=customer_identity, tenant_id="ten_01"
+            request=customer_req, identity=customer_identity, effective_tenant_id="ten_01"
         )
     assert exc_info.value.status_code == 403
-    assert IpPermission.IP_RECORDS_RAW_READ.value in exc_info.value.detail
 
     with pytest.raises(HTTPException) as sync_exc:
         await require_sync_trigger(
-            request=customer_req, identity=customer_identity, tenant_id="ten_01"
+            request=customer_req, identity=customer_identity, effective_tenant_id="ten_01"
         )
     assert sync_exc.value.status_code == 403
 
     with pytest.raises(HTTPException) as cross_exc:
         await require_canonical_records_read(
-            request=customer_req, identity=customer_identity, tenant_id="ten_other"
+            request=customer_req, identity=customer_identity, effective_tenant_id="ten_other"
         )
     assert cross_exc.value.status_code == 403
 
+    direct_app = FastAPI()
     direct_perm_identity = IdentityContext(
         subject="usr_custom_agent",
         claims={},
@@ -406,9 +449,16 @@ async def test_ip_permission_rbac_enforcement() -> None:
         authorized_tenants={"ten_01"},
         permissions=(IpPermission.IP_RECORDS_RAW_READ.value,),
     )
-    direct_req = _make_request(app, identity=direct_perm_identity)
+    direct_req = _make_request(direct_app, identity=direct_perm_identity)
+    direct_req.state.principal = wire_test_pdp_runtime(
+        direct_app,
+        user_id="usr_custom_agent",
+        tenant_id="ten_01",
+        capabilities=(IpPermission.IP_RECORDS_RAW_READ.value,),
+        attach_principal_middleware=False,
+    )
     direct_res = await require_raw_records_read(
-        request=direct_req, identity=direct_perm_identity, tenant_id="ten_01"
+        request=direct_req, identity=direct_perm_identity, effective_tenant_id="ten_01"
     )
     assert direct_res.subject == "usr_custom_agent"
 
@@ -439,7 +489,13 @@ def test_pure_engine_api_dependencies_expose_protocol_only_defaults() -> None:
 
     wf_reg = get_workflow_definition_registry(req)
     assert wf_reg is get_workflow_definition_registry(req)
-    assert wf_reg.list_definitions() == ()
+    assert {d.workflow_id for d in wf_reg.list_definitions()} == {
+        "platform.entity_destination_sync"
+    }
+
+    bp_reg = get_blueprint_registry(req)
+    assert bp_reg is get_blueprint_registry(req)
+    assert [b.id for b in bp_reg.list_public()] == ["platform.entity_destination_sync"]
 
     stitch_cat = get_stitch_catalog_registry(req)
     assert stitch_cat is get_stitch_catalog_registry(req)
@@ -662,7 +718,7 @@ async def test_require_ip_permission_enforces_local_pdp_app_entitlements() -> No
     )
 
     with pytest.raises(HTTPException) as unsub_exc:
-        await require_flows_read(request=req, identity=identity, tenant_id="ten_01")
+        await require_flows_read(request=req, identity=identity, effective_tenant_id="ten_01")
     assert unsub_exc.value.status_code == 403
     assert unsub_exc.value.detail == {
         "code": AuthzReasonCode.DENIED_APP_NOT_SUBSCRIBED.value,
@@ -671,7 +727,7 @@ async def test_require_ip_permission_enforces_local_pdp_app_entitlements() -> No
 
     entitlements.enabled_by_tenant["ten_01"] = frozenset({IP_APP_SLUG})
     await runtime.principal_cache.evict_enabled_apps("ten_01")
-    allowed = await require_flows_read(request=req, identity=identity, tenant_id="ten_01")
+    allowed = await require_flows_read(request=req, identity=identity, effective_tenant_id="ten_01")
     assert allowed.subject == "iam_usr_ip"
 
 
@@ -695,7 +751,9 @@ async def test_require_ip_permission_rejects_revoked_token_with_bearer_challenge
     )
 
     with pytest.raises(HTTPException) as revoked_exc:
-        await require_flows_read(request=revoked_req, identity=revoked_identity, tenant_id="ten_01")
+        await require_flows_read(
+            request=revoked_req, identity=revoked_identity, effective_tenant_id="ten_01"
+        )
     assert revoked_exc.value.status_code == 401
     assert revoked_exc.value.headers == {"WWW-Authenticate": "Bearer"}
     assert revoked_exc.value.detail == {
@@ -724,5 +782,5 @@ async def test_require_ip_permission_fails_closed_when_pdp_runtime_incomplete() 
     )
 
     with pytest.raises(HTTPException) as incomplete_exc:
-        await require_flows_read(request=req, identity=identity, tenant_id="ten_01")
+        await require_flows_read(request=req, identity=identity, effective_tenant_id="ten_01")
     assert incomplete_exc.value.status_code == 503

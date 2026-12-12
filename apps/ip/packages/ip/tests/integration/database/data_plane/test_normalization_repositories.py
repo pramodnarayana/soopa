@@ -25,8 +25,10 @@ from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
     PendingReferenceEntry,
+    ProducedCanonicalRef,
 )
 from ip.engine.domain.replication.replica_record import ReplicaRecord
+from sqlalchemy import text
 
 pytestmark = pytest.mark.integration
 
@@ -36,6 +38,10 @@ async def test_normalization_ledger_repository_operations(
     tenant_session: TenantSession,
     seeded_ip_tenant: str,
 ) -> None:
+    await tenant_session.execute(
+        text("SELECT set_config('platform.current_tenant_id', :tid, true)"),
+        {"tid": seeded_ip_tenant},
+    )
     repo = SqlAlchemyNormalizationLedgerRepository(tenant_session)
 
     # 1. Initially no version recorded
@@ -46,16 +52,24 @@ async def test_normalization_ledger_repository_operations(
     )
     assert v0 is None
 
+    ref_1 = ProducedCanonicalRef(
+        canonical_type="canonical.record_alpha",
+        record_id="ip_norm_rec_1",
+        source_id="rec_1",
+    )
+    ref_2 = ProducedCanonicalRef(
+        canonical_type="canonical.record_alpha",
+        record_id="ip_norm_rec_2",
+        source_id="rec_2",
+    )
+
     # 2. Record entry
     entry = NormalizationLedgerEntry.create(
         tenant_id=seeded_ip_tenant,
         replica_record_id="rep_test_1",
         replica_version=1,
         normalizer_id="synthetic.record_alpha",
-        produced_canonical_refs=(
-            ("canonical.record_alpha", "rec_1"),
-            ("canonical.record_alpha", "rec_2"),
-        ),
+        produced_canonical_refs=(ref_1, ref_2),
         outcome=NormalizationOutcome.NORMALIZED,
         trace_id="trc_ledg_1",
         correlation_id="corr_1",
@@ -77,8 +91,8 @@ async def test_normalization_ledger_repository_operations(
         normalizer_id="synthetic.record_alpha",
     )
     assert len(refs) == 2
-    assert ("canonical.record_alpha", "rec_1") in refs
-    assert ("canonical.record_alpha", "rec_2") in refs
+    assert ref_1 in refs
+    assert ref_2 in refs
 
     # 5. Upsert newer version
     entry_v2 = NormalizationLedgerEntry.create(
@@ -86,7 +100,7 @@ async def test_normalization_ledger_repository_operations(
         replica_record_id="rep_test_1",
         replica_version=2,
         normalizer_id="synthetic.record_alpha",
-        produced_canonical_refs=(("canonical.record_alpha", "rec_1"),),
+        produced_canonical_refs=(ref_1,),
         outcome=NormalizationOutcome.NORMALIZED,
         trace_id="trc_ledg_2",
     )
@@ -105,7 +119,7 @@ async def test_normalization_ledger_repository_operations(
         normalizer_id="synthetic.record_alpha",
     )
     assert len(refs_v2) == 1
-    assert refs_v2[0] == ("canonical.record_alpha", "rec_1")
+    assert refs_v2[0] == ref_1
 
 
 @pytest.mark.asyncio

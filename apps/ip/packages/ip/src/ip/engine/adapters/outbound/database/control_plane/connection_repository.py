@@ -9,7 +9,6 @@ from ip.engine.adapters.outbound.database.base_repository import GlobalSqlAlchem
 from ip.engine.adapters.outbound.database.models.control_plane import (
     ConnectionEntityRecord,
     ConnectionRecord,
-    SyncRunRecord,
 )
 from ip.engine.domain.config_payloads import connection_to_config_payload
 from ip.engine.domain.connection.connection import Connection
@@ -207,17 +206,32 @@ class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepos
     async def delete(self, connection: Connection) -> None:
         """Drains aggregate domain events into Outbox and permanently deletes the connection record and its child references."""
         self._drain_events(connection, default_tenant_id=connection.tenant_id)
-        await self._session.execute(
-            delete(ConnectionEntityRecord).where(
-                ConnectionEntityRecord.connection_id == connection.id
+        deleted_entity_ids = list(
+            (
+                await self._session.execute(
+                    delete(ConnectionEntityRecord)
+                    .where(ConnectionEntityRecord.connection_id == connection.id)
+                    .returning(ConnectionEntityRecord.id)
+                )
             )
-        )
-        await self._session.execute(
-            delete(SyncRunRecord).where(SyncRunRecord.connection_id == connection.id)
+            .scalars()
+            .all()
         )
         stmt = delete(ConnectionRecord).where(ConnectionRecord.id == connection.id)
         await self._session.execute(stmt)
         await self._session.flush()
+        for entity_id in deleted_entity_ids:
+            await record_config_changelog_entry(
+                self._session,
+                event_id=generate_id(SystemIdPrefix.GENERIC),
+                app_id=IP_CONFIG_APP_ID,
+                tenant_id=connection.tenant_id,
+                entity_type=IpConfigEntityType.CONNECTION_ENTITY.value,
+                entity_id=entity_id,
+                action=ConfigChangeAction.DELETE.value,
+                checksum=compute_payload_checksum({}),
+                payload={},
+            )
         await record_config_changelog_entry(
             self._session,
             event_id=generate_id(SystemIdPrefix.GENERIC),
@@ -231,13 +245,16 @@ class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepos
         )
 
     async def delete_by_id(self, connection_id: str) -> None:
-        await self._session.execute(
-            delete(ConnectionEntityRecord).where(
-                ConnectionEntityRecord.connection_id == connection_id
+        deleted_entity_ids = list(
+            (
+                await self._session.execute(
+                    delete(ConnectionEntityRecord)
+                    .where(ConnectionEntityRecord.connection_id == connection_id)
+                    .returning(ConnectionEntityRecord.id)
+                )
             )
-        )
-        await self._session.execute(
-            delete(SyncRunRecord).where(SyncRunRecord.connection_id == connection_id)
+            .scalars()
+            .all()
         )
         stmt = (
             delete(ConnectionRecord)
@@ -247,6 +264,18 @@ class SqlAlchemyConnectionRepository(GlobalSqlAlchemyRepository, ConnectionRepos
         deleted_tenant_id = (await self._session.execute(stmt)).scalar_one_or_none()
         await self._session.flush()
         if deleted_tenant_id is not None:
+            for entity_id in deleted_entity_ids:
+                await record_config_changelog_entry(
+                    self._session,
+                    event_id=generate_id(SystemIdPrefix.GENERIC),
+                    app_id=IP_CONFIG_APP_ID,
+                    tenant_id=deleted_tenant_id,
+                    entity_type=IpConfigEntityType.CONNECTION_ENTITY.value,
+                    entity_id=entity_id,
+                    action=ConfigChangeAction.DELETE.value,
+                    checksum=compute_payload_checksum({}),
+                    payload={},
+                )
             await record_config_changelog_entry(
                 self._session,
                 event_id=generate_id(SystemIdPrefix.GENERIC),

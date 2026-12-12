@@ -30,10 +30,10 @@ def upgrade() -> None:
         "tms_loads",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
@@ -64,15 +64,25 @@ def upgrade() -> None:
     op.create_index("idx_tms_loads_carrier", "tms_loads", ["tenant_id", "carrier_scac"])
     op.create_index("idx_tms_loads_status", "tms_loads", ["tenant_id", "status"])
     op.create_index("idx_tms_loads_trace", "tms_loads", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_tms_loads_tenant_updated",
+        "tms_loads",
+        ["tenant_id", sa.text("updated_at DESC"), "id"],
+    )
+    op.create_index(
+        "idx_tms_loads_conn_updated",
+        "tms_loads",
+        ["tenant_id", "source_connection_id", sa.text("updated_at DESC"), "id"],
+    )
 
     op.create_table(
         "tms_carriers",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
@@ -92,6 +102,16 @@ def upgrade() -> None:
     )
     op.create_index("idx_tms_carriers_status", "tms_carriers", ["tenant_id", "status"])
     op.create_index("idx_tms_carriers_trace", "tms_carriers", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_tms_carriers_tenant_updated",
+        "tms_carriers",
+        ["tenant_id", sa.text("updated_at DESC"), "id"],
+    )
+    op.create_index(
+        "idx_tms_carriers_conn_updated",
+        "tms_carriers",
+        ["tenant_id", "source_connection_id", sa.text("updated_at DESC"), "id"],
+    )
 
     for table_name in _TMS_TABLES:
         apply_tenant_isolation(op, table_name)

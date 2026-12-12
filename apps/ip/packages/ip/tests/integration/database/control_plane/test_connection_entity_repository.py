@@ -23,7 +23,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-async def test_connection_entity_repository_persists_subscription_watermarks_with_outbox_events(
+async def test_connection_entity_repository_persists_subscription_config_with_outbox_events(
     global_session: GlobalSession,
     seeded_ip_tenant: str,
 ) -> None:
@@ -50,15 +50,9 @@ async def test_connection_entity_repository_persists_subscription_watermarks_wit
         primary_key=["event_id"],
         fields=[StreamField(name="event_id", data_type="string", nullable=False)],
         cursor_field="event_timestamp",
-        initial_cursor="2026-10-20T00:00:00Z",
     )
     assert entity_res.is_ok and entity_res.value is not None
     entity = entity_res.value
-
-    entity.advance_checkpoint(
-        new_cursor_value="2026-10-21T00:00:00Z",
-        records_in_batch=250,
-    )
     await entity_repo.save(entity)
 
     fetched = await entity_repo.get_by_stream(seeded_ip_tenant, conn.id, "interval_events")
@@ -66,24 +60,16 @@ async def test_connection_entity_repository_persists_subscription_watermarks_wit
     assert fetched.schedule == EntitySyncSchedule.HOURLY
     assert fetched.primary_key == ("event_id",)
     assert fetched.fields[0].name == "event_id"
-    assert fetched.cursor_value == "2026-10-21T00:00:00Z"
-    assert fetched.records_synced_count == 250
+    assert fetched.cursor_field == "event_timestamp"
+    assert fetched.is_enabled is True
 
-    fetched.advance_checkpoint(
-        new_cursor_value="2026-10-22T00:00:00Z",
-        records_in_batch=150,
-    )
+    config_res = fetched.update_configuration(schedule=EntitySyncSchedule.EVERY_15M)
+    assert config_res.is_ok
     await entity_repo.save(fetched)
 
     updated = await entity_repo.get_by_stream(seeded_ip_tenant, conn.id, "interval_events")
     assert updated is not None
-    assert updated.cursor_value == "2026-10-22T00:00:00Z"
-    assert updated.records_synced_count == 400
-
-    config_res = updated.update_configuration(schedule=EntitySyncSchedule.EVERY_15M)
-    assert config_res.is_ok
-    updated.reset_checkpoint()
-    await entity_repo.save(updated)
+    assert updated.schedule == EntitySyncSchedule.EVERY_15M
 
     all_entities = await entity_repo.list_by_connection(seeded_ip_tenant, conn.id)
     assert len(all_entities) == 1
@@ -99,7 +85,5 @@ async def test_connection_entity_repository_persists_subscription_watermarks_wit
     outbox_rows = (await global_session.execute(outbox_stmt)).scalars().all()
     recorded_types = [row.event_type for row in outbox_rows]
     assert IpEventType.CONNECTION_ENTITY_SUBSCRIBED.value in recorded_types
-    assert recorded_types.count(IpEventType.CONNECTION_ENTITY_CHECKPOINTED.value) == 2
     assert IpEventType.CONNECTION_ENTITY_CONFIGURATION_UPDATED.value in recorded_types
-    assert IpEventType.CONNECTION_ENTITY_CHECKPOINT_RESET.value in recorded_types
     assert IpEventType.CONNECTION_ENTITY_UNSUBSCRIBED.value in recorded_types

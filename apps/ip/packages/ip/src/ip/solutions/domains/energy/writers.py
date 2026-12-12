@@ -9,8 +9,6 @@ import structlog
 from seedwork.domain.types import JsonDict
 from seedwork.utils import generate_id
 
-from ip.engine.domain.enums import IpIdPrefix
-from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 from ip.engine.domain.normalization.registries import (
     CanonicalWriterRegistry,
 )
@@ -24,6 +22,7 @@ from ip.solutions.domains.energy.canonical import (
     CanonicalMeterReadingDTO,
     CanonicalServicePointDTO,
     EnergyEntityType,
+    EnergyIdPrefix,
     MeterReadingQualityFlag,
     ServicePointStatus,
 )
@@ -63,55 +62,11 @@ def _parse_optional_str(val: object) -> str | None:
     return text if text else None
 
 
-async def _resolve_or_create_canonical_id(
-    uow: IpDataPlaneUnitOfWorkPort,
-    *,
-    tenant_id: str,
-    entity_domain: str,
-    connection_id: str,
-    source_id: str,
-    trace_id: str,
-    correlation_id: str | None,
-) -> str:
-    existing = await uow.entity_maps.get_by_source(
-        tenant_id=tenant_id,
-        entity_domain=entity_domain,
-        source_connection_id=connection_id,
-        source_entity_id=source_id,
-    )
-    if existing is not None:
-        updated_gem = GlobalEntityMap(
-            id=existing.id,
-            tenant_id=existing.tenant_id,
-            trace_id=trace_id,
-            correlation_id=correlation_id,
-            parent_trace_id=existing.parent_trace_id,
-            original_trace_id=existing.original_trace_id,
-            replay_count=existing.replay_count,
-            entity_domain=existing.entity_domain,
-            canonical_id=existing.canonical_id,
-            source_connection_id=existing.source_connection_id,
-            source_entity_id=existing.source_entity_id,
-            dest_connection_id=existing.dest_connection_id,
-            dest_entity_id=existing.dest_entity_id,
-            natural_key=existing.natural_key,
-            match_status=existing.match_status,
-            created_at=existing.created_at,
-        )
-        await uow.entity_maps.save(updated_gem)
-        return existing.canonical_id
-
-    gem = GlobalEntityMap.create(
-        tenant_id=tenant_id,
-        entity_domain=entity_domain,
-        canonical_id=generate_id(IpIdPrefix.NORMALIZED.value),
-        source_connection_id=connection_id,
-        source_entity_id=source_id,
-        trace_id=trace_id,
-        correlation_id=correlation_id,
-    )
-    await uow.entity_maps.save(gem)
-    return gem.canonical_id
+def _resolve_canonical_record_id(canonical_id: str | None, *, id_prefix: str) -> str:
+    """Uses the L3-resolved canonical_id or allocates an entity-prefixed ID without touching GEM."""
+    if canonical_id and canonical_id.strip():
+        return canonical_id.strip()
+    return generate_id(id_prefix)
 
 
 def _parse_quality_flag(raw: object) -> str:
@@ -136,6 +91,10 @@ class SqlAlchemyMeterReadingCanonicalWriter(CanonicalWriterPort):
     def canonical_type(self) -> str:
         return EnergyEntityType.MDM_METER_READING.value
 
+    @property
+    def id_prefix(self) -> str:
+        return EnergyIdPrefix.MDM_READING.value
+
     async def upsert(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -153,52 +112,49 @@ class SqlAlchemyMeterReadingCanonicalWriter(CanonicalWriterPort):
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
-    ) -> None:
-        canonical_id = await _resolve_or_create_canonical_id(
-            uow,
-            tenant_id=tenant_id,
-            entity_domain=self.canonical_type,
-            connection_id=connection_id,
-            source_id=source_id,
-            trace_id=trace_id,
-            correlation_id=correlation_id,
-        )
+        canonical_id: str | None = None,
+    ) -> str:
+        resolved_canonical_id = _resolve_canonical_record_id(canonical_id, id_prefix=self.id_prefix)
 
         repo = self._repo_factory(uow)
-        if repo is not None:
-            reading_dto = CanonicalMeterReadingDTO(
-                id=canonical_id,
-                tenant_id=tenant_id,
-                trace_id=trace_id,
-                correlation_id=correlation_id,
-                parent_trace_id=parent_trace_id,
-                original_trace_id=original_trace_id,
-                replay_count=replay_count,
-                source_connection_id=connection_id,
-                source_replica_id=replica_id,
-                normalizer_id=normalizer_id,
-                source_id=source_id,
-                meter_serial_number=str(fields.get("meter_serial_number") or source_id),
-                service_point_id=_parse_optional_str(fields.get("service_point_id")),
-                reading_timestamp=_parse_iso_datetime(fields.get("reading_timestamp")),
-                interval_minutes=_parse_int(fields.get("interval_minutes"), 15),
-                kwh_delivered=_parse_float(fields.get("kwh_delivered"), 0.0),
-                kwh_received=_parse_float(fields.get("kwh_received"), 0.0),
-                voltage_avg=_parse_optional_float(fields.get("voltage_avg")),
-                quality_flag=_parse_quality_flag(fields.get("quality_flag")),
-                recorded_at=datetime.now(UTC),
+        if repo is None:
+            raise RuntimeError(
+                "SqlAlchemyMeterReadingCanonicalWriter requires a bound EnergyDomainRepositoryPort on the UoW."
             )
-            await repo.save_meter_reading(reading_dto)
+        reading_dto = CanonicalMeterReadingDTO(
+            id=resolved_canonical_id,
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            correlation_id=correlation_id,
+            parent_trace_id=parent_trace_id,
+            original_trace_id=original_trace_id,
+            replay_count=replay_count,
+            source_connection_id=connection_id,
+            source_replica_id=replica_id,
+            normalizer_id=normalizer_id,
+            source_id=source_id,
+            meter_serial_number=str(fields.get("meter_serial_number") or source_id),
+            service_point_id=_parse_optional_str(fields.get("service_point_id")),
+            reading_timestamp=_parse_iso_datetime(fields.get("reading_timestamp")),
+            interval_minutes=_parse_int(fields.get("interval_minutes"), 15),
+            kwh_delivered=_parse_float(fields.get("kwh_delivered"), 0.0),
+            kwh_received=_parse_float(fields.get("kwh_received"), 0.0),
+            voltage_avg=_parse_optional_float(fields.get("voltage_avg")),
+            quality_flag=_parse_quality_flag(fields.get("quality_flag")),
+            recorded_at=datetime.now(UTC),
+        )
+        persisted_id = await repo.save_meter_reading(reading_dto)
 
         logger.info(
             "energy_meter_reading_canonical_upserted",
             tenant_id=tenant_id,
             connection_id=connection_id,
-            canonical_id=canonical_id,
+            canonical_id=persisted_id,
             source_id=source_id,
             normalizer_id=normalizer_id,
             trace_id=trace_id,
         )
+        return persisted_id
 
     async def soft_delete(
         self,
@@ -303,6 +259,10 @@ class SqlAlchemyServicePointCanonicalWriter(CanonicalWriterPort):
     def canonical_type(self) -> str:
         return EnergyEntityType.MDM_SERVICE_POINT.value
 
+    @property
+    def id_prefix(self) -> str:
+        return EnergyIdPrefix.MDM_SERVICE_POINT.value
+
     async def upsert(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -320,49 +280,46 @@ class SqlAlchemyServicePointCanonicalWriter(CanonicalWriterPort):
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
-    ) -> None:
-        canonical_id = await _resolve_or_create_canonical_id(
-            uow,
-            tenant_id=tenant_id,
-            entity_domain=self.canonical_type,
-            connection_id=connection_id,
-            source_id=source_id,
-            trace_id=trace_id,
-            correlation_id=correlation_id,
-        )
+        canonical_id: str | None = None,
+    ) -> str:
+        resolved_canonical_id = _resolve_canonical_record_id(canonical_id, id_prefix=self.id_prefix)
 
         repo = self._repo_factory(uow)
-        if repo is not None:
-            sp_dto = CanonicalServicePointDTO(
-                id=canonical_id,
-                tenant_id=tenant_id,
-                trace_id=trace_id,
-                correlation_id=correlation_id,
-                parent_trace_id=parent_trace_id,
-                original_trace_id=original_trace_id,
-                replay_count=replay_count,
-                source_connection_id=connection_id,
-                source_replica_id=replica_id,
-                normalizer_id=normalizer_id,
-                service_point_external_id=str(fields.get("service_point_external_id") or source_id),
-                meter_serial_number=_parse_optional_str(fields.get("meter_serial_number")),
-                customer_external_id=_parse_optional_str(fields.get("customer_external_id")),
-                service_address=_parse_optional_str(fields.get("service_address")),
-                grid_region=_parse_optional_str(fields.get("grid_region")),
-                status=str(fields.get("status") or ServicePointStatus.ACTIVE.value),
-                updated_at=datetime.now(UTC),
+        if repo is None:
+            raise RuntimeError(
+                "SqlAlchemyServicePointCanonicalWriter requires a bound EnergyDomainRepositoryPort on the UoW."
             )
-            await repo.save_service_point(sp_dto)
+        sp_dto = CanonicalServicePointDTO(
+            id=resolved_canonical_id,
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            correlation_id=correlation_id,
+            parent_trace_id=parent_trace_id,
+            original_trace_id=original_trace_id,
+            replay_count=replay_count,
+            source_connection_id=connection_id,
+            source_replica_id=replica_id,
+            normalizer_id=normalizer_id,
+            service_point_external_id=str(fields.get("service_point_external_id") or source_id),
+            meter_serial_number=_parse_optional_str(fields.get("meter_serial_number")),
+            customer_external_id=_parse_optional_str(fields.get("customer_external_id")),
+            service_address=_parse_optional_str(fields.get("service_address")),
+            grid_region=_parse_optional_str(fields.get("grid_region")),
+            status=str(fields.get("status") or ServicePointStatus.ACTIVE.value),
+            updated_at=datetime.now(UTC),
+        )
+        persisted_id = await repo.save_service_point(sp_dto)
 
         logger.info(
             "energy_service_point_canonical_upserted",
             tenant_id=tenant_id,
             connection_id=connection_id,
-            canonical_id=canonical_id,
+            canonical_id=persisted_id,
             source_id=source_id,
             normalizer_id=normalizer_id,
             trace_id=trace_id,
         )
+        return persisted_id
 
     async def soft_delete(
         self,
@@ -448,6 +405,10 @@ class SqlAlchemyBillingReadingCanonicalWriter(CanonicalWriterPort):
     def canonical_type(self) -> str:
         return EnergyEntityType.MDM_BILLING_READING.value
 
+    @property
+    def id_prefix(self) -> str:
+        return EnergyIdPrefix.MDM_BILLING_READING.value
+
     async def upsert(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -465,53 +426,50 @@ class SqlAlchemyBillingReadingCanonicalWriter(CanonicalWriterPort):
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
-    ) -> None:
-        canonical_id = await _resolve_or_create_canonical_id(
-            uow,
-            tenant_id=tenant_id,
-            entity_domain=self.canonical_type,
-            connection_id=connection_id,
-            source_id=source_id,
-            trace_id=trace_id,
-            correlation_id=correlation_id,
-        )
+        canonical_id: str | None = None,
+    ) -> str:
+        resolved_canonical_id = _resolve_canonical_record_id(canonical_id, id_prefix=self.id_prefix)
 
         repo = self._repo_factory(uow)
-        if repo is not None:
-            reading_id = str(fields.get("reading_id") or source_id)
-            meter_serial = str(
-                fields.get("meter_serial_number") or fields.get("meter_serial") or source_id
+        if repo is None:
+            raise RuntimeError(
+                "SqlAlchemyBillingReadingCanonicalWriter requires a bound EnergyDomainRepositoryPort on the UoW."
             )
-            billing_dto = CanonicalBillingReadingDTO(
-                id=canonical_id,
-                tenant_id=tenant_id,
-                trace_id=trace_id,
-                correlation_id=correlation_id,
-                parent_trace_id=parent_trace_id,
-                original_trace_id=original_trace_id,
-                replay_count=replay_count,
-                source_connection_id=connection_id,
-                source_replica_id=replica_id,
-                normalizer_id=normalizer_id,
-                reading_id=reading_id,
-                meter_serial_number=meter_serial,
-                service_point_id=_parse_optional_str(fields.get("service_point_id")),
-                reading_timestamp=_parse_iso_datetime(fields.get("reading_timestamp")),
-                kwh_delivered=_parse_float(fields.get("kwh_delivered"), 0.0),
-                quality_flag=_parse_quality_flag(fields.get("quality_flag")),
-                recorded_at=datetime.now(UTC),
-            )
-            await repo.save_billing_reading(billing_dto)
+        reading_id = str(fields.get("reading_id") or source_id)
+        meter_serial = str(
+            fields.get("meter_serial_number") or fields.get("meter_serial") or source_id
+        )
+        billing_dto = CanonicalBillingReadingDTO(
+            id=resolved_canonical_id,
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            correlation_id=correlation_id,
+            parent_trace_id=parent_trace_id,
+            original_trace_id=original_trace_id,
+            replay_count=replay_count,
+            source_connection_id=connection_id,
+            source_replica_id=replica_id,
+            normalizer_id=normalizer_id,
+            reading_id=reading_id,
+            meter_serial_number=meter_serial,
+            service_point_id=_parse_optional_str(fields.get("service_point_id")),
+            reading_timestamp=_parse_iso_datetime(fields.get("reading_timestamp")),
+            kwh_delivered=_parse_float(fields.get("kwh_delivered"), 0.0),
+            quality_flag=_parse_quality_flag(fields.get("quality_flag")),
+            recorded_at=datetime.now(UTC),
+        )
+        persisted_id = await repo.save_billing_reading(billing_dto)
 
         logger.info(
             "energy_billing_reading_canonical_upserted",
             tenant_id=tenant_id,
             connection_id=connection_id,
-            canonical_id=canonical_id,
+            canonical_id=persisted_id,
             source_id=source_id,
             normalizer_id=normalizer_id,
             trace_id=trace_id,
         )
+        return persisted_id
 
     async def soft_delete(
         self,

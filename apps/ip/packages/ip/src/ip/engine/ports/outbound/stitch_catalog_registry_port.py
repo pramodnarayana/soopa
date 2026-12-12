@@ -1,4 +1,4 @@
-"""Outbound port for discovering Stitches bound to L3 Canonical Events."""
+"""Outbound port for discovering Data-Plane-replicated Stitches bound to canonical events."""
 
 from __future__ import annotations
 
@@ -10,11 +10,12 @@ from orchestration.domain.run import WorkflowRun
 from seedwork.domain.types import JsonDict
 
 from ip.engine.domain.exceptions import IpError, Result
+from ip.engine.domain.stitch.blueprint import BlueprintEventRoute
 from ip.engine.domain.stitch.stitch import Stitch
 
 
 class StitchCatalogRegistryPort(Protocol):
-    """Port for registering and resolving active Stitches per tenant and canonical event type."""
+    """Data-Plane local registry for active Stitches indexed by tenant and BlueprintEventRoute."""
 
     def register_stitch(self, stitch: Stitch) -> None: ...
 
@@ -24,6 +25,13 @@ class StitchCatalogRegistryPort(Protocol):
         tenant_id: str,
         canonical_event_type: str,
     ) -> Sequence[Stitch]: ...
+
+    def list_stitch_routes_for_event(
+        self,
+        *,
+        tenant_id: str,
+        canonical_event_type: str,
+    ) -> Sequence[tuple[Stitch, BlueprintEventRoute]]: ...
 
     def list_stitches(
         self,
@@ -38,12 +46,6 @@ class StitchCatalogRegistryPort(Protocol):
         stitch_id: str,
     ) -> Stitch | None: ...
 
-    def find_any_stitch_by_id(
-        self,
-        *,
-        stitch_id: str,
-    ) -> Stitch | None: ...
-
     def unregister_stitch(
         self,
         *,
@@ -53,7 +55,7 @@ class StitchCatalogRegistryPort(Protocol):
 
 
 class StitchShardGatewayPort(Protocol):
-    """Outbound port for dispatching canonical events and querying WorkflowRuns on a tenant's Data Plane shard."""
+    """Outbound port for dispatching events and querying WorkflowRuns on a tenant's Data Plane shard."""
 
     async def get_run(
         self,
@@ -67,6 +69,7 @@ class StitchShardGatewayPort(Protocol):
         *,
         tenant_id: str,
         workflow_id: str | None = None,
+        stitch_id: str | None = None,
         status: RunStatus | None = None,
         trace_id: str | None = None,
         limit: int = 50,
@@ -81,6 +84,7 @@ class StitchShardGatewayPort(Protocol):
         payload: JsonDict,
         trace_id: str,
         correlation_id: str | None = None,
+        target_stitch_id: str | None = None,
     ) -> Result[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], IpError]: ...
 
 

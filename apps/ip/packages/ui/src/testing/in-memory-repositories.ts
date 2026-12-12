@@ -22,10 +22,10 @@ import {
   EntitySyncSchedule,
   type JsonRecord,
   PipelineLayer,
-  PLATFORM_TENANT_ID,
   ReplayDispatchStatus,
   type ReplayStageValue,
   StitchRunStatus,
+  StitchStatus,
   SyncRunKind,
   SyncRunStatus,
   TraceStatus,
@@ -52,24 +52,34 @@ import {
   type PreviewMappingSpecResult,
   type SaveMappingSpecInput,
 } from '../domain/mapping-spec';
-import type { IpDataExplorerSearchParams, IpTracesSearchParams } from '../domain/search-params';
+import type {
+  IpConnectionEntityDetailTab,
+  IpDataExplorerSearchParams,
+  IpEntityRecordSearchParams,
+  IpTraceDetailSearchParams,
+  IpTracesSearchParams,
+} from '../domain/search-params';
 import {
   type CreateSimulatorEntityInput,
   PushCadenceMode,
   SIMULATOR_STREAM_LIMITS,
   type SimulatePushInput,
   type SimulatePushResult,
+  type SimulatorCanonicalPreset,
   type SimulatorEntity,
   SimulatorVelocityMode,
   type UpdateSimulatorEntityInput,
 } from '../domain/simulator';
 import type {
-  HandlerSpecSummary,
+  BlueprintSummary,
+  ListBlueprintsFilter,
+  ListStitchesFilter,
   ListStitchRunsFilter,
+  ListTenantHubEntitiesFilter,
   RegisterStitchInput,
   Stitch,
-  StitchDefinition,
   StitchRun,
+  TenantHubEntity,
   TriggerStitchEventInput,
   TriggerStitchEventResult,
   UpdateStitchInput,
@@ -114,17 +124,18 @@ import type { TraceRepositoryPort } from '../ports/trace-repository.port';
 import type {
   IpNavigationPort,
   IpRepositoriesBundle,
-  StitchDefinitionNavParams,
+  StitchDetailNavParams,
   StitchMapperParams,
 } from '../provider/IpRepositoriesContext';
 import {
+  SEED_BLUEPRINT,
+  SEED_BLUEPRINTS,
   SEED_CATALOG_APPS,
   SEED_CONNECTION,
   SEED_CONNECTION_ENTITY,
   SEED_DAILY_TOU_ROLLUPS,
   SEED_DASHBOARD_SUMMARY,
   SEED_DISCOVERED_CATALOG,
-  SEED_HANDLERS,
   SEED_INTERVAL_COMPLETENESS,
   SEED_INTERVAL_LINEAGE_TRACE,
   SEED_RECONCILIATION_OVERVIEW,
@@ -132,9 +143,9 @@ import {
   SEED_SIMULATOR_ENTITY,
   SEED_SOURCE_APP_SPEC,
   SEED_STITCH,
-  SEED_STITCH_DEFINITION,
   SEED_STITCH_RUN,
   SEED_SYNC_RUN,
+  SEED_TENANT_HUB_ENTITIES,
   SEED_TRACE,
   SEED_TRACE_LINEAGE,
 } from './seed-fixtures';
@@ -187,10 +198,58 @@ export class InMemoryDashboardRepository implements DashboardRepositoryPort {
 
 export class InMemorySimulatorRepository implements SimulatorRepositoryPort {
   public readonly entities: SimulatorEntity[];
+  public readonly canonicalPresets: SimulatorCanonicalPreset[];
   private nextEntityIndex = 1;
 
-  constructor(entities: readonly SimulatorEntity[] = [SEED_SIMULATOR_ENTITY]) {
+  constructor(
+    entities: readonly SimulatorEntity[] = [SEED_SIMULATOR_ENTITY],
+    canonicalPresets: readonly SimulatorCanonicalPreset[] = [
+      {
+        canonicalType: 'CANONICAL_ALPHA_RECORD',
+        displayName: 'Canonical Alpha Records (Source)',
+        domain: 'alpha',
+        tableName: 'canonical_alpha_records',
+        streamName: 'alpha_records',
+        primaryKey: 'record_id',
+        cursorField: 'recorded_at',
+        description: 'Typed canonical records for source alpha telemetry.',
+        samplePayload: {
+          record_id: 'ALP-1001',
+          external_device_id: 'DEV-9001',
+          account_ref: 'ACC-1001',
+          recorded_at: '2026-12-05T10:00:00Z',
+          metric_value: 14.75,
+          quality_flag: 'VALIDATED',
+        },
+      },
+      {
+        canonicalType: 'CANONICAL_BETA_SETTLEMENT',
+        displayName: 'Canonical Beta Settlements (Target)',
+        domain: 'alpha',
+        tableName: 'canonical_beta_settlements',
+        streamName: 'beta_settlements',
+        primaryKey: 'settlement_id',
+        cursorField: 'settled_at',
+        description: 'Typed canonical settlement records for downstream delivery.',
+        samplePayload: {
+          settlement_id: 'SET-2001',
+          external_device_id: 'DEV-9001',
+          account_ref: 'ACC-1001',
+          settled_at: '2026-12-05T10:00:00Z',
+          metric_value: 14.75,
+          quality_flag: 'VALIDATED',
+        },
+      },
+    ],
+  ) {
     this.entities = [...entities];
+    this.canonicalPresets = [...canonicalPresets];
+  }
+
+  public async listCanonicalPresets(): Promise<
+    Result<readonly SimulatorCanonicalPreset[], ApiProblem>
+  > {
+    return ok([...this.canonicalPresets]);
   }
 
   public async listEntities(
@@ -836,7 +895,7 @@ export class InMemorySyncRunRepository implements SyncRunRepositoryPort {
       streamName: input.streamName,
       kind: input.forcedKind ?? SyncRunKind.INCREMENTAL,
       generationId: this.runs.length + 1,
-      status: SyncRunStatus.QUEUED,
+      status: SyncRunStatus.PENDING,
       startCheckpoint: null,
       endCheckpoint: null,
       pagesCount: 0,
@@ -852,6 +911,29 @@ export class InMemorySyncRunRepository implements SyncRunRepositoryPort {
     };
     this.runs.unshift(created);
     return ok(created);
+  }
+
+  public async cancelSyncRun(
+    tenantId: string,
+    connectionId: string,
+    runId: string,
+    reason = 'Cancelled by user',
+  ): Promise<Result<SyncRun, ApiProblem>> {
+    const idx = this.runs.findIndex(
+      (r) => r.tenantId === tenantId && r.connectionId === connectionId && r.runId === runId,
+    );
+    const existing = this.runs[idx];
+    if (idx < 0 || !existing) {
+      return err(notFoundProblem(`SyncRun ${runId} not found`));
+    }
+    const cancelled: SyncRun = {
+      ...existing,
+      status: SyncRunStatus.CANCELLED,
+      errorMessage: reason,
+      finishedAt: '2026-10-29T09:21:00Z',
+    };
+    this.runs[idx] = cancelled;
+    return ok(cancelled);
   }
 }
 
@@ -1031,60 +1113,98 @@ export class InMemoryMappingSpecRepository implements MappingSpecRepositoryPort 
 }
 
 export class InMemoryStitchRepository implements StitchRepositoryPort {
-  private readonly handlers: HandlerSpecSummary[];
-  private readonly definitions: StitchDefinition[];
+  public readonly blueprints: BlueprintSummary[];
+  public readonly hubEntities: TenantHubEntity[];
   public readonly stitches: Stitch[];
   public readonly runs: StitchRun[];
 
   constructor(
-    definitions: readonly StitchDefinition[] = [SEED_STITCH_DEFINITION],
+    blueprints: readonly BlueprintSummary[] = SEED_BLUEPRINTS,
     stitches: readonly Stitch[] = [SEED_STITCH],
     runs: readonly StitchRun[] = [SEED_STITCH_RUN],
-    handlers: readonly HandlerSpecSummary[] = SEED_HANDLERS,
+    hubEntities: readonly TenantHubEntity[] = SEED_TENANT_HUB_ENTITIES,
   ) {
-    this.handlers = [...handlers];
-    this.definitions = [...definitions];
+    this.blueprints = [...blueprints];
+    this.hubEntities = [...hubEntities];
     this.stitches = [...stitches];
     this.runs = [...runs];
   }
 
-  public async listHandlers(): Promise<Result<readonly HandlerSpecSummary[], ApiProblem>> {
-    return ok(this.handlers);
-  }
-
-  public async getHandler(
+  public async listBlueprints(
     _tenantId: string,
-    handlerId: string,
-  ): Promise<Result<HandlerSpecSummary, ApiProblem>> {
-    const found = this.handlers.find((h) => h.id === handlerId);
-    return found ? ok(found) : err(notFoundProblem(`Handler '${handlerId}' not found`));
+    filter?: ListBlueprintsFilter,
+  ): Promise<Result<readonly BlueprintSummary[], ApiProblem>> {
+    const searchLower = filter?.search?.trim().toLowerCase();
+    const matched = this.blueprints.filter((bp) => {
+      if (filter?.category && bp.category.toLowerCase() !== filter.category.toLowerCase()) {
+        return false;
+      }
+      if (filter?.processingLane && bp.processingLane !== filter.processingLane) {
+        return false;
+      }
+      if (searchLower) {
+        const hay =
+          `${bp.name} ${bp.description} ${bp.category} ${bp.tags.join(' ')}`.toLowerCase();
+        if (!hay.includes(searchLower)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return ok(matched);
   }
 
-  public async listDefinitions(): Promise<Result<readonly StitchDefinition[], ApiProblem>> {
-    return ok(this.definitions);
-  }
-
-  public async getDefinition(
+  public async getBlueprint(
     _tenantId: string,
-    workflowId: string,
-    version?: number,
-  ): Promise<Result<StitchDefinition, ApiProblem>> {
-    const found = this.definitions.find(
-      (d) => d.workflowId === workflowId && (version === undefined || d.version === version),
-    );
-    return found ? ok(found) : err(notFoundProblem(`StitchDefinition ${workflowId} not found`));
+    blueprintId: string,
+  ): Promise<Result<BlueprintSummary, ApiProblem>> {
+    const found = this.blueprints.find((bp) => bp.id === blueprintId);
+    return found ? ok(found) : err(notFoundProblem(`Blueprint '${blueprintId}' not found.`));
   }
 
-  public async listStitches(tenantId: string): Promise<Result<readonly Stitch[], ApiProblem>> {
-    return ok(
-      this.stitches.filter((s) => s.tenantId === tenantId || s.tenantId === PLATFORM_TENANT_ID),
-    );
+  public async listTenantHubEntities(
+    _tenantId: string,
+    filter?: ListTenantHubEntitiesFilter,
+  ): Promise<Result<readonly TenantHubEntity[], ApiProblem>> {
+    const matched = this.hubEntities.filter((ent) => {
+      if (filter?.connectionId && ent.connectionId !== filter.connectionId) {
+        return false;
+      }
+      if (filter?.enabledOnly && !ent.isEnabled) {
+        return false;
+      }
+      return true;
+    });
+    return ok(matched);
+  }
+
+  public async listStitches(
+    tenantId: string,
+    filter?: ListStitchesFilter,
+  ): Promise<Result<readonly Stitch[], ApiProblem>> {
+    const matched = this.stitches.filter((s) => {
+      if (s.tenantId !== tenantId) {
+        return false;
+      }
+      if (filter?.blueprintId && s.blueprintId !== filter.blueprintId) {
+        return false;
+      }
+      if (filter?.status && s.status !== filter.status) {
+        return false;
+      }
+      if (filter?.connectionId) {
+        const bound = Object.values(s.bindings).some((ids) => ids.includes(filter.connectionId!));
+        if (!bound) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return ok(matched);
   }
 
   public async getStitch(tenantId: string, stitchId: string): Promise<Result<Stitch, ApiProblem>> {
-    const found = this.stitches.find(
-      (s) => s.id === stitchId && (s.tenantId === tenantId || s.tenantId === PLATFORM_TENANT_ID),
-    );
+    const found = this.stitches.find((s) => s.id === stitchId && s.tenantId === tenantId);
     return found ? ok(found) : err(notFoundProblem(`Stitch '${stitchId}' not found.`));
   }
 
@@ -1094,20 +1214,34 @@ export class InMemoryStitchRepository implements StitchRepositoryPort {
     tenantId: string,
     input: RegisterStitchInput,
   ): Promise<Result<Stitch, ApiProblem>> {
+    const blueprint = this.blueprints.find((bp) => bp.id === input.blueprintId);
+    if (!blueprint) {
+      return err(notFoundProblem(`Blueprint '${input.blueprintId}' not found.`));
+    }
+    const sourceEntity = input.sourceConnectionEntityId
+      ? this.hubEntities.find((e) => e.entityId === input.sourceConnectionEntityId)
+      : undefined;
+    const status = input.status ?? StitchStatus.ACTIVE;
+    const canonicalEventType =
+      sourceEntity?.eventType ?? blueprint.eventRoutes[0]?.canonicalEventType ?? '';
     const created: Stitch = {
-      id: input.stitchId ?? `stc_reg_${this.nextStitchIndex++}`,
+      id: `stc_reg_${this.nextStitchIndex++}`,
+      tenantId,
+      blueprintId: blueprint.id,
+      blueprintVersion: blueprint.version,
+      canonicalEventType,
+      status,
+      isActive: status === StitchStatus.ACTIVE,
       name: input.name ?? '',
       description: input.description ?? '',
-      targetConnectionId: input.targetConnectionId ?? null,
+      bindings: input.bindings,
+      sourceConnectionEntityId: input.sourceConnectionEntityId ?? null,
+      sourceCanonicalType: sourceEntity?.canonicalEntityType ?? null,
       mappingSpecId: input.mappingSpecId ?? null,
       condition: input.condition ?? null,
-      tenantId,
-      workflowId: input.workflowId,
-      canonicalEventType: input.canonicalEventType,
-      idempotencyKeyField: input.idempotencyKeyField,
-      concurrencyKeyField: input.concurrencyKeyField ?? null,
-      isActive: input.isActive,
-      linkedStitchId: input.linkedStitchId ?? null,
+      config: input.config ?? {},
+      idempotencyKeyField: blueprint.eventRoutes[0]?.idempotencyKeyField ?? 'id',
+      concurrencyKeyField: blueprint.eventRoutes[0]?.concurrencyKeyField || null,
     };
     this.stitches.push(created);
     return ok(created);
@@ -1118,42 +1252,46 @@ export class InMemoryStitchRepository implements StitchRepositoryPort {
     stitchId: string,
     input: UpdateStitchInput,
   ): Promise<Result<Stitch, ApiProblem>> {
-    const idx = this.stitches.findIndex(
-      (s) => s.id === stitchId && (s.tenantId === tenantId || s.tenantId === PLATFORM_TENANT_ID),
-    );
+    const idx = this.stitches.findIndex((s) => s.id === stitchId && s.tenantId === tenantId);
     if (idx === -1) {
       return err(notFoundProblem(`Stitch '${stitchId}' not found.`));
     }
     const current = this.stitches[idx];
+    const nextStatus = input.status ?? current.status;
+    const nextSourceEntityId =
+      input.sourceConnectionEntityId !== undefined
+        ? input.sourceConnectionEntityId
+        : current.sourceConnectionEntityId;
+    const sourceEntity = nextSourceEntityId
+      ? this.hubEntities.find((e) => e.entityId === nextSourceEntityId)
+      : undefined;
     const updated: Stitch = {
       ...current,
       name: input.name !== undefined ? input.name : current.name,
       description: input.description !== undefined ? input.description : current.description,
-      targetConnectionId:
-        input.targetConnectionId !== undefined
-          ? input.targetConnectionId
-          : current.targetConnectionId,
+      bindings: input.bindings !== undefined ? input.bindings : current.bindings,
+      sourceConnectionEntityId: nextSourceEntityId,
+      sourceCanonicalType:
+        input.sourceConnectionEntityId !== undefined
+          ? (sourceEntity?.canonicalEntityType ?? null)
+          : current.sourceCanonicalType,
+      canonicalEventType:
+        input.sourceConnectionEntityId !== undefined && sourceEntity
+          ? sourceEntity.eventType
+          : current.canonicalEventType,
       mappingSpecId:
         input.mappingSpecId !== undefined ? input.mappingSpecId : current.mappingSpecId,
       condition: input.condition !== undefined ? input.condition : current.condition,
-      isActive: input.isActive !== undefined ? input.isActive : current.isActive,
+      config: input.config !== undefined ? input.config : current.config,
+      status: nextStatus,
+      isActive: nextStatus === StitchStatus.ACTIVE,
     };
     this.stitches[idx] = updated;
     return ok(updated);
   }
 
-  public async toggleStitchState(
-    tenantId: string,
-    stitchId: string,
-    isActive: boolean,
-  ): Promise<Result<Stitch, ApiProblem>> {
-    return this.updateStitch(tenantId, stitchId, { isActive });
-  }
-
   public async deleteStitch(tenantId: string, stitchId: string): Promise<Result<void, ApiProblem>> {
-    const idx = this.stitches.findIndex(
-      (s) => s.id === stitchId && (s.tenantId === tenantId || s.tenantId === PLATFORM_TENANT_ID),
-    );
+    const idx = this.stitches.findIndex((s) => s.id === stitchId && s.tenantId === tenantId);
     if (idx === -1) {
       return err(notFoundProblem(`Stitch '${stitchId}' not found.`));
     }
@@ -1165,12 +1303,21 @@ export class InMemoryStitchRepository implements StitchRepositoryPort {
     tenantId: string,
     input: TriggerStitchEventInput,
   ): Promise<Result<TriggerStitchEventResult, ApiProblem>> {
+    const targetStitch = input.stitchId
+      ? this.stitches.find((s) => s.id === input.stitchId && s.tenantId === tenantId)
+      : this.stitches.find(
+          (s) =>
+            s.tenantId === tenantId &&
+            s.canonicalEventType === input.canonicalEventType &&
+            s.isActive,
+        );
     const runId = `run_dispatched_${this.runs.length + 1}`;
     this.runs.unshift({
       runId,
       tenantId,
-      workflowId: SEED_STITCH_DEFINITION.workflowId,
-      workflowVersion: 1,
+      workflowId: targetStitch?.blueprintId ?? SEED_BLUEPRINT.id,
+      workflowVersion: targetStitch?.blueprintVersion ?? 1,
+      stitchId: targetStitch?.id ?? input.stitchId ?? null,
       status: StitchRunStatus.RUNNING,
       priority: 'NORMAL',
       concurrencyKey: input.correlationId ?? null,
@@ -1200,6 +1347,7 @@ export class InMemoryStitchRepository implements StitchRepositoryPort {
       (r) =>
         r.tenantId === tenantId &&
         (!filter?.workflowId || r.workflowId === filter.workflowId) &&
+        (!filter?.stitchId || r.stitchId === filter.stitchId) &&
         (!filter?.status || r.status === filter.status) &&
         (!filter?.traceId || r.traceId === filter.traceId),
     );
@@ -1298,12 +1446,26 @@ export class InMemoryTraceRepository implements TraceRepositoryPort {
     });
   }
 
+  public lastModifyAndReplayRequest: {
+    readonly traceId: string;
+    readonly stage: ReplayStageValue;
+    readonly modifiedPayload: JsonRecord;
+    readonly targetRecordId?: string;
+  } | null = null;
+
   public async modifyAndReplayTransaction(
     tenantId: string,
     traceId: string,
     stage: ReplayStageValue,
-    _modifiedPayload: JsonRecord,
+    modifiedPayload: JsonRecord,
+    targetRecordId?: string,
   ): Promise<Result<ReplayTransactionResult, ApiProblem>> {
+    this.lastModifyAndReplayRequest = {
+      traceId,
+      stage,
+      modifiedPayload,
+      targetRecordId,
+    };
     return this.replayTransaction(tenantId, traceId, stage);
   }
 
@@ -1351,6 +1513,28 @@ export class InMemoryRecordRepository implements RecordRepositoryPort {
   public inboundRecords: InboundRecord[] = [];
   public outboundRecords: OutboundRecord[] = [];
 
+  public async getNormalizedRecord(
+    tenantId: string,
+    recordId: string,
+    canonicalType?: string,
+  ): Promise<Result<NormalizedRecord, ApiProblem>> {
+    const found = this.normalizedRecords.find(
+      (r) =>
+        r.tenantId === tenantId &&
+        r.id === recordId &&
+        (!canonicalType || r.canonicalType === canonicalType),
+    );
+    return found ? ok(found) : err(notFoundProblem(`Normalized record ${recordId} not found`));
+  }
+
+  public async getReplicaRecord(
+    tenantId: string,
+    recordId: string,
+  ): Promise<Result<ReplicaRecord, ApiProblem>> {
+    const found = this.replicaRecords.find((r) => r.tenantId === tenantId && r.id === recordId);
+    return found ? ok(found) : err(notFoundProblem(`Replica record ${recordId} not found`));
+  }
+
   public async listNormalizedRecords(
     tenantId: string,
     filter?: ListNormalizedRecordsFilter,
@@ -1361,6 +1545,9 @@ export class InMemoryRecordRepository implements RecordRepositoryPort {
     }
     if (filter?.canonicalType) {
       res = res.filter((r) => r.canonicalType === filter.canonicalType);
+    }
+    if (filter?.traceId) {
+      res = res.filter((r) => r.traceId === filter.traceId);
     }
     const offset = filter?.offset ?? 0;
     const limit = filter?.limit ?? 50;
@@ -1624,8 +1811,8 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     this.visited.push(qs ? `/tenant/ip/traces?${qs}` : '/tenant/ip/traces');
   };
 
-  public readonly toTraceDetail = (traceId: string): void => {
-    this.visited.push(`/tenant/ip/traces/${traceId}`);
+  public readonly toTraceDetail = (traceId: string, params?: IpTraceDetailSearchParams): void => {
+    this.visited.push(this.getTraceHref(traceId, params));
   };
 
   public readonly toConnections = (): void => {
@@ -1638,8 +1825,60 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     );
   };
 
-  public readonly toConnectionDetail = (connectionId: string): void => {
-    this.visited.push(`/tenant/ip/connections/${connectionId}`);
+  public readonly toConnectionDetail = (
+    connectionId: string,
+    tab?: 'connection' | 'entities',
+  ): void => {
+    this.visited.push(
+      tab && tab !== 'connection'
+        ? `/tenant/ip/connections/${connectionId}?tab=${tab}`
+        : `/tenant/ip/connections/${connectionId}`,
+    );
+  };
+
+  public readonly toConnectionEntityDetail = (
+    connectionId: string,
+    streamName: string,
+    tab?: IpConnectionEntityDetailTab,
+  ): void => {
+    this.visited.push(this.getConnectionEntityHref(connectionId, streamName, tab));
+  };
+
+  public readonly getConnectionEntityHref = (
+    connectionId: string,
+    streamName: string,
+    tab?: IpConnectionEntityDetailTab,
+  ): string => {
+    const encoded = encodeURIComponent(streamName);
+    return tab && tab !== 'data'
+      ? `/tenant/ip/connections/${encodeURIComponent(connectionId)}/entities/${encoded}?tab=${tab}`
+      : `/tenant/ip/connections/${encodeURIComponent(connectionId)}/entities/${encoded}`;
+  };
+
+  public readonly toRecordDetail = (
+    recordId: string,
+    params?: IpEntityRecordSearchParams,
+  ): void => {
+    this.visited.push(this.getRecordDetailHref(recordId, params));
+  };
+
+  public readonly getRecordDetailHref = (
+    recordId: string,
+    params?: IpEntityRecordSearchParams,
+  ): string => {
+    const query = new URLSearchParams();
+    if (params?.tab && params.tab !== 'data') query.set('tab', params.tab);
+    if (params?.stage) query.set('stage', params.stage);
+    if (params?.connectionId) query.set('connectionId', params.connectionId);
+    if (params?.stream) query.set('stream', params.stream);
+    if (params?.canonicalType) query.set('canonicalType', params.canonicalType);
+    if (params?.traceId) query.set('traceId', params.traceId);
+    if (params?.from) query.set('from', params.from);
+    if (params?.entity) query.set('entity', params.entity);
+    if (params?.stitchId) query.set('stitchId', params.stitchId);
+    const qs = query.toString();
+    const base = `/tenant/ip/records/${encodeURIComponent(recordId)}`;
+    return qs ? `${base}?${qs}` : base;
   };
 
   public readonly toStitches = (): void => {
@@ -1654,28 +1893,26 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     this.visited.push(`/tenant/ip/stitches/${stitchId}/edit`);
   };
 
-  public readonly toStitchDefinition = (
-    workflowId: string,
-    search?: StitchDefinitionNavParams,
-  ): void => {
+  public readonly toStitchDetail = (stitchId: string, search?: StitchDetailNavParams): void => {
+    this.visited.push(this.getStitchDetailHref(stitchId, search));
+  };
+
+  public readonly getStitchDetailHref = (
+    stitchId: string,
+    search?: StitchDetailNavParams,
+  ): string => {
     const query = new URLSearchParams();
     if (search?.traceId) query.set('traceId', search.traceId);
     if (search?.runId) query.set('runId', search.runId);
     if (search?.tab) query.set('tab', search.tab);
     const qs = query.toString();
-    this.visited.push(
-      qs
-        ? `/tenant/ip/stitches/definitions/${workflowId}?${qs}`
-        : `/tenant/ip/stitches/definitions/${workflowId}`,
-    );
+    return qs
+      ? `/tenant/ip/stitches/${encodeURIComponent(stitchId)}?${qs}`
+      : `/tenant/ip/stitches/${encodeURIComponent(stitchId)}`;
   };
 
   public readonly toStitchRun = (runId: string): void => {
     this.visited.push(`/tenant/ip/stitches/runs/${runId}`);
-  };
-
-  public readonly toTraceStitches = (traceId: string): void => {
-    this.visited.push(`/tenant/ip/traces/${traceId}/stitches`);
   };
 
   public readonly toDataExplorer = (
@@ -1711,8 +1948,17 @@ export class InMemoryNavigationFake implements IpNavigationPort {
     this.visited.push(qs ? `/tenant/ip/stitches/mapper?${qs}` : '/tenant/ip/stitches/mapper');
   };
 
-  public readonly getTraceHref = (traceId: string): string =>
-    `/tenant/ip/traces/${encodeURIComponent(traceId)}`;
+  public readonly getTraceHref = (traceId: string, params?: IpTraceDetailSearchParams): string => {
+    const query = new URLSearchParams();
+    if (params?.tab && params.tab !== 'records') query.set('tab', params.tab);
+    if (params?.stage) query.set('stage', params.stage);
+    if (params?.from) query.set('from', params.from);
+    if (params?.connectionId) query.set('connectionId', params.connectionId);
+    if (params?.stream) query.set('stream', params.stream);
+    const qs = query.toString();
+    const base = `/tenant/ip/traces/${encodeURIComponent(traceId)}`;
+    return qs ? `${base}?${qs}` : base;
+  };
 
   public readonly getStitchRunHref = (runId: string): string =>
     `/tenant/ip/stitches/runs/${encodeURIComponent(runId)}`;

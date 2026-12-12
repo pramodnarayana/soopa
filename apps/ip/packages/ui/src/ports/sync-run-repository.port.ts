@@ -21,4 +21,11 @@ export interface SyncRunRepositoryPort {
     connectionId: string,
     input: TriggerSyncRunInput,
   ): Promise<Result<SyncRun, ApiProblem>>;
+
+  cancelSyncRun(
+    tenantId: string,
+    connectionId: string,
+    runId: string,
+    reason?: string,
+  ): Promise<Result<SyncRun, ApiProblem>>;
 }

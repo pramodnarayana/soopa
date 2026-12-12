@@ -19,6 +19,9 @@ class NormalizationRejectionRepositoryPort(Protocol):
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        limit: int | None = None,
     ) -> Sequence[NormalizationRejectionEntry]:
-        """Retrieves all normalization rejections associated with a trace ID."""
+        """Retrieves normalization rejections associated with a trace ID."""
+        _ = limit
         return ()

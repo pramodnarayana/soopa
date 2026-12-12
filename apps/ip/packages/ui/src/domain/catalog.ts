@@ -55,7 +55,11 @@ export function isIngressGateway(app: {
   readonly role?: string;
   readonly appId?: string;
 }): boolean {
-  return app.role === ConnectorRole.INBOUND_GATEWAY || app.appId === 'webhook';
+  return (
+    app.role === ConnectorRole.INBOUND_GATEWAY ||
+    app.role === ConnectorRole.INBOUND_INGRESS ||
+    app.appId === 'webhook'
+  );
 }
 
 export interface CatalogAppsFilter {

@@ -34,6 +34,7 @@ class ModifyAndReplayCommand:
     stage: PipelineStage | ReplayStage
     modified_payload: JsonDict
     actor: str = "SYSTEM"
+    target_record_id: str | None = None
 
 
 class ModifyAndReplayUseCase:
@@ -81,6 +82,7 @@ class ModifyAndReplayUseCase:
                 stage=replay_stage,
                 actor=command.actor,
                 modified_payload=command.modified_payload,
+                target_record_id=command.target_record_id,
             )
         )
 

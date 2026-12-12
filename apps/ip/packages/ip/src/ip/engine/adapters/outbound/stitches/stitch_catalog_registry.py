@@ -1,10 +1,10 @@
-"""In-memory adapter implementing StitchCatalogRegistryPort."""
+"""In-memory Data-Plane adapter implementing StitchCatalogRegistryPort (multi-route aware)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
-from identity.domain.identity_context import PLATFORM_TENANT_ID
+from ip.engine.domain.stitch.blueprint import BlueprintEventRoute
 from ip.engine.domain.stitch.stitch import Stitch
 from ip.engine.ports.outbound.stitch_catalog_registry_port import (
     StitchCatalogRegistryPort,
@@ -12,7 +12,7 @@ from ip.engine.ports.outbound.stitch_catalog_registry_port import (
 
 
 class InMemoryStitchCatalogRegistry(StitchCatalogRegistryPort):
-    """Stores Stitches keyed by `(tenant_id, canonical_event_type)`."""
+    """Stores strictly tenant-owned replicated Stitches indexed across all BlueprintEventRoutes."""
 
     def __init__(self) -> None:
         self._stitches: list[Stitch] = []
@@ -23,19 +23,33 @@ class InMemoryStitchCatalogRegistry(StitchCatalogRegistryPort):
         ]
         self._stitches.append(stitch)
 
+    def list_stitch_routes_for_event(
+        self,
+        *,
+        tenant_id: str,
+        canonical_event_type: str,
+    ) -> Sequence[tuple[Stitch, BlueprintEventRoute]]:
+        matched: list[tuple[Stitch, BlueprintEventRoute]] = []
+        for stitch in self._stitches:
+            if stitch.tenant_id != tenant_id or not stitch.is_active:
+                continue
+            route = stitch.route_for_event(canonical_event_type)
+            if route is not None:
+                matched.append((stitch, route))
+        return tuple(matched)
+
     def list_stitches_for_event(
         self,
         *,
         tenant_id: str,
         canonical_event_type: str,
     ) -> Sequence[Stitch]:
-        # Strict include_shared=False: event dispatch executes ONLY tenant-owned Stitches.
         return tuple(
-            s
-            for s in self._stitches
-            if s.tenant_id == tenant_id
-            and s.canonical_event_type == canonical_event_type
-            and s.is_active
+            stitch
+            for stitch, _ in self.list_stitch_routes_for_event(
+                tenant_id=tenant_id,
+                canonical_event_type=canonical_event_type,
+            )
         )
 
     def list_stitches(
@@ -43,7 +57,6 @@ class InMemoryStitchCatalogRegistry(StitchCatalogRegistryPort):
         *,
         tenant_id: str,
     ) -> Sequence[Stitch]:
-        # Strict include_shared=False: expose only tenant-owned Stitches.
         return tuple(s for s in self._stitches if s.tenant_id == tenant_id)
 
     def get_stitch(
@@ -54,19 +67,6 @@ class InMemoryStitchCatalogRegistry(StitchCatalogRegistryPort):
     ) -> Stitch | None:
         for stitch in self._stitches:
             if stitch.id == stitch_id and stitch.tenant_id == tenant_id:
-                return stitch
-        return None
-
-    def find_any_stitch_by_id(
-        self,
-        *,
-        stitch_id: str,
-    ) -> Stitch | None:
-        for stitch in self._stitches:
-            if stitch.id == stitch_id and stitch.tenant_id != PLATFORM_TENANT_ID:
-                return stitch
-        for stitch in self._stitches:
-            if stitch.id == stitch_id and stitch.tenant_id == PLATFORM_TENANT_ID:
                 return stitch
         return None
 

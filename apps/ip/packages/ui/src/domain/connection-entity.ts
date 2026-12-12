@@ -1,4 +1,4 @@
-import type { EntitySyncFromValue, EntitySyncScheduleValue, SyncRunKindValue } from './enums';
+import type { EntitySyncFromValue, EntitySyncModeValue, EntitySyncScheduleValue } from './enums';
 
 export interface ConnectionEntityField {
   readonly name: string;
@@ -12,7 +12,7 @@ export interface ConnectionEntity {
   readonly tenantId: string;
   readonly connectionId: string;
   readonly streamName: string;
-  readonly syncMode: SyncRunKindValue | (string & {});
+  readonly syncMode: EntitySyncModeValue | (string & {});
   readonly schedule: EntitySyncScheduleValue | (string & {});
   readonly syncFrom: EntitySyncFromValue | (string & {});
   readonly syncFromAt: string | null;
@@ -30,7 +30,7 @@ export interface ConnectionEntity {
 
 export interface AddConnectionEntityInput {
   readonly streamName: string;
-  readonly syncMode?: SyncRunKindValue;
+  readonly syncMode?: EntitySyncModeValue;
   readonly schedule?: EntitySyncScheduleValue;
   readonly syncFrom?: EntitySyncFromValue;
   readonly syncFromAt?: string | null;
@@ -42,7 +42,7 @@ export interface AddConnectionEntityInput {
 }
 
 export interface UpdateConnectionEntityInput {
-  readonly syncMode?: SyncRunKindValue;
+  readonly syncMode?: EntitySyncModeValue;
   readonly schedule?: EntitySyncScheduleValue;
   readonly syncFrom?: EntitySyncFromValue;
   readonly syncFromAt?: string | null;

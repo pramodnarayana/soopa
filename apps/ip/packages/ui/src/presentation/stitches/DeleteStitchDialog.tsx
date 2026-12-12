@@ -8,12 +8,16 @@ export interface DeleteStitchDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly stitch: Stitch | null;
+  readonly blueprintName?: string;
+  readonly onDeleted?: () => void;
 }
 
 export function DeleteStitchDialog({
   open,
   onOpenChange,
   stitch,
+  blueprintName,
+  onDeleted,
 }: DeleteStitchDialogProps): React.JSX.Element | null {
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const deleteMutation = useDeleteStitchMutation();
@@ -28,6 +32,8 @@ export function DeleteStitchDialog({
     return null;
   }
 
+  const label = stitch.name.trim() || blueprintName || stitch.id;
+
   const handleDelete = async (): Promise<void> => {
     setProblem(null);
     const res = await deleteMutation.mutateAsync(stitch.id);
@@ -35,29 +41,25 @@ export function DeleteStitchDialog({
       setProblem(res.error);
       return;
     }
-    toast.success(`Deleted Stitch pipeline '${stitch.name || stitch.id}'.`);
+    toast.success(`Deleted Stitch '${label}'.`);
     onOpenChange(false);
+    onDeleted?.();
   };
 
   return (
     <ConfirmActionDialog
       open={open}
       onOpenChange={onOpenChange}
-      title="Delete Stitch Pipeline"
+      title="Delete Stitch"
       description={
         <span className="block space-y-2">
           <span>
-            Permanently remove{' '}
-            <strong className="text-foreground">{stitch.name || stitch.workflowId}</strong> from the
-            Control Plane? Running instances will complete, but future{' '}
-            <code className="font-mono bg-muted px-1 py-0.5 rounded">
-              {stitch.canonicalEventType}
-            </code>{' '}
-            events will no longer trigger this pipeline.
+            Permanently remove <strong className="text-foreground">{label}</strong>? Running
+            executions will finish, and no future events will trigger this Stitch.
           </span>
         </span>
       }
-      confirmLabel="Delete Pipeline"
+      confirmLabel="Delete Stitch"
       pendingLabel="Deleting..."
       isPending={deleteMutation.isPending}
       errorMessage={problem?.message ?? null}

@@ -10,10 +10,13 @@ from ip.engine.adapters.inbound.api.dtos.replay_dtos import (
     map_replay_result_to_http,
 )
 from ip.engine.adapters.inbound.api.dtos.trace_dtos import (
+    TraceProjectionPolicy,
     map_ip_trace_dto_to_http,
     map_lineage_item_to_http,
+    map_normalized_record_to_http,
 )
 from ip.engine.application.responses import (
+    CanonicalRecordRefDTO,
     IpTraceDTO,
     IpTraceLineageItemDTO,
 )
@@ -90,6 +93,15 @@ def test_map_ip_trace_dto_to_http_maps_all_five_layers_and_decimals() -> None:
         trace_id=trace_id,
         correlation_id="MTR-100",
     )
+    norm_ref = CanonicalRecordRefDTO(
+        canonical_type=norm.canonical_type,
+        record_id=norm.id,
+        replica_record_id=rep.id,
+        normalizer_id="itron.meters",
+        outcome="NORMALIZED",
+        trace_id=trace_id,
+        correlation_id="MTR-100",
+    )
     norm_rej = NormalizationRejectionEntry.create(
         tenant_id=tenant_id,
         replica_record_id=rep.id,
@@ -148,24 +160,30 @@ def test_map_ip_trace_dto_to_http_maps_all_five_layers_and_decimals() -> None:
         inbound_record=inb,
         replica_records=(rep,),
         replica_rejections=(rep_rej,),
-        normalized_records=(norm,),
+        canonical_refs=(norm_ref,),
         normalization_rejections=(norm_rej,),
         entity_mappings=(gem,),
         outbound_records=(out,),
         trace_events=(event,),
     )
 
-    http_resp = map_ip_trace_dto_to_http(trace_dto)
+    http_resp = map_ip_trace_dto_to_http(
+        trace_dto,
+        policy=TraceProjectionPolicy(can_read_raw=True, can_read_canonical=True),
+    )
     assert http_resp.trace_id == trace_id
     assert http_resp.status == "DELIVERED"
     assert http_resp.inbound_record is not None
     assert http_resp.inbound_record.id == inb.id
     assert len(http_resp.replica_records) == 1
     assert len(http_resp.replica_rejections) == 1
-    assert len(http_resp.normalized_records) == 1
-    assert http_resp.normalized_records[0].canonical_data["reading_kwh"] == "128.7500"
-    assert http_resp.normalized_records[0].canonical_data["nested"] == {"tariff": "0.15"}
-    assert http_resp.normalized_records[0].canonical_data["readings_list"] == ["10.5", "20.25"]
+    assert len(http_resp.canonical_refs) == 1
+    assert http_resp.canonical_refs[0].record_id == norm.id
+    assert http_resp.canonical_refs[0].canonical_type == "energy.meter_reading"
+    norm_http = map_normalized_record_to_http(norm)
+    assert norm_http.canonical_data["reading_kwh"] == "128.7500"
+    assert norm_http.canonical_data["nested"] == {"tariff": "0.15"}
+    assert norm_http.canonical_data["readings_list"] == ["10.5", "20.25"]
     assert len(http_resp.normalization_rejections) == 1
     assert len(http_resp.entity_mappings) == 1
     assert http_resp.entity_mappings[0].dest_entity_id == "SAP-900"

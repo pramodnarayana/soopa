@@ -12,7 +12,7 @@ from typing import Final
 from ip.engine.domain.enums import IpIdPrefix
 
 __all__ = [
-    "BUILT_IN_MAPPED_DELIVERY_HANDLER_ID",
+    "BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID",
     "CONNECTOR_ICON_BASE_PATH",
     "DEFAULT_IDEMPOTENCY_HEADER",
     "DEFAULT_INLINE_THRESHOLD_BYTES",
@@ -21,7 +21,6 @@ __all__ = [
     "DEFAULT_SFTP_STREAM_NAME",
     "DEFAULT_TOKEN_REFRESH_BUFFER_SECONDS",
     "DEFAULT_WEBHOOK_STREAM",
-    "IP_MAPPING_SPEC_ID_PAYLOAD_KEY",
     "MAX_OUTBOUND_HTTP_METHOD_LENGTH",
     "MAX_OUTBOUND_IDEMPOTENCY_KEY_LENGTH",
     "MAX_OUTBOUND_STREAM_NAME_LENGTH",
@@ -69,8 +68,7 @@ def sanitize_connector_icon_url(raw_url: str | None) -> str | None:
 
 
 # ── Layer 4 Stitch & Declarative Mapping Constants ────────────────────────────
-BUILT_IN_MAPPED_DELIVERY_HANDLER_ID: Final[str] = "ip.deliver_mapped_record"
-IP_MAPPING_SPEC_ID_PAYLOAD_KEY: Final[str] = "_ip_mapping_spec_id"
+BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID: Final[str] = "platform.entity_destination_sync"
 
 # ── Layer 1 Inbound Webhook Constants ─────────────────────────────────────────
 DEFAULT_WEBHOOK_STREAM: Final[str] = "events"

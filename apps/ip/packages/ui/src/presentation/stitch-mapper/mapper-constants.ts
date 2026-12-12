@@ -1,4 +1,5 @@
 import type { ConnectionEntityField } from '../../domain/connection-entity';
+import { BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID } from '../../domain/enums';
 import {
   type CanonicalModelDef,
   type FieldMappingRule,
@@ -8,7 +9,6 @@ import {
 
 export const CUSTOM_SCHEMA_SENTINEL = '__custom_schema__';
 export const UNMAPPED_FIELD_SENTINEL = '__unmapped__';
-export const BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID = 'ip.deliver_mapped_record';
 
 export type SchemaPrimitiveType = 'string' | 'number' | 'boolean' | 'object' | 'array';
 
@@ -97,7 +97,7 @@ export function buildCanonicalModelFromEntityFields(
     displayName: `${streamName} Canonical Model`,
     canonicalEventType: canonicalType,
     standard: 'Hub Canonical Model',
-    targetWorkflowId: BUILT_IN_MAPPED_DELIVERY_WORKFLOW_ID,
+    targetWorkflowId: BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID,
     idempotencyKeyField,
     fields,
     defaultSampleRecord: Object.fromEntries(fields.map((f) => [f.name, f.sampleValue])),

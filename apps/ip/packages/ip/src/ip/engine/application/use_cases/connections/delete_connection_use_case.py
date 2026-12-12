@@ -9,7 +9,12 @@ from seedwork.domain.types import JsonValue
 
 from ip.engine.application.responses import ConnectionDTO, ConnectionOperationResultDTO
 from ip.engine.domain.connection.enums import EngineConnectorId
-from ip.engine.domain.exceptions import ConnectionNotFoundError, IpError, IpErrorCode
+from ip.engine.domain.exceptions import (
+    ConnectionInUseError,
+    ConnectionNotFoundError,
+    IpError,
+    IpErrorCode,
+)
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -43,28 +48,18 @@ class DeleteConnectionUseCase:
                 await self._uow.rollback()
                 return ConnectionOperationResultDTO.from_error(not_found_err)
 
-            tenant_stitches = await self._uow.stitches.list_by_tenant(tenant_id=command.tenant_id)
-            referencing_stitch_ids: list[str] = [
-                s.id
-                for s in tenant_stitches
-                if s.tenant_id == command.tenant_id and s.target_connection_id == connection.id
-            ]
+            referencing_stitches = await self._uow.stitches.list_by_connection_id(
+                tenant_id=command.tenant_id,
+                connection_id=connection.id,
+            )
+            referencing_stitch_ids: list[str] = [s.id for s in referencing_stitches]
             if referencing_stitch_ids:
-                details_ids: list[JsonValue] = list(referencing_stitch_ids)
-                conflict_err = IpError(
-                    code=IpErrorCode.VALIDATION_FAILED,
-                    message=(
-                        f"Cannot delete connection '{connection.id}' because it is bound as "
-                        f"target_connection_id by stitch(es): {', '.join(referencing_stitch_ids)}."
-                    ),
-                    http_status=409,
-                    details={
-                        "connection_id": connection.id,
-                        "referencing_stitch_ids": details_ids,
-                    },
+                conflict_err = ConnectionInUseError.for_stitches(
+                    connection_id=connection.id,
+                    stitch_ids=referencing_stitch_ids,
                 )
                 logger.error(
-                    "connection_delete_blocked_by_stitch_fk",
+                    "connection_delete_blocked_by_stitch_binding",
                     connection_id=connection.id,
                     tenant_id=command.tenant_id,
                     referencing_stitch_ids=referencing_stitch_ids,

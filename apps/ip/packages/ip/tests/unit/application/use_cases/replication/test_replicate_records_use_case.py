@@ -378,10 +378,23 @@ class FakeOutboundRecordRepository(OutboundRecordRepositoryPort):
     async def save(self, record: OutboundRecord) -> None:
         pass
 
+    async def save_fenced(
+        self,
+        record: OutboundRecord,
+        *,
+        expected_attempt_number: int,
+        expected_status: str = "IN_FLIGHT",
+    ) -> bool:
+        _ = (record, expected_attempt_number, expected_status)
+        return True
+
     async def get_by_id(self, record_id: str, tenant_id: str) -> OutboundRecord | None:
         return None
 
-    async def get_by_trace_id(self, trace_id: str, tenant_id: str) -> Sequence[OutboundRecord]:
+    async def get_by_trace_id(
+        self, trace_id: str, tenant_id: str, *, limit: int | None = None
+    ) -> Sequence[OutboundRecord]:
+        _ = (trace_id, tenant_id, limit)
         return ()
 
 

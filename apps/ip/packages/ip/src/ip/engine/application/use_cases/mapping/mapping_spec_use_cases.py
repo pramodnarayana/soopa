@@ -601,7 +601,7 @@ class DeleteMappingSpecUseCase:
                 )
 
             for inactive_stitch in referencing:
-                inactive_stitch.update_metadata(mapping_spec_id=None)
+                inactive_stitch.update_activation(mapping_spec_id=None)
                 await self._uow.stitches.save(inactive_stitch)
 
             existing.mark_deleted()

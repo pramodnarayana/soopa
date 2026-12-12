@@ -14,11 +14,26 @@ class EntitySyncSchedule(StrEnum):
     """Cadence policy for automated pull synchronization of a subscribed connection entity."""
 
     MANUAL = "manual"
+    EVERY_30S = "30s"
+    EVERY_1M = "1m"
     EVERY_5M = "5m"
     EVERY_15M = "15m"
     HOURLY = "1h"
     EVERY_6H = "6h"
     DAILY = "24h"
+
+    def interval_seconds(self) -> int | None:
+        """Returns the cadence interval in seconds, or None for MANUAL."""
+        intervals: dict[EntitySyncSchedule, int] = {
+            EntitySyncSchedule.EVERY_30S: 30,
+            EntitySyncSchedule.EVERY_1M: 60,
+            EntitySyncSchedule.EVERY_5M: 300,
+            EntitySyncSchedule.EVERY_15M: 900,
+            EntitySyncSchedule.HOURLY: 3600,
+            EntitySyncSchedule.EVERY_6H: 21600,
+            EntitySyncSchedule.DAILY: 86400,
+        }
+        return intervals.get(self)
 
 
 class EntitySyncFrom(StrEnum):
@@ -87,6 +102,19 @@ class SyncErrorCode(StrEnum):
     UPSTREAM_5XX = "UPSTREAM_5XX"
     AUTH_EXPIRED = "AUTH_EXPIRED"
     TERMINAL_ERROR = "TERMINAL_ERROR"
+    SYNC_RUN_TIMED_OUT = "SYNC_RUN_TIMED_OUT"
+    TENANT_SHARD_NOT_FOUND = "TENANT_SHARD_NOT_FOUND"
+    CONNECTION_NOT_FOUND = "CONNECTION_NOT_FOUND"
+    STREAM_READ_ERROR = "STREAM_READ_ERROR"
+    MAX_PAGES_REACHED = "MAX_PAGES_REACHED"
+    ACTIVE_SYNC_RUN_EXISTS = "ACTIVE_SYNC_RUN_EXISTS"
+
+
+class CursorUpdatePolicy(StrEnum):
+    """Policy governing whether a stream watermark cursor must advance monotonically."""
+
+    MONOTONIC = "MONOTONIC"
+    OVERWRITE = "OVERWRITE"
 
 
 class CursorKind(StrEnum):

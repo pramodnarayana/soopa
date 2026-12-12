@@ -36,6 +36,7 @@ class CanonicalDraft:
     fields: JsonDict
     references: tuple[SourceReference, ...] = ()
     extensions: JsonDict = field(default_factory=dict)
+    natural_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class TransformationContext:
     tenant_id: str
     trace_id: str
     correlation_id: str | None = None
+    connection_entity_id: str | None = None
 
 
 @dataclass(frozen=True)

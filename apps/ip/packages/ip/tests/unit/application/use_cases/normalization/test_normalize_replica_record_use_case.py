@@ -27,6 +27,7 @@ from ip.engine.application.use_cases.normalization.normalize_replica_record_use_
     NormalizeReplicaRecordCommand,
     NormalizeReplicaRecordUseCase,
 )
+from ip.engine.domain.constants import RETURN_LEG_STREAM_SUFFIX
 from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.domain.normalization.dtos import (
     CanonicalDraft,
@@ -37,6 +38,7 @@ from ip.engine.domain.normalization.dtos import (
     TransformationResult,
 )
 from ip.engine.domain.normalization.enums import (
+    GemMatchStatus,
     NormalizationOutcome,
     NormalizationRejectionReason,
     RuleSeverity,
@@ -46,7 +48,9 @@ from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
     PendingReferenceEntry,
+    ProducedCanonicalRef,
 )
+from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
 from ip.engine.domain.normalization.policies import DefaultNormalizationErrorPolicy
 from ip.engine.domain.normalization.registries import (
     GENERIC_SCHEMA_NORMALIZER_ID,
@@ -95,9 +99,46 @@ class _FakeLedgerRepo(NormalizationLedgerRepositoryPort):
         tenant_id: str,
         replica_record_id: str,
         normalizer_id: str,
-    ) -> tuple[tuple[str, str], ...]:
+    ) -> tuple[ProducedCanonicalRef, ...]:
         entry = self.entries.get((tenant_id, replica_record_id, normalizer_id))
         return entry.produced_canonical_refs if entry else ()
+
+    async def list_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        limit: int | None = None,
+    ) -> Sequence[NormalizationLedgerEntry]:
+        items = [
+            e for e in self.entries.values() if e.tenant_id == tenant_id and e.trace_id == trace_id
+        ]
+        return items[:limit] if limit is not None else items
+
+    async def list_canonical_types_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> tuple[str, ...]:
+        seen: dict[str, None] = {}
+        for e in self.entries.values():
+            if e.tenant_id == tenant_id and e.trace_id == trace_id:
+                for ref in e.produced_canonical_refs:
+                    seen[ref.canonical_type] = None
+        return tuple(seen.keys())
+
+    async def list_canonical_refs_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> tuple[ProducedCanonicalRef, ...]:
+        refs: list[ProducedCanonicalRef] = []
+        for e in self.entries.values():
+            if e.tenant_id == tenant_id and e.trace_id == trace_id:
+                refs.extend(e.produced_canonical_refs)
+        return tuple(refs)
 
     async def record_entry(self, entry: NormalizationLedgerEntry) -> None:
         self.entries[(entry.tenant_id, entry.replica_record_id, entry.normalizer_id)] = entry
@@ -229,6 +270,10 @@ class _InMemoryCanonicalWriter(CanonicalWriterPort):
     def canonical_type(self) -> str:
         return self._canonical_type
 
+    @property
+    def id_prefix(self) -> str:
+        return "ip_canon"
+
     async def upsert(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -246,7 +291,8 @@ class _InMemoryCanonicalWriter(CanonicalWriterPort):
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
-    ) -> None:
+        canonical_id: str | None = None,
+    ) -> str:
         _ = (
             uow,
             extensions,
@@ -260,6 +306,7 @@ class _InMemoryCanonicalWriter(CanonicalWriterPort):
             replay_count,
         )
         self.records[(tenant_id, connection_id, source_id)] = dict(fields)
+        return canonical_id or f"canon_{source_id}"
 
     async def soft_delete(
         self,
@@ -508,8 +555,12 @@ async def test_normalize_falls_back_to_generic_schema_normalizer(
     assert res.is_ok
     dto = res.unwrap()
     assert dto.outcome == NormalizationOutcome.NORMALIZED
-    assert dto.canonical_refs_produced == (("hub.widget", "WDG-1"),)
-    assert len(setup_env.dp_uow.normalized_records.records) == 1
+    assert len(dto.canonical_refs_produced) == 1
+    assert dto.canonical_refs_produced[0].canonical_type == "hub.widget"
+    assert dto.canonical_refs_produced[0].source_id == "WDG-1"
+    # Clean V1: Tier B entities without a dedicated CanonicalWriterPort stop cleanly at L2 replica_records
+    # and do NOT write a redundant generic JSONB row to normalized_records.
+    assert len(setup_env.dp_uow.normalized_records.records) == 0
     assert ("ten_01", "rep_generic_1", GENERIC_SCHEMA_NORMALIZER_ID) in (
         setup_env.dp_uow.normalization_ledger.entries
     )
@@ -829,3 +880,178 @@ async def test_backfill_stream_normalization_chunks_records(
     assert summary.processed_count == 5
     assert summary.normalized_count == 5
     assert summary.chunks_processed == 3
+
+
+class _InMemoryRecordingEntityMapRepo(DummyEntityMapRepo):
+    def __init__(self) -> None:
+        self.entries: list[GlobalEntityMap] = []
+
+    async def save(self, entity_map: GlobalEntityMap) -> None:
+        self.entries = [item for item in self.entries if item.id != entity_map.id]
+        self.entries.append(entity_map)
+
+    async def get_by_source(
+        self,
+        tenant_id: str,
+        entity_domain: str,
+        source_connection_id: str,
+        source_entity_id: str,
+    ) -> GlobalEntityMap | None:
+        for item in self.entries:
+            if (
+                item.tenant_id == tenant_id
+                and item.entity_domain == entity_domain
+                and item.source_connection_id == source_connection_id
+                and item.source_entity_id == source_entity_id
+            ):
+                return item
+        return None
+
+
+class _NaturalKeyNormalizer(StreamNormalizerPort):
+    @property
+    def normalizer_id(self) -> str:
+        return "test.natural_key_generic"
+
+    @property
+    def target_types(self) -> tuple[str, ...]:
+        return ("generic.item",)
+
+    def normalize(
+        self, replica: ReplicaSnapshot, context: TransformationContext
+    ) -> TransformationResult:
+        _ = context
+        return TransformationResult(
+            drafts=(
+                CanonicalDraft(
+                    canonical_type="generic.item",
+                    source_id=replica.record_key,
+                    fields=dict(replica.data),
+                    natural_key=str(replica.data.get("business_key") or ""),
+                ),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_normalize_generic_record_registers_source_gem_with_natural_key(
+    setup_env: NormalizationTestEnv,
+) -> None:
+    gem_repo = _InMemoryRecordingEntityMapRepo()
+    setup_env.dp_uow.entity_maps = gem_repo
+    setup_env.normalizer_registry.register(
+        _NaturalKeyNormalizer(),
+        app_streams=(("vendor_alpha", "items"),),
+    )
+    _seed_replica(
+        setup_env,
+        replica_id="rep_nk_1",
+        stream="items",
+        record_key="ITEM-100",
+        data={"id": "ITEM-100", "business_key": "BK-9001"},
+    )
+
+    res = await setup_env.use_case.execute(
+        NormalizeReplicaRecordCommand(
+            tenant_id="ten_01",
+            connection_id="conn_01",
+            stream="items",
+            replica_record_id="rep_nk_1",
+            replica_version=1,
+            trace_id="trc_nk_1",
+            app_id="vendor_alpha",
+        )
+    )
+
+    assert res.is_ok
+    assert len(gem_repo.entries) == 1
+    gem = gem_repo.entries[0]
+    assert gem.entity_domain == "generic.item"
+    assert gem.source_connection_id == "conn_01"
+    assert gem.source_entity_id == "ITEM-100"
+    assert gem.natural_key == "BK-9001"
+    assert gem.match_status is GemMatchStatus.UNMATCHED
+
+
+@pytest.mark.asyncio
+async def test_normalize_resync_preserves_existing_gem_destination_while_updating_natural_key(
+    setup_env: NormalizationTestEnv,
+) -> None:
+    gem_repo = _InMemoryRecordingEntityMapRepo()
+    setup_env.dp_uow.entity_maps = gem_repo
+    setup_env.normalizer_registry.register(
+        _NaturalKeyNormalizer(),
+        app_streams=(("vendor_alpha", "items"),),
+    )
+    existing = GlobalEntityMap.create(
+        tenant_id="ten_01",
+        trace_id="trc_old",
+        entity_domain="generic.item",
+        canonical_id="ip_norm_existing_1",
+        source_connection_id="conn_01",
+        source_entity_id="ITEM-200",
+        dest_connection_id="conn_dest_02",
+        dest_entity_id="DEST-200",
+        natural_key="BK-OLD",
+        match_status=GemMatchStatus.CONFIRMED,
+    )
+    await gem_repo.save(existing)
+    _seed_replica(
+        setup_env,
+        replica_id="rep_nk_2",
+        stream="items",
+        record_key="ITEM-200",
+        data={"id": "ITEM-200", "business_key": "BK-UPDATED"},
+    )
+
+    res = await setup_env.use_case.execute(
+        NormalizeReplicaRecordCommand(
+            tenant_id="ten_01",
+            connection_id="conn_01",
+            stream="items",
+            replica_record_id="rep_nk_2",
+            replica_version=2,
+            trace_id="trc_nk_2",
+            app_id="vendor_alpha",
+        )
+    )
+
+    assert res.is_ok
+    assert len(gem_repo.entries) == 1
+    gem = gem_repo.entries[0]
+    assert gem.canonical_id == "ip_norm_existing_1"
+    assert gem.dest_connection_id == "conn_dest_02"
+    assert gem.dest_entity_id == "DEST-200"
+    assert gem.match_status is GemMatchStatus.CONFIRMED
+    assert gem.natural_key == "BK-UPDATED"
+
+
+@pytest.mark.asyncio
+async def test_normalize_skips_source_gem_registration_for_return_leg_streams(
+    setup_env: NormalizationTestEnv,
+) -> None:
+    gem_repo = _InMemoryRecordingEntityMapRepo()
+    setup_env.dp_uow.entity_maps = gem_repo
+    return_stream = f"items{RETURN_LEG_STREAM_SUFFIX}"
+    _seed_replica(
+        setup_env,
+        replica_id="rep_ret_1",
+        stream=return_stream,
+        record_key="DEST-100",
+        data={"id": "DEST-100", "destination_id": "DEST-100"},
+    )
+
+    res = await setup_env.use_case.execute(
+        NormalizeReplicaRecordCommand(
+            tenant_id="ten_01",
+            connection_id="conn_01",
+            stream=return_stream,
+            replica_record_id="rep_ret_1",
+            replica_version=1,
+            trace_id="trc_ret_1",
+            app_id="vendor_alpha",
+        )
+    )
+
+    assert res.is_ok
+    assert gem_repo.entries == []

@@ -1,4 +1,4 @@
-import { StatusTone, type StatusToneValue, type TraceEventTimelineItem } from '@soopa/ui';
+import { StatusTone, type StatusToneValue } from '@soopa/ui';
 import { formatDistanceToNowStrict, parseISO } from 'date-fns';
 import {
   ConnectionStatus,
@@ -6,35 +6,27 @@ import {
   PipelineLayer,
   ReplayStage,
   type ReplayStageValue,
-  StagePosture,
-  type StagePostureValue,
-  StitchRoutingOutcome,
   StitchRunStatus,
+  StitchStatus,
   SyncRunStatus,
   TraceStatus,
 } from '../../domain/enums';
-import type { TraceEventEntry } from '../../domain/trace';
-
-const LEGACY_TRACE_STATUS = {
-  PROCESSED: 'PROCESSED',
-  RETRY_SCHEDULED: 'RETRY_SCHEDULED',
-  DEAD_LETTERED: 'DEAD_LETTERED',
-} as const;
 
 const CONNECTION_ERROR_STATUS = 'ERROR';
 
 const TRACE_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
   [TraceStatus.DELIVERED]: StatusTone.HEALTHY,
   [TraceStatus.NORMALIZED]: StatusTone.HEALTHY,
-  [LEGACY_TRACE_STATUS.PROCESSED]: StatusTone.HEALTHY,
+  [TraceStatus.PROCESSED]: StatusTone.HEALTHY,
   [TraceStatus.REPLICATED]: StatusTone.NEUTRAL,
   [TraceStatus.INGESTED]: StatusTone.NEUTRAL,
+  [TraceStatus.RECEIVED]: StatusTone.NEUTRAL,
+  [TraceStatus.UNKNOWN]: StatusTone.NEUTRAL,
   [TraceStatus.PENDING]: StatusTone.WARNING,
-  [TraceStatus.RETRYING]: StatusTone.WARNING,
-  [LEGACY_TRACE_STATUS.RETRY_SCHEDULED]: StatusTone.WARNING,
+  [TraceStatus.RETRY_SCHEDULED]: StatusTone.WARNING,
   [TraceStatus.FAILED]: StatusTone.CRITICAL,
   [TraceStatus.REJECTED]: StatusTone.CRITICAL,
-  [LEGACY_TRACE_STATUS.DEAD_LETTERED]: StatusTone.CRITICAL,
+  [TraceStatus.DEAD_LETTERED]: StatusTone.CRITICAL,
 };
 
 const CONNECTION_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
@@ -50,9 +42,16 @@ const CONNECTION_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
 const SYNC_RUN_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
   [SyncRunStatus.SUCCEEDED]: StatusTone.HEALTHY,
   [SyncRunStatus.RUNNING]: StatusTone.REPLAY,
-  [SyncRunStatus.QUEUED]: StatusTone.NEUTRAL,
+  [SyncRunStatus.PENDING]: StatusTone.WARNING,
+  [SyncRunStatus.SKIPPED_ALREADY_ACTIVE]: StatusTone.NEUTRAL,
   [SyncRunStatus.FAILED]: StatusTone.CRITICAL,
   [SyncRunStatus.CANCELLED]: StatusTone.WARNING,
+};
+
+const STITCH_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
+  [StitchStatus.ACTIVE]: StatusTone.HEALTHY,
+  [StitchStatus.DRAFT]: StatusTone.WARNING,
+  [StitchStatus.PAUSED]: StatusTone.NEUTRAL,
 };
 
 const STITCH_RUN_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
@@ -67,23 +66,10 @@ const STITCH_RUN_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
   [StitchRunStatus.CANCELLED]: StatusTone.NEUTRAL,
 };
 
-const STITCH_ROUTING_OUTCOME_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
-  [StitchRoutingOutcome.MATCHED]: StatusTone.HEALTHY,
-  [StitchRoutingOutcome.FILTERED]: StatusTone.WARNING,
-  [StitchRoutingOutcome.FAILED]: StatusTone.CRITICAL,
-};
-
 const GEM_MATCH_STATUS_TONE_MAP: Readonly<Record<string, StatusToneValue>> = {
   [GemMatchStatus.CONFIRMED]: StatusTone.HEALTHY,
   [GemMatchStatus.AUTO_MATCHED]: StatusTone.REPLAY,
   [GemMatchStatus.UNMATCHED]: StatusTone.WARNING,
-};
-
-const STAGE_POSTURE_TONE_MAP: Readonly<Record<StagePostureValue, StatusToneValue>> = {
-  [StagePosture.HEALTHY]: StatusTone.HEALTHY,
-  [StagePosture.WARNING]: StatusTone.WARNING,
-  [StagePosture.CRITICAL]: StatusTone.CRITICAL,
-  [StagePosture.SKIPPED]: StatusTone.NEUTRAL,
 };
 
 const LAYER_SHORT_LABELS: Readonly<Record<string, string>> = {
@@ -91,6 +77,7 @@ const LAYER_SHORT_LABELS: Readonly<Record<string, string>> = {
   [PipelineLayer.L2_REPLICA]: 'Replica',
   [PipelineLayer.L3_NORMALIZE]: 'Record',
   [PipelineLayer.L4_STITCH]: 'Stitch / Workflow',
+  [PipelineLayer.L4_HYDRATE]: 'Stitch / Workflow',
   [PipelineLayer.L5_DELIVER]: 'Outbound',
 };
 
@@ -126,20 +113,16 @@ export function mapSyncRunStatusTone(status: string): StatusToneValue {
   return SYNC_RUN_STATUS_TONE_MAP[status] ?? StatusTone.NEUTRAL;
 }
 
+export function mapStitchStatusTone(status: string): StatusToneValue {
+  return STITCH_STATUS_TONE_MAP[status] ?? StatusTone.NEUTRAL;
+}
+
 export function mapStitchRunStatusTone(status: string): StatusToneValue {
   return STITCH_RUN_STATUS_TONE_MAP[status] ?? StatusTone.NEUTRAL;
 }
 
-export function mapStitchRoutingOutcomeTone(outcome: string): StatusToneValue {
-  return STITCH_ROUTING_OUTCOME_TONE_MAP[outcome] ?? StatusTone.NEUTRAL;
-}
-
 export function mapGemMatchStatusTone(status: string): StatusToneValue {
   return GEM_MATCH_STATUS_TONE_MAP[status] ?? StatusTone.NEUTRAL;
-}
-
-export function mapStagePostureTone(posture: StagePostureValue): StatusToneValue {
-  return STAGE_POSTURE_TONE_MAP[posture];
 }
 
 export function formatLayerLabel(layer: string): string {
@@ -187,34 +170,4 @@ export function mapTraceAuditEventTone(eventType: string): StatusToneValue {
     return StatusTone.HEALTHY;
   }
   return StatusTone.NEUTRAL;
-}
-
-export function projectTraceAuditTimelineItems(
-  events: readonly TraceEventEntry[],
-): readonly TraceEventTimelineItem[] {
-  return events.map((evt) => ({
-    id: evt.id,
-    label: '',
-    badgeText: evt.eventType,
-    actor: `Actor: ${evt.actor}`,
-    timestamp: formatRelativeTimestamp(evt.createdAt),
-    timestampTitle: evt.createdAt ?? undefined,
-    tone: mapTraceAuditEventTone(evt.eventType),
-    rawMetadataJson: evt.metadata ? stringifyJsonPretty(evt.metadata) : undefined,
-  }));
-}
-
-export function formatCurrencySafe(amount: number, currency?: string | null): string {
-  const normalizedCurrency = (currency ?? 'USD').trim().toUpperCase() || 'USD';
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency: normalizedCurrency,
-    }).format(amount);
-  } catch {
-    return `${normalizedCurrency} ${amount.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })}`;
-  }
 }

@@ -43,6 +43,10 @@ EDI_TRACE_EVENT_SPEC: TraceEventSpec[TraceEvent] = TraceEventSpec(
 EDI_TRACE_STAGE_SPECS: tuple[TraceStageSpecPort, ...] = (
     TraceStageSpec(
         model_cls=EdiMessage,
+        tenant_id_col=EdiMessage.tenant_id,
+        trace_id_col=EdiMessage.trace_id,
+        original_trace_id_col=EdiMessage.original_trace_id,
+        replay_count_col=EdiMessage.replay_count,
         timestamp_col=EdiMessage.created_at,
         status_col=EdiMessage.status,
         correlation_cols=(EdiMessage.interchange_control_no, EdiMessage.message_id),
@@ -59,6 +63,10 @@ EDI_TRACE_STAGE_SPECS: tuple[TraceStageSpecPort, ...] = (
     ),
     TraceStageSpec(
         model_cls=EdiJson,
+        tenant_id_col=EdiJson.tenant_id,
+        trace_id_col=EdiJson.trace_id,
+        original_trace_id_col=EdiJson.original_trace_id,
+        replay_count_col=EdiJson.replay_count,
         timestamp_col=EdiJson.created_at,
         status_col=EdiJson.status,
         to_attempt_row=lambda j: TraceStageAttemptRow(
@@ -74,6 +82,10 @@ EDI_TRACE_STAGE_SPECS: tuple[TraceStageSpecPort, ...] = (
     ),
     TraceStageSpec(
         model_cls=ApiGateway,
+        tenant_id_col=ApiGateway.tenant_id,
+        trace_id_col=ApiGateway.trace_id,
+        original_trace_id_col=ApiGateway.original_trace_id,
+        replay_count_col=ApiGateway.replay_count,
         timestamp_col=ApiGateway.created_at,
         status_col=ApiGateway.status,
         to_attempt_row=lambda g: TraceStageAttemptRow(

@@ -2,8 +2,8 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { computeDagLayout } from '../domain/dag/compute-dag-layout';
-import { StitchNodeKind } from '../domain/enums';
-import type { StitchDefinition, StitchNode } from '../domain/stitch';
+import { StitchNodeKind, StitchStatus } from '../domain/enums';
+import type { StitchNode } from '../domain/stitch';
 import {
   resolveNodeArchetype,
   VisualStitchPipeline,
@@ -61,14 +61,6 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     },
   ];
 
-  const sampleDefinition: StitchDefinition = {
-    workflowId: 'partner_sync_v2',
-    version: 2,
-    defaultPriority: 'DEFAULT',
-    description: 'Partner Integration Workflow',
-    nodes: sampleNodes,
-  };
-
   it('resolves node archetypes deterministically without string sniffing', () => {
     expect(resolveNodeArchetype(sampleNodes[1])).toBe('ASYNC_GATE');
     expect(
@@ -92,22 +84,30 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
   it('renders dynamic DAG canvas with cubic Bezier paths, boundary lines, zero clutter', () => {
     const html = renderToStaticMarkup(
       <VisualStitchPipeline
-        definition={sampleDefinition}
+        nodes={sampleNodes}
         stitch={{
           id: 'st_123',
           tenantId: 'tenant_main',
-          name: 'Partner Integration Pipeline',
-          workflowId: 'partner_sync_v2',
+          blueprintId: 'partner_sync_v2',
+          blueprintVersion: 2,
           canonicalEventType: 'canonical.event.sample',
+          status: StitchStatus.ACTIVE,
+          isActive: true,
+          name: 'Partner Integration Pipeline',
+          description: 'Partner Integration Workflow',
+          bindings: {},
+          sourceConnectionEntityId: null,
+          sourceCanonicalType: null,
+          mappingSpecId: null,
+          condition: null,
+          config: {},
           idempotencyKeyField: 'record_id',
           concurrencyKeyField: null,
-          isActive: true,
         }}
       />,
     );
 
-    expect(html).toContain('Trigger:');
-    expect(html).toContain('canonical.event.sample');
+    expect(html).toContain('Partner Integration Pipeline');
     expect(html).not.toContain('__ingress_trigger__');
 
     expect(html).toContain('fetch_partner_records');
@@ -116,7 +116,7 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     expect(html).toContain('calculate_rollups');
 
     expect(html).toContain('ASYNC GATE');
-    expect(html).toContain('wait_for: hes.push.completed');
+    expect(html).toContain('Wait: hes.push.completed');
 
     expect(html).toContain('dagster-arrow');
     expect(html).toContain('<path');
@@ -264,17 +264,7 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     }
 
     // Render HTML and verify visual markers
-    const html = renderToStaticMarkup(
-      <VisualStitchPipeline
-        definition={{
-          workflowId: 'platform.historical_extraction_stitch',
-          version: 1,
-          defaultPriority: 'BULK',
-          description: 'Round-trip journey',
-          nodes: roundTripNodes,
-        }}
-      />,
-    );
+    const html = renderToStaticMarkup(<VisualStitchPipeline nodes={roundTripNodes} />);
 
     expect(html).toContain('Enterprise Core (MDM)');
     expect(html).toContain('Field Network (HES)');
@@ -560,19 +550,9 @@ describe('VisualStitchPipeline Node Archetype Decoupling', () => {
     }
 
     // Render HTML and verify all 18 nodes and badges render
-    const html = renderToStaticMarkup(
-      <VisualStitchPipeline
-        definition={{
-          workflowId: 'platform.historical_extraction_stitch',
-          version: 1,
-          defaultPriority: 'BULK',
-          description: 'Full 18-node multi-vendor pipeline',
-          nodes: full18Nodes,
-        }}
-      />,
-    );
+    const html = renderToStaticMarkup(<VisualStitchPipeline nodes={full18Nodes} />);
 
-    expect(html).toContain('18 DAG Nodes');
+    expect(html).toContain('18 Steps');
     expect(html).toContain('publish_itron_to_kafka');
     expect(html).toContain('publish_landis_to_kafka');
     expect(html).toContain('publish_siemens_to_kafka');

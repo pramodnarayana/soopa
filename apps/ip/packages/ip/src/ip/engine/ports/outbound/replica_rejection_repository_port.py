@@ -21,6 +21,9 @@ class ReplicaRejectionRepositoryPort(Protocol):
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        limit: int | None = None,
     ) -> Sequence[ReplicaRejection]:
-        """Retrieves all replica rejections associated with a trace ID."""
+        """Retrieves replica rejections associated with a trace ID."""
+        _ = limit
         return ()

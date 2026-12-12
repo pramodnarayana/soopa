@@ -17,14 +17,16 @@ import { toast } from 'sonner';
 import { useCatalogAppLookup } from '../../application/use-catalog-queries';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
 import {
+  useBlueprintsQuery,
   useStitchesQuery,
   useStitchRunsQuery,
-  useToggleStitchStateMutation,
+  useUpdateStitchMutation,
 } from '../../application/use-stitch-queries';
 import { IpCapability } from '../../domain/capabilities';
 import type { Connection } from '../../domain/connection';
+import { StitchStatus } from '../../domain/enums';
 import type { IpStitchesSearchParams } from '../../domain/search-params';
-import type { Stitch } from '../../domain/stitch';
+import type { BlueprintSummary, Stitch } from '../../domain/stitch';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 import { DeleteStitchDialog } from './DeleteStitchDialog';
@@ -33,7 +35,7 @@ import { ActiveStitchesTable, StitchRunsTable } from './StitchesTables';
 
 export { ActiveStitchesTable, StitchRunsTable } from './StitchesTables';
 
-export type StitchStatusFilter = 'ALL' | 'ACTIVE' | 'PAUSED';
+export type StitchStatusFilter = 'ALL' | 'ACTIVE' | 'DRAFT' | 'PAUSED';
 
 export interface IpStitchesPageProps {
   readonly initialState?: StitchStatusFilter;
@@ -45,12 +47,12 @@ export function IpStitchesPage({
   initialState = 'ALL',
   initialSearch = '',
   onSearchChange,
-}: IpStitchesPageProps = {}) {
+}: IpStitchesPageProps = {}): React.JSX.Element {
   const { navigation, hasCapability } = useIpWorkspace();
   const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
   const [statusFilter, setStatusFilter] = useState<StitchStatusFilter>(initialState);
   const [prevInitialState, setPrevInitialState] = useState<StitchStatusFilter>(initialState);
-  const [domainFilter, setDomainFilter] = useState<string>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [prevInitialSearch, setPrevInitialSearch] = useState(initialSearch);
   const [lastEmittedSearch, setLastEmittedSearch] = useState<{
@@ -64,9 +66,7 @@ export function IpStitchesPage({
 
   const [deleteStitch, setDeleteStitch] = useState<Stitch | null>(null);
   const [dispatchOpen, setDispatchOpen] = useState(false);
-  const [dispatchCanonicalEventType, setDispatchCanonicalEventType] = useState<string | undefined>(
-    undefined,
-  );
+  const [dispatchStitchId, setDispatchStitchId] = useState<string | undefined>(undefined);
 
   if (initialState !== prevInitialState) {
     setPrevInitialState(initialState);
@@ -99,10 +99,19 @@ export function IpStitchesPage({
   }, [searchQuery, statusFilter, lastEmittedSearch, onSearchChange]);
 
   const stitchesView = useStitchesQuery();
+  const blueprintsView = useBlueprintsQuery();
   const connectionsView = useConnectionsQuery();
   const catalogAppsById = useCatalogAppLookup();
   const runsView = useStitchRunsQuery();
-  const toggleMutation = useToggleStitchStateMutation();
+  const updateMutation = useUpdateStitchMutation();
+
+  const blueprintsById = useMemo(() => {
+    const map = new Map<string, BlueprintSummary>();
+    for (const bp of blueprintsView.data ?? []) {
+      map.set(bp.id, bp);
+    }
+    return map;
+  }, [blueprintsView.data]);
 
   const connectionsById = useMemo(() => {
     const map = new Map<string, Connection>();
@@ -112,71 +121,76 @@ export function IpStitchesPage({
     return map;
   }, [connectionsView.data]);
 
-  const connectionNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const conn of connectionsView.data ?? []) {
-      map.set(conn.id, conn.name);
-    }
-    return map;
-  }, [connectionsView.data]);
-
-  const handleToggleState = async (stitch: Stitch) => {
-    const res = await toggleMutation.mutateAsync({
+  const handleToggleState = async (stitch: Stitch): Promise<void> => {
+    const nextStatus =
+      stitch.status === StitchStatus.ACTIVE ? StitchStatus.PAUSED : StitchStatus.ACTIVE;
+    const res = await updateMutation.mutateAsync({
       stitchId: stitch.id,
-      isActive: !stitch.isActive,
+      input: { status: nextStatus },
     });
     if (!res.ok) {
-      toast.error(res.error.message || 'Failed to update pipeline state');
+      toast.error(res.error.message || 'Failed to update Stitch status');
       return;
     }
-    toast.success(stitch.isActive ? 'Pipeline paused' : 'Pipeline activated');
+    toast.success(nextStatus === StitchStatus.ACTIVE ? 'Stitch activated' : 'Stitch paused');
   };
 
-  const handleOpenDispatchForStitch = (stitch: Stitch) => {
-    setDispatchCanonicalEventType(stitch.canonicalEventType);
+  const handleOpenDispatchForStitch = (stitch: Stitch): void => {
+    setDispatchStitchId(stitch.id);
     setDispatchOpen(true);
   };
 
   const allStitches = stitchesView.data ?? [];
 
-  const availableDomains = useMemo(() => {
-    const domains = new Set<string>();
+  const availableCategories = useMemo(() => {
+    const categories = new Set<string>();
     for (const stitch of allStitches) {
-      if (stitch.canonicalEventType) {
-        domains.add(stitch.canonicalEventType.split('.')[0]);
-      }
+      const cat = blueprintsById.get(stitch.blueprintId)?.category;
+      if (cat) categories.add(cat);
     }
-    return Array.from(domains).sort();
-  }, [allStitches]);
+    return Array.from(categories).sort();
+  }, [allStitches, blueprintsById]);
 
   const filteredStitches = useMemo(() => {
     return allStitches.filter((stitch) => {
-      if (statusFilter === 'ACTIVE' && !stitch.isActive) return false;
-      if (statusFilter === 'PAUSED' && stitch.isActive) return false;
+      if (statusFilter !== 'ALL' && stitch.status !== statusFilter) return false;
 
-      if (domainFilter !== 'ALL') {
-        const stitchDomain = stitch.canonicalEventType
-          ? stitch.canonicalEventType.split('.')[0]
-          : '';
-        if (stitchDomain !== domainFilter) return false;
+      if (categoryFilter !== 'ALL') {
+        const bpCategory = blueprintsById.get(stitch.blueprintId)?.category ?? '';
+        if (bpCategory !== categoryFilter) return false;
       }
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
-        const matchesName = (stitch.name ?? '').toLowerCase().includes(q);
-        const matchesWorkflow = stitch.workflowId.toLowerCase().includes(q);
-        const matchesCanonical = stitch.canonicalEventType.toLowerCase().includes(q);
-        if (!matchesName && !matchesWorkflow && !matchesCanonical) return false;
+        const bp = blueprintsById.get(stitch.blueprintId);
+        const matchesName = stitch.name.toLowerCase().includes(q);
+        const matchesDescription = stitch.description.toLowerCase().includes(q);
+        const matchesBlueprint = (bp?.name ?? '').toLowerCase().includes(q);
+        const matchesCategory = (bp?.category ?? '').toLowerCase().includes(q);
+        if (!matchesName && !matchesDescription && !matchesBlueprint && !matchesCategory) {
+          return false;
+        }
       }
 
       return true;
     });
-  }, [allStitches, statusFilter, domainFilter, searchQuery]);
+  }, [allStitches, statusFilter, categoryFilter, searchQuery, blueprintsById]);
 
-  const activeCount = useMemo(() => allStitches.filter((s) => s.isActive).length, [allStitches]);
-  const pausedCount = useMemo(() => allStitches.filter((s) => !s.isActive).length, [allStitches]);
+  const activeCount = useMemo(
+    () => allStitches.filter((s) => s.status === StitchStatus.ACTIVE).length,
+    [allStitches],
+  );
+  const draftCount = useMemo(
+    () => allStitches.filter((s) => s.status === StitchStatus.DRAFT).length,
+    [allStitches],
+  );
+  const pausedCount = useMemo(
+    () => allStitches.filter((s) => s.status === StitchStatus.PAUSED).length,
+    [allStitches],
+  );
 
-  const combinedProblem = stitchesView.problem ?? runsView.problem ?? connectionsView.problem;
+  const combinedProblem =
+    stitchesView.problem ?? blueprintsView.problem ?? runsView.problem ?? connectionsView.problem;
 
   return (
     <div className="space-y-6">
@@ -190,34 +204,34 @@ export function IpStitchesPage({
                 variant="outline"
                 size="sm"
                 onClick={() => {
-                  setDispatchCanonicalEventType(undefined);
+                  setDispatchStitchId(undefined);
                   setDispatchOpen(true);
                 }}
                 className="gap-1.5"
               >
                 <Send className="h-3.5 w-3.5" />
-                <span>Test Event Dispatch</span>
+                <span>Test Dispatch</span>
               </Button>
+              {navigation.toStitchMapper ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigation.toStitchMapper?.()}
+                  className="gap-1.5"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Field Mapper</span>
+                </Button>
+              ) : null}
               <Button
                 type="button"
-                variant="outline"
                 size="sm"
                 onClick={() => navigation.toCreateStitch()}
                 className="gap-1.5"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>Register Stitch</span>
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => {
-                  navigation.toStitchMapper?.();
-                }}
-                className="gap-1.5"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>Stitch &amp; Field Mapper</span>
+                <span>Create Stitch</span>
               </Button>
             </div>
           ) : undefined
@@ -228,12 +242,13 @@ export function IpStitchesPage({
         problem={combinedProblem}
         onRetry={() => {
           void stitchesView.refetch();
+          void blueprintsView.refetch();
           void runsView.refetch();
           void connectionsView.refetch();
         }}
       />
 
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-1 border-b border-border/60">
+      <div className="flex flex-col justify-between gap-3 border-b border-border/60 pb-1 sm:flex-row sm:items-center">
         <div className="flex items-center gap-2">
           <Tabs
             value={mainView}
@@ -244,24 +259,24 @@ export function IpStitchesPage({
             }}
           >
             <TabsList className="h-8">
-              <TabsTrigger value="stitches" className="text-xs px-3">
+              <TabsTrigger value="stitches" className="px-3 text-xs">
                 Stitches ({allStitches.length})
               </TabsTrigger>
-              <TabsTrigger value="runs" className="text-xs px-3">
+              <TabsTrigger value="runs" className="px-3 text-xs">
                 Execution Runs ({(runsView.data ?? []).length})
               </TabsTrigger>
             </TabsList>
           </Tabs>
 
           {mainView === 'stitches' ? (
-            <div className="hidden sm:flex items-center border-l border-border/80 pl-3 ml-1 gap-1">
+            <div className="ml-1 hidden items-center gap-1 border-l border-border/80 pl-3 sm:flex">
               <Button
                 type="button"
                 variant={statusFilter === 'ALL' ? 'secondary' : 'ghost'}
                 size="sm"
                 aria-pressed={statusFilter === 'ALL'}
                 onClick={() => setStatusFilter('ALL')}
-                className="h-7 text-xs px-2.5"
+                className="h-7 px-2.5 text-xs"
               >
                 All ({allStitches.length})
               </Button>
@@ -274,6 +289,16 @@ export function IpStitchesPage({
                 className="h-7 px-2.5 text-xs text-[var(--status-healthy-fg)]"
               >
                 Active ({activeCount})
+              </Button>
+              <Button
+                type="button"
+                variant={statusFilter === 'DRAFT' ? 'secondary' : 'ghost'}
+                size="sm"
+                aria-pressed={statusFilter === 'DRAFT'}
+                onClick={() => setStatusFilter('DRAFT')}
+                className="h-7 px-2.5 text-xs text-[var(--status-warning-fg)]"
+              >
+                Draft ({draftCount})
               </Button>
               <Button
                 type="button"
@@ -291,16 +316,16 @@ export function IpStitchesPage({
 
         {mainView === 'stitches' ? (
           <div className="flex items-center gap-2">
-            {availableDomains.length > 0 ? (
-              <Select value={domainFilter} onValueChange={(val) => setDomainFilter(val)}>
-                <SelectTrigger className="h-8 text-xs w-40" aria-label="Filter by canonical domain">
-                  <SelectValue placeholder="All Domains" />
+            {availableCategories.length > 0 ? (
+              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+                <SelectTrigger className="h-8 w-44 text-xs" aria-label="Filter by category">
+                  <SelectValue placeholder="All Categories" />
                 </SelectTrigger>
                 <SelectContent className="text-xs">
-                  <SelectItem value="ALL">All Domains</SelectItem>
-                  {availableDomains.map((domain) => (
-                    <SelectItem key={domain} value={domain}>
-                      {domain.toUpperCase()} Domain
+                  <SelectItem value="ALL">All Categories</SelectItem>
+                  {availableCategories.map((cat) => (
+                    <SelectItem key={cat} value={cat}>
+                      {cat}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -308,12 +333,12 @@ export function IpStitchesPage({
             ) : null}
 
             <div className="relative">
-              <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search stitches..."
-                className="h-8 pl-8 text-xs w-48 sm:w-56"
+                className="h-8 w-48 pl-8 text-xs sm:w-56"
               />
             </div>
           </div>
@@ -325,13 +350,13 @@ export function IpStitchesPage({
           stitches={filteredStitches}
           isLoading={stitchesView.isLoading}
           canWriteFlows={canWriteFlows}
-          connectionNameById={connectionNameById}
+          blueprintsById={blueprintsById}
           connectionsById={connectionsById}
           catalogAppsById={catalogAppsById}
           togglingStitchId={
-            toggleMutation.isPending ? (toggleMutation.variables?.stitchId ?? null) : null
+            updateMutation.isPending ? (updateMutation.variables?.stitchId ?? null) : null
           }
-          onOpenDefinition={(wfId) => navigation.toStitchDefinition(wfId)}
+          onOpenStitch={(stitchId) => navigation.toStitchDetail(stitchId)}
           onEditStitch={(s) => navigation.toEditStitch(s.id)}
           onDeleteStitch={(s) => setDeleteStitch(s)}
           onToggleState={(s) => void handleToggleState(s)}
@@ -340,6 +365,7 @@ export function IpStitchesPage({
       ) : (
         <StitchRunsTable
           runs={runsView.data ?? []}
+          blueprintsById={blueprintsById}
           isLoading={runsView.isLoading}
           getRunHref={navigation.getStitchRunHref}
           onOpenRun={(runId) => navigation.toStitchRun(runId)}
@@ -354,13 +380,16 @@ export function IpStitchesPage({
               if (!open) setDeleteStitch(null);
             }}
             stitch={deleteStitch}
+            blueprintName={
+              deleteStitch ? blueprintsById.get(deleteStitch.blueprintId)?.name : undefined
+            }
           />
 
           <DispatchCanonicalEventSheet
             open={dispatchOpen}
             onOpenChange={setDispatchOpen}
             onOpenRun={(runId) => navigation.toStitchRun(runId)}
-            defaultCanonicalEventType={dispatchCanonicalEventType}
+            defaultStitchId={dispatchStitchId}
           />
         </>
       ) : null}

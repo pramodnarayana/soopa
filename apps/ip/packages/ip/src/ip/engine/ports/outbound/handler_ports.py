@@ -1,18 +1,23 @@
-"""Narrow synchronous outbound ports and return types for plain Python Integration Handlers."""
+"""Narrow synchronous outbound ports and Blueprint bindings for plain Python Integration Handlers."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 from typing import Protocol
 
-from orchestration.domain.exceptions import DagValidationError, Result
+from orchestration.domain.exceptions import DagValidationError
+from orchestration.domain.exceptions import Result as OrchestrationResult
 from orchestration.domain.handler import HandlerExecutionScope, HandlerPriority, HandlerSpec
-from seedwork.domain.types import JsonDict
+from seedwork.domain.types import JsonDict, JsonValue
 
+from ip.engine.domain.exceptions import InvalidStitchBindingsError, Result
 from ip.engine.domain.mapping.mapping_spec import MappingSpec
+from ip.engine.domain.stitch.blueprint import BlueprintManifest
+
+STITCH_BINDINGS_CONTEXT_KEY = "ip_stitch_bindings"
 
 
 class HandlerPortErrorCode(StrEnum):
@@ -48,29 +53,138 @@ class RetryablePortError(Exception):
 
 
 @dataclass(frozen=True)
-class DeliveryResult:
-    """Typed delivery result returned by HttpClient/SftpClient/KafkaProducer.
+class BoundConnection:
+    """Hydrated connection reference bound to a Blueprint slot."""
 
-    Non-2xx status codes are automatically translated by `IpHandlerRegistry`:
-    - 2xx -> HandlerCompleted (triggers automatic GEM link when handler tags include `HandlerTag.GEM_LINK`)
-    - 429 -> HandlerRetryableFailure(RATE_LIMITED, retry_after=...)
-    - 5xx -> HandlerRetryableFailure(UPSTREAM_5XX)
-    - 4xx -> HandlerTerminalFailure(UPSTREAM_4XX)
-    """
+    connection_id: str
+    app_id: str = ""
+
+
+@dataclass(frozen=True)
+class StitchBindingsView:
+    """Immutable start-time snapshot of a Stitch's connection bindings and typed config."""
+
+    stitch_id: str = ""
+    blueprint_id: str = ""
+    bindings: Mapping[str, tuple[BoundConnection, ...]] = field(default_factory=dict)
+    config: JsonDict = field(default_factory=dict)
+    mapping_spec_id: str | None = None
+    source_connection_entity_id: str | None = None
+    source_canonical_type: str | None = None
+
+    def get_connection(self, slot_key: str) -> BoundConnection | None:
+        items = self.bindings.get(slot_key, ())
+        return items[0] if items else None
+
+    def connection_id(self, slot_key: str) -> str | None:
+        conn = self.get_connection(slot_key)
+        return conn.connection_id if conn is not None else None
+
+    def connections(self, slot_key: str) -> tuple[BoundConnection, ...]:
+        return self.bindings.get(slot_key, ())
+
+    def connection_ids(self, slot_key: str) -> tuple[str, ...]:
+        return tuple(c.connection_id for c in self.bindings.get(slot_key, ()))
+
+    def authorized_connection_ids(self) -> frozenset[str]:
+        return frozenset(c.connection_id for items in self.bindings.values() for c in items)
+
+    def require_connection(
+        self, slot_key: str
+    ) -> Result[BoundConnection, InvalidStitchBindingsError]:
+        conn = self.get_connection(slot_key)
+        if conn is None:
+            return Result.fail(
+                InvalidStitchBindingsError.missing_required_slot(self.stitch_id, slot_key)
+            )
+        return Result.ok(conn)
+
+    def to_context_metadata(self) -> JsonDict:
+        """Serializes this view into a pure JSON dict for orchestration context_metadata."""
+        serialized_bindings: JsonDict = {}
+        for slot_key, conns in sorted(self.bindings.items()):
+            slot_entries: list[JsonValue] = [
+                {"connection_id": c.connection_id, "app_id": c.app_id} for c in conns
+            ]
+            serialized_bindings[slot_key] = slot_entries
+        return {
+            STITCH_BINDINGS_CONTEXT_KEY: {
+                "stitch_id": self.stitch_id,
+                "blueprint_id": self.blueprint_id,
+                "bindings": serialized_bindings,
+                "config": dict(self.config),
+                "mapping_spec_id": self.mapping_spec_id,
+                "source_connection_entity_id": self.source_connection_entity_id,
+                "source_canonical_type": self.source_canonical_type,
+            }
+        }
+
+    @classmethod
+    def from_context_metadata(cls, context_metadata: Mapping[str, JsonValue]) -> StitchBindingsView:
+        """Hydrates a StitchBindingsView from orchestration HandlerExecutionScope.context_metadata."""
+        raw = context_metadata.get(STITCH_BINDINGS_CONTEXT_KEY)
+        if not isinstance(raw, dict):
+            return cls()
+        raw_bindings = raw.get("bindings")
+        parsed_bindings: dict[str, tuple[BoundConnection, ...]] = {}
+        if isinstance(raw_bindings, dict):
+            for slot_key, entries in raw_bindings.items():
+                if not isinstance(slot_key, str) or not isinstance(entries, list):
+                    continue
+                slot_conns: list[BoundConnection] = []
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        cid = entry.get("connection_id")
+                        aid = entry.get("app_id")
+                        if isinstance(cid, str) and cid.strip():
+                            slot_conns.append(
+                                BoundConnection(
+                                    connection_id=cid.strip(),
+                                    app_id=aid.strip() if isinstance(aid, str) else "",
+                                )
+                            )
+                    elif isinstance(entry, str) and entry.strip():
+                        slot_conns.append(BoundConnection(connection_id=entry.strip()))
+                if slot_conns:
+                    parsed_bindings[slot_key] = tuple(slot_conns)
+
+        raw_config = raw.get("config")
+        raw_mapping = raw.get("mapping_spec_id")
+        raw_source_ent = raw.get("source_connection_entity_id")
+        raw_source_ct = raw.get("source_canonical_type")
+        return cls(
+            stitch_id=str(raw.get("stitch_id") or ""),
+            blueprint_id=str(raw.get("blueprint_id") or ""),
+            bindings=parsed_bindings,
+            config=dict(raw_config) if isinstance(raw_config, dict) else {},
+            mapping_spec_id=raw_mapping if isinstance(raw_mapping, str) else None,
+            source_connection_entity_id=(
+                raw_source_ent if isinstance(raw_source_ent, str) else None
+            ),
+            source_canonical_type=raw_source_ct if isinstance(raw_source_ct, str) else None,
+        )
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """Typed delivery result returned by HttpClient/SftpClient/KafkaProducer."""
 
     external_id: str | None = None
     status_code: int = 200
     retry_after: timedelta | None = None
     metadata: JsonDict = field(default_factory=dict)
+    response_body: JsonDict | None = None
+    connection_id: str | None = None
 
 
 @dataclass(frozen=True)
 class WaitForGem:
-    """Explicit return value parking the job durably until a GEM crosswalk arrives (zero exceptions)."""
+    """Explicit return value parking the job durably until a GEM crosswalk arrives."""
 
     entity: str
     source_id: str
     source_connection_id: str = ""
+    dest_connection_id: str = ""
     timeout: timedelta = timedelta(minutes=30)
 
 
@@ -107,7 +221,13 @@ def resolve_gem_source_connection_id(
 class HttpClient(Protocol):
     """Synchronous connection-scoped HTTP client (secrets/OAuth2 injected by Platform)."""
 
-    def upsert(self, path: str, body: JsonDict) -> DeliveryResult: ...
+    def upsert(
+        self,
+        path: str,
+        body: JsonDict,
+        *,
+        response_id_path: str | None = None,
+    ) -> DeliveryResult: ...
 
     def send(self, request: JsonDict) -> DeliveryResult: ...
 
@@ -133,8 +253,8 @@ class KafkaProducer(Protocol):
     ) -> DeliveryResult: ...
 
 
-class GemReader(Protocol):
-    """Synchronous read-only GEM crosswalk resolver scoped to the tenant & target connection."""
+class GemClient(Protocol):
+    """Synchronous tenant-scoped GEM crosswalk reader and linker."""
 
     def get_id(
         self,
@@ -142,7 +262,20 @@ class GemReader(Protocol):
         source_id: str,
         *,
         source_connection_id: str = "",
+        dest_connection_id: str = "",
     ) -> str | None: ...
+
+    def link(
+        self,
+        entity: str,
+        source_id: str,
+        dest_id: str,
+        *,
+        source_connection_id: str = "",
+        dest_connection_id: str = "",
+        natural_key: str | None = None,
+        canonical_id: str | None = None,
+    ) -> str: ...
 
 
 class BlobStorage(Protocol):
@@ -224,7 +357,7 @@ class HandlerPorts:
     """Internal Composition-Root bundle unpacking individual sync tools into developer handlers."""
 
     http: HttpClient
-    gem: GemReader
+    gem: GemClient
     sftp: SftpClient
     kafka: KafkaProducer
     blobs: BlobStorage
@@ -232,6 +365,28 @@ class HandlerPorts:
     replicas: ReplicaReader
     notify: NotificationSender
     mapping_specs: MappingSpecReader | None = None
+    bindings: StitchBindingsView = field(default_factory=StitchBindingsView)
+    _http_for_fn: Callable[[str], HttpClient] | None = None
+    _sftp_for_fn: Callable[[str], SftpClient] | None = None
+    _kafka_for_fn: Callable[[str], KafkaProducer] | None = None
+
+    def http_for(self, connection_id: str) -> HttpClient:
+        """Returns a connection-scoped HttpClient bound to the given authorized connection_id."""
+        if self._http_for_fn is not None:
+            return self._http_for_fn(connection_id)
+        return self.http
+
+    def sftp_for(self, connection_id: str) -> SftpClient:
+        """Returns a connection-scoped SftpClient bound to the given authorized connection_id."""
+        if self._sftp_for_fn is not None:
+            return self._sftp_for_fn(connection_id)
+        return self.sftp
+
+    def kafka_for(self, connection_id: str) -> KafkaProducer:
+        """Returns a connection-scoped KafkaProducer bound to the given authorized connection_id."""
+        if self._kafka_for_fn is not None:
+            return self._kafka_for_fn(connection_id)
+        return self.kafka
 
 
 IpHandlerBinding = Callable[[JsonDict, HandlerPorts], HandlerReturnValue]
@@ -251,15 +406,18 @@ class IpHandlerRegistrarPort(Protocol):
         priority: HandlerPriority = HandlerPriority.REALTIME,
         timeout: timedelta = timedelta(minutes=2),
         tags: Sequence[HandlerTag] = (),
-    ) -> Result[HandlerSpec, DagValidationError]: ...
+        manifest: BlueprintManifest | None = None,
+    ) -> OrchestrationResult[HandlerSpec, DagValidationError]: ...
 
     def list_handlers(self) -> tuple[HandlerSpec, ...]: ...
 
 
 __all__ = [
+    "STITCH_BINDINGS_CONTEXT_KEY",
     "BlobStorage",
+    "BoundConnection",
     "DeliveryResult",
-    "GemReader",
+    "GemClient",
     "HandlerPortErrorCode",
     "HandlerPorts",
     "HandlerPortsFactory",
@@ -276,6 +434,7 @@ __all__ = [
     "RetryLater",
     "RetryablePortError",
     "SftpClient",
+    "StitchBindingsView",
     "WaitForGem",
     "resolve_gem_source_connection_id",
 ]

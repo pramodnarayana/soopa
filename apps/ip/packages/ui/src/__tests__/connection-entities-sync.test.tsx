@@ -26,6 +26,7 @@ import {
 import { ConnectionOverviewTab } from '../presentation/connections/ConnectionOverviewTab';
 import { resolveConnectionOverviewExtension } from '../presentation/connections/connection-overview-extensions';
 import { IpConnectionDetailPage } from '../presentation/connections/IpConnectionDetailPage';
+import { IpConnectionEntityDetailPage } from '../presentation/connections/IpConnectionEntityDetailPage';
 import { SimulatorEntitiesSection } from '../presentation/connections/SimulatorEntitiesSection';
 import { SimulatorEntityFormView } from '../presentation/connections/SimulatorEntityFormView';
 import { SpecFormRenderer } from '../presentation/connections/SpecFormRenderer';
@@ -68,7 +69,7 @@ function createEntitiesQueryClient(): QueryClient {
     ok([SEED_CONNECTION_ENTITY]),
   );
   qc.setQueryData(
-    ipQueryKeys.syncRuns.list(SEED_TENANT_ID, SEED_CONNECTION_ID, 40),
+    ipQueryKeys.syncRuns.list(SEED_TENANT_ID, SEED_CONNECTION_ID, 50),
     ok([SEED_SYNC_RUN]),
   );
   qc.setQueryData(
@@ -114,20 +115,24 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
     );
 
     expect(html).toContain('Entities');
-    expect(html).toContain('Discover Entities...');
-    expect(html).toContain('Search Entities');
-    expect(html).toContain('Sync From');
+    expect(html).toContain('Discover Entities');
+    expect(html).toContain('Refresh Schema');
+    expect(html).toContain('Search entities or canonical type...');
+    expect(html).toContain('Active');
+    expect(html).toContain('Sync Mode &amp; From');
     expect(html).toContain('Schedule');
-    expect(html).toContain('Status');
+    expect(html).toContain('Status &amp; Freshness');
+    expect(html).toContain('Records');
     expect(html).toContain('Actions');
     expect(html).toContain('records_alpha');
+    expect(html).not.toContain('>Stitch<');
+    expect(html).not.toContain('aria-label="Inspect data for records_alpha"');
   });
 
   it('renders ConnectionEntitiesSyncTab batch sync selection controls', () => {
@@ -136,7 +141,6 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
@@ -160,20 +164,16 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       }),
     );
     const html = renderEntitiesTab(
-      <ConnectionEntitiesSyncTab
-        connectionId="conn_new_clean"
-        onOpenTrace={() => undefined}
-        onProblem={() => undefined}
-      />,
+      <ConnectionEntitiesSyncTab connectionId="conn_new_clean" onProblem={() => undefined} />,
       qc,
     );
 
     expect(html).toContain('Entities');
-    expect(html).toContain('Discover Entities...');
-    expect(html).toContain('Search Entities');
-    expect(html).toContain('Sync From');
+    expect(html).toContain('Discover Entities');
+    expect(html).toContain('Search entities or canonical type...');
+    expect(html).toContain('Sync Mode &amp; From');
     expect(html).toContain('Schedule');
-    expect(html).toContain('Status');
+    expect(html).toContain('Status &amp; Freshness');
     expect(html).not.toContain('stream_alpha');
     expect(html).not.toContain('stream_beta');
   });
@@ -204,18 +204,14 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       }),
     );
     const html = renderEntitiesTab(
-      <ConnectionEntitiesSyncTab
-        connectionId="conn_generic_sim"
-        onOpenTrace={() => undefined}
-        onProblem={() => undefined}
-      />,
+      <ConnectionEntitiesSyncTab connectionId="conn_generic_sim" onProblem={() => undefined} />,
       qc,
     );
 
     expect(html).not.toContain('UNSYNCED');
-    expect(html).toContain('No entities');
-    expect(html).toContain('Discover Entities...');
-    expect(html).toContain('Search Entities');
+    expect(html).toContain('No entities subscribed yet');
+    expect(html).toContain('Discover Entities');
+    expect(html).toContain('Search entities or canonical type...');
   });
 
   it('isolates Simulate Push strictly onto SimulatorEntitiesSection outside production sync controls', () => {
@@ -260,7 +256,6 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={simConnection}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
@@ -269,8 +264,7 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
     expect(entitiesHtml).not.toContain('Create Entity');
     expect(entitiesHtml).not.toContain('>orders<');
     expect(entitiesHtml).toContain('records_alpha');
-    expect(entitiesHtml).toContain('Discover Entities...');
-    expect(entitiesHtml).not.toContain('<span>Discover Entities</span>');
+    expect(entitiesHtml).toContain('Discover Entities');
     expect(entitiesHtml).not.toContain('Webhook');
     expect(entitiesHtml).not.toContain('Simulate Data');
   });
@@ -509,7 +503,6 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
@@ -538,7 +531,6 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
@@ -746,7 +738,7 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       ipQueryKeys.connections.entities(SEED_TENANT_ID, createdConnRes.value.id),
       ok([]),
     );
-    qc.setQueryData(ipQueryKeys.syncRuns.list(SEED_TENANT_ID, createdConnRes.value.id, 40), ok([]));
+    qc.setQueryData(ipQueryKeys.syncRuns.list(SEED_TENANT_ID, createdConnRes.value.id, 50), ok([]));
 
     const simulatorSectionHtml = renderEntitiesTab(
       <SimulatorEntitiesSection
@@ -761,17 +753,15 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ConnectionEntitiesSyncTab
         connectionId={createdConnRes.value.id}
         connection={createdConnRes.value}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
     );
     expect(entitiesHtml).not.toContain('invoices');
-    expect(entitiesHtml).toContain('No entities');
+    expect(entitiesHtml).toContain('No entities subscribed yet');
     expect(entitiesHtml).toContain('Sync Selected (0)');
-    expect(entitiesHtml).toContain('Discover Entities...');
-    expect(entitiesHtml).toContain('role="combobox"');
-    expect(entitiesHtml).not.toContain('<span>Discover Entities</span>');
+    expect(entitiesHtml).toContain('Discover Entities');
+    expect(entitiesHtml).toContain('Refresh Schema');
   });
 
   it('returns empty discovered catalog without error when simulator connection has zero entities configured', async () => {
@@ -801,14 +791,14 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       <ConnectionEntitiesSyncTab
         connectionId={SEED_CONNECTION_ID}
         connection={SEED_CONNECTION}
-        onOpenTrace={() => undefined}
         onProblem={() => undefined}
       />,
       qc,
     );
 
-    expect(html).toContain('aria-expanded="false"');
-    expect(html).toContain('aria-label="records_alpha schema fields"');
+    expect(html).toContain('aria-label="Inspect records_alpha"');
+    expect(html).toContain('aria-label="Toggle sync for records_alpha"');
+    expect(html).toContain('aria-label="More actions for records_alpha"');
     expect(html).not.toContain('data-radix-popper-content-wrapper');
 
     const schemaHtml = renderEntitiesTab(
@@ -818,7 +808,8 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
       />,
       qc,
     );
-    expect(schemaHtml).toContain('data-slot="table"');
+    expect(schemaHtml).toContain('<table');
+    expect(schemaHtml).toContain('border-separate');
     expect(schemaHtml).toContain('Primary Key: record_id');
     expect(schemaHtml).toContain('scope="col"');
 
@@ -826,35 +817,51 @@ describe('ConnectionEntitiesSyncTab Control Plane', () => {
     expect(resolveConnectionOverviewExtension(UNIVERSAL_SIMULATOR_APP_ID)).not.toBeNull();
   });
 
-  it('renders inline entity-centric data inspection panel when entity row is expanded', () => {
+  it('renders dedicated entity data inspection page for subscribed entity', () => {
     const qc = createEntitiesQueryClient();
     qc.setQueryData(
-      ipQueryKeys.records.normalized(SEED_TENANT_ID, {
+      ipQueryKeys.connections.detail(SEED_TENANT_ID, SEED_CONNECTION_ID),
+      ok(SEED_CONNECTION),
+    );
+    qc.setQueryData(
+      ipQueryKeys.syncRuns.list(SEED_TENANT_ID, SEED_CONNECTION_ID, 200),
+      ok([SEED_SYNC_RUN]),
+    );
+    qc.setQueryData(
+      ipQueryKeys.records.replica(SEED_TENANT_ID, {
         connectionId: SEED_CONNECTION_ID,
+        stream: 'records_alpha',
         limit: 100,
       }),
       ok([
         {
-          id: 'norm-entity-1',
+          id: 'rep-entity-1',
           tenantId: SEED_TENANT_ID,
-          traceId: 'tr-1',
           connectionId: SEED_CONNECTION_ID,
-          canonicalType: 'records_alpha',
-          sourceId: 'SRC-alpha-1',
-          canonicalData: { record_id: 'SRC-alpha-1', value_num: 120 },
-          normalizedAt: '2026-11-05T10:00:00Z',
+          stream: 'records_alpha',
+          recordKey: 'SRC-alpha-1',
+          primaryKeyValues: { record_id: 'SRC-alpha-1' },
+          cursorValue: '2026-11-05T10:00:00Z',
+          cursorKind: 'TIMESTAMP',
+          data: { record_id: 'SRC-alpha-1', value_num: 120 },
+          dataHash: 'hash_alpha_1',
+          version: 1,
+          lastSeenGeneration: 1,
+          traceId: 'tr-1',
+          correlationId: 'SRC-alpha-1',
+          parentTraceId: null,
+          originalTraceId: 'tr-1',
+          replayCount: 0,
+          extractedAt: '2026-11-05T10:00:00Z',
+          updatedAt: '2026-11-05T10:00:00Z',
+          deletedAt: null,
+          sourceInboundRecordId: 'inb-entity-1',
         },
       ]),
     );
 
     const html = renderEntitiesTab(
-      <ConnectionEntitiesSyncTab
-        connectionId={SEED_CONNECTION_ID}
-        connection={SEED_CONNECTION}
-        initialExpandedEntity="records_alpha"
-        onOpenTrace={() => undefined}
-        onProblem={() => undefined}
-      />,
+      <IpConnectionEntityDetailPage connectionId={SEED_CONNECTION_ID} streamName="records_alpha" />,
       qc,
     );
 

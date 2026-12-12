@@ -12,6 +12,7 @@ from security.ports.cipher_port import CipherPort
 
 from ip.engine.application.use_cases.replay.stage_replay_processor import StageReplayProcessorPort
 from ip.engine.domain.enums import PipelineStage
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
 from ip.engine.ports.outbound.catalog_registry_port import CatalogRegistryPort
 from ip.engine.ports.outbound.columnar_batch_processor_port import ColumnarBatchProcessorPort
 from ip.engine.ports.outbound.inbound_ack_port import InboundAckPort
@@ -86,6 +87,8 @@ class IpApiProviderPort(Protocol[TSession_contra, TRouter_contra]):
     def create_workflow_definition_registry(self) -> WorkflowDefinitionRegistryPort: ...
 
     def create_handler_registry(self) -> HandlerRegistryPort: ...
+
+    def create_blueprint_registry(self) -> BlueprintRegistryPort: ...
 
     def create_stitch_shard_gateway(
         self,

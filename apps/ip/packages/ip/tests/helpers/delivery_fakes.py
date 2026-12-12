@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
@@ -212,12 +213,12 @@ class FakeInboundRecordRepository(InboundRecordRepositoryPort):
         trace_id: str,
         tenant_id: str,
         *,
-        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[InboundRecord]:
-        _ = hydrate_payloads
-        return [
+        items = [
             r for r in self.records.values() if r.trace_id == trace_id and r.tenant_id == tenant_id
         ]
+        return items[:limit] if limit is not None else items
 
     async def get_by_external_event_id(
         self, tenant_id: str, connection_id: str, external_event_id: str
@@ -232,9 +233,7 @@ class FakeInboundRecordRepository(InboundRecordRepositoryPort):
         stream_name: str | None = None,
         limit: int = 50,
         offset: int = 0,
-        hydrate_payloads: bool = False,
     ) -> Sequence[InboundRecord]:
-        _ = hydrate_payloads
         res = [
             r
             for r in self.records.values()
@@ -251,25 +250,48 @@ class FakeOutboundRecordRepository(OutboundRecordRepositoryPort):
         self.events: list[object] = []
 
     async def save(self, record: OutboundRecord) -> None:
-        self.records[record.id] = record
         self.events.extend(record.domain_events)
         record.clear_domain_events()
+        self.records[record.id] = copy.deepcopy(record)
+
+    async def save_fenced(
+        self,
+        record: OutboundRecord,
+        *,
+        expected_attempt_number: int,
+        expected_status: str = "IN_FLIGHT",
+    ) -> bool:
+        existing = self.records.get(record.id)
+        if (
+            existing is None
+            or existing.tenant_id != record.tenant_id
+            or existing.sent_at != record.sent_at
+            or existing.attempt_number != expected_attempt_number
+            or existing.status != expected_status
+        ):
+            record.clear_trace_events()
+            record.clear_domain_events()
+            return False
+        await self.save(record)
+        return True
 
     async def get_by_id(self, record_id: str, tenant_id: str) -> OutboundRecord | None:
         rec = self.records.get(record_id)
-        return rec if rec and rec.tenant_id == tenant_id else None
+        return copy.deepcopy(rec) if rec and rec.tenant_id == tenant_id else None
 
     async def get_by_trace_id(
         self,
         trace_id: str,
         tenant_id: str,
         *,
-        hydrate_payloads: bool = False,
+        limit: int | None = None,
     ) -> Sequence[OutboundRecord]:
-        _ = hydrate_payloads
-        return [
-            r for r in self.records.values() if r.trace_id == trace_id and r.tenant_id == tenant_id
+        items = [
+            copy.deepcopy(r)
+            for r in self.records.values()
+            if r.trace_id == trace_id and r.tenant_id == tenant_id
         ]
+        return items[:limit] if limit is not None else items
 
     async def get_by_idempotency_key(
         self,
@@ -287,7 +309,7 @@ class FakeOutboundRecordRepository(OutboundRecordRepositoryPort):
         if not matches:
             return None
         matches.sort(key=lambda r: r.sent_at, reverse=True)
-        return matches[0]
+        return copy.deepcopy(matches[0])
 
 
 class DummyConnectionEntityRepo(ConnectionEntityRepositoryPort):
@@ -307,6 +329,9 @@ class DummyConnectionEntityRepo(ConnectionEntityRepositoryPort):
         _ = tenant_id
         return ()
 
+    async def list_scheduled_enabled(self) -> Sequence[ConnectionEntity]:
+        return ()
+
     async def save(self, entity: ConnectionEntity) -> None:
         _ = entity
 
@@ -321,19 +346,27 @@ class DummySyncRunRepo(SyncRunRepositoryPort):
 
     async def get_active_run(
         self,
+        tenant_id: str,
         connection_id: str,
         stream: str,
-        tenant_id: str | None = None,
-        for_update: bool = False,
     ) -> SyncRun | None:
-        _ = (connection_id, stream, tenant_id, for_update)
+        _ = (tenant_id, connection_id, stream)
+        return None
+
+    async def get_active_run_for_update(
+        self,
+        tenant_id: str,
+        connection_id: str,
+        stream: str,
+    ) -> SyncRun | None:
+        _ = (tenant_id, connection_id, stream)
         return None
 
     async def get_latest_generation_id(
         self, tenant_id: str, connection_id: str, stream: str
     ) -> int:
         _ = (tenant_id, connection_id, stream)
-        return 1
+        return 0
 
     async def list_by_connection(
         self, tenant_id: str, connection_id: str, limit: int = 50
@@ -343,6 +376,24 @@ class DummySyncRunRepo(SyncRunRepositoryPort):
 
     async def save(self, run: SyncRun) -> None:
         _ = run
+
+    async def get_by_trace_id(self, trace_id: str, tenant_id: str) -> Sequence[SyncRun]:
+        _ = (trace_id, tenant_id)
+        return ()
+
+    async def list_active_by_tenant(self, tenant_id: str) -> Sequence[SyncRun]:
+        _ = tenant_id
+        return ()
+
+    async def list_stale_active_runs(
+        self,
+        tenant_id: str,
+        *,
+        pending_before: datetime,
+        running_before: datetime,
+    ) -> Sequence[SyncRun]:
+        _ = (tenant_id, pending_before, running_before)
+        return ()
 
 
 class DummyStitchRepo(StitchRepositoryPort):

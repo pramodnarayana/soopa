@@ -20,16 +20,27 @@ from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
     PendingReferenceEntry,
+    ProducedCanonicalRef,
 )
 
 
 def test_normalization_ledger_data_mappers_round_trip_domain_mutations() -> None:
+    ref_order = ProducedCanonicalRef(
+        canonical_type="commerce.order",
+        record_id="ip_ord_01",
+        source_id="ord_01",
+    )
+    ref_line = ProducedCanonicalRef(
+        canonical_type="commerce.line",
+        record_id="ip_ln_01",
+        source_id="ln_01",
+    )
     entry = NormalizationLedgerEntry.create(
         tenant_id="ten_01",
         replica_record_id="rep_01",
         replica_version=1,
         normalizer_id="commerce.order_normalizer",
-        produced_canonical_refs=(("commerce.order", "ord_01"), ("commerce.line", "ln_01")),
+        produced_canonical_refs=(ref_order, ref_line),
         outcome=NormalizationOutcome.NORMALIZED,
         trace_id="trc_01",
         correlation_id="corr_01",
@@ -41,8 +52,16 @@ def test_normalization_ledger_data_mappers_round_trip_domain_mutations() -> None
     assert orm.normalizer_id == "commerce.order_normalizer"
     assert orm.outcome == NormalizationOutcome.NORMALIZED.value
     assert orm.produced_canonical_refs == [
-        ["commerce.order", "ord_01"],
-        ["commerce.line", "ln_01"],
+        {
+            "canonical_type": "commerce.order",
+            "record_id": "ip_ord_01",
+            "source_id": "ord_01",
+        },
+        {
+            "canonical_type": "commerce.line",
+            "record_id": "ip_ln_01",
+            "source_id": "ln_01",
+        },
     ]
 
     domain = SqlAlchemyNormalizationLedgerRepository._to_domain_model(orm)
@@ -50,26 +69,30 @@ def test_normalization_ledger_data_mappers_round_trip_domain_mutations() -> None
     assert domain.replica_version == 1
     assert domain.normalizer_id == "commerce.order_normalizer"
     assert domain.outcome == NormalizationOutcome.NORMALIZED
-    assert domain.produced_canonical_refs == (
-        ("commerce.order", "ord_01"),
-        ("commerce.line", "ln_01"),
-    )
+    assert domain.produced_canonical_refs == (ref_order, ref_line)
 
     updated = NormalizationLedgerEntry.create(
         tenant_id="ten_01",
         replica_record_id="rep_01",
         replica_version=2,
         normalizer_id="commerce.order_normalizer",
-        produced_canonical_refs=(("commerce.order", "ord_01"),),
+        produced_canonical_refs=(ref_order,),
         outcome=NormalizationOutcome.TOMBSTONED,
         trace_id="trc_02",
         correlation_id="corr_02",
     )
     SqlAlchemyNormalizationLedgerRepository._update_record_from_domain(orm, updated)
-    assert orm.replica_version == 2
+    assert orm.replica_version == 1
     assert orm.outcome == NormalizationOutcome.TOMBSTONED.value
-    assert orm.produced_canonical_refs == [["commerce.order", "ord_01"]]
-    assert orm.trace_id == "trc_02"
+    assert orm.produced_canonical_refs == [
+        {
+            "canonical_type": "commerce.order",
+            "record_id": "ip_ord_01",
+            "source_id": "ord_01",
+        }
+    ]
+    assert orm.trace_id == "trc_01"
+    assert orm.correlation_id == "corr_02"
 
 
 def test_normalization_rejection_data_mappers_round_trip_fields() -> None:

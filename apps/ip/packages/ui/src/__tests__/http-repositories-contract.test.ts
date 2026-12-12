@@ -137,24 +137,6 @@ const WIRE_GEM_ENTRY = {
   updated_at: '2026-10-29T08:05:00Z',
 };
 
-const WIRE_STITCH_DEFINITION = {
-  workflow_id: 'workflow.sync_alpha_to_sink',
-  version: 1,
-  default_priority: 'HIGH',
-  description: 'Source Alpha to Sink',
-  nodes: [
-    {
-      node_key: 'step_1',
-      kind: 'TASK',
-      step_type: 'ip.stitch.validate',
-      parents: [],
-      edge_condition: 'ON_SUCCESS',
-      effect_policy: 'PURE',
-      queue_name: 'ip-dp',
-    },
-  ],
-};
-
 const WIRE_STITCH_RUN = {
   run_id: 'run_01',
   tenant_id: 'ten_01',
@@ -482,86 +464,142 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
 
   it('maps HttpStitchRepository wire responses across all 11 methods', async () => {
     const logger = new RecordingLoggerFake();
+    const wireBlueprint = {
+      id: 'workflow.sync_alpha_to_sink',
+      name: 'Sync Alpha to Sink',
+      description: 'Validates canonical alpha records and delivers them.',
+      category: 'Core Workflows',
+      visibility: 'PUBLIC',
+      processing_lane: 'GEAR_1_TRANSACTIONAL',
+      trigger_mode: 'FIXED_EVENT',
+      event_routes: [
+        {
+          canonical_event_type: 'canonical.record_alpha.v1',
+          target_handler_id: 'workflow.sync_alpha_to_sink',
+          idempotency_key_field: 'source_id',
+          concurrency_key_field: 'account_id',
+        },
+      ],
+      connection_slots: [
+        {
+          key: 'destination',
+          label: 'Destination Connection',
+          description: '',
+          role: 'DESTINATION',
+          cardinality: 'SINGLE',
+          required: true,
+          allowed_app_ids: [],
+          allowed_categories: [],
+        },
+      ],
+      supports_mapping_spec: true,
+      mapping_target_slot_key: 'destination',
+      supports_filter_condition: true,
+      config_fields: [],
+      steps: [
+        {
+          step_id: 'deliver',
+          label: 'Deliver Record',
+          handler_id: 'workflow.sync_alpha_to_sink',
+          description: '',
+        },
+      ],
+      tags: ['transactional'],
+      version: 1,
+    };
+    const wireHubEntity = {
+      entity_id: 'ip_cent_01',
+      connection_id: 'ip_conn_src',
+      connection_name: 'Primary Source',
+      app_id: 'acme_source',
+      stream_name: 'records_alpha',
+      canonical_entity_type: 'canonical.record_alpha.v1',
+      is_canonical: true,
+      event_type: 'canonical.record_alpha.v1',
+      is_enabled: true,
+      fields: [],
+    };
     const { fetchImpl, calls } = createRouteFetch({
-      'GET /api/v1/tenants/ten_01/ip/stitches/definitions': [WIRE_STITCH_DEFINITION],
-      'GET /api/v1/tenants/ten_01/ip/stitches/definitions/workflow.sync_alpha_to_sink':
-        WIRE_STITCH_DEFINITION,
+      'GET /api/v1/tenants/ten_01/ip/blueprints': [wireBlueprint],
+      'GET /api/v1/tenants/ten_01/ip/blueprints/workflow.sync_alpha_to_sink': wireBlueprint,
+      'GET /api/v1/tenants/ten_01/ip/entities': [wireHubEntity],
       'GET /api/v1/tenants/ten_01/ip/stitches': [
         {
           id: 'stc_01',
+          tenant_id: 'ten_01',
+          blueprint_id: 'workflow.sync_alpha_to_sink',
+          blueprint_version: 1,
+          canonical_event_type: 'canonical.record_alpha.v1',
+          status: 'ACTIVE',
+          is_active: true,
           name: 'Alpha Pipeline',
           description: 'Alpha description',
-          target_connection_id: 'ip_conn_erp_us',
+          bindings: { destination: ['ip_conn_erp_us'] },
+          source_connection_entity_id: 'ip_cent_01',
+          source_canonical_type: 'canonical.record_alpha.v1',
           mapping_spec_id: null,
-          tenant_id: 'ten_01',
-          target_workflow_id: 'workflow.sync_alpha_to_sink',
-          canonical_event_type: 'canonical.record_alpha.v1',
           condition: { field: 'status', op: 'EQ', value: 'APPROVED' },
+          config: {},
           idempotency_key_field: 'source_id',
           concurrency_key_field: 'account_id',
-          is_active: true,
-          linked_stitch_id: null,
         },
       ],
       'GET /api/v1/tenants/ten_01/ip/stitches/stc_01': {
         id: 'stc_01',
+        tenant_id: 'ten_01',
+        blueprint_id: 'workflow.sync_alpha_to_sink',
+        blueprint_version: 1,
+        canonical_event_type: 'canonical.record_alpha.v1',
+        status: 'ACTIVE',
+        is_active: true,
         name: 'Alpha Pipeline',
         description: 'Alpha description',
-        target_connection_id: 'ip_conn_erp_us',
+        bindings: { destination: ['ip_conn_erp_us'] },
+        source_connection_entity_id: 'ip_cent_01',
+        source_canonical_type: 'canonical.record_alpha.v1',
         mapping_spec_id: null,
-        tenant_id: 'ten_01',
-        target_workflow_id: 'workflow.sync_alpha_to_sink',
-        canonical_event_type: 'canonical.record_alpha.v1',
         condition: { field: 'status', op: 'EQ', value: 'APPROVED' },
+        config: {},
         idempotency_key_field: 'source_id',
         concurrency_key_field: 'account_id',
-        is_active: true,
-        linked_stitch_id: null,
       },
       'POST /api/v1/tenants/ten_01/ip/stitches': {
         id: 'stc_02',
+        tenant_id: 'ten_01',
+        blueprint_id: 'workflow.sync_alpha_to_sink',
+        blueprint_version: 1,
+        canonical_event_type: 'canonical.record_alpha.v1',
+        status: 'ACTIVE',
+        is_active: true,
         name: 'Beta Pipeline',
         description: 'Beta description',
-        target_connection_id: 'ip_conn_erp_us',
+        bindings: { destination: ['ip_conn_erp_us'] },
+        source_connection_entity_id: null,
+        source_canonical_type: null,
         mapping_spec_id: null,
-        tenant_id: 'ten_01',
-        target_workflow_id: 'workflow.sync_alpha_to_sink',
-        canonical_event_type: 'canonical.record_alpha.v1',
         condition: { field: 'status', op: 'EQ', value: 'APPROVED' },
+        config: {},
         idempotency_key_field: 'source_id',
         concurrency_key_field: '',
-        is_active: true,
-        linked_stitch_id: null,
       },
       'PATCH /api/v1/tenants/ten_01/ip/stitches/stc_01': {
         id: 'stc_01',
-        name: 'Alpha Updated',
-        description: 'Updated description',
-        target_connection_id: 'ip_conn_erp_ca',
-        mapping_spec_id: null,
         tenant_id: 'ten_01',
-        target_workflow_id: 'workflow.sync_alpha_to_sink',
+        blueprint_id: 'workflow.sync_alpha_to_sink',
+        blueprint_version: 1,
         canonical_event_type: 'canonical.record_alpha.v1',
-        condition: { field: 'currency', op: 'EQ', value: 'CAD' },
-        idempotency_key_field: 'source_id',
-        concurrency_key_field: 'account_id',
-        is_active: true,
-        linked_stitch_id: null,
-      },
-      'PATCH /api/v1/tenants/ten_01/ip/stitches/stc_01/state': {
-        id: 'stc_01',
-        name: 'Alpha Updated',
-        description: 'Updated description',
-        target_connection_id: 'ip_conn_erp_ca',
-        mapping_spec_id: null,
-        tenant_id: 'ten_01',
-        target_workflow_id: 'workflow.sync_alpha_to_sink',
-        canonical_event_type: 'canonical.record_alpha.v1',
-        condition: { field: 'currency', op: 'EQ', value: 'CAD' },
-        idempotency_key_field: 'source_id',
-        concurrency_key_field: 'account_id',
+        status: 'PAUSED',
         is_active: false,
-        linked_stitch_id: null,
+        name: 'Alpha Updated',
+        description: 'Updated description',
+        bindings: { destination: ['ip_conn_erp_ca'] },
+        source_connection_entity_id: 'ip_cent_01',
+        source_canonical_type: 'canonical.record_alpha.v1',
+        mapping_spec_id: null,
+        condition: { field: 'currency', op: 'EQ', value: 'CAD' },
+        config: {},
+        idempotency_key_field: 'source_id',
+        concurrency_key_field: 'account_id',
       },
       'DELETE /api/v1/tenants/ten_01/ip/stitches/stc_01': {},
       'POST /api/v1/tenants/ten_01/ip/stitches/dispatch': {
@@ -580,55 +618,48 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
     });
     const stitchRepo = new HttpStitchRepository(client, logger);
 
-    expect((await stitchRepo.listDefinitions('ten_01')).ok).toBe(true);
-    expect((await stitchRepo.getDefinition('ten_01', 'workflow.sync_alpha_to_sink', 1)).ok).toBe(
-      true,
-    );
+    expect((await stitchRepo.listBlueprints('ten_01')).ok).toBe(true);
+    expect((await stitchRepo.getBlueprint('ten_01', 'workflow.sync_alpha_to_sink')).ok).toBe(true);
+    expect((await stitchRepo.listTenantHubEntities('ten_01')).ok).toBe(true);
     expect((await stitchRepo.listStitches('ten_01')).ok).toBe(true);
     const getRes = await stitchRepo.getStitch('ten_01', 'stc_01');
     expect(getRes.ok).toBe(true);
     if (getRes.ok) {
       expect(getRes.value.name).toBe('Alpha Pipeline');
-      expect(getRes.value.targetConnectionId).toBe('ip_conn_erp_us');
+      expect(getRes.value.bindings).toEqual({ destination: ['ip_conn_erp_us'] });
       expect(getRes.value.condition).toEqual({ field: 'status', op: 'EQ', value: 'APPROVED' });
       expect(getRes.value.concurrencyKeyField).toBe('account_id');
     }
     expect(
       (
         await stitchRepo.registerStitch('ten_01', {
-          workflowId: 'workflow.sync_alpha_to_sink',
-          targetConnectionId: 'ip_conn_erp_us',
+          blueprintId: 'workflow.sync_alpha_to_sink',
+          bindings: { destination: ['ip_conn_erp_us'] },
           condition: { field: 'status', op: 'EQ', value: 'APPROVED' },
-          canonicalEventType: 'canonical.record_alpha.v1',
-          idempotencyKeyField: 'source_id',
-          concurrencyKeyField: null,
-          isActive: true,
+          status: 'ACTIVE',
         })
       ).ok,
     ).toBe(true);
     const updateRes = await stitchRepo.updateStitch('ten_01', 'stc_01', {
       name: 'Alpha Updated',
       description: 'Updated description',
-      targetConnectionId: 'ip_conn_erp_ca',
+      bindings: { destination: ['ip_conn_erp_ca'] },
       mappingSpecId: null,
       condition: { field: 'currency', op: 'EQ', value: 'CAD' },
+      status: 'PAUSED',
     });
     expect(updateRes.ok).toBe(true);
     if (updateRes.ok) {
       expect(updateRes.value.name).toBe('Alpha Updated');
-      expect(updateRes.value.targetConnectionId).toBe('ip_conn_erp_ca');
-      expect(updateRes.value.condition).toEqual({ field: 'currency', op: 'EQ', value: 'CAD' });
-    }
-    const toggleRes = await stitchRepo.toggleStitchState('ten_01', 'stc_01', false);
-    expect(toggleRes.ok).toBe(true);
-    if (toggleRes.ok) {
-      expect(toggleRes.value.isActive).toBe(false);
+      expect(updateRes.value.bindings).toEqual({ destination: ['ip_conn_erp_ca'] });
+      expect(updateRes.value.status).toBe('PAUSED');
+      expect(updateRes.value.isActive).toBe(false);
     }
     expect((await stitchRepo.deleteStitch('ten_01', 'stc_01')).ok).toBe(true);
     expect(
       (
         await stitchRepo.dispatchEvent('ten_01', {
-          canonicalEventType: 'canonical.record_alpha.v1',
+          stitchId: 'stc_01',
           payload: { value_num: 10 },
         })
       ).ok,
@@ -707,15 +738,16 @@ describe('Outbound HTTP Repositories Wire Contracts', () => {
             created_at: '2026-10-29T08:00:01Z',
           },
         ],
-        normalized_records: [
+        canonical_refs: [
           {
-            id: 'nrm_01',
-            tenant_id: 'ten_01',
-            trace_id: 'trc_01',
-            connection_id: 'conn_01',
             canonical_type: 'canonical.record_alpha.v1',
-            source_id: 'REC-77410',
-            normalized_at: '2026-10-29T08:00:02Z',
+            record_id: 'nrm_01',
+            replica_record_id: 'rep_01',
+            normalizer_id: 'norm.record_alpha',
+            outcome: 'NORMALIZED',
+            trace_id: 'trc_01',
+            correlation_id: 'REC-77410',
+            created_at: '2026-10-29T08:00:02Z',
           },
         ],
         normalization_rejections: [

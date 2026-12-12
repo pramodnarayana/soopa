@@ -35,6 +35,11 @@ from ip.engine.domain.exceptions import (
 )
 from ip.engine.domain.normalization.enums import CanonicalAction, NormalizationOutcome
 from ip.engine.domain.normalization.event_policies import FUSED_IN_MEMORY_EVENT_POLICY
+from ip.engine.domain.normalization.ledger import (
+    NormalizationLedgerEntry,
+    ProducedCanonicalRef,
+)
+from ip.engine.domain.normalization.normalized_record import NormalizedRecord
 from ip.engine.domain.replication.enums import MergeOutcome
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import (
@@ -115,6 +120,9 @@ class ProcessInboundRangeResultDTO:
     replication_summary: ReplicationSummary
     canonical_changes: tuple[CanonicalChangeItemDTO, ...] = ()
     inbound_records_processed: int = 0
+
+
+NOOP_RECOVERY_NORMALIZER_ID = "noop.recovery"
 
 
 class ProcessInboundRangeUseCase:
@@ -216,6 +224,7 @@ class ProcessInboundRangeUseCase:
         merge_res: MergeResult,
         app_id: str | None,
         canonical_entity_type: str | None,
+        connection_entity_id: str | None,
         canonical_changes_sink: list[CanonicalChangeItemDTO],
         bound_logger: FilteringBoundLogger,
     ) -> Result[None, IpError]:
@@ -237,6 +246,7 @@ class ProcessInboundRangeUseCase:
             trace_id=effective_trace_id,
             app_id=app_id or "",
             canonical_entity_type=canonical_entity_type,
+            connection_entity_id=connection_entity_id,
             correlation_id=effective_corr_id,
             parent_trace_id=replica.parent_trace_id if replica is not None else None,
             original_trace_id=replica.original_trace_id if replica is not None else None,
@@ -324,6 +334,46 @@ class ProcessInboundRangeUseCase:
                 )
         return Result.ok(None)
 
+    async def _load_noop_recovered_records(
+        self,
+        *,
+        uow: IpDataPlaneUnitOfWorkPort,
+        command: ProcessInboundRangeCommand,
+        merge_res: MergeResult,
+        resolved_normalizer_id: str,
+        target_types: tuple[str, ...],
+    ) -> Sequence[NormalizedRecord]:
+        if resolved_normalizer_id:
+            prior_refs = await uow.normalization_ledger.get_produced_refs(
+                tenant_id=command.tenant_id,
+                replica_record_id=merge_res.record_id,
+                normalizer_id=resolved_normalizer_id,
+            )
+            if prior_refs:
+                refs_by_type: dict[str, list[str]] = {}
+                for ref in prior_refs:
+                    refs_by_type.setdefault(ref.canonical_type, []).append(ref.record_id)
+                return await uow.normalized_records.get_by_ids(
+                    command.tenant_id,
+                    refs_by_type=refs_by_type,
+                    connection_id=command.connection_id,
+                )
+
+        if merge_res.replica is None:
+            return ()
+
+        recovered: list[NormalizedRecord] = []
+        for target_type in target_types:
+            norm_rows = await uow.normalized_records.list_by_source(
+                command.tenant_id,
+                target_type,
+                merge_res.replica.record_key,
+                connection_id=command.connection_id,
+            )
+            if norm_rows:
+                recovered.append(norm_rows[0])
+        return recovered
+
     async def _recover_noop_canonical_changes(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -333,6 +383,7 @@ class ProcessInboundRangeUseCase:
         *,
         app_id: str | None,
         canonical_entity_type: str | None,
+        connection_entity_id: str | None,
     ) -> None:
         resolved_normalizer_id = ""
         target_types: tuple[str, ...] = ()
@@ -351,21 +402,27 @@ class ProcessInboundRangeUseCase:
             if not target_types:
                 target_types = tuple(normalizer.target_types)
 
-        if not target_types:
+        if not target_types and not resolved_normalizer_id and not connection_entity_id:
             return
 
         for merge_res in merge_results:
             if merge_res.outcome is MergeOutcome.NOOP and merge_res.replica is not None:
-                for target_type in target_types:
-                    norm_rows = await uow.normalized_records.list_by_source(
-                        command.tenant_id,
-                        target_type,
-                        merge_res.replica.record_key,
-                        connection_id=command.connection_id,
+                norm_records = await self._load_noop_recovered_records(
+                    uow=uow,
+                    command=command,
+                    merge_res=merge_res,
+                    resolved_normalizer_id=resolved_normalizer_id,
+                    target_types=target_types,
+                )
+                recovered_refs: list[ProducedCanonicalRef] = []
+                for nr in norm_records:
+                    recovered_refs.append(
+                        ProducedCanonicalRef(
+                            canonical_type=nr.canonical_type,
+                            record_id=nr.id,
+                            source_id=nr.source_id,
+                        )
                     )
-                    if not norm_rows:
-                        continue
-                    nr = norm_rows[0]
                     canonical_changes.append(
                         CanonicalChangeItemDTO(
                             canonical_type=nr.canonical_type,
@@ -376,12 +433,55 @@ class ProcessInboundRangeUseCase:
                             replica_version=merge_res.version,
                             normalizer_id=resolved_normalizer_id,
                             connection_id=nr.connection_id or command.connection_id,
-                            trace_id=nr.trace_id,
-                            correlation_id=nr.correlation_id,
+                            trace_id=command.trace_id,
+                            correlation_id=nr.correlation_id or command.correlation_id,
                             changed_fields=(),
                             canonical_payload=_coerce_canonical_json_dict(nr.canonical_data),
                         )
                     )
+                if not norm_records:
+                    tier_b_type = (
+                        f"entity:{connection_entity_id}"
+                        if not canonical_entity_type and connection_entity_id
+                        else (target_types[0] if target_types else command.stream.strip().upper())
+                    )
+                    tier_b_source_id = merge_res.replica.record_key or merge_res.record_id
+                    recovered_refs.append(
+                        ProducedCanonicalRef(
+                            canonical_type=tier_b_type,
+                            record_id=merge_res.record_id,
+                            source_id=tier_b_source_id,
+                        )
+                    )
+                    canonical_changes.append(
+                        CanonicalChangeItemDTO(
+                            canonical_type=tier_b_type,
+                            source_id=tier_b_source_id,
+                            action=CanonicalAction.UPSERT.value,
+                            outcome=NormalizationOutcome.NORMALIZED,
+                            replica_id=merge_res.record_id,
+                            replica_version=merge_res.version,
+                            normalizer_id=resolved_normalizer_id or NOOP_RECOVERY_NORMALIZER_ID,
+                            connection_id=merge_res.replica.connection_id or command.connection_id,
+                            trace_id=command.trace_id,
+                            correlation_id=merge_res.replica.correlation_id
+                            or command.correlation_id,
+                            changed_fields=(),
+                            canonical_payload=_coerce_canonical_json_dict(merge_res.replica.data),
+                        )
+                    )
+                if recovered_refs:
+                    noop_ledger = NormalizationLedgerEntry.create(
+                        tenant_id=command.tenant_id,
+                        replica_record_id=merge_res.record_id,
+                        replica_version=merge_res.version,
+                        normalizer_id=resolved_normalizer_id or NOOP_RECOVERY_NORMALIZER_ID,
+                        produced_canonical_refs=tuple(recovered_refs),
+                        outcome=NormalizationOutcome.NORMALIZED,
+                        trace_id=command.trace_id,
+                        correlation_id=command.correlation_id,
+                    )
+                    await uow.normalization_ledger.record_entry(noop_ledger)
 
     async def _extract_range_candidates(
         self,
@@ -473,7 +573,7 @@ class ProcessInboundRangeUseCase:
 
     def _resolve_stream_context(
         self, command: ProcessInboundRangeCommand
-    ) -> tuple[StreamDefinition, str | None]:
+    ) -> tuple[StreamDefinition, str | None, str | None]:
         synced_entity = (
             self._runtime_config_registry.get_connection_entity(
                 tenant_id=command.tenant_id,
@@ -486,15 +586,17 @@ class ProcessInboundRangeUseCase:
         canonical_entity_type = (
             synced_entity.canonical_entity_type if synced_entity is not None else None
         )
+        connection_entity_id = synced_entity.id if synced_entity is not None else None
         if command.stream_definition is not None:
-            return command.stream_definition, canonical_entity_type
+            return command.stream_definition, canonical_entity_type, connection_entity_id
         if synced_entity is not None:
-            return synced_entity.to_stream_definition(), canonical_entity_type
+            return synced_entity.to_stream_definition(), canonical_entity_type, connection_entity_id
         return (
             StreamDefinition(
                 stream=command.stream,
                 primary_key=(("id",),),
             ),
+            None,
             None,
         )
 
@@ -523,7 +625,9 @@ class ProcessInboundRangeUseCase:
             return Result.err(shard_info_res.unwrap_err())
 
         shard_id, shard_dsn = shard_info_res.unwrap()
-        stream_def, canonical_entity_type = self._resolve_stream_context(command)
+        stream_def, canonical_entity_type, connection_entity_id = self._resolve_stream_context(
+            command
+        )
         extractor = self._extractor_registry.get(stream_def.extractor_id)
 
         merge_results: list[MergeResult] = []
@@ -566,14 +670,22 @@ class ProcessInboundRangeUseCase:
 
             resolved_app_id = next((r.app_id for r in inbound_records if r.app_id), None)
             mutated_results = self._deduplicate_mutated_results(merge_results)
-            if not mutated_results and merge_results:
+            replay_noop_results = [
+                mr
+                for candidate, mr in zip(candidates, merge_results, strict=True)
+                if candidate.replay_count > 0
+                and mr.outcome is MergeOutcome.NOOP
+                and mr.replica is not None
+            ]
+            if not mutated_results and replay_noop_results:
                 await self._recover_noop_canonical_changes(
                     uow=uow,
                     command=command,
-                    merge_results=merge_results,
+                    merge_results=replay_noop_results,
                     canonical_changes=canonical_changes,
                     app_id=resolved_app_id,
                     canonical_entity_type=canonical_entity_type,
+                    connection_entity_id=connection_entity_id,
                 )
             for merge_res in mutated_results:
                 step_res = await self._collect_canonical_changes_for_replica(
@@ -582,6 +694,7 @@ class ProcessInboundRangeUseCase:
                     merge_res=merge_res,
                     app_id=resolved_app_id,
                     canonical_entity_type=canonical_entity_type,
+                    connection_entity_id=connection_entity_id,
                     canonical_changes_sink=canonical_changes,
                     bound_logger=bound_logger,
                 )

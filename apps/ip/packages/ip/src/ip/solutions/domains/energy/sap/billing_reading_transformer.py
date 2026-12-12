@@ -139,6 +139,7 @@ class SapBillingReadingNormalizer(StreamNormalizerPort):
                         "quality_flag": quality_flag,
                     },
                     references=references,
+                    natural_key=serial_number,
                 ),
             )
         )

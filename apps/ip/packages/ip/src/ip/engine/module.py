@@ -9,6 +9,7 @@ from database.router import DatabaseRouterPort
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ip.engine.adapters.inbound.api.routers.blueprints_router import router as blueprints_router
 from ip.engine.adapters.inbound.api.routers.catalog_router import router as catalog_router
 from ip.engine.adapters.inbound.api.routers.connection_entities_router import (
     router as connection_entities_router,
@@ -19,7 +20,9 @@ from ip.engine.adapters.inbound.api.routers.connection_policies_router import (
 from ip.engine.adapters.inbound.api.routers.connections_router import router as connections_router
 from ip.engine.adapters.inbound.api.routers.dashboard_router import router as dashboard_router
 from ip.engine.adapters.inbound.api.routers.gem_router import router as gem_router
-from ip.engine.adapters.inbound.api.routers.handlers_router import router as handlers_router
+from ip.engine.adapters.inbound.api.routers.hub_entities_router import (
+    router as hub_entities_router,
+)
 from ip.engine.adapters.inbound.api.routers.ingress_router import router as ingress_router
 from ip.engine.adapters.inbound.api.routers.interval_streams_router import (
     router as interval_streams_router,
@@ -76,7 +79,8 @@ class IpApiModule:
         app.include_router(universal_ingress_router)
         app.include_router(sync_runs_router)
         app.include_router(stitches_router)
-        app.include_router(handlers_router)
+        app.include_router(blueprints_router)
+        app.include_router(hub_entities_router)
         app.include_router(mapping_specs_router)
         app.include_router(trace_router)
         app.include_router(dashboard_router)

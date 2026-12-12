@@ -189,6 +189,10 @@ class _PipelineCanonicalWriter(CanonicalWriterPort):
     def canonical_type(self) -> str:
         return "canonical.record_alpha"
 
+    @property
+    def id_prefix(self) -> str:
+        return "ip_rec"
+
     async def upsert(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -206,8 +210,10 @@ class _PipelineCanonicalWriter(CanonicalWriterPort):
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
-    ) -> None:
+        canonical_id: str | None = None,
+    ) -> str:
         self.rows[source_id] = dict(fields)
+        return canonical_id or f"ip_rec_{source_id}"
 
     async def soft_delete(
         self,

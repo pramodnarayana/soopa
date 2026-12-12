@@ -61,6 +61,8 @@ _SYNC_MODE_MAP: dict[ConnectionEntitySyncModeHttp, SyncMode] = {
 
 _SCHEDULE_MAP: dict[ConnectionEntityScheduleHttp, EntitySyncSchedule] = {
     ConnectionEntityScheduleHttp.MANUAL: EntitySyncSchedule.MANUAL,
+    ConnectionEntityScheduleHttp.EVERY_30S: EntitySyncSchedule.EVERY_30S,
+    ConnectionEntityScheduleHttp.EVERY_1M: EntitySyncSchedule.EVERY_1M,
     ConnectionEntityScheduleHttp.EVERY_5M: EntitySyncSchedule.EVERY_5M,
     ConnectionEntityScheduleHttp.EVERY_15M: EntitySyncSchedule.EVERY_15M,
     ConnectionEntityScheduleHttp.HOURLY: EntitySyncSchedule.HOURLY,
@@ -245,6 +247,11 @@ async def update_connection_entity(
         connection_id=connection_id,
         stream_name=stream_name,
     )
+    canonical_entity_type_patch: str | None = (
+        ""
+        if "canonical_entity_type" in body.model_fields_set and body.canonical_entity_type is None
+        else body.canonical_entity_type
+    )
     res = await use_case.execute(
         UpdateConnectionEntityCommand(
             tenant_id=effective_tenant_id,
@@ -255,7 +262,7 @@ async def update_connection_entity(
             sync_from=_SYNC_FROM_MAP[body.sync_from] if body.sync_from is not None else None,
             sync_from_at=body.sync_from_at,
             is_enabled=body.is_enabled,
-            canonical_entity_type=body.canonical_entity_type,
+            canonical_entity_type=canonical_entity_type_patch,
         )
     )
     if res.is_err:

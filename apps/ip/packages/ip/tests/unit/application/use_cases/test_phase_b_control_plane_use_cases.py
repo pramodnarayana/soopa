@@ -6,13 +6,12 @@ import contextlib
 import hashlib
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import TracebackType
 
 import pytest
 from database.router import DatabaseRouterPort
 from database.types import GlobalSession, TenantSession
-from identity.domain.identity_context import PLATFORM_TENANT_ID
 from ip.engine.adapters.outbound.stitches import (
     DurableWorkflowOrchestratorAdapter,
 )
@@ -39,7 +38,7 @@ from ip.engine.application.use_cases.ingestion.run_sync_use_case import (
     RunSyncCommand,
     RunSyncUseCase,
 )
-from ip.engine.application.use_cases.ingestion.sync_run_control_plane_use_cases import (
+from ip.engine.application.use_cases.ingestion.sync_run_use_cases import (
     GetSyncRunQuery,
     GetSyncRunUseCase,
     ListSyncRunsQuery,
@@ -50,11 +49,12 @@ from ip.engine.application.use_cases.ingestion.sync_run_control_plane_use_cases 
 from ip.engine.application.use_cases.stitch import (
     DispatchCanonicalEventToStitchesCommand,
     DispatchCanonicalEventToStitchesUseCase,
-    GetStitchDefinitionQuery,
-    GetStitchDefinitionUseCase,
+    GetBlueprintQuery,
+    GetBlueprintUseCase,
     GetStitchRunQuery,
     GetStitchRunUseCase,
-    ListStitchDefinitionsUseCase,
+    ListBlueprintsQuery,
+    ListBlueprintsUseCase,
     ListStitchesQuery,
     ListStitchesUseCase,
     ListStitchRunsQuery,
@@ -90,8 +90,16 @@ from ip.engine.domain.replication.events import (
     ConnectionEntitySubscribedEvent,
 )
 from ip.engine.domain.replication.inbound_record import InboundRecord
+from ip.engine.domain.replication.stream_sync_state import StreamSyncState
 from ip.engine.domain.replication.sync_run import SyncRun
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.blueprint import (
+    BlueprintEventRoute,
+    BlueprintManifest,
+    BlueprintTriggerMode,
+    BlueprintVisibility,
+)
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
 from ip.engine.ports.outbound.connection_entity_repository_port import (
     ConnectionEntityRepositoryPort,
 )
@@ -129,6 +137,9 @@ from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchShardGat
 from ip.engine.ports.outbound.stitch_repository_port import (
     StitchRepositoryPort,
 )
+from ip.engine.ports.outbound.stream_sync_state_repository_port import (
+    StreamSyncStateRepositoryPort,
+)
 from ip.engine.ports.outbound.sync_run_repository_port import SyncRunRepositoryPort
 from ip.engine.ports.outbound.tiered_storage_port import (
     TieredStoragePort,
@@ -140,7 +151,6 @@ from ip.engine.ports.outbound.uow import (
     IpDataPlaneUnitOfWorkProviderPort,
 )
 from orchestration.application.services import (
-    InMemoryHandlerRegistry,
     InMemoryWorkflowDefinitionRegistry,
     WorkflowStepSchedulerService,
 )
@@ -153,7 +163,6 @@ from orchestration.domain.definition import (
     WaitEventSpec,
     WorkflowDefinition,
 )
-from orchestration.domain.handler import HandlerExecutionScope, HandlerOutcome, HandlerSpec
 from orchestration.domain.run import WorkflowRun
 from orchestration.testing import InMemoryWorkflowUnitOfWork
 from security.ports.cipher_port import CipherPort
@@ -222,24 +231,26 @@ def _create_synthetic_workflow_registry() -> InMemoryWorkflowDefinitionRegistry:
     return registry
 
 
-def _create_synthetic_stitch_catalog() -> InMemoryStitchCatalogRegistry:
+def _create_synthetic_stitch_catalog(
+    tenant_id: str = "ten_default",
+) -> InMemoryStitchCatalogRegistry:
     catalog = InMemoryStitchCatalogRegistry()
     catalog.register_stitch(
         Stitch(
             id="stch_default_alpha_sync",
-            tenant_id=PLATFORM_TENANT_ID,
+            tenant_id=tenant_id,
+            blueprint_id="workflow.sync_alpha_to_sink_stitch",
             canonical_event_type="canonical.record_alpha.v1",
-            target_workflow_id="workflow.sync_alpha_to_sink_stitch",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
     catalog.register_stitch(
         Stitch(
             id="stch_default_beta_reconcile",
-            tenant_id=PLATFORM_TENANT_ID,
+            tenant_id=tenant_id,
+            blueprint_id="workflow.reconcile_alpha_stitch",
             canonical_event_type="canonical.record_beta.v1",
-            target_workflow_id="workflow.reconcile_alpha_stitch",
-            is_active=True,
+            status=StitchStatus.ACTIVE,
         )
     )
     return catalog
@@ -294,6 +305,13 @@ class _InMemoryConnectionEntityRepo(ConnectionEntityRepositoryPort):
     async def list_by_tenant(self, tenant_id: str) -> Sequence[ConnectionEntity]:
         return [e for e in self.items.values() if e.tenant_id == tenant_id]
 
+    async def list_scheduled_enabled(self) -> Sequence[ConnectionEntity]:
+        return [
+            e
+            for e in self.items.values()
+            if e.is_enabled and e.schedule != EntitySyncSchedule.MANUAL
+        ]
+
     async def delete(self, entity: ConnectionEntity) -> None:
         self.items.pop((entity.tenant_id, entity.connection_id, entity.stream_name), None)
 
@@ -309,22 +327,59 @@ class _InMemorySyncRunRepo(SyncRunRepositoryPort):
         r = self.items.get(run_id)
         return r if r is not None and r.tenant_id == tenant_id else None
 
+    async def get_by_trace_id(self, trace_id: str, tenant_id: str) -> Sequence[SyncRun]:
+        return [
+            r for r in self.items.values() if r.trace_id == trace_id and r.tenant_id == tenant_id
+        ]
+
     async def get_active_run(
         self,
+        tenant_id: str,
         connection_id: str,
         stream: str,
-        tenant_id: str | None = None,
-        for_update: bool = False,
     ) -> SyncRun | None:
         for r in self.items.values():
             if (
-                (tenant_id is None or r.tenant_id == tenant_id)
+                r.tenant_id == tenant_id
                 and r.connection_id == connection_id
                 and r.stream == stream
                 and r.status in (SyncRunStatus.PENDING, SyncRunStatus.RUNNING)
             ):
                 return r
         return None
+
+    async def get_active_run_for_update(
+        self,
+        tenant_id: str,
+        connection_id: str,
+        stream: str,
+    ) -> SyncRun | None:
+        return await self.get_active_run(tenant_id, connection_id, stream)
+
+    async def list_active_by_tenant(self, tenant_id: str) -> Sequence[SyncRun]:
+        return [
+            r
+            for r in self.items.values()
+            if r.tenant_id == tenant_id
+            and r.status in (SyncRunStatus.PENDING, SyncRunStatus.RUNNING)
+        ]
+
+    async def list_stale_active_runs(
+        self,
+        tenant_id: str,
+        *,
+        pending_before: datetime,
+        running_before: datetime,
+    ) -> Sequence[SyncRun]:
+        return [
+            r
+            for r in self.items.values()
+            if r.tenant_id == tenant_id
+            and (
+                (r.status == SyncRunStatus.PENDING and r.created_at < pending_before)
+                or (r.status == SyncRunStatus.RUNNING and r.updated_at < running_before)
+            )
+        ]
 
     async def get_latest_generation_id(
         self, tenant_id: str, connection_id: str, stream: str
@@ -348,6 +403,44 @@ class _InMemorySyncRunRepo(SyncRunRepositoryPort):
         ][:limit]
 
 
+class _InMemoryStreamSyncStateRepo(StreamSyncStateRepositoryPort):
+    def __init__(self) -> None:
+        self.items: dict[tuple[str, str, str], StreamSyncState] = {}
+
+    async def get_by_stream(
+        self,
+        tenant_id: str,
+        connection_id: str,
+        stream_name: str,
+    ) -> StreamSyncState | None:
+        return self.items.get((tenant_id, connection_id, stream_name))
+
+    async def list_by_connection(
+        self,
+        tenant_id: str,
+        connection_id: str,
+    ) -> Sequence[StreamSyncState]:
+        return [
+            s
+            for s in self.items.values()
+            if s.tenant_id == tenant_id and s.connection_id == connection_id
+        ]
+
+    async def list_by_tenant(self, tenant_id: str) -> Sequence[StreamSyncState]:
+        return [s for s in self.items.values() if s.tenant_id == tenant_id]
+
+    async def save(self, state: StreamSyncState) -> None:
+        self.items[(state.tenant_id, state.connection_id, state.stream_name)] = state
+
+    async def delete_by_stream(
+        self,
+        tenant_id: str,
+        connection_id: str,
+        stream_name: str,
+    ) -> None:
+        self.items.pop((tenant_id, connection_id, stream_name), None)
+
+
 class _InMemoryStitchRepo(StitchRepositoryPort):
     def __init__(self) -> None:
         self.items: dict[tuple[str, str], Stitch] = {}
@@ -356,43 +449,47 @@ class _InMemoryStitchRepo(StitchRepositoryPort):
         self.items[(stitch.id, stitch.tenant_id)] = stitch
 
     async def get_by_id(self, *, tenant_id: str, stitch_id: str) -> Stitch | None:
-        sub = self.items.get((stitch_id, tenant_id))
-        if sub is not None:
-            return sub
-        return self.items.get((stitch_id, PLATFORM_TENANT_ID))
-
-    async def get_by_id_global(self, *, stitch_id: str) -> Stitch | None:
-        for (sid, tid), stitch in self.items.items():
-            if sid == stitch_id and tid != PLATFORM_TENANT_ID:
-                return stitch
-        for (sid, tid), stitch in self.items.items():
-            if sid == stitch_id and tid == PLATFORM_TENANT_ID:
-                return stitch
-        return None
+        return self.items.get((stitch_id, tenant_id))
 
     async def list_by_tenant(self, *, tenant_id: str) -> list[Stitch]:
-        matching = [
-            s for s in self.items.values() if s.tenant_id in (tenant_id, PLATFORM_TENANT_ID)
-        ]
-        by_id: dict[str, Stitch] = {}
-        for s in matching:
-            if s.id not in by_id or s.tenant_id == tenant_id:
-                by_id[s.id] = s
-        return list(by_id.values())
+        return [s for s in self.items.values() if s.tenant_id == tenant_id]
 
     async def list_for_event(self, *, tenant_id: str, canonical_event_type: str) -> list[Stitch]:
-        matching = [
+        return [
             s
             for s in self.items.values()
-            if s.tenant_id in (tenant_id, PLATFORM_TENANT_ID)
-            and s.canonical_event_type == canonical_event_type
+            if s.tenant_id == tenant_id
+            and s.route_for_event(canonical_event_type) is not None
             and s.is_active
         ]
-        by_id: dict[str, Stitch] = {}
-        for s in matching:
-            if s.id not in by_id or s.tenant_id == tenant_id:
-                by_id[s.id] = s
-        return list(by_id.values())
+
+    async def list_by_mapping_spec_id(
+        self, *, tenant_id: str, mapping_spec_id: str
+    ) -> list[Stitch]:
+        return [
+            s
+            for s in self.items.values()
+            if s.tenant_id == tenant_id and s.mapping_spec_id == mapping_spec_id
+        ]
+
+    async def list_by_connection_id(self, *, tenant_id: str, connection_id: str) -> list[Stitch]:
+        return [
+            s
+            for s in self.items.values()
+            if s.tenant_id == tenant_id and connection_id in s.all_bound_connection_ids()
+        ]
+
+    async def list_by_source_connection_entity_id(
+        self, *, tenant_id: str, connection_entity_id: str
+    ) -> list[Stitch]:
+        return [
+            s
+            for s in self.items.values()
+            if s.tenant_id == tenant_id and s.source_connection_entity_id == connection_entity_id
+        ]
+
+    async def delete(self, stitch: Stitch) -> None:
+        self.items.pop((stitch.id, stitch.tenant_id), None)
 
     async def count_active_by_tenant(self, *, tenant_id: str) -> int:
         return sum(
@@ -403,13 +500,11 @@ class _InMemoryStitchRepo(StitchRepositoryPort):
 class _InMemoryControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
     connections: ConnectionRepositoryPort
     entities: ConnectionEntityRepositoryPort
-    sync_runs: SyncRunRepositoryPort
     stitches: StitchRepositoryPort
 
     def __init__(self) -> None:
         self.connections = _InMemoryConnectionRepo()
         self.entities = _InMemoryConnectionEntityRepo()
-        self.sync_runs = _InMemorySyncRunRepo()
         self.stitches = _InMemoryStitchRepo()
         self.committed = False
 
@@ -439,6 +534,27 @@ class _InMemoryControlPlaneUoW(IpControlPlaneUnitOfWorkPort):
 
     async def stage_outbox_envelope(self, envelope: EventEnvelope) -> None:
         _ = envelope
+
+
+class _InMemoryDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
+    def __init__(self, dp_uow: IpDataPlaneUnitOfWorkPort) -> None:
+        self._dp_uow = dp_uow
+
+    async def resolve_shard_info(
+        self, target_tenant_id: str
+    ) -> Result[tuple[str, str], TenantShardNotFoundError]:
+        _ = target_tenant_id
+        return Result.ok(("shard-01", "in-memory://shard-01"))
+
+    @contextlib.asynccontextmanager
+    async def get_data_plane_uow(
+        self,
+        target_tenant_id: str,
+        shard_id: str,
+        shard_dsn: str,
+    ) -> AsyncIterator[IpDataPlaneUnitOfWorkPort]:
+        _ = (target_tenant_id, shard_id, shard_dsn)
+        yield self._dp_uow
 
 
 class _InMemoryInboundRecordRepository(InboundRecordRepositoryPort):
@@ -496,10 +612,14 @@ class _InMemoryDataPlaneUoW(IpDataPlaneUnitOfWorkPort):
     normalization_ledger: NormalizationLedgerRepositoryPort
     normalization_rejections: NormalizationRejectionRepositoryPort
     pending_references: PendingReferenceRepositoryPort
+    sync_runs: SyncRunRepositoryPort
+    stream_sync_states: StreamSyncStateRepositoryPort
     traces: TraceRepositoryPort
 
     def __init__(self) -> None:
         self.inbound_records = _InMemoryInboundRecordRepository()
+        self.sync_runs = _InMemorySyncRunRepo()
+        self.stream_sync_states = _InMemoryStreamSyncStateRepo()
         self.committed = False
 
     async def __aenter__(self) -> _InMemoryDataPlaneUoW:
@@ -528,6 +648,27 @@ class _InMemoryDataPlaneUoW(IpDataPlaneUnitOfWorkPort):
 
     async def stage_outbox_envelope(self, envelope: EventEnvelope) -> None:
         _ = envelope
+
+
+class _InMemoryDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
+    def __init__(self, dp_uow: IpDataPlaneUnitOfWorkPort) -> None:
+        self._dp_uow = dp_uow
+
+    async def resolve_shard_info(
+        self, target_tenant_id: str
+    ) -> Result[tuple[str, str], TenantShardNotFoundError]:
+        _ = target_tenant_id
+        return Result.ok(("shard-01", "in-memory://shard-01"))
+
+    @contextlib.asynccontextmanager
+    async def get_data_plane_uow(
+        self,
+        target_tenant_id: str,
+        shard_id: str,
+        shard_dsn: str,
+    ) -> AsyncIterator[IpDataPlaneUnitOfWorkPort]:
+        _ = (target_tenant_id, shard_id, shard_dsn)
+        yield self._dp_uow
 
 
 class _InMemoryCipher(CipherPort):
@@ -656,6 +797,7 @@ class _InMemoryStitchShardGateway(StitchShardGatewayPort):
         payload: JsonDict,
         trace_id: str,
         correlation_id: str | None = None,
+        target_stitch_id: str | None = None,
     ) -> Result[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], IpError]:
         res = await self._dispatcher.execute(
             DispatchCanonicalEventToStitchesCommand(
@@ -665,6 +807,7 @@ class _InMemoryStitchShardGateway(StitchShardGatewayPort):
                 payload=payload,
                 trace_id=trace_id,
                 correlation_id=correlation_id,
+                target_stitch_id=target_stitch_id,
             )
         )
         if res.is_err:
@@ -700,10 +843,12 @@ class _InMemoryStitchShardGateway(StitchShardGatewayPort):
         *,
         tenant_id: str,
         workflow_id: str | None = None,
+        stitch_id: str | None = None,
         status: RunStatus | None = None,
         trace_id: str | None = None,
         limit: int = 50,
     ) -> Result[tuple[WorkflowRun, ...], IpError]:
+        _ = stitch_id
         runs = await self._wf_uow.runs.list_recent(
             tenant_id,
             workflow_id=workflow_id,
@@ -718,6 +863,7 @@ class _InMemoryStitchShardGateway(StitchShardGatewayPort):
 async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     cp_uow = _InMemoryControlPlaneUoW()
     dp_uow = _InMemoryDataPlaneUoW()
+    dp_provider = _InMemoryDataPlaneUoWProvider(dp_uow)
     conn = Connection(
         id="conn_sync_01",
         tenant_id="ten_01",
@@ -729,7 +875,10 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     )
     await cp_uow.connections.save(conn)
 
-    trigger_uc = TriggerSyncRunUseCase(control_plane_uow=cp_uow)
+    trigger_uc = TriggerSyncRunUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     unsub_trigger_res = await trigger_uc.execute(
         TriggerSyncRunCommand(
             tenant_id="ten_01",
@@ -741,7 +890,10 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     assert unsub_trigger_res.is_err
     assert unsub_trigger_res.unwrap_err().code == IpErrorCode.CONNECTION_ENTITY_NOT_FOUND
 
-    add_entity_uc = AddConnectionEntityUseCase(control_plane_uow=cp_uow)
+    add_entity_uc = AddConnectionEntityUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     alpha_add_res = await add_entity_uc.execute(
         AddConnectionEntityCommand(
             tenant_id="ten_01",
@@ -783,7 +935,7 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     connector = _InMemoryPagingConnector([[{"id": "rec_01", "timestamp": "2026-10-27T11:00:00Z"}]])
     run_sync_uc = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=dp_provider,
         tiered_storage=_InMemoryTieredStorage(),
         cipher=_InMemoryCipher(),
         connectors={"acme_source": connector},
@@ -800,14 +952,20 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     assert exec_res.status == SyncRunStatus.SUCCEEDED.value
     assert exec_res.records_synced == 1
 
-    list_runs_uc = ListSyncRunsUseCase(control_plane_uow=cp_uow)
+    list_runs_uc = ListSyncRunsUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     runs_res = await list_runs_uc.execute(
         ListSyncRunsQuery(tenant_id="ten_01", connection_id="conn_sync_01")
     )
     assert runs_res.is_ok
     assert len(runs_res.unwrap()) == 1
 
-    get_run_uc = GetSyncRunUseCase(control_plane_uow=cp_uow)
+    get_run_uc = GetSyncRunUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     get_run_res = await get_run_uc.execute(
         GetSyncRunQuery(
             tenant_id="ten_01",
@@ -828,7 +986,10 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     assert missing_run_res.is_err
     assert missing_run_res.unwrap_err().code == IpErrorCode.SYNC_RUN_NOT_FOUND
 
-    list_entities_uc = ListConnectionEntitiesUseCase(control_plane_uow=cp_uow)
+    list_entities_uc = ListConnectionEntitiesUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     entities_res = await list_entities_uc.execute(
         ListConnectionEntitiesQuery(tenant_id="ten_01", connection_id="conn_sync_01")
     )
@@ -858,7 +1019,10 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     assert saved_orders is not None
     assert any(isinstance(ev, ConnectionEntitySubscribedEvent) for ev in saved_orders.domain_events)
 
-    update_entity_uc = UpdateConnectionEntityUseCase(control_plane_uow=cp_uow)
+    update_entity_uc = UpdateConnectionEntityUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     upd_res = await update_entity_uc.execute(
         UpdateConnectionEntityCommand(
             tenant_id="ten_01",
@@ -884,7 +1048,10 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     assert disabled_trigger_res.is_err
     assert disabled_trigger_res.unwrap_err().code == IpErrorCode.CONNECTION_ENTITY_DISABLED
 
-    reset_uc = ResetConnectionEntityCheckpointUseCase(control_plane_uow=cp_uow)
+    reset_uc = ResetConnectionEntityCheckpointUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     reset_res = await reset_uc.execute(
         ResetConnectionEntityCheckpointCommand(
             tenant_id="ten_01",
@@ -895,7 +1062,10 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     assert reset_res.is_ok
     assert reset_res.unwrap().cursor_value is None
 
-    remove_entity_uc = RemoveConnectionEntityUseCase(control_plane_uow=cp_uow)
+    remove_entity_uc = RemoveConnectionEntityUseCase(
+        control_plane_uow=cp_uow,
+        data_plane_uow_provider=dp_provider,
+    )
     rem_res = await remove_entity_uc.execute(
         RemoveConnectionEntityCommand(
             tenant_id="ten_01",
@@ -911,142 +1081,109 @@ async def test_sync_run_control_plane_lifecycle_resumes_pending_run() -> None:
     assert len(remaining.unwrap()) == 1
 
 
+class _SyntheticBlueprintRegistry(BlueprintRegistryPort):
+    def __init__(self, manifests: Sequence[BlueprintManifest]) -> None:
+        self._by_id = {m.id: m for m in manifests}
+
+    def list_public(self) -> tuple[BlueprintManifest, ...]:
+        return tuple(m for m in self._by_id.values() if m.visibility is BlueprintVisibility.PUBLIC)
+
+    def get_public(self, blueprint_id: str) -> BlueprintManifest | None:
+        m = self._by_id.get(blueprint_id)
+        return m if m is not None and m.visibility is BlueprintVisibility.PUBLIC else None
+
+    def get_any(self, blueprint_id: str) -> BlueprintManifest | None:
+        return self._by_id.get(blueprint_id)
+
+
 @pytest.mark.asyncio
 async def test_stitch_control_plane_use_cases() -> None:
     wf_reg = _create_synthetic_workflow_registry()
-    stitch_cat = _create_synthetic_stitch_catalog()
-
-    list_defs_uc = ListStitchDefinitionsUseCase(definition_registry=wf_reg)
-    defs = list_defs_uc.execute()
-    assert len(defs) == 2
-
-    get_def_uc = GetStitchDefinitionUseCase(definition_registry=wf_reg)
-    def_res = get_def_uc.execute(
-        GetStitchDefinitionQuery(workflow_id="workflow.reconcile_alpha_stitch")
+    bp_reg = _SyntheticBlueprintRegistry(
+        (
+            BlueprintManifest(
+                id="workflow.reconcile_alpha_stitch",
+                name="Reconcile Alpha",
+                description="Synthetic correlation blueprint",
+                visibility=BlueprintVisibility.PUBLIC,
+                trigger_mode=BlueprintTriggerMode.FIXED_EVENT,
+                event_routes=(
+                    BlueprintEventRoute(
+                        canonical_event_type="canonical.record_beta.v1",
+                        target_handler_id="workflow.reconcile_alpha_stitch",
+                    ),
+                ),
+            ),
+            BlueprintManifest(
+                id="workflow.sync_alpha_to_sink_stitch",
+                name="Sync Alpha to Sink",
+                description="Synthetic sync blueprint",
+                visibility=BlueprintVisibility.PUBLIC,
+                trigger_mode=BlueprintTriggerMode.FIXED_EVENT,
+                event_routes=(
+                    BlueprintEventRoute(
+                        canonical_event_type="canonical.custom_alpha.normalized",
+                        target_handler_id="workflow.sync_alpha_to_sink_stitch",
+                    ),
+                ),
+            ),
+        )
     )
-    assert def_res.is_ok
-    assert def_res.unwrap().workflow_id == "workflow.reconcile_alpha_stitch"
-    assert len(def_res.unwrap().nodes) == 3
-
-    missing_def_res = get_def_uc.execute(GetStitchDefinitionQuery(workflow_id="unknown.stitch"))
-    assert missing_def_res.is_err
-    assert missing_def_res.unwrap_err().code == IpErrorCode.STITCH_DEFINITION_NOT_FOUND
 
     tenant_id = f"ten_{os.urandom(12).hex()}"
-    other_tenant_id = f"ten_{os.urandom(12).hex()}"
-    custom_stitch_id = f"stitch_{os.urandom(12).hex()}"
-    shared_stitch_id = f"stitch_{os.urandom(12).hex()}"
-    bad_stitch_id = f"stitch_{os.urandom(12).hex()}"
     missing_run_id = f"wfr_{os.urandom(12).hex()}"
 
-    cp_uow = _InMemoryControlPlaneUoW()
-    list_stitches_uc = ListStitchesUseCase(
-        stitch_catalog=stitch_cat,
-        uow=cp_uow,
+    list_bps_uc = ListBlueprintsUseCase(blueprint_registry=bp_reg)
+    bps = list_bps_uc.execute(ListBlueprintsQuery(tenant_id=tenant_id))
+    assert len(bps) == 2
+
+    get_bp_uc = GetBlueprintUseCase(blueprint_registry=bp_reg)
+    bp_res = get_bp_uc.execute(
+        GetBlueprintQuery(tenant_id=tenant_id, blueprint_id="workflow.reconcile_alpha_stitch")
     )
-    # Strict include_shared=False: fresh tenant sees zero platform-blueprint stitches until registered.
+    assert bp_res.is_ok
+    assert bp_res.unwrap().id == "workflow.reconcile_alpha_stitch"
+
+    missing_bp_res = get_bp_uc.execute(
+        GetBlueprintQuery(tenant_id=tenant_id, blueprint_id="unknown.blueprint")
+    )
+    assert missing_bp_res.is_err
+    assert missing_bp_res.unwrap_err().code == IpErrorCode.BLUEPRINT_NOT_FOUND
+
+    cp_uow = _InMemoryControlPlaneUoW()
+    list_stitches_uc = ListStitchesUseCase(uow=cp_uow)
     stitches = await list_stitches_uc.execute(ListStitchesQuery(tenant_id=tenant_id))
     assert len(stitches) == 0
 
-    handler_reg = InMemoryHandlerRegistry()
-
-    def _noop_handler(payload: JsonDict, scope: HandlerExecutionScope) -> HandlerOutcome:
-        _ = (payload, scope)
-        return HandlerOutcome.completed({})
-
-    handler_reg.register(
-        HandlerSpec(
-            id="workflow.sync_alpha_to_sink_stitch",
-            name="Sync Alpha to Sink",
-            description="Synthetic sync handler",
-            fn=_noop_handler,
-        )
-    )
-    reg_stitch_uc = RegisterStitchUseCase(
-        stitch_catalog=stitch_cat,
-        handler_registry=handler_reg,
-        uow=cp_uow,
-    )
+    reg_stitch_uc = RegisterStitchUseCase(uow=cp_uow, blueprint_registry=bp_reg)
     reg_res = await reg_stitch_uc.execute(
         RegisterStitchCommand(
             tenant_id=tenant_id,
+            blueprint_id="workflow.sync_alpha_to_sink_stitch",
             name="Alpha to Sink Wire Stitch",
             description="Syncs alpha canonical entities to sink",
-            stitch_id=custom_stitch_id,
-            target_workflow_id="workflow.sync_alpha_to_sink_stitch",
-            canonical_event_type="canonical.custom_alpha.normalized",
+            status=StitchStatus.ACTIVE,
         )
     )
     assert reg_res.is_ok
-    assert reg_res.unwrap().id == custom_stitch_id
-    assert reg_res.unwrap().name == "Alpha to Sink Wire Stitch"
-    assert reg_res.unwrap().description == "Syncs alpha canonical entities to sink"
-
-    reg_platform = await reg_stitch_uc.execute(
-        RegisterStitchCommand(
-            tenant_id=PLATFORM_TENANT_ID,
-            stitch_id=shared_stitch_id,
-            target_workflow_id="workflow.sync_alpha_to_sink_stitch",
-            canonical_event_type="canonical.custom_alpha.normalized",
-        )
-    )
-    assert reg_platform.is_ok
-
-    reg_override = await reg_stitch_uc.execute(
-        RegisterStitchCommand(
-            tenant_id=tenant_id,
-            stitch_id=shared_stitch_id,
-            target_workflow_id="workflow.sync_alpha_to_sink_stitch",
-            canonical_event_type="canonical.custom_alpha.normalized",
-        )
-    )
-    assert reg_override.is_ok
-
-    reg_conflict = await reg_stitch_uc.execute(
-        RegisterStitchCommand(
-            tenant_id=other_tenant_id,
-            stitch_id=shared_stitch_id,
-            target_workflow_id="workflow.sync_alpha_to_sink_stitch",
-            canonical_event_type="canonical.custom_alpha.normalized",
-        )
-    )
-    assert reg_conflict.is_err
-    assert reg_conflict.unwrap_err().http_status == 409
-
-    matching_stitches = stitch_cat.list_stitches_for_event(
-        tenant_id=tenant_id,
-        canonical_event_type="canonical.custom_alpha.normalized",
-    )
-    matching_ids = [s.id for s in matching_stitches]
-    assert matching_ids.count(shared_stitch_id) == 1
-    overridden = next(s for s in matching_stitches if s.id == shared_stitch_id)
-    assert overridden.tenant_id == tenant_id
-
-    stitch_cat.register_stitch(
-        Stitch(
-            id=shared_stitch_id,
-            tenant_id=tenant_id,
-            canonical_event_type="canonical.custom_alpha.normalized",
-            target_workflow_id="workflow.sync_alpha_to_sink_stitch",
-            is_active=False,
-        )
-    )
-    inactive_override_matches = stitch_cat.list_stitches_for_event(
-        tenant_id=tenant_id,
-        canonical_event_type="canonical.custom_alpha.normalized",
-    )
-    assert not any(s.id == shared_stitch_id for s in inactive_override_matches)
+    created_dto = reg_res.unwrap()
+    assert created_dto.id.startswith("ip_stch_")
+    assert created_dto.name == "Alpha to Sink Wire Stitch"
+    assert created_dto.canonical_event_type == "canonical.custom_alpha.normalized"
 
     bad_reg_res = await reg_stitch_uc.execute(
         RegisterStitchCommand(
             tenant_id=tenant_id,
-            stitch_id=bad_stitch_id,
-            target_workflow_id="nonexistent.workflow",
-            canonical_event_type="canonical.event",
+            blueprint_id="nonexistent.workflow",
         )
     )
     assert bad_reg_res.is_err
-    assert bad_reg_res.unwrap_err().code == IpErrorCode.HANDLER_NOT_FOUND
+    assert bad_reg_res.unwrap_err().code == IpErrorCode.BLUEPRINT_NOT_FOUND
+
+    stitch_cat = InMemoryStitchCatalogRegistry()
+    saved_stitch = await cp_uow.stitches.get_by_id(tenant_id=tenant_id, stitch_id=created_dto.id)
+    assert saved_stitch is not None
+    stitch_cat.register_stitch(saved_stitch)
 
     wf_uow = InMemoryWorkflowUnitOfWork()
     scheduler = WorkflowStepSchedulerService()
@@ -1063,11 +1200,11 @@ async def test_stitch_control_plane_use_cases() -> None:
     )
     shard_gw = _InMemoryStitchShardGateway(wf_uow, dispatcher)
 
-    trigger_stitch_uc = TriggerStitchEventUseCase(shard_gateway=shard_gw)
+    trigger_stitch_uc = TriggerStitchEventUseCase(shard_gateway=shard_gw, uow=cp_uow)
     disp_res = await trigger_stitch_uc.execute(
         TriggerStitchEventCommand(
             tenant_id=tenant_id,
-            canonical_event_type="canonical.custom_alpha.normalized",
+            stitch_id=created_dto.id,
             payload={
                 "source_id": "REC-777",
                 "external_id": "REC-777",
@@ -1078,7 +1215,7 @@ async def test_stitch_control_plane_use_cases() -> None:
     )
     assert disp_res.is_ok
     started_run_ids = disp_res.unwrap().started_run_ids
-    assert len(started_run_ids) >= 1
+    assert len(started_run_ids) == 1
     run_id = started_run_ids[0]
 
     get_stitch_run_uc = GetStitchRunUseCase(shard_gateway=shard_gw)

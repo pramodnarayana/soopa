@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 from collections.abc import AsyncIterator, Sequence
@@ -37,7 +38,12 @@ from ip.engine.domain.connection.connection import Connection
 from ip.engine.domain.connection.enums import AuthType
 from ip.engine.domain.dispatch.enums import AckVerdict
 from ip.engine.domain.enums import IpEventType
-from ip.engine.domain.exceptions import IpError, UpstreamHttpError
+from ip.engine.domain.exceptions import (
+    IpError,
+    Result,
+    TenantShardNotFoundError,
+    UpstreamHttpError,
+)
 from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.replication.enums import (
     IngestionMode,
@@ -55,11 +61,33 @@ from ip.engine.ports.outbound.subscribe_transport_port import (
     RawMessageBatchDTO,
     RawMessageDTO,
 )
+from ip.engine.ports.outbound.uow import (
+    IpDataPlaneUnitOfWorkPort,
+    IpDataPlaneUnitOfWorkProviderPort,
+)
 from security.provider import SecurityProvider
 from seedwork.domain.types import JsonDict
 from sqlalchemy import select
 
 pytestmark = pytest.mark.integration
+
+
+class _IntegrationDataPlaneUoWProvider(IpDataPlaneUnitOfWorkProviderPort):
+    def __init__(self, uow: IpDataPlaneUnitOfWorkPort) -> None:
+        self._uow = uow
+
+    async def resolve_shard_info(
+        self, tenant_id: str
+    ) -> Result[tuple[str, str], TenantShardNotFoundError]:
+        _ = tenant_id
+        return Result.ok(("shard_int", "postgresql+asyncpg://localhost/tenant"))
+
+    @contextlib.asynccontextmanager
+    async def get_data_plane_uow(
+        self, tenant_id: str, shard_id: str, shard_dsn: str
+    ) -> AsyncIterator[IpDataPlaneUnitOfWorkPort]:
+        _ = (tenant_id, shard_id, shard_dsn)
+        yield self._uow
 
 
 class StubPullConnector(SourceConnectorPort):
@@ -202,7 +230,7 @@ async def test_run_sync_use_case_advances_cursor_across_runs_on_postgres(
     )
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_IntegrationDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={"acme_source": connector},
@@ -274,7 +302,7 @@ async def test_run_sync_use_case_marks_failed_when_connector_sets_last_error(
     )
     use_case = RunSyncUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_IntegrationDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={"acme_source": failing_connector},
@@ -380,7 +408,7 @@ async def test_thin_push_notification_hydrates_upstream_record_on_postgres(
     )
     fetch_uc = FetchRecordUseCase(
         control_plane_uow=cp_uow,
-        data_plane_uow=dp_uow,
+        data_plane_uow_provider=_IntegrationDataPlaneUoWProvider(dp_uow),
         tiered_storage=storage,
         cipher=cipher,
         connectors={"acme_source": connector},

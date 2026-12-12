@@ -19,6 +19,7 @@ from ip.engine.application.use_cases.connections.token_manager_service import (
 )
 from ip.engine.application.use_cases.delivery.outbound_delivery_ledger_service import (
     DELIVERED_OR_FAILED_SHORT_CIRCUIT_POLICY,
+    BuildReturnLegCommand,
     OutboundDeliveryLedgerService,
     RecordDeliveryTransportFailureCommand,
     StageOutboundIntentCommand,
@@ -29,7 +30,6 @@ from ip.engine.domain.constants import (
     DEFAULT_IDEMPOTENCY_HEADER,
     DEFAULT_MAX_CAUSATION_DEPTH,
     DEFAULT_MAX_DELIVERY_ATTEMPTS,
-    RETURN_LEG_STREAM_SUFFIX,
     IpIdPrefix,
 )
 from ip.engine.domain.dispatch.classifier import (
@@ -48,19 +48,15 @@ from ip.engine.domain.dispatch.enums import (
 )
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.dispatch.quarantine_record import QuarantineRecord
-from ip.engine.domain.dispatch.response_envelope import ResponseEventEnvelope
 from ip.engine.domain.exceptions import (
     ConnectionNotFoundError,
     ConnectorNotFoundError,
     IpError,
+    IpErrorCode,
     Result,
 )
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap
-from ip.engine.domain.replication.enums import IngestionMode
-from ip.engine.domain.replication.inbound_record import (
-    InboundBatchItemSpec,
-    InboundRecord,
-)
+from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.ports.outbound.connector_port import (
     DestinationConnectorPort,
     WriteRecordCommand,
@@ -221,83 +217,25 @@ class DeliverOutboundRecordUseCase:
         resp_inline_body: JsonDict | None,
         resp_s3_key: str | None,
     ) -> tuple[InboundRecord, ...]:
-        destination_id = (write_result.destination_id or "").strip()
-        if not destination_id:
-            return ()
-        if command.causation_depth >= self._max_causation_depth:
-            logger.info(
-                "outbound_return_leg_suppressed_causation_depth",
-                tenant_id=command.tenant_id,
-                connection_id=command.connection_id,
-                outbound_record_id=outbound_record.id,
+        return await self._ledger.build_return_leg_records(
+            BuildReturnLegCommand(
+                outbound_record=outbound_record,
+                app_id=app_id,
+                stream_name=command.stream_name,
+                operation=command.operation,
+                status_code=status_code,
+                source_record_id=write_result.record_id or command.record_id or outbound_record.id,
+                external_id=write_result.destination_id,
+                trace_id=trace_id,
+                correlation_id=command.correlation_id,
+                original_trace_id=command.original_trace_id,
+                replay_count=command.replay_count,
                 causation_depth=command.causation_depth,
                 max_causation_depth=self._max_causation_depth,
-                trace_id=trace_id,
+                return_leg_stream_name=command.return_leg_stream_name,
+                response_body=resp_inline_body,
+                response_s3_key=resp_s3_key,
             )
-            return ()
-
-        next_causation_depth = command.causation_depth + 1
-        originating_trace = command.original_trace_id or trace_id
-        return_leg_trace_id = generate_id(IpIdPrefix.TRACE.value)
-        envelope_vo = ResponseEventEnvelope(
-            outbound_record_id=outbound_record.id,
-            source_record_id=write_result.record_id or command.record_id or outbound_record.id,
-            destination_id=destination_id,
-            connection_id=command.connection_id,
-            app_id=app_id,
-            stream_name=command.stream_name,
-            operation=command.operation,
-            status_code=status_code,
-            originating_trace_id=originating_trace,
-            causation_depth=next_causation_depth,
-            correlation_id=command.correlation_id,
-            response_body=resp_inline_body,
-            response_s3_key=resp_s3_key,
-        )
-        envelope_payload = envelope_vo.to_payload()
-        envelope_bytes = json.dumps(
-            envelope_payload,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-        ret_inlined, ret_inline_body, ret_s3_key = await self._ledger.store_audit_payload(
-            tenant_id=command.tenant_id,
-            trace_id=return_leg_trace_id,
-            payload_bytes=envelope_bytes,
-            parsed_payload=envelope_payload,
-        )
-        if command.return_leg_stream_name:
-            target_stream = command.return_leg_stream_name
-        else:
-            base_name = command.stream_name
-            max_base = 128 - len(RETURN_LEG_STREAM_SUFFIX)
-            if len(base_name) > max_base:
-                hash_suffix = hashlib.sha256(base_name.encode("utf-8")).hexdigest()[:8]
-                prefix_len = max_base - 9
-                target_stream = f"{base_name[:prefix_len]}_{hash_suffix}{RETURN_LEG_STREAM_SUFFIX}"
-            else:
-                target_stream = f"{base_name}{RETURN_LEG_STREAM_SUFFIX}"
-        return InboundRecord.create_range_batch(
-            tenant_id=command.tenant_id,
-            connection_id=command.connection_id,
-            app_id=app_id,
-            stream_name=target_stream,
-            items=(
-                InboundBatchItemSpec(
-                    payload_bytes=envelope_bytes,
-                    is_inlined=ret_inlined,
-                    request_body=ret_inline_body,
-                    request_s3_key=ret_s3_key,
-                    external_event_id=f"retleg:{outbound_record.id}",
-                ),
-            ),
-            causation_depth=next_causation_depth,
-            trace_id=return_leg_trace_id,
-            correlation_id=command.correlation_id or command.record_id,
-            parent_trace_id=trace_id,
-            original_trace_id=originating_trace,
-            replay_count=command.replay_count,
-            ingestion_mode=IngestionMode.RETURN_LEG_CALLBACK,
         )
 
     @staticmethod
@@ -464,6 +402,7 @@ class DeliverOutboundRecordUseCase:
         *,
         command: DeliverOutboundRecordCommand,
         outbound_record: OutboundRecord,
+        staged_attempt: int,
         resolved_creds: ResolvedConnectionCredentialsDTO,
         write_result: WriteResultDTO,
         classification: OutboundHttpClassification,
@@ -515,9 +454,12 @@ class DeliverOutboundRecordUseCase:
             outbound_record,
             shard_info=shard_info,
             extra_writes=_extra_writes,
+            expected_attempt_number=staged_attempt,
         )
         if save_res.is_err:
             return Result.fail(save_res.unwrap_err())
+        if not save_res.unwrap():
+            return self._fenced_delivery_error(outbound_record.id)
 
         logger.info(
             "outbound_delivery_succeeded",
@@ -648,6 +590,7 @@ class DeliverOutboundRecordUseCase:
                 )
             )
         outbound_record = staged.record
+        staged_attempt = outbound_record.attempt_number
 
         # ── Phase 2A: Execute Outbound Write & Reactive 401 Single-Replay ────
         started_at = time.monotonic()
@@ -716,6 +659,7 @@ class DeliverOutboundRecordUseCase:
             return await self._persist_delivered_outcome(
                 command=command,
                 outbound_record=outbound_record,
+                staged_attempt=staged_attempt,
                 resolved_creds=resolved_creds,
                 write_result=write_result,
                 classification=classification,
@@ -731,6 +675,7 @@ class DeliverOutboundRecordUseCase:
         return await self._persist_failed_outcome(
             command=command,
             outbound_record=outbound_record,
+            staged_attempt=staged_attempt,
             write_result=write_result,
             classification=classification,
             shard_info=shard_info,
@@ -742,11 +687,173 @@ class DeliverOutboundRecordUseCase:
             was_token_refreshed=was_token_refreshed,
         )
 
+    @staticmethod
+    def _fenced_delivery_error(
+        outbound_record_id: str,
+    ) -> Result[DeliverOutboundRecordResponse, IpError]:
+        return Result.fail(
+            IpError(
+                code=IpErrorCode.EXTERNAL_API_ERROR,
+                message=(
+                    f"Outbound delivery '{outbound_record_id}' was superseded by a newer worker attempt."
+                ),
+                disposition=FailureDisposition.RETRY,
+                http_status=409,
+            )
+        )
+
+    async def _persist_rate_limited_outcome(
+        self,
+        *,
+        command: DeliverOutboundRecordCommand,
+        outbound_record: OutboundRecord,
+        staged_attempt: int,
+        write_result: WriteResultDTO,
+        shard_info: tuple[str, str] | None,
+        idempotency_key: str,
+        trace_id: str,
+        external_id: str | None,
+        resp_inline_body: JsonDict | None,
+        resp_s3_key: str | None,
+        was_token_refreshed: bool,
+        error_msg: str,
+        failure_cat: OutboundFailureCategory,
+        retry_after: int | None,
+    ) -> Result[DeliverOutboundRecordResponse, IpError]:
+        rate_limit_delay = retry_after if retry_after is not None else 5
+        outbound_record.mark_rate_limited(
+            error_message=error_msg,
+            retry_after_seconds=rate_limit_delay,
+            response_status_code=write_result.response_status_code,
+            response_headers=write_result.response_headers,
+            response_body=resp_inline_body,
+            response_s3_key=resp_s3_key,
+            duration_ms=write_result.duration_ms,
+        )
+        save_res = await self._ledger.save_and_commit(
+            outbound_record,
+            shard_info=shard_info,
+            expected_attempt_number=staged_attempt,
+        )
+        if save_res.is_err:
+            return Result.fail(save_res.unwrap_err())
+        if not save_res.unwrap():
+            return self._fenced_delivery_error(outbound_record.id)
+
+        logger.warning(
+            "outbound_delivery_rate_limited",
+            tenant_id=command.tenant_id,
+            connection_id=command.connection_id,
+            outbound_record_id=outbound_record.id,
+            idempotency_key=idempotency_key,
+            retry_after_seconds=rate_limit_delay,
+            attempt_number=outbound_record.attempt_number,
+            trace_id=trace_id,
+        )
+        return Result.ok(
+            DeliverOutboundRecordResponse(
+                outbound_record_id=outbound_record.id,
+                status=OutboundDispatchStatus.RATE_LIMITED,
+                trace_id=trace_id,
+                idempotency_key=idempotency_key,
+                record_id=write_result.record_id or (command.record_id or ""),
+                destination_id=external_id,
+                response_status_code=write_result.response_status_code,
+                response_body=resp_inline_body,
+                response_s3_key=resp_s3_key,
+                duration_ms=write_result.duration_ms,
+                was_deduplicated=False,
+                was_token_refreshed=was_token_refreshed,
+                failure_category=failure_cat,
+                retry_after_seconds=rate_limit_delay,
+                error_code=write_result.error_code,
+                error_message=error_msg,
+            )
+        )
+
+    async def _persist_retry_scheduled_outcome(
+        self,
+        *,
+        command: DeliverOutboundRecordCommand,
+        outbound_record: OutboundRecord,
+        staged_attempt: int,
+        write_result: WriteResultDTO,
+        shard_info: tuple[str, str] | None,
+        idempotency_key: str,
+        trace_id: str,
+        external_id: str | None,
+        resp_inline_body: JsonDict | None,
+        resp_s3_key: str | None,
+        was_token_refreshed: bool,
+        error_msg: str,
+        failure_cat: OutboundFailureCategory,
+        retry_after: int | None,
+    ) -> Result[DeliverOutboundRecordResponse, IpError]:
+        next_attempt = outbound_record.attempt_number + 1
+        backoff_seconds = (
+            retry_after
+            if retry_after is not None
+            else min(300, 5 * (2 ** max(0, outbound_record.attempt_number - 1)))
+        )
+        outbound_record.schedule_retry(
+            error_message=error_msg,
+            next_attempt=next_attempt,
+            response_status_code=write_result.response_status_code,
+            response_headers=write_result.response_headers,
+            response_body=resp_inline_body,
+            response_s3_key=resp_s3_key,
+            duration_ms=write_result.duration_ms,
+            failure_category=failure_cat.value,
+            retry_after_seconds=backoff_seconds,
+        )
+        save_res = await self._ledger.save_and_commit(
+            outbound_record,
+            shard_info=shard_info,
+            expected_attempt_number=staged_attempt,
+        )
+        if save_res.is_err:
+            return Result.fail(save_res.unwrap_err())
+        if not save_res.unwrap():
+            return self._fenced_delivery_error(outbound_record.id)
+
+        logger.warning(
+            "outbound_delivery_retry_scheduled",
+            tenant_id=command.tenant_id,
+            connection_id=command.connection_id,
+            outbound_record_id=outbound_record.id,
+            idempotency_key=idempotency_key,
+            failure_category=failure_cat.value,
+            retry_after_seconds=backoff_seconds,
+            next_attempt=next_attempt,
+            trace_id=trace_id,
+        )
+        return Result.ok(
+            DeliverOutboundRecordResponse(
+                outbound_record_id=outbound_record.id,
+                status=OutboundDispatchStatus.RETRY_SCHEDULED,
+                trace_id=trace_id,
+                idempotency_key=idempotency_key,
+                record_id=write_result.record_id or (command.record_id or ""),
+                destination_id=external_id,
+                response_status_code=write_result.response_status_code,
+                response_body=resp_inline_body,
+                response_s3_key=resp_s3_key,
+                duration_ms=write_result.duration_ms,
+                was_deduplicated=False,
+                was_token_refreshed=was_token_refreshed,
+                failure_category=failure_cat,
+                retry_after_seconds=backoff_seconds,
+                error_code=write_result.error_code,
+                error_message=error_msg,
+            )
+        )
+
     async def _persist_failed_outcome(
         self,
         *,
         command: DeliverOutboundRecordCommand,
         outbound_record: OutboundRecord,
+        staged_attempt: int,
         write_result: WriteResultDTO,
         classification: OutboundHttpClassification,
         shard_info: tuple[str, str] | None,
@@ -763,107 +870,39 @@ class DeliverOutboundRecordUseCase:
 
         if classification.disposition is FailureDisposition.RETRY:
             if failure_cat is OutboundFailureCategory.RATE_LIMITED:
-                rate_limit_delay = retry_after if retry_after is not None else 5
-                outbound_record.mark_rate_limited(
-                    error_message=error_msg,
-                    retry_after_seconds=rate_limit_delay,
-                    response_status_code=write_result.response_status_code,
-                    response_headers=write_result.response_headers,
-                    response_body=resp_inline_body,
-                    response_s3_key=resp_s3_key,
-                    duration_ms=write_result.duration_ms,
-                )
-                save_res = await self._ledger.save_and_commit(
-                    outbound_record, shard_info=shard_info
-                )
-                if save_res.is_err:
-                    return Result.fail(save_res.unwrap_err())
-
-                logger.warning(
-                    "outbound_delivery_rate_limited",
-                    tenant_id=command.tenant_id,
-                    connection_id=command.connection_id,
-                    outbound_record_id=outbound_record.id,
+                return await self._persist_rate_limited_outcome(
+                    command=command,
+                    outbound_record=outbound_record,
+                    staged_attempt=staged_attempt,
+                    write_result=write_result,
+                    shard_info=shard_info,
                     idempotency_key=idempotency_key,
-                    retry_after_seconds=rate_limit_delay,
-                    attempt_number=outbound_record.attempt_number,
                     trace_id=trace_id,
-                )
-                return Result.ok(
-                    DeliverOutboundRecordResponse(
-                        outbound_record_id=outbound_record.id,
-                        status=OutboundDispatchStatus.RATE_LIMITED,
-                        trace_id=trace_id,
-                        idempotency_key=idempotency_key,
-                        record_id=write_result.record_id or (command.record_id or ""),
-                        destination_id=external_id,
-                        response_status_code=write_result.response_status_code,
-                        response_body=resp_inline_body,
-                        response_s3_key=resp_s3_key,
-                        duration_ms=write_result.duration_ms,
-                        was_deduplicated=False,
-                        was_token_refreshed=was_token_refreshed,
-                        failure_category=failure_cat,
-                        retry_after_seconds=rate_limit_delay,
-                        error_code=write_result.error_code,
-                        error_message=error_msg,
-                    )
+                    external_id=external_id,
+                    resp_inline_body=resp_inline_body,
+                    resp_s3_key=resp_s3_key,
+                    was_token_refreshed=was_token_refreshed,
+                    error_msg=error_msg,
+                    failure_cat=failure_cat,
+                    retry_after=retry_after,
                 )
 
             if outbound_record.attempt_number < self._max_delivery_attempts:
-                next_attempt = outbound_record.attempt_number + 1
-                backoff_seconds = (
-                    retry_after
-                    if retry_after is not None
-                    else min(300, 5 * (2 ** max(0, outbound_record.attempt_number - 1)))
-                )
-                outbound_record.schedule_retry(
-                    error_message=error_msg,
-                    next_attempt=next_attempt,
-                    response_status_code=write_result.response_status_code,
-                    response_headers=write_result.response_headers,
-                    response_body=resp_inline_body,
-                    response_s3_key=resp_s3_key,
-                    duration_ms=write_result.duration_ms,
-                    failure_category=failure_cat.value,
-                    retry_after_seconds=backoff_seconds,
-                )
-                save_res = await self._ledger.save_and_commit(
-                    outbound_record, shard_info=shard_info
-                )
-                if save_res.is_err:
-                    return Result.fail(save_res.unwrap_err())
-
-                logger.warning(
-                    "outbound_delivery_retry_scheduled",
-                    tenant_id=command.tenant_id,
-                    connection_id=command.connection_id,
-                    outbound_record_id=outbound_record.id,
+                return await self._persist_retry_scheduled_outcome(
+                    command=command,
+                    outbound_record=outbound_record,
+                    staged_attempt=staged_attempt,
+                    write_result=write_result,
+                    shard_info=shard_info,
                     idempotency_key=idempotency_key,
-                    failure_category=failure_cat.value,
-                    retry_after_seconds=backoff_seconds,
-                    next_attempt=next_attempt,
                     trace_id=trace_id,
-                )
-                return Result.ok(
-                    DeliverOutboundRecordResponse(
-                        outbound_record_id=outbound_record.id,
-                        status=OutboundDispatchStatus.RETRY_SCHEDULED,
-                        trace_id=trace_id,
-                        idempotency_key=idempotency_key,
-                        record_id=write_result.record_id or (command.record_id or ""),
-                        destination_id=external_id,
-                        response_status_code=write_result.response_status_code,
-                        response_body=resp_inline_body,
-                        response_s3_key=resp_s3_key,
-                        duration_ms=write_result.duration_ms,
-                        was_deduplicated=False,
-                        was_token_refreshed=was_token_refreshed,
-                        failure_category=failure_cat,
-                        retry_after_seconds=backoff_seconds,
-                        error_code=write_result.error_code,
-                        error_message=error_msg,
-                    )
+                    external_id=external_id,
+                    resp_inline_body=resp_inline_body,
+                    resp_s3_key=resp_s3_key,
+                    was_token_refreshed=was_token_refreshed,
+                    error_msg=error_msg,
+                    failure_cat=failure_cat,
+                    retry_after=retry_after,
                 )
 
         outbound_record.mark_failed(
@@ -901,9 +940,12 @@ class DeliverOutboundRecordUseCase:
             outbound_record,
             shard_info=shard_info,
             extra_writes=_save_quarantine,
+            expected_attempt_number=staged_attempt,
         )
         if save_res.is_err:
             return Result.fail(save_res.unwrap_err())
+        if not save_res.unwrap():
+            return self._fenced_delivery_error(outbound_record.id)
 
         logger.error(
             "outbound_delivery_quarantined",

@@ -149,6 +149,22 @@ class SqlAlchemyBatchManifestRepository(
             return None
         return self._to_domain_model(orm)
 
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+    ) -> Sequence[BatchManifest]:
+        stmt = (
+            select(BatchManifestModel)
+            .where(
+                BatchManifestModel.trace_id == trace_id,
+                BatchManifestModel.tenant_id == tenant_id,
+            )
+            .order_by(BatchManifestModel.created_at.asc(), BatchManifestModel.id.asc())
+        )
+        result = await self._session.execute(stmt)
+        return [self._to_domain_model(orm) for orm in result.scalars().all()]
+
     async def get_by_sha256(
         self,
         tenant_id: str,

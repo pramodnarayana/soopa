@@ -6,16 +6,17 @@ import userEvent from '@testing-library/user-event';
 import React from 'react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { IpCapability } from '../domain/capabilities';
+import { ReplayStage } from '../domain/enums';
+import type { IpTrace } from '../domain/trace';
 import { ConnectionOverviewTab } from '../presentation/connections/ConnectionOverviewTab';
 import { CreateConnectionPage } from '../presentation/connections/CreateConnectionPage';
 import { SimulatorEntityFormView } from '../presentation/connections/SimulatorEntityFormView';
-import { RecordDetail } from '../presentation/records/RecordDetail';
-import { RecordsTable } from '../presentation/records/RecordsTable';
 import { IpStitchFieldMapperPage } from '../presentation/stitch-mapper/IpStitchFieldMapperPage';
 import { CreateStitchPage } from '../presentation/stitches/CreateStitchPage';
 import { EditStitchPage } from '../presentation/stitches/EditStitchPage';
-import { IpStitchDefinitionPage } from '../presentation/stitches/IpStitchDefinitionPage';
+import { IpStitchDetailPage } from '../presentation/stitches/IpStitchDetailPage';
 import { IpTraceWaterfallPage } from '../presentation/traces/IpTraceWaterfallPage';
+import { ModifyAndReplaySheet } from '../presentation/traces/ModifyAndReplaySheet';
 import { IpUIProvider } from '../provider/IpUIProvider';
 import {
   createInMemoryIpWorkspaceSeed,
@@ -122,28 +123,35 @@ describe('Zero-modal full-page forms (CreateConnectionPage, CreateStitchPage, Ed
     });
   });
 
-  it('validates before registering a Stitch on full-page CreateStitchPage', async () => {
+  it('validates before activating a Stitch on full-page CreateStitchPage', async () => {
     const user = userEvent.setup();
     const onCreated = vi.fn();
     const harness = createInMemoryIpWorkspaceSeed();
 
     renderInteractive(<CreateStitchPage onCreated={onCreated} />, { harness });
 
-    const nameInput = await screen.findByLabelText(/Pipeline Name/i);
+    const blueprintBtn = await screen.findByRole('button', {
+      name: /Sync Alpha to Globex Sink/i,
+    });
+    await user.click(blueprintBtn);
+
+    const nameInput = await screen.findByLabelText(/Stitch Name/i);
     await user.type(nameInput, 'Gold Standard Telemetry Sync');
 
-    const canonicalInput = screen.getByLabelText(/L3 Canonical Event Type/i);
-    await user.clear(canonicalInput);
-    await user.click(screen.getByRole('button', { name: /Register Stitch/i }));
+    await user.click(screen.getByRole('button', { name: /Create & Activate/i }));
     await waitFor(() => {
-      expect(screen.getByText(/L3 canonical event type is required/i)).toBeTruthy();
+      expect(screen.getByText(/Destination Connection is required/i)).toBeTruthy();
     });
     expect(onCreated).not.toHaveBeenCalled();
 
-    await user.type(canonicalInput, 'telemetry.sensor_reading.v1');
-    await user.click(screen.getByRole('button', { name: /Register Stitch/i }));
+    await user.click(screen.getByRole('button', { name: /Save as Draft/i }));
     await waitFor(() => {
-      expect(onCreated).toHaveBeenCalledTimes(1);
+      expect(onCreated).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Gold Standard Telemetry Sync',
+          status: 'DRAFT',
+        }),
+      );
     });
   });
 
@@ -154,7 +162,7 @@ describe('Zero-modal full-page forms (CreateConnectionPage, CreateStitchPage, Ed
 
     renderInteractive(<EditStitchPage stitchId={SEED_STITCH.id} onSaved={onSaved} />, { harness });
 
-    const editName = await screen.findByLabelText(/Pipeline Name/i);
+    const editName = await screen.findByLabelText(/Stitch Name/i);
     await user.clear(editName);
     await user.type(editName, 'Renamed Telemetry Sync');
     await user.click(screen.getByRole('button', { name: /Save Changes/i }));
@@ -221,23 +229,6 @@ describe('ConfirmActionDialog PDP capability gating', () => {
     });
   });
 
-  it('hides L1/L2 wire stages in RecordDetail without ip:records:raw:read', async () => {
-    renderInteractive(
-      <RecordDetail record={SEED_TRACE.normalizedRecords[0]!} entityName="Invoice" />,
-      {
-        capabilities: [IpCapability.RECORDS_CANONICAL_READ],
-        isPlatformAdmin: false,
-      },
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText('Outbound')).toBeTruthy();
-    });
-
-    expect(screen.queryByRole('button', { name: /^Inbound$/i })).toBeNull();
-    expect(screen.queryByRole('button', { name: /^Replica$/i })).toBeNull();
-  });
-
   it('hides replay controls in loaded IpTraceWaterfallPage without ip:flows:write', async () => {
     renderInteractive(<IpTraceWaterfallPage traceId={SEED_TRACE_ID} />, {
       capabilities: [IpCapability.TRACES_READ],
@@ -302,7 +293,7 @@ describe('ConfirmActionDialog PDP capability gating', () => {
   it('opens the ModifyAndReplaySheet drawer to dispatch a replay with overrides', async () => {
     const user = userEvent.setup();
     const harness = createInMemoryIpWorkspaceSeed();
-    const replaySpy = vi.spyOn(harness.repositories.traces, 'replayTransaction');
+    const modifySpy = vi.spyOn(harness.repositories.traces, 'modifyAndReplayTransaction');
 
     renderInteractive(<IpTraceWaterfallPage traceId={SEED_TRACE_ID} />, {
       harness,
@@ -322,8 +313,47 @@ describe('ConfirmActionDialog PDP capability gating', () => {
     const executeBtn = screen.getByRole('button', { name: /Execute Modified Replay/i });
     await user.click(executeBtn);
     await waitFor(() => {
-      expect(replaySpy).toHaveBeenCalledTimes(1);
+      expect(modifySpy).toHaveBeenCalledWith(
+        SEED_TENANT_ID,
+        SEED_TRACE_ID,
+        ReplayStage.RETRY_INGEST,
+        expect.any(Object),
+        undefined,
+      );
     });
+  });
+
+  it('blocks RETRY_INGEST execution until unhydrated S3 payload is loaded', async () => {
+    const user = userEvent.setup();
+    const onHydrateS3 = vi.fn();
+    const unhydratedTrace: IpTrace = {
+      ...SEED_TRACE,
+      inboundRecord: {
+        ...SEED_TRACE.inboundRecord!,
+        requestBody: null,
+        requestS3Key: 's3://ip-payloads/raw-inbound.json',
+      },
+    };
+
+    renderInteractive(
+      <ModifyAndReplaySheet
+        open
+        onOpenChange={() => undefined}
+        trace={unhydratedTrace}
+        modifiableStages={[ReplayStage.RETRY_INGEST]}
+        onHydrateS3={onHydrateS3}
+        onReplayCreated={() => undefined}
+      />,
+    );
+
+    expect(screen.getByRole('alert').textContent).toContain('offloaded to S3');
+    const executeBtn = screen.getByRole('button', {
+      name: /Execute Modified Replay/i,
+    }) as HTMLButtonElement;
+    expect(executeBtn.disabled).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: /Load S3 Payload/i }));
+    expect(onHydrateS3).toHaveBeenCalledTimes(1);
   });
 
   it('requires explicit confirmation before permanently deleting a connection', async () => {
@@ -352,10 +382,28 @@ describe('ConfirmActionDialog PDP capability gating', () => {
   it('omits RETRY_INGEST from ModifyAndReplaySheet when ip:records:raw:read is absent', async () => {
     const user = userEvent.setup();
     const harness = createInMemoryIpWorkspaceSeed();
+    harness.records.normalizedRecords.push({
+      id: 'nrm_11223344556677889900aabb',
+      tenantId: SEED_TENANT_ID,
+      traceId: SEED_TRACE_ID,
+      correlationId: 'REC-77410',
+      parentTraceId: null,
+      originalTraceId: SEED_TRACE_ID,
+      replayCount: 0,
+      connectionId: SEED_CONNECTION_ID,
+      canonicalType: 'canonical.record_alpha.v1',
+      sourceId: 'REC-77410',
+      canonicalData: { record_id: 'REC-77410', status: 'ACTIVE' },
+      normalizedAt: '2026-10-29T08:01:02Z',
+    });
 
     renderInteractive(<IpTraceWaterfallPage traceId={SEED_TRACE_ID} />, {
       harness,
-      capabilities: [IpCapability.TRACES_READ, IpCapability.FLOWS_WRITE],
+      capabilities: [
+        IpCapability.TRACES_READ,
+        IpCapability.FLOWS_WRITE,
+        IpCapability.RECORDS_CANONICAL_READ,
+      ],
       isPlatformAdmin: false,
     });
 
@@ -367,69 +415,31 @@ describe('ConfirmActionDialog PDP capability gating', () => {
     expect(screen.queryByText(/Re-run Inbound/i)).toBeNull();
   });
 
-  it('does not request hydrated raw trace payloads in RecordDetail without ip:records:raw:read', async () => {
+  it('hides ModifyAndReplay button without record read capabilities', async () => {
     const harness = createInMemoryIpWorkspaceSeed();
-    const getTraceSpy = vi.spyOn(harness.repositories.traces, 'getTrace');
 
-    renderInteractive(
-      <RecordDetail record={SEED_TRACE.normalizedRecords[0]!} entityName="Invoice" />,
-      {
-        harness,
-        capabilities: [IpCapability.RECORDS_CANONICAL_READ, IpCapability.TRACES_READ],
-        isPlatformAdmin: false,
-      },
-    );
-
-    await waitFor(() => {
-      expect(getTraceSpy).toHaveBeenCalled();
+    renderInteractive(<IpTraceWaterfallPage traceId={SEED_TRACE_ID} />, {
+      harness,
+      capabilities: [IpCapability.TRACES_READ, IpCapability.FLOWS_WRITE],
+      isPlatformAdmin: false,
     });
-    expect(getTraceSpy).toHaveBeenCalledWith(
-      SEED_TENANT_ID,
-      SEED_TRACE.normalizedRecords[0]!.traceId,
-      false,
-      expect.anything(),
-    );
+
+    await screen.findAllByText(/REC-77410/i);
+    expect(screen.queryByRole('button', { name: /Modify & Replay/i })).toBeNull();
   });
 
-  it('stays in Blueprint mode after clicking Reset to Blueprint on IpStitchDefinitionPage with initialTraceId', async () => {
+  it('stays in Blueprint mode after clicking Reset Overlay on IpStitchDetailPage with initialTraceId', async () => {
     const user = userEvent.setup();
     renderInteractive(
-      <IpStitchDefinitionPage workflowId={SEED_STITCH.workflowId} initialTraceId={SEED_TRACE_ID} />,
+      <IpStitchDetailPage stitchId={SEED_STITCH.id} initialTraceId={SEED_TRACE_ID} />,
     );
 
-    const resetBtn = await screen.findByRole('button', { name: /Reset to Blueprint/i });
+    const resetBtn = await screen.findByRole('button', { name: /Reset Overlay/i });
     await user.click(resetBtn);
 
     await waitFor(() => {
-      expect(screen.queryByRole('button', { name: /Reset to Blueprint/i })).toBeNull();
+      expect(screen.queryByRole('button', { name: /Reset Overlay/i })).toBeNull();
     });
-    expect(screen.getByRole('button', { name: /View All Executions/i })).toBeTruthy();
-  });
-
-  it('keeps the correct expanded record attached by stable row ID when filtering RecordsTable', async () => {
-    const user = userEvent.setup();
-    const recOne = {
-      ...SEED_TRACE.normalizedRecords[0]!,
-      id: 'norm_row_alpha',
-      sourceId: 'INV-ALPHA',
-      canonicalData: { invoiceNumber: 'INV-ALPHA', total: 100, currency: 'USD' },
-    };
-    const recTwo = {
-      ...SEED_TRACE.normalizedRecords[0]!,
-      id: 'norm_row_beta',
-      sourceId: 'INV-BETA',
-      canonicalData: { invoiceNumber: 'INV-BETA', total: 200, currency: 'USD' },
-    };
-
-    renderInteractive(<RecordsTable records={[recOne, recTwo]} entityName="Invoices" />);
-
-    await user.click(screen.getByRole('button', { name: /Show details for INV-BETA/i }));
-    expect(screen.getByRole('button', { name: /Hide details for INV-BETA/i })).toBeTruthy();
-
-    const searchInput = screen.getByLabelText(/Search invoices/i);
-    await user.type(searchInput, 'INV-BETA');
-
-    expect(screen.getByRole('button', { name: /Hide details for INV-BETA/i })).toBeTruthy();
-    expect(screen.getAllByText(/INV-BETA/i).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: /View Executions/i })).toBeTruthy();
   });
 });

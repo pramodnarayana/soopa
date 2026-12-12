@@ -10,6 +10,7 @@ from typing import Protocol, Self, TypeVar
 from ip.engine.domain.dispatch.enums import FailureDisposition
 from ip.engine.domain.exceptions import IpError, IpErrorCode, Result
 from ip.solutions.connectors.sandbox.universal.dto import SimulatorEntityDTO
+from ip.solutions.connectors.sandbox.universal.presets import SimulatorCanonicalPresetDTO
 from ip.solutions.connectors.sandbox.universal.strategies import (
     CadenceState,
     ExtractionQuery,
@@ -167,6 +168,10 @@ class SimulatorApiProviderPort(Protocol[TSession_contra]):
 
     def get_entity_reader(self, global_session: TSession_contra) -> SimulatorEntityReaderPort:
         """Creates a request-scoped `SimulatorEntityReaderPort` bound to `global_session`."""
+        ...
+
+    def list_canonical_presets(self) -> tuple[SimulatorCanonicalPresetDTO, ...]:
+        """Returns predefined normalized entity presets registered by the Solution composition root."""
         ...
 
 

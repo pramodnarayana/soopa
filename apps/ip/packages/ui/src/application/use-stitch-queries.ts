@@ -6,12 +6,15 @@ import {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { StitchRunStatus } from '../domain/enums';
 import type {
-  HandlerSpecSummary,
+  BlueprintSummary,
+  ListBlueprintsFilter,
+  ListStitchesFilter,
   ListStitchRunsFilter,
+  ListTenantHubEntitiesFilter,
   RegisterStitchInput,
   Stitch,
-  StitchDefinition,
   StitchRun,
+  TenantHubEntity,
   TriggerStitchEventInput,
   UpdateStitchInput,
 } from '../domain/stitch';
@@ -30,70 +33,68 @@ export function isNonTerminalRunStatus(status: string): boolean {
   );
 }
 
-export function useHandlersQuery(
+export function useBlueprintsQuery(
+  filter?: ListBlueprintsFilter,
   enabled = true,
-): PlatformResultQueryView<readonly HandlerSpecSummary[]> {
+): PlatformResultQueryView<readonly BlueprintSummary[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
-    queryKey: ipQueryKeys.stitches.handlers(tenantId),
-    queryFn: ({ signal }) => repositories.stitches.listHandlers(tenantId, signal),
+    queryKey: ipQueryKeys.stitches.blueprints(tenantId, filter),
+    queryFn: ({ signal }) => repositories.stitches.listBlueprints(tenantId, filter, signal),
     enabled: Boolean(tenantId) && enabled,
     staleTime: 60_000,
   });
   return projectPlatformResultQuery(query);
 }
 
-export function useHandlerQuery(handlerId: string): PlatformResultQueryView<HandlerSpecSummary> {
+export function useBlueprintQuery(
+  blueprintId: string,
+  enabled = true,
+): PlatformResultQueryView<BlueprintSummary> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
-    queryKey: ipQueryKeys.stitches.handler(tenantId, handlerId),
-    queryFn: ({ signal }) => repositories.stitches.getHandler(tenantId, handlerId, signal),
-    enabled: Boolean(tenantId && handlerId),
-  });
-  return projectPlatformResultQuery(query);
-}
-
-export function useStitchDefinitionsQuery(): PlatformResultQueryView<readonly StitchDefinition[]> {
-  const { tenantId, repositories } = useIpWorkspace();
-  const query = useQuery({
-    queryKey: ipQueryKeys.stitches.definitions(tenantId),
-    queryFn: ({ signal }) => repositories.stitches.listDefinitions(tenantId, signal),
-    enabled: Boolean(tenantId),
+    queryKey: ipQueryKeys.stitches.blueprint(tenantId, blueprintId),
+    queryFn: ({ signal }) => repositories.stitches.getBlueprint(tenantId, blueprintId, signal),
+    enabled: Boolean(tenantId && blueprintId) && enabled,
     staleTime: 60_000,
   });
   return projectPlatformResultQuery(query);
 }
 
-export function useStitchDefinitionQuery(
-  workflowId: string,
-  version?: number,
-): PlatformResultQueryView<StitchDefinition> {
+export function useTenantHubEntitiesQuery(
+  filter?: ListTenantHubEntitiesFilter,
+  enabled = true,
+): PlatformResultQueryView<readonly TenantHubEntity[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
-    queryKey: ipQueryKeys.stitches.definition(tenantId, workflowId, version),
-    queryFn: ({ signal }) =>
-      repositories.stitches.getDefinition(tenantId, workflowId, version, signal),
-    enabled: Boolean(tenantId && workflowId),
-  });
-  return projectPlatformResultQuery(query);
-}
-
-export function useStitchesQuery(enabled = true): PlatformResultQueryView<readonly Stitch[]> {
-  const { tenantId, repositories } = useIpWorkspace();
-  const query = useQuery({
-    queryKey: ipQueryKeys.stitches.list(tenantId),
-    queryFn: ({ signal }) => repositories.stitches.listStitches(tenantId, signal),
+    queryKey: ipQueryKeys.stitches.hubEntities(tenantId, filter),
+    queryFn: ({ signal }) => repositories.stitches.listTenantHubEntities(tenantId, filter, signal),
     enabled: Boolean(tenantId) && enabled,
   });
   return projectPlatformResultQuery(query);
 }
 
-export function useStitchQuery(stitchId: string): PlatformResultQueryView<Stitch> {
+export function useStitchesQuery(
+  filterOrEnabled?: ListStitchesFilter | boolean,
+  enabledArg = true,
+): PlatformResultQueryView<readonly Stitch[]> {
+  const { tenantId, repositories } = useIpWorkspace();
+  const filter = typeof filterOrEnabled === 'object' ? filterOrEnabled : undefined;
+  const enabled = typeof filterOrEnabled === 'boolean' ? filterOrEnabled : enabledArg;
+  const query = useQuery({
+    queryKey: ipQueryKeys.stitches.list(tenantId, filter),
+    queryFn: ({ signal }) => repositories.stitches.listStitches(tenantId, filter, signal),
+    enabled: Boolean(tenantId) && enabled,
+  });
+  return projectPlatformResultQuery(query);
+}
+
+export function useStitchQuery(stitchId: string, enabled = true): PlatformResultQueryView<Stitch> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.stitches.detail(tenantId, stitchId),
     queryFn: ({ signal }) => repositories.stitches.getStitch(tenantId, stitchId, signal),
-    enabled: Boolean(tenantId && stitchId),
+    enabled: Boolean(tenantId && stitchId) && enabled,
   });
   return projectPlatformResultQuery(query);
 }
@@ -142,11 +143,11 @@ export function useRegisterStitchMutation() {
     onSuccess: (res, variables) => {
       if (
         recordPlatformMutationOutcome(logger, 'ip_stitch.register', res, {
-          workflow_id: variables.workflowId,
-          canonical_event_type: variables.canonicalEventType,
+          blueprint_id: variables.blueprintId,
+          status: variables.status,
         })
       ) {
-        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.list(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.listAll(tenantId) });
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
       }
     },
@@ -162,6 +163,7 @@ export function useDispatchStitchEventMutation() {
     onSuccess: (res, variables) => {
       if (
         recordPlatformMutationOutcome(logger, 'ip_stitch.dispatch_event', res, {
+          stitch_id: variables.stitchId,
           canonical_event_type: variables.canonicalEventType,
           correlation_id: variables.correlationId,
         })
@@ -183,32 +185,10 @@ export function useUpdateStitchMutation() {
       if (
         recordPlatformMutationOutcome(logger, 'ip_stitch.update', res, {
           stitch_id: variables.stitchId,
+          status: variables.input.status,
         })
       ) {
-        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.list(tenantId) });
-        void queryClient.invalidateQueries({
-          queryKey: ipQueryKeys.stitches.detail(tenantId, variables.stitchId),
-        });
-        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
-      }
-    },
-  });
-}
-
-export function useToggleStitchStateMutation() {
-  const { tenantId, repositories, logger } = useIpWorkspace();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({ stitchId, isActive }: { stitchId: string; isActive: boolean }) =>
-      repositories.stitches.toggleStitchState(tenantId, stitchId, isActive),
-    onSuccess: (res, variables) => {
-      if (
-        recordPlatformMutationOutcome(logger, 'ip_stitch.toggle_state', res, {
-          stitch_id: variables.stitchId,
-          is_active: variables.isActive,
-        })
-      ) {
-        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.list(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.listAll(tenantId) });
         void queryClient.invalidateQueries({
           queryKey: ipQueryKeys.stitches.detail(tenantId, variables.stitchId),
         });
@@ -229,7 +209,7 @@ export function useDeleteStitchMutation() {
           stitch_id: stitchId,
         })
       ) {
-        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.list(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.listAll(tenantId) });
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
       }
     },

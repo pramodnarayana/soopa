@@ -17,6 +17,11 @@ class CanonicalWriterPort(Protocol):
         """Canonical domain entity type handled by this writer (e.g. 'domain.entity_type')."""
         ...
 
+    @property
+    def id_prefix(self) -> str:
+        """Unique ID prefix owned exclusively by this canonical entity for O(1) prefix routing."""
+        ...
+
     async def upsert(
         self,
         uow: IpDataPlaneUnitOfWorkPort,
@@ -34,8 +39,9 @@ class CanonicalWriterPort(Protocol):
         parent_trace_id: str | None = None,
         original_trace_id: str | None = None,
         replay_count: int = 0,
-    ) -> None:
-        """Upsert a canonical domain entity instance."""
+        canonical_id: str | None = None,
+    ) -> str:
+        """Upsert a canonical domain entity instance and return its persisted canonical record ID."""
         ...
 
     async def soft_delete(

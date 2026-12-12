@@ -12,6 +12,7 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -37,14 +38,27 @@ class MdmMeterReadingRecord(IpTenantBase):
         Index("idx_mdm_readings_sp", "tenant_id", "service_point_id"),
         Index("idx_mdm_readings_trace", "tenant_id", "trace_id"),
         Index("idx_mdm_readings_source", "tenant_id", "source_connection_id", "source_id"),
+        Index(
+            "idx_mdm_readings_tenant_recorded",
+            "tenant_id",
+            text("recorded_at DESC"),
+            "id",
+        ),
+        Index(
+            "idx_mdm_readings_conn_recorded",
+            "tenant_id",
+            "source_connection_id",
+            text("recorded_at DESC"),
+            "id",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    parent_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    original_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    original_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     replay_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_replica_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -79,14 +93,22 @@ class MdmServicePointRecord(IpTenantBase):
         ),
         Index("idx_mdm_sp_meter", "tenant_id", "meter_serial_number"),
         Index("idx_mdm_sp_trace", "tenant_id", "trace_id"),
+        Index("idx_mdm_sp_tenant_updated", "tenant_id", text("updated_at DESC"), "id"),
+        Index(
+            "idx_mdm_sp_conn_updated",
+            "tenant_id",
+            "source_connection_id",
+            text("updated_at DESC"),
+            "id",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    parent_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    original_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    original_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     replay_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_replica_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -121,14 +143,27 @@ class MdmBillingReadingRecord(IpTenantBase):
         Index("idx_mdm_billing_sp", "tenant_id", "service_point_id"),
         Index("idx_mdm_billing_trace", "tenant_id", "trace_id"),
         Index("idx_mdm_billing_reading_id", "tenant_id", "reading_id"),
+        Index(
+            "idx_mdm_billing_tenant_recorded",
+            "tenant_id",
+            text("recorded_at DESC"),
+            "id",
+        ),
+        Index(
+            "idx_mdm_billing_conn_recorded",
+            "tenant_id",
+            "source_connection_id",
+            text("recorded_at DESC"),
+            "id",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    parent_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    original_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    original_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     replay_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
     source_replica_id: Mapped[str] = mapped_column(String(64), nullable=False)

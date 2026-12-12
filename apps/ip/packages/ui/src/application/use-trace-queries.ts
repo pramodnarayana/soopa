@@ -3,7 +3,7 @@ import {
   projectPlatformResultQuery,
   recordPlatformMutationOutcome,
 } from '@soopa/ui';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { JsonRecord, ReplayStageValue } from '../domain/enums';
 import type { IpTrace, IpTraceLineageItem, ListRecentTracesFilter } from '../domain/trace';
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
@@ -40,7 +40,7 @@ export function useSearchTracesByCorrelationQuery(
 
 export function useIpTraceQuery(
   traceId: string,
-  hydratePayloads = true,
+  hydratePayloads = false,
   enabled = true,
 ): PlatformResultQueryView<IpTrace> {
   const { tenantId, repositories } = useIpWorkspace();
@@ -49,18 +49,23 @@ export function useIpTraceQuery(
     queryFn: ({ signal }) =>
       repositories.traces.getTrace(tenantId, traceId, hydratePayloads, signal),
     enabled: Boolean(tenantId && traceId) && enabled,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === tenantId && previousQuery?.queryKey[5] === traceId
+        ? keepPreviousData(previousData)
+        : undefined,
   });
   return projectPlatformResultQuery(query);
 }
 
 export function useIpTraceLineageQuery(
   traceId: string,
+  enabled = true,
 ): PlatformResultQueryView<readonly IpTraceLineageItem[]> {
   const { tenantId, repositories } = useIpWorkspace();
   const query = useQuery({
     queryKey: ipQueryKeys.traces.lineage(tenantId, traceId),
     queryFn: ({ signal }) => repositories.traces.getTraceLineage(tenantId, traceId, signal),
-    enabled: Boolean(tenantId && traceId),
+    enabled: Boolean(tenantId && traceId) && enabled,
   });
   return projectPlatformResultQuery(query);
 }
@@ -79,7 +84,9 @@ export function useReplayTransactionMutation() {
         })
       ) {
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.traces.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.records.all(tenantId) });
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.runsAll(tenantId) });
       }
     },
   });
@@ -93,12 +100,14 @@ export function useModifyAndReplayMutation() {
       traceId: string;
       stage: ReplayStageValue;
       modifiedPayload: JsonRecord;
+      targetRecordId?: string;
     }) =>
       repositories.traces.modifyAndReplayTransaction(
         tenantId,
         params.traceId,
         params.stage,
         params.modifiedPayload,
+        params.targetRecordId,
       ),
     onSuccess: (res, variables) => {
       if (
@@ -108,7 +117,9 @@ export function useModifyAndReplayMutation() {
         })
       ) {
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.traces.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.records.all(tenantId) });
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.runsAll(tenantId) });
       }
     },
   });
@@ -128,7 +139,9 @@ export function useBulkReplayMutation() {
         })
       ) {
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.traces.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.records.all(tenantId) });
         void queryClient.invalidateQueries({ queryKey: ipQueryKeys.dashboard.all(tenantId) });
+        void queryClient.invalidateQueries({ queryKey: ipQueryKeys.stitches.runsAll(tenantId) });
       }
     },
   });

@@ -10,6 +10,7 @@ import type {
 export interface ListNormalizedRecordsFilter {
   readonly connectionId?: string;
   readonly canonicalType?: string;
+  readonly traceId?: string;
   readonly limit?: number;
   readonly offset?: number;
 }
@@ -47,6 +48,19 @@ export interface ListOutboundRecordsFilter {
 }
 
 export interface RecordRepositoryPort {
+  getNormalizedRecord(
+    tenantId: string,
+    recordId: string,
+    canonicalType?: string,
+    signal?: AbortSignal,
+  ): Promise<Result<NormalizedRecord, ApiProblem>>;
+
+  getReplicaRecord(
+    tenantId: string,
+    recordId: string,
+    signal?: AbortSignal,
+  ): Promise<Result<ReplicaRecord, ApiProblem>>;
+
   listNormalizedRecords(
     tenantId: string,
     filter?: ListNormalizedRecordsFilter,

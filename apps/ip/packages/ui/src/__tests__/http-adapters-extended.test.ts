@@ -589,59 +589,61 @@ describe('HTTP repository error branches mapper edge cases', () => {
 
     const stitchDomain = mapStitchFromWire({
       id: 'stc_1',
+      tenant_id: 'ten_01',
+      blueprint_id: 'wf_fallback',
+      blueprint_version: 1,
+      canonical_event_type: 'canonical.sensor.v1',
+      status: 'ACTIVE',
+      is_active: true,
       name: '',
       description: '',
-      target_connection_id: 'ip_conn_1',
+      bindings: { destination: ['ip_conn_1'] },
+      source_connection_entity_id: null,
+      source_canonical_type: null,
       mapping_spec_id: null,
-      tenant_id: 'ten_01',
-      target_workflow_id: 'wf_fallback',
-      canonical_event_type: 'canonical.sensor.v1',
       condition: { field: 'region', op: 'EQ', value: 'us' },
+      config: {},
       idempotency_key_field: '',
-      concurrency_key_field: '',
-      is_active: true,
-      linked_stitch_id: null,
+      concurrency_key_field: null,
     });
-    expect(stitchDomain.workflowId).toBe('wf_fallback');
-    expect(stitchDomain.targetConnectionId).toBe('ip_conn_1');
+    expect(stitchDomain.blueprintId).toBe('wf_fallback');
+    expect(stitchDomain.bindings).toEqual({ destination: ['ip_conn_1'] });
     expect(stitchDomain.condition).toEqual({ field: 'region', op: 'EQ', value: 'us' });
 
     expect(
       mapRegisterStitchToWire({
-        workflowId: 'wf_1',
-        targetConnectionId: 'ip_conn_1',
-        canonicalEventType: 'canonical.sensor.v1',
-        idempotencyKeyField: 'id',
-        isActive: true,
+        blueprintId: 'wf_1',
+        bindings: { destination: ['ip_conn_1'] },
+        status: 'ACTIVE',
       }),
     ).toMatchObject({
-      stitch_id: null,
-      target_connection_id: 'ip_conn_1',
+      blueprint_id: 'wf_1',
+      bindings: { destination: ['ip_conn_1'] },
       mapping_spec_id: null,
-      concurrency_key_field: '',
+      status: 'ACTIVE',
     });
     expect(
       mapTriggerStitchEventToWire({
-        canonicalEventType: 'canonical.sensor.v1',
+        stitchId: 'stc_1',
         payload: { id: '1' },
       }),
-    ).toMatchObject({ event_id: null, trace_id: null, correlation_id: null });
+    ).toMatchObject({ stitch_id: 'stc_1', event_id: null, trace_id: null, correlation_id: null });
     expect(
       mapUpdateStitchToWire({
         name: 'n',
         description: 'd',
-        targetConnectionId: 'ip_conn_2',
+        bindings: { destination: ['ip_conn_2'] },
         mappingSpecId: 'm',
         condition: { field: 'region', op: 'EQ', value: 'us' },
-        isActive: false,
+        status: 'PAUSED',
       }),
     ).toEqual({
       name: 'n',
       description: 'd',
-      target_connection_id: 'ip_conn_2',
+      bindings: { destination: ['ip_conn_2'] },
       mapping_spec_id: 'm',
       condition: { field: 'region', op: 'EQ', value: 'us' },
-      is_active: false,
+      status: 'PAUSED',
     });
     expect(mapUpdateStitchToWire({})).toEqual({});
 

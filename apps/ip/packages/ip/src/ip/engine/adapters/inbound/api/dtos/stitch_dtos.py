@@ -1,88 +1,165 @@
-"""Pydantic HTTP request and response DTOs for Layer-4 Stitch definitions, stitches, and runs."""
+"""Pydantic HTTP request and response DTOs for Workflow Blueprints, Hub Entities, Stitches, and Runs."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
-from seedwork.domain.types import JsonDict
+from ip.engine.domain.stitch.stitch import StitchStatus
+from pydantic import BaseModel, ConfigDict, Field
+from seedwork.domain.types import JsonDict, JsonValue
 
 
-class HandlerHttpResponse(BaseModel):
-    """HTTP response DTO representing a registered Hub-and-Spoke integration handler."""
+class BlueprintEventRouteHttpResponse(BaseModel):
+    """HTTP response DTO describing one event route owned by a Blueprint."""
+
+    canonical_event_type: str
+    target_handler_id: str
+    idempotency_key_field: str = ""
+    concurrency_key_field: str = ""
+
+
+class ConnectionSlotHttpResponse(BaseModel):
+    """HTTP response DTO describing a Blueprint connection slot."""
+
+    key: str
+    label: str
+    description: str = ""
+    role: str
+    cardinality: str
+    required: bool
+    allowed_app_ids: list[str] = Field(default_factory=list)
+    allowed_categories: list[str] = Field(default_factory=list)
+
+
+class BlueprintConfigFieldHttpResponse(BaseModel):
+    """HTTP response DTO describing a typed Blueprint configuration field."""
+
+    key: str
+    label: str
+    field_type: str
+    description: str = ""
+    required: bool = False
+    default: JsonValue = None
+    enum_values: list[str] = Field(default_factory=list)
+    min_value: int | None = None
+    max_value: int | None = None
+
+
+class BlueprintStepHttpResponse(BaseModel):
+    """HTTP response DTO describing a logical execution step in a Blueprint."""
+
+    step_id: str
+    label: str
+    handler_id: str
+    description: str = ""
+
+
+class BlueprintHttpResponse(BaseModel):
+    """HTTP response DTO representing a PUBLIC Workflow Blueprint manifest."""
 
     id: str
     name: str
     description: str = ""
-    priority: str
-    timeout_seconds: int
+    category: str
+    visibility: str
+    processing_lane: str
+    trigger_mode: str
+    event_routes: list[BlueprintEventRouteHttpResponse] = Field(default_factory=list)
+    connection_slots: list[ConnectionSlotHttpResponse] = Field(default_factory=list)
+    supports_mapping_spec: bool = False
+    mapping_target_slot_key: str | None = None
+    supports_filter_condition: bool = True
+    config_fields: list[BlueprintConfigFieldHttpResponse] = Field(default_factory=list)
+    steps: list[BlueprintStepHttpResponse] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
+    version: int = 1
 
 
-class StitchNodeHttpResponse(BaseModel):
-    """HTTP response DTO representing a static node in a Stitch WorkflowDefinition DAG."""
+class TenantHubEntityFieldHttpResponse(BaseModel):
+    """HTTP response DTO describing a schema field on a subscribed Hub Entity."""
 
-    node_key: str
-    kind: str
-    step_type: str
-    parents: list[str] = Field(default_factory=list)
-    edge_condition: str
-    effect_policy: str
-    wait_event_key: str | None = None
-    queue_name: str
-    boundary: str | None = None
-    track: int = 0
+    name: str
+    data_type: str = "string"
+    nullable: bool = True
+    description: str | None = None
 
 
-class StitchDefinitionHttpResponse(BaseModel):
-    """HTTP response DTO representing a registered Stitch WorkflowDefinition DAG."""
+class TenantHubEntityHttpResponse(BaseModel):
+    """HTTP response DTO describing a tenant's subscribed Hub Entity or Replica stream."""
 
-    workflow_id: str
-    version: int
-    default_priority: str
-    description: str
-    nodes: list[StitchNodeHttpResponse] = Field(default_factory=list)
+    entity_id: str
+    connection_id: str
+    connection_name: str
+    app_id: str
+    stream_name: str
+    canonical_entity_type: str | None = None
+    is_canonical: bool = False
+    event_type: str
+    is_enabled: bool = True
+    fields: list[TenantHubEntityFieldHttpResponse] = Field(default_factory=list)
 
 
 class RegisterStitchHttpRequest(BaseModel):
-    """HTTP request DTO to register or update a Stitch for a tenant."""
+    """HTTP request DTO to create a tenant Stitch activation from a PUBLIC Blueprint."""
 
-    stitch_id: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    blueprint_id: str = Field(..., min_length=1)
     name: str = Field(default="", max_length=255)
     description: str = Field(default="")
-    target_connection_id: str | None = None
+    bindings: dict[str, list[str]] = Field(default_factory=dict)
+    source_connection_entity_id: str | None = None
     mapping_spec_id: str | None = None
-    canonical_event_type: str = Field(..., min_length=1)
-    target_workflow_id: str = Field(..., min_length=1)
-    idempotency_key_field: str = ""
-    concurrency_key_field: str | None = None
     condition: JsonDict | None = None
-    is_active: bool = True
-    linked_stitch_id: str | None = None
+    config: JsonDict = Field(default_factory=dict)
+    status: StitchStatus = StitchStatus.ACTIVE
+
+
+class UpdateStitchHttpRequest(BaseModel):
+    """HTTP request DTO to update mutable properties of an existing Stitch in place."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    blueprint_id: str | None = None
+    name: str | None = Field(default=None, max_length=255)
+    description: str | None = None
+    bindings: dict[str, list[str]] | None = None
+    source_connection_entity_id: str | None = None
+    mapping_spec_id: str | None = None
+    condition: JsonDict | None = None
+    config: JsonDict | None = None
+    status: StitchStatus | None = None
 
 
 class StitchHttpResponse(BaseModel):
-    """HTTP response DTO representing a Stitch."""
+    """HTTP response DTO representing a tenant Stitch activation."""
 
     id: str
     tenant_id: str
+    blueprint_id: str
+    blueprint_version: int = 1
     canonical_event_type: str
-    target_workflow_id: str
+    status: StitchStatus
+    is_active: bool
     name: str = ""
     description: str = ""
-    target_connection_id: str | None = None
+    bindings: dict[str, list[str]] = Field(default_factory=dict)
+    source_connection_entity_id: str | None = None
+    source_canonical_type: str | None = None
     mapping_spec_id: str | None = None
     condition: JsonDict | None = None
+    config: JsonDict = Field(default_factory=dict)
     idempotency_key_field: str = ""
     concurrency_key_field: str = ""
-    is_active: bool
-    linked_stitch_id: str | None = None
 
 
 class TriggerStitchEventHttpRequest(BaseModel):
-    """HTTP request DTO to dispatch a canonical event to matching Stitches on the tenant shard."""
+    """HTTP request DTO to dispatch a diagnostic event to a specific Stitch or event type."""
 
-    canonical_event_type: str = Field(..., min_length=1)
+    model_config = ConfigDict(extra="forbid")
+
+    stitch_id: str | None = None
+    canonical_event_type: str | None = None
     payload: JsonDict
     event_id: str | None = None
     trace_id: str | None = None
@@ -90,7 +167,7 @@ class TriggerStitchEventHttpRequest(BaseModel):
 
 
 class TriggerStitchEventHttpResponse(BaseModel):
-    """HTTP response DTO returned after dispatching a canonical event to Stitches."""
+    """HTTP response DTO returned after dispatching an event to Stitches."""
 
     started_run_ids: list[str] = Field(default_factory=list)
     deduplicated_run_ids: list[str] = Field(default_factory=list)
@@ -120,6 +197,7 @@ class StitchRunHttpResponse(BaseModel):
     tenant_id: str
     workflow_id: str
     workflow_version: int
+    stitch_id: str | None = None
     status: str
     priority: str
     concurrency_key: str | None = None
@@ -134,32 +212,18 @@ class StitchRunHttpResponse(BaseModel):
     steps: list[StitchStepRunHttpResponse] = Field(default_factory=list)
 
 
-class UpdateStitchHttpRequest(BaseModel):
-    """HTTP request DTO to update mutable properties of an existing Stitch."""
-
-    name: str | None = None
-    description: str | None = None
-    target_connection_id: str | None = None
-    mapping_spec_id: str | None = None
-    condition: JsonDict | None = None
-    is_active: bool | None = None
-
-
-class ToggleStitchStateHttpRequest(BaseModel):
-    """HTTP request DTO to explicitly set the activation state of a Stitch."""
-
-    is_active: bool
-
-
 __all__ = [
-    "HandlerHttpResponse",
+    "BlueprintConfigFieldHttpResponse",
+    "BlueprintEventRouteHttpResponse",
+    "BlueprintHttpResponse",
+    "BlueprintStepHttpResponse",
+    "ConnectionSlotHttpResponse",
     "RegisterStitchHttpRequest",
-    "StitchDefinitionHttpResponse",
     "StitchHttpResponse",
-    "StitchNodeHttpResponse",
     "StitchRunHttpResponse",
     "StitchStepRunHttpResponse",
-    "ToggleStitchStateHttpRequest",
+    "TenantHubEntityFieldHttpResponse",
+    "TenantHubEntityHttpResponse",
     "TriggerStitchEventHttpRequest",
     "TriggerStitchEventHttpResponse",
     "UpdateStitchHttpRequest",

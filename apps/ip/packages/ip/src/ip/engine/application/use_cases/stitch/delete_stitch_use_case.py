@@ -1,4 +1,4 @@
-"""Use case for deleting a Stitch from the Control Plane."""
+"""Use case for permanently deleting a tenant-owned Stitch from Control Plane PostgreSQL."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import structlog
 
 from ip.engine.domain.exceptions import IpError, Result, StitchNotFoundError
-from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchCatalogRegistryPort
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -15,22 +14,16 @@ logger = structlog.get_logger(__name__)
 
 @dataclass(frozen=True)
 class DeleteStitchCommand:
-    """Command to permanently delete a Stitch and unregister it from runtime dispatch."""
+    """Command to permanently delete a tenant Stitch activation."""
 
     tenant_id: str
     stitch_id: str
 
 
 class DeleteStitchUseCase:
-    """Permanently deletes a Stitch from the Control Plane and unregisters it from memory."""
+    """Permanently deletes a Stitch from Control Plane PostgreSQL and emits its DELETE changelog."""
 
-    def __init__(
-        self,
-        *,
-        stitch_catalog: StitchCatalogRegistryPort,
-        uow: IpControlPlaneUnitOfWorkPort | None = None,
-    ) -> None:
-        self._stitch_catalog = stitch_catalog
+    def __init__(self, *, uow: IpControlPlaneUnitOfWorkPort) -> None:
         self._uow = uow
 
     async def execute(self, command: DeleteStitchCommand) -> Result[None, IpError]:
@@ -40,36 +33,19 @@ class DeleteStitchUseCase:
         )
         bound.info("delete_stitch.received")
 
-        deleted = False
-        if self._uow is not None:
-            async with self._uow:
-                existing = await self._uow.stitches.get_by_id(
-                    tenant_id=command.tenant_id,
-                    stitch_id=command.stitch_id,
-                )
-                if existing is not None:
-                    existing.mark_deleted()
-                    await self._uow.stitches.delete(
-                        tenant_id=command.tenant_id,
-                        stitch_id=command.stitch_id,
-                    )
-                    await self._uow.commit()
-                    deleted = True
-
-        in_mem = self._stitch_catalog.get_stitch(
-            tenant_id=command.tenant_id,
-            stitch_id=command.stitch_id,
-        )
-        if in_mem is not None:
-            self._stitch_catalog.unregister_stitch(
+        async with self._uow:
+            existing = await self._uow.stitches.get_by_id(
                 tenant_id=command.tenant_id,
                 stitch_id=command.stitch_id,
             )
-            deleted = True
+            if existing is None:
+                bound.error("delete_stitch.not_found")
+                await self._uow.rollback()
+                return Result.err(StitchNotFoundError.for_id(command.stitch_id))
 
-        if not deleted:
-            bound.error("delete_stitch.not_found")
-            return Result.err(StitchNotFoundError.for_id(command.stitch_id))
+            existing.mark_deleted()
+            await self._uow.stitches.delete(existing)
+            await self._uow.commit()
 
         bound.info("delete_stitch.completed", stitch_id=command.stitch_id)
         return Result.ok(None)

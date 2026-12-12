@@ -8,12 +8,14 @@ from datetime import UTC, datetime
 import structlog
 from seedwork.domain.types import JsonDict
 
-from ip.engine.domain.constants import IP_MAPPING_SPEC_ID_PAYLOAD_KEY
 from ip.engine.domain.exceptions import IpError, Result
 from ip.engine.domain.stitch.routing_decision import (
     StitchRoutingDecision,
     StitchRoutingOutcome,
 )
+from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.ports.outbound.handler_ports import BoundConnection, StitchBindingsView
+from ip.engine.ports.outbound.runtime_config_registry_port import IpRuntimeConfigRegistryPort
 from ip.engine.ports.outbound.stitch_catalog_registry_port import (
     StitchCatalogRegistryPort,
 )
@@ -38,8 +40,10 @@ class DispatchCanonicalEventToStitchesCommand:
     payload: JsonDict
     trace_id: str
     correlation_id: str | None = None
+    target_stitch_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
+    replay_count: int = 0
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -63,26 +67,56 @@ class DispatchCanonicalEventToStitchesUseCase:
         stitch_catalog: StitchCatalogRegistryPort,
         orchestrator: WorkflowOrchestratorPort,
         routing_decision_repo: StitchRoutingDecisionRepositoryPort | None = None,
+        runtime_config_registry: IpRuntimeConfigRegistryPort | None = None,
     ) -> None:
         self._stitch_catalog = stitch_catalog
         self._orchestrator = orchestrator
         self._routing_decision_repo = routing_decision_repo
+        self._runtime_config_registry = runtime_config_registry
+
+    def _build_bindings_view(self, tenant_id: str, stitch: Stitch) -> StitchBindingsView:
+        hydrated_bindings: dict[str, tuple[BoundConnection, ...]] = {}
+        for slot_key, conn_ids in sorted(stitch.bindings.items()):
+            slot_conns: list[BoundConnection] = []
+            for conn_id in conn_ids:
+                app_id = ""
+                if self._runtime_config_registry is not None:
+                    conn_meta = self._runtime_config_registry.get_connection(
+                        tenant_id=tenant_id,
+                        connection_id=conn_id,
+                    )
+                    if conn_meta is not None:
+                        app_id = conn_meta.app_id
+                slot_conns.append(BoundConnection(connection_id=conn_id, app_id=app_id))
+            if slot_conns:
+                hydrated_bindings[slot_key] = tuple(slot_conns)
+        return StitchBindingsView(
+            stitch_id=stitch.id,
+            blueprint_id=stitch.blueprint_id,
+            bindings=hydrated_bindings,
+            config=dict(stitch.config),
+            mapping_spec_id=stitch.mapping_spec_id,
+            source_connection_entity_id=stitch.source_connection_entity_id,
+            source_canonical_type=stitch.source_canonical_type,
+        )
 
     async def execute(
         self, command: DispatchCanonicalEventToStitchesCommand
     ) -> Result[DispatchCanonicalEventResultDTO, IpError]:
-        stitches = tuple(
-            self._stitch_catalog.list_stitches_for_event(
+        matched_routes = tuple(
+            (stitch, route)
+            for stitch, route in self._stitch_catalog.list_stitch_routes_for_event(
                 tenant_id=command.tenant_id,
                 canonical_event_type=command.canonical_event_type,
             )
+            if not command.target_stitch_id or stitch.id == command.target_stitch_id
         )
         started_run_ids: list[str] = []
         deduplicated_run_ids: list[str] = []
         filtered_stitch_ids: list[str] = []
         failed_stitch_ids: list[str] = []
 
-        for stitch in stitches:
+        for stitch, route in matched_routes:
             if not stitch.is_active:
                 continue
 
@@ -107,34 +141,38 @@ class DispatchCanonicalEventToStitchesUseCase:
                     "stitch_event_filtered_out",
                     tenant_id=command.tenant_id,
                     stitch_id=stitch.id,
-                    target_workflow_id=stitch.target_workflow_id,
+                    blueprint_id=stitch.blueprint_id,
+                    target_handler_id=route.target_handler_id,
                     canonical_event_type=command.canonical_event_type,
                     reason=mismatch.detail,
                 )
                 continue
 
-            idempotency_key = stitch.extract_idempotency_key(command.payload, command.event_id)
+            idempotency_key = stitch.extract_idempotency_key(
+                command.payload,
+                command.event_id,
+                route=route,
+            )
             concurrency_key = (
-                stitch.extract_concurrency_key(command.payload) or command.correlation_id
+                stitch.extract_concurrency_key(command.payload, route=route)
+                or command.correlation_id
             )
-            run_input_payload: JsonDict = (
-                {**command.payload, IP_MAPPING_SPEC_ID_PAYLOAD_KEY: stitch.mapping_spec_id}
-                if stitch.mapping_spec_id
-                else command.payload
-            )
+            bindings_view = self._build_bindings_view(command.tenant_id, stitch)
             start_res = await self._orchestrator.start_run(
                 StartWorkflowRunCommand(
                     tenant_id=command.tenant_id,
-                    workflow_id=stitch.target_workflow_id,
+                    workflow_id=route.target_handler_id,
                     idempotency_key=idempotency_key,
                     concurrency_key=concurrency_key,
-                    input_payload=run_input_payload,
+                    input_payload=dict(command.payload),
                     trace_id=command.trace_id,
                     correlation_id=command.correlation_id,
                     stitch_id=stitch.id,
-                    target_connection_id=stitch.target_connection_id,
+                    target_connection_id=stitch.primary_connection_id(),
                     parent_trace_id=command.parent_trace_id,
                     original_trace_id=command.original_trace_id,
+                    replay_count=command.replay_count,
+                    context_metadata=bindings_view.to_context_metadata(),
                     deduplicate_if_exists=True,
                     now=command.now,
                 )
@@ -159,7 +197,8 @@ class DispatchCanonicalEventToStitchesUseCase:
                     "stitch_dispatch_start_run_failed",
                     tenant_id=command.tenant_id,
                     stitch_id=stitch.id,
-                    target_workflow_id=stitch.target_workflow_id,
+                    blueprint_id=stitch.blueprint_id,
+                    target_handler_id=route.target_handler_id,
                     error=start_err.message,
                 )
                 continue

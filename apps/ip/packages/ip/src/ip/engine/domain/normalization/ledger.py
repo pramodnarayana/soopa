@@ -23,7 +23,17 @@ __all__ = [
     "NormalizationLedgerEntry",
     "NormalizationRejectionEntry",
     "PendingReferenceEntry",
+    "ProducedCanonicalRef",
 ]
+
+
+@dataclass(frozen=True)
+class ProducedCanonicalRef:
+    """Structured lineage pointer linking a normalization run to its persisted canonical entity."""
+
+    canonical_type: str
+    record_id: str
+    source_id: str
 
 
 @dataclass(kw_only=True, eq=False)
@@ -36,7 +46,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
     replica_record_id: str
     replica_version: int
     normalizer_id: str
-    produced_canonical_refs: tuple[tuple[str, str], ...]
+    produced_canonical_refs: tuple[ProducedCanonicalRef, ...]
     outcome: NormalizationOutcome
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
@@ -48,7 +58,7 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
         replica_record_id: str,
         replica_version: int,
         normalizer_id: str,
-        produced_canonical_refs: tuple[tuple[str, str], ...],
+        produced_canonical_refs: tuple[ProducedCanonicalRef, ...],
         outcome: NormalizationOutcome,
         trace_id: str,
         correlation_id: str | None = None,
@@ -162,11 +172,19 @@ class NormalizationLedgerEntry(TracedAggregateRoot):
         *,
         connection_id: str,
         canonical_type: str,
+        record_id: str,
         source_id: str,
         changed_fields: tuple[str, ...] = (),
     ) -> None:
         """Records a produced canonical entity upsert and stages CanonicalRecordChangedEvent."""
-        self.produced_canonical_refs = (*self.produced_canonical_refs, (canonical_type, source_id))
+        self.produced_canonical_refs = (
+            *self.produced_canonical_refs,
+            ProducedCanonicalRef(
+                canonical_type=canonical_type,
+                record_id=record_id,
+                source_id=source_id,
+            ),
+        )
         self.add_domain_event(
             CanonicalRecordChangedEvent(
                 tenant_id=self.tenant_id,

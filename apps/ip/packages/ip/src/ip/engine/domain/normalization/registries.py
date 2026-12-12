@@ -34,8 +34,12 @@ class GenericSchemaNormalizer:
     def normalize(
         self, replica: ReplicaSnapshot, context: TransformationContext
     ) -> TransformationResult:
-        _ = context
-        resolved_type = self._canonical_type or replica.stream.strip().upper()
+        if self._canonical_type:
+            resolved_type = self._canonical_type
+        elif context.connection_entity_id and context.connection_entity_id.strip():
+            resolved_type = f"entity:{context.connection_entity_id.strip()}"
+        else:
+            resolved_type = replica.stream.strip().upper()
         return TransformationResult(
             drafts=(
                 CanonicalDraft(
@@ -89,22 +93,53 @@ class CanonicalWriterRegistry(Generic[_WriterT]):
         return self._writers.get(canonical_type)
 
 
-_ReaderT = TypeVar("_ReaderT", bound=CanonicalTypeIdentifiable)
+class CanonicalReaderIdentifiable(CanonicalTypeIdentifiable, Protocol):
+    """Protocol for a canonical reader optionally declaring a unique ID prefix."""
+
+    @property
+    def id_prefix(self) -> str | None:
+        """Optional unique ID prefix owned exclusively by this reader."""
+        return None
+
+
+_ReaderT = TypeVar("_ReaderT", bound=CanonicalReaderIdentifiable)
 
 
 class CanonicalReaderRegistry(Generic[_ReaderT]):
-    """Registry of domain canonical readers keyed by canonical_type."""
+    """Registry of domain canonical readers keyed by canonical_type and optional unique ID prefix."""
 
     def __init__(self) -> None:
         self._readers: dict[str, _ReaderT] = {}
+        self._by_prefix: dict[str, _ReaderT] = {}
 
     def register(self, reader: _ReaderT) -> None:
-        """Register a reader for a canonical_type."""
+        """Register a reader for a canonical_type and index its unique id_prefix when declared."""
+        prefix = reader.id_prefix
+        if prefix:
+            normalized_prefix = prefix.strip().rstrip("_")
+            if normalized_prefix:
+                prefix_key = f"{normalized_prefix}_"
+                existing = self._by_prefix.get(prefix_key)
+                if existing is not None and existing.canonical_type != reader.canonical_type:
+                    raise ValueError(
+                        f"Duplicate canonical reader id_prefix '{normalized_prefix}' for "
+                        f"'{reader.canonical_type}'; already owned by '{existing.canonical_type}'."
+                    )
+                self._by_prefix[prefix_key] = reader
         self._readers[reader.canonical_type] = reader
 
     def get(self, canonical_type: str) -> _ReaderT | None:
         """Retrieve a registered reader for a canonical_type."""
         return self._readers.get(canonical_type)
+
+    def get_by_record_id(self, record_id: str) -> _ReaderT | None:
+        """Resolve the single owning reader by longest matching unique record_id prefix."""
+        if not record_id or not self._by_prefix:
+            return None
+        for prefix_with_sep in sorted(self._by_prefix, key=len, reverse=True):
+            if record_id.startswith(prefix_with_sep):
+                return self._by_prefix[prefix_with_sep]
+        return None
 
     def all_readers(self) -> tuple[_ReaderT, ...]:
         """Retrieve all registered readers."""
@@ -188,6 +223,7 @@ class StreamNormalizerRegistry:
 __all__ = [
     "GENERIC_SCHEMA_NORMALIZER_ID",
     "CanonicalEntityRegistry",
+    "CanonicalReaderIdentifiable",
     "CanonicalReaderRegistry",
     "CanonicalTypeIdentifiable",
     "CanonicalWriterRegistry",

@@ -25,6 +25,14 @@ class BatchManifestRepositoryPort(Protocol):
         """Retrieves a BatchManifest by primary key scoped to tenant."""
         ...
 
+    async def get_by_trace_id(
+        self,
+        trace_id: str,
+        tenant_id: str,
+    ) -> Sequence[BatchManifest]:
+        """Retrieves BatchManifest rows associated with a trace_id."""
+        ...
+
     @abstractmethod
     async def get_by_sha256(
         self,

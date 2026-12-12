@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import threading
+import time
 from collections.abc import Coroutine, Sequence
 from datetime import timedelta
 from typing import Protocol, TypeVar
@@ -11,7 +13,7 @@ from typing import Protocol, TypeVar
 from ip.engine.ports.outbound.handler_ports import (
     BlobStorage,
     DeliveryResult,
-    GemReader,
+    GemClient,
     HandlerPortErrorCode,
     HttpClient,
     JobSpawner,
@@ -25,6 +27,40 @@ from seedwork.domain.types import JsonDict
 
 TResult = TypeVar("TResult")
 DEFAULT_BRIDGE_TIMEOUT_SECONDS = 60.0
+
+
+def _await_future_with_cancel(
+    future: concurrent.futures.Future[TResult],
+    *,
+    timeout_seconds: float,
+    cancel_event: threading.Event | None,
+) -> TResult:
+    deadline = time.monotonic() + timeout_seconds
+    poll_interval = 0.25
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            future.cancel()
+            raise RetryablePortError(
+                "Handler execution was cancelled due to timeout or lease eviction.",
+                error_code=HandlerPortErrorCode.TIMEOUT,
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            future.cancel()
+            raise RetryablePortError(
+                f"SyncPortBridge call timed out after {timeout_seconds:.1f}s.",
+                error_code=HandlerPortErrorCode.TIMEOUT,
+            )
+        slice_timeout = min(remaining, poll_interval) if cancel_event is not None else remaining
+        try:
+            return future.result(timeout=slice_timeout)
+        except TimeoutError:
+            if cancel_event is None or time.monotonic() >= deadline:
+                future.cancel()
+                raise RetryablePortError(
+                    f"SyncPortBridge call timed out after {timeout_seconds:.1f}s.",
+                    error_code=HandlerPortErrorCode.TIMEOUT,
+                ) from None
 
 
 def _run_on_loop(
@@ -58,20 +94,26 @@ def _run_on_loop(
 
     future = asyncio.run_coroutine_threadsafe(coro, loop)
     try:
-        return future.result(timeout=timeout_seconds)
-    except TimeoutError as exc:
-        future.cancel()
-        raise RetryablePortError(
-            f"SyncPortBridge call timed out after {timeout_seconds:.1f}s.",
-            error_code=HandlerPortErrorCode.TIMEOUT,
-        ) from exc
+        return _await_future_with_cancel(
+            future,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+    except RetryablePortError:
+        raise
     except Exception:
         future.cancel()
         raise
 
 
 class AsyncHttpClientPort(Protocol):
-    async def upsert(self, path: str, body: JsonDict) -> DeliveryResult: ...
+    async def upsert(
+        self,
+        path: str,
+        body: JsonDict,
+        *,
+        response_id_path: str | None = None,
+    ) -> DeliveryResult: ...
     async def send(self, request: JsonDict) -> DeliveryResult: ...
 
 
@@ -91,14 +133,27 @@ class AsyncKafkaProducerPort(Protocol):
     ) -> DeliveryResult: ...
 
 
-class AsyncGemReaderPort(Protocol):
+class AsyncGemClientPort(Protocol):
     async def get_id(
         self,
         entity: str,
         source_id: str,
         *,
         source_connection_id: str = "",
+        dest_connection_id: str = "",
     ) -> str | None: ...
+
+    async def link(
+        self,
+        entity: str,
+        source_id: str,
+        dest_id: str,
+        *,
+        source_connection_id: str = "",
+        dest_connection_id: str = "",
+        natural_key: str | None = None,
+        canonical_id: str | None = None,
+    ) -> str: ...
 
 
 class AsyncBlobStoragePort(Protocol):
@@ -173,9 +228,15 @@ class SyncHttpClientBridge(HttpClient):
         self._timeout_seconds = timeout_seconds
         self._cancel_event = cancel_event
 
-    def upsert(self, path: str, body: JsonDict) -> DeliveryResult:
+    def upsert(
+        self,
+        path: str,
+        body: JsonDict,
+        *,
+        response_id_path: str | None = None,
+    ) -> DeliveryResult:
         return _run_on_loop(
-            self._client.upsert(path, body),
+            self._client.upsert(path, body, response_id_path=response_id_path),
             self._loop,
             timeout_seconds=self._timeout_seconds,
             cancel_event=self._cancel_event,
@@ -256,16 +317,16 @@ class SyncKafkaProducerBridge(KafkaProducer):
         )
 
 
-class SyncGemReaderBridge(GemReader):
+class SyncGemClientBridge(GemClient):
     def __init__(
         self,
-        reader: AsyncGemReaderPort,
+        client: AsyncGemClientPort,
         loop: asyncio.AbstractEventLoop,
         *,
         timeout_seconds: float = DEFAULT_BRIDGE_TIMEOUT_SECONDS,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        self._reader = reader
+        self._client = client
         self._loop = loop
         self._timeout_seconds = timeout_seconds
         self._cancel_event = cancel_event
@@ -276,9 +337,41 @@ class SyncGemReaderBridge(GemReader):
         source_id: str,
         *,
         source_connection_id: str = "",
+        dest_connection_id: str = "",
     ) -> str | None:
         return _run_on_loop(
-            self._reader.get_id(entity, source_id, source_connection_id=source_connection_id),
+            self._client.get_id(
+                entity,
+                source_id,
+                source_connection_id=source_connection_id,
+                dest_connection_id=dest_connection_id,
+            ),
+            self._loop,
+            timeout_seconds=self._timeout_seconds,
+            cancel_event=self._cancel_event,
+        )
+
+    def link(
+        self,
+        entity: str,
+        source_id: str,
+        dest_id: str,
+        *,
+        source_connection_id: str = "",
+        dest_connection_id: str = "",
+        natural_key: str | None = None,
+        canonical_id: str | None = None,
+    ) -> str:
+        return _run_on_loop(
+            self._client.link(
+                entity,
+                source_id,
+                dest_id,
+                source_connection_id=source_connection_id,
+                dest_connection_id=dest_connection_id,
+                natural_key=natural_key,
+                canonical_id=canonical_id,
+            ),
             self._loop,
             timeout_seconds=self._timeout_seconds,
             cancel_event=self._cancel_event,
@@ -470,7 +563,7 @@ class SyncNotificationSenderBridge(NotificationSender):
 __all__ = [
     "DEFAULT_BRIDGE_TIMEOUT_SECONDS",
     "AsyncBlobStoragePort",
-    "AsyncGemReaderPort",
+    "AsyncGemClientPort",
     "AsyncHttpClientPort",
     "AsyncJobSpawnerPort",
     "AsyncKafkaProducerPort",
@@ -478,7 +571,7 @@ __all__ = [
     "AsyncReplicaReaderPort",
     "AsyncSftpClientPort",
     "SyncBlobStorageBridge",
-    "SyncGemReaderBridge",
+    "SyncGemClientBridge",
     "SyncHttpClientBridge",
     "SyncJobSpawnerBridge",
     "SyncKafkaProducerBridge",

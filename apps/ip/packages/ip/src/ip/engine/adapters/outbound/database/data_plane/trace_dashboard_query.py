@@ -10,16 +10,19 @@ from ip.engine.adapters.outbound.database.base_repository import TenantSqlAlchem
 from ip.engine.adapters.outbound.database.models.data_plane import (
     BatchManifestModel,
     InboundRecordModel,
+    NormalizationLedgerModel,
     NormalizationRejectionModel,
-    NormalizedRecordModel,
     OutboundRecordModel,
     QuarantineRecordModel,
     ReplicaRecordModel,
     ReplicaRejectionModel,
+    SyncRunModel,
 )
 from ip.engine.domain.dispatch.enums import OutboundDispatchStatus
 from ip.engine.domain.enums import PipelineStage
 from ip.engine.domain.intervals.enums import BatchManifestStatus
+from ip.engine.domain.normalization.enums import NormalizationOutcome
+from ip.engine.domain.replication.enums import SyncRunStatus
 from ip.engine.domain.trace.dashboard import (
     FAILED_TRACE_STATUSES,
     MAX_IP_DASHBOARD_RECENT_LIMIT,
@@ -69,6 +72,18 @@ _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _FAILED_STATUS_VALUES: tuple[str, ...] = tuple(status.value for status in FAILED_TRACE_STATUSES)
 _SUCCEEDED_STATUS_VALUES: tuple[str, ...] = tuple(
     status.value for status in SUCCEEDED_TRACE_STATUSES
+)
+_SYNC_RUN_PENDING_STATUSES: tuple[str, ...] = (
+    SyncRunStatus.PENDING.value,
+    SyncRunStatus.RUNNING.value,
+)
+_SYNC_RUN_PROCESSED_STATUSES: tuple[str, ...] = (
+    SyncRunStatus.SUCCEEDED.value,
+    SyncRunStatus.SKIPPED_ALREADY_ACTIVE.value,
+)
+_SYNC_RUN_FAILED_STATUSES: tuple[str, ...] = (
+    SyncRunStatus.FAILED.value,
+    SyncRunStatus.CANCELLED.value,
 )
 _WF_PENDING_STATUSES: tuple[str, ...] = (
     RunStatus.QUEUED.value,
@@ -146,6 +161,7 @@ def _typed_stage_select(
     original_trace_id_expr: SQLColumnExpression[str | None],
     failing_stage_expr: SQLColumnExpression[str | None],
     is_failure_expr: SQLColumnExpression[int],
+    extra_where: tuple[SQLColumnExpression[bool], ...] = (),
 ) -> Select[
     tuple[
         str,
@@ -162,23 +178,48 @@ def _typed_stage_select(
         int,
     ]
 ]:
+    subq = (
+        select(
+            cast(trace_id_col, String(128)).label("trace_id"),
+            literal(stage_rank, type_=Integer()).label("stage_rank"),
+            literal(primary_layer.value, type_=String(32)).label("primary_layer"),
+            cast(status_expr, String(32)).label("status"),
+            cast(event_ts_col, DateTime(timezone=True)).label("event_ts"),
+            cast(entity_type_col, String(128)).label("entity_type"),
+            cast(correlation_id_col, String(255)).label("correlation_id"),
+            cast(replay_count_expr, Integer()).label("replay_count"),
+            cast(parent_trace_id_expr, String(128)).label("parent_trace_id"),
+            cast(original_trace_id_expr, String(128)).label("original_trace_id"),
+            cast(failing_stage_expr, String(32)).label("failing_stage"),
+            cast(is_failure_expr, Integer()).label("is_failure"),
+        )
+        .where(
+            filter_tenant_col == tenant_id,
+            event_ts_col >= created_after,
+            event_ts_col <= created_before,
+            *extra_where,
+        )
+        .distinct(trace_id_col)
+        .order_by(
+            trace_id_col.asc(),
+            event_ts_col.desc(),
+            is_failure_expr.desc(),
+        )
+        .subquery()
+    )
     return select(
-        cast(trace_id_col, String(128)).label("trace_id"),
-        literal(stage_rank, type_=Integer()).label("stage_rank"),
-        literal(primary_layer.value, type_=String(32)).label("primary_layer"),
-        cast(status_expr, String(32)).label("status"),
-        cast(event_ts_col, DateTime(timezone=True)).label("event_ts"),
-        cast(entity_type_col, String(128)).label("entity_type"),
-        cast(correlation_id_col, String(255)).label("correlation_id"),
-        cast(replay_count_expr, Integer()).label("replay_count"),
-        cast(parent_trace_id_expr, String(128)).label("parent_trace_id"),
-        cast(original_trace_id_expr, String(128)).label("original_trace_id"),
-        cast(failing_stage_expr, String(32)).label("failing_stage"),
-        cast(is_failure_expr, Integer()).label("is_failure"),
-    ).where(
-        filter_tenant_col == tenant_id,
-        event_ts_col >= created_after,
-        event_ts_col <= created_before,
+        subq.c.trace_id,
+        subq.c.stage_rank,
+        subq.c.primary_layer,
+        subq.c.status,
+        subq.c.event_ts,
+        subq.c.entity_type,
+        subq.c.correlation_id,
+        subq.c.replay_count,
+        subq.c.parent_trace_id,
+        subq.c.original_trace_id,
+        subq.c.failing_stage,
+        subq.c.is_failure,
     )
 
 
@@ -261,7 +302,35 @@ class SqlAlchemyTraceDashboardQueryRepository(
             else_=_null_str(),
         )
 
+        sync_run_status_expr = case(
+            (SyncRunModel.status.in_(_SYNC_RUN_PENDING_STATUSES), IpTraceStatus.PENDING.value),
+            (SyncRunModel.status.in_(_SYNC_RUN_PROCESSED_STATUSES), IpTraceStatus.PROCESSED.value),
+            (SyncRunModel.status.in_(_SYNC_RUN_FAILED_STATUSES), IpTraceStatus.FAILED.value),
+            else_=IpTraceStatus.UNKNOWN.value,
+        )
+        sync_run_is_failure = case(
+            (SyncRunModel.status.in_(_SYNC_RUN_FAILED_STATUSES), 1),
+            else_=0,
+        )
+        sync_run_failing_stage = case(
+            (SyncRunModel.status.in_(_SYNC_RUN_FAILED_STATUSES), IpFailureStage.INGEST.value),
+            else_=_null_str(),
+        )
+
+        outbound_is_http_error = OutboundRecordModel.response_status_code >= _HTTP_ERROR_STATUS_MIN
+        outbound_is_dead_letter = OutboundRecordModel.status == IpTraceStatus.DEAD_LETTERED.value
+        outbound_is_failed_cond = (
+            outbound_is_dead_letter
+            | (OutboundRecordModel.status == OutboundDispatchStatus.FAILED.value)
+            | outbound_is_http_error
+        )
         outbound_status_expr = case(
+            (outbound_is_dead_letter, IpTraceStatus.DEAD_LETTERED.value),
+            (
+                OutboundRecordModel.status == OutboundDispatchStatus.FAILED.value,
+                IpTraceStatus.FAILED.value,
+            ),
+            (outbound_is_http_error, IpTraceStatus.FAILED.value),
             (
                 OutboundRecordModel.status == OutboundDispatchStatus.IN_FLIGHT.value,
                 IpTraceStatus.PENDING.value,
@@ -272,15 +341,9 @@ class SqlAlchemyTraceDashboardQueryRepository(
             ),
             else_=OutboundRecordModel.status,
         )
-        outbound_is_failure = case(
-            (OutboundRecordModel.status == OutboundDispatchStatus.FAILED.value, 1),
-            else_=0,
-        )
+        outbound_is_failure = case((outbound_is_failed_cond, 1), else_=0)
         outbound_failing_stage = case(
-            (
-                OutboundRecordModel.status == OutboundDispatchStatus.FAILED.value,
-                IpFailureStage.DISPATCH.value,
-            ),
+            (outbound_is_failed_cond, IpFailureStage.DISPATCH.value),
             else_=_null_str(),
         )
 
@@ -344,6 +407,24 @@ class SqlAlchemyTraceDashboardQueryRepository(
                 tenant_id=criteria.tenant_id,
                 created_after=criteria.created_after,
                 created_before=criteria.created_before,
+                filter_tenant_col=SyncRunModel.tenant_id,
+                trace_id_col=SyncRunModel.trace_id,
+                stage_rank=IpStageRank.INGEST,
+                primary_layer=PipelineStage.INGEST,
+                status_expr=sync_run_status_expr,
+                event_ts_col=SyncRunModel.created_at,
+                entity_type_col=SyncRunModel.stream,
+                correlation_id_col=SyncRunModel.correlation_id,
+                replay_count_expr=literal(0, type_=Integer()),
+                parent_trace_id_expr=_null_str(),
+                original_trace_id_expr=SyncRunModel.trace_id,
+                failing_stage_expr=sync_run_failing_stage,
+                is_failure_expr=sync_run_is_failure,
+            ),
+            _typed_stage_select(
+                tenant_id=criteria.tenant_id,
+                created_after=criteria.created_after,
+                created_before=criteria.created_before,
                 filter_tenant_col=InboundRecordModel.tenant_id,
                 trace_id_col=InboundRecordModel.trace_id,
                 stage_rank=IpStageRank.INGEST,
@@ -398,19 +479,24 @@ class SqlAlchemyTraceDashboardQueryRepository(
                 tenant_id=criteria.tenant_id,
                 created_after=criteria.created_after,
                 created_before=criteria.created_before,
-                filter_tenant_col=NormalizedRecordModel.tenant_id,
-                trace_id_col=NormalizedRecordModel.trace_id,
+                filter_tenant_col=NormalizationLedgerModel.tenant_id,
+                trace_id_col=NormalizationLedgerModel.trace_id,
                 stage_rank=IpStageRank.NORMALIZE,
                 primary_layer=PipelineStage.NORMALIZE,
                 status_expr=literal(IpTraceStatus.NORMALIZED.value, type_=String(32)),
-                event_ts_col=NormalizedRecordModel.normalized_at,
-                entity_type_col=NormalizedRecordModel.canonical_type,
-                correlation_id_col=NormalizedRecordModel.correlation_id,
-                replay_count_expr=NormalizedRecordModel.replay_count,
-                parent_trace_id_expr=NormalizedRecordModel.parent_trace_id,
-                original_trace_id_expr=NormalizedRecordModel.original_trace_id,
+                event_ts_col=NormalizationLedgerModel.created_at,
+                entity_type_col=NormalizationLedgerModel.produced_canonical_refs[0][
+                    "canonical_type"
+                ].astext,
+                correlation_id_col=NormalizationLedgerModel.correlation_id,
+                replay_count_expr=literal(0, type_=Integer()),
+                parent_trace_id_expr=_null_str(),
+                original_trace_id_expr=_null_str(),
                 failing_stage_expr=_null_str(),
                 is_failure_expr=literal(0, type_=Integer()),
+                extra_where=(
+                    NormalizationLedgerModel.outcome == NormalizationOutcome.NORMALIZED.value,
+                ),
             ),
             _typed_stage_select(
                 tenant_id=criteria.tenant_id,

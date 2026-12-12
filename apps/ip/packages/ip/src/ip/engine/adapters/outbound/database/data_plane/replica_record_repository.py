@@ -206,7 +206,10 @@ class SqlAlchemyReplicaRecordRepository(TenantSqlAlchemyRepository, ReplicaRecor
         return self._to_domain_model(orm)
 
     async def save(self, record: ReplicaRecord) -> None:
-        stmt = select(ReplicaRecordModel).where(ReplicaRecordModel.id == record.id)
+        stmt = select(ReplicaRecordModel).where(
+            ReplicaRecordModel.tenant_id == record.tenant_id,
+            ReplicaRecordModel.id == record.id,
+        )
         result = await self._session.execute(stmt)
         existing = result.scalar_one_or_none()
 
@@ -631,6 +634,8 @@ class SqlAlchemyReplicaRecordRepository(TenantSqlAlchemyRepository, ReplicaRecor
         self,
         trace_id: str,
         tenant_id: str,
+        *,
+        limit: int | None = None,
     ) -> Sequence[ReplicaRecord]:
         stmt = (
             select(ReplicaRecordModel)
@@ -640,5 +645,7 @@ class SqlAlchemyReplicaRecordRepository(TenantSqlAlchemyRepository, ReplicaRecor
             )
             .order_by(ReplicaRecordModel.updated_at.asc())
         )
+        if limit is not None:
+            stmt = stmt.limit(limit)
         res = await self._session.execute(stmt)
         return [self._to_domain_model(orm) for orm in res.scalars().all()]

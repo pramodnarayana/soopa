@@ -40,10 +40,14 @@ IP_REPLICATION_GRAPH: tuple[ConfigReplicationNode, ...] = (
         depends_on=(IpConfigEntityType.CONNECTION,),
         include_shared=False,
     ),
-    # Layer 2: Stitches depend on CONNECTION and MAPPING_SPEC
+    # Layer 2: Stitches depend on CONNECTION, CONNECTION_ENTITY, and MAPPING_SPEC
     ConfigReplicationNode(
         entity_type=IpConfigEntityType.STITCH,
-        depends_on=(IpConfigEntityType.CONNECTION, IpConfigEntityType.MAPPING_SPEC),
+        depends_on=(
+            IpConfigEntityType.CONNECTION,
+            IpConfigEntityType.CONNECTION_ENTITY,
+            IpConfigEntityType.MAPPING_SPEC,
+        ),
         include_shared=False,
     ),
 )

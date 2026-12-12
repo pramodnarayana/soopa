@@ -604,14 +604,14 @@ async def test_ip_outbox_routers_route_processing_lanes_to_matching_publishers()
 
     sync_evt = EventEnvelope(
         id="e5",
-        source="ip.control_plane",
+        source="ip.data_plane",
         event_type=IpEventType.SYNC_RUN_REQUESTED.value,
         tenant_id="t_01",
         idempotency_key="k5",
         payload={},
         lane=EventProcessingLane.BULK,
     )
-    await cp_router.publish(sync_evt)
+    await dp_router.publish(sync_evt)
     assert [e.id for e in deliv_bulk.published] == ["e4", "e5"]
 
     entity_sub_evt = EventEnvelope(

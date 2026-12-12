@@ -1,27 +1,30 @@
 import { Button, Card, SearchableSelect, type SearchableSelectOption } from '@soopa/ui';
-import { FileSpreadsheet, Layers, RefreshCw } from 'lucide-react';
+import { Layers } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { useConnectionEntitiesQuery } from '../../application/use-connection-entity-queries';
 import { useIntervalReconciliationQuery } from '../../application/use-interval-queries';
 import {
   useNormalizedRecordsQuery,
   useOutboundRecordsQuery,
+  useReplicaRecordsQuery,
 } from '../../application/use-record-queries';
 import { useRecentTracesQuery } from '../../application/use-trace-queries';
 import { IpCapability } from '../../domain/capabilities';
+import type { ConnectionEntityField } from '../../domain/connection-entity';
 import { TraceStatus } from '../../domain/enums';
 import type { IpTraceLineageItem, NormalizedRecord } from '../../domain/trace';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { IpIntervalStreamsPage } from '../intervals/IpIntervalStreamsPage';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
 import { FailedEventsAttentionPanel } from './FailedEventsAttentionPanel';
-import { RecordsTable } from './RecordsTable';
+import { NormalizedEntityDataTable } from './NormalizedEntityDataTable';
+import { convertReplicaToNormalizedRecord } from './record-detail-model';
 
 export interface DataExplorerProps {
   readonly connectionId?: string;
+  readonly connectionNamesById?: ReadonlyMap<string, string>;
   readonly initialEntityKey?: string;
   readonly onEntityChange?: (entityKey: string | undefined) => void;
-  readonly onOpenTraceStitches?: (traceId: string) => void;
 }
 
 export function isIntervalEntityKey(entityKey: string): boolean {
@@ -31,50 +34,38 @@ export function isIntervalEntityKey(entityKey: string): boolean {
 
 interface EntityGroup {
   readonly key: string;
+  readonly streamName: string;
   readonly displayName: string;
+  readonly canonicalEntityType: string | null;
+  readonly primaryKey: readonly string[];
+  readonly fields: readonly ConnectionEntityField[];
   readonly records: readonly NormalizedRecord[];
 }
 
 export function deriveFriendlyEntityName(typeKey: string): string {
-  const lower = typeKey.toLowerCase();
-  if (lower.includes('invoice')) return 'Invoices';
-  if (lower.includes('order')) return 'Orders';
-  if (lower.includes('telemetry') || lower.includes('reading') || lower.includes('interval')) {
-    return 'Interval Readings';
-  }
-  if (lower.includes('load') || lower.includes('tender') || lower.includes('shipment')) {
-    return 'Shipment Loads';
-  }
-  if (lower.includes('customer')) return 'Customers';
-  if (lower.includes('device')) return 'Devices';
-
-  // Fallback: strip canonical/domain prefixes and version suffixes
   return typeKey
     .replace(/^canonical[._]/i, '')
     .replace(/^domain[._]/i, '')
+    .replace(/^replica:/i, '')
     .replace(/[._]v\d+$/i, '')
-    .replace(/[._]/g, ' ')
+    .replace(/[._-]+/g, ' ')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
     .toLowerCase()
     .replace(/\b\w/g, (c) => c.toUpperCase())
     .trim();
 }
 
-const DEFAULT_FALLBACK_ENTITIES: readonly string[] = [
-  'Orders',
-  'Invoices',
-  'Interval Readings',
-  'Customers',
-];
-
 export function DataExplorer({
   connectionId,
+  connectionNamesById,
   initialEntityKey,
   onEntityChange,
-  onOpenTraceStitches,
-}: DataExplorerProps) {
+}: DataExplorerProps): React.JSX.Element {
   const { navigation, hasCapability } = useIpWorkspace();
+  const canReadCanonical = hasCapability(IpCapability.RECORDS_CANONICAL_READ);
   const canReadFlows = hasCapability(IpCapability.FLOWS_READ);
   const canReadTraces = hasCapability(IpCapability.TRACES_READ);
+  const canReadRaw = hasCapability(IpCapability.RECORDS_RAW_READ);
 
   const [selectedEntityKey, setSelectedEntityKey] = useState<string>(initialEntityKey ?? '');
   const [prevInitialEntityKey, setPrevInitialEntityKey] = useState<string | undefined>(
@@ -91,17 +82,21 @@ export function DataExplorer({
     onEntityChange?.(nextKey || undefined);
   };
 
-  // Queries
-  const normalizedQuery = useNormalizedRecordsQuery({ connectionId, limit: 100 });
-  const outboundQuery = useOutboundRecordsQuery({ connectionId, limit: 100 });
+  // Queries — identical canonical + Tier B replica sources as Connection -> Entity -> Data
+  const normalizedQuery = useNormalizedRecordsQuery({ connectionId, limit: 100 }, canReadCanonical);
+  const replicaQuery = useReplicaRecordsQuery({ connectionId, limit: 100 }, canReadRaw);
+  const outboundQuery = useOutboundRecordsQuery({ connectionId, limit: 100 }, canReadCanonical);
   const connectionEntitiesView = useConnectionEntitiesQuery(
     connectionId ?? '',
     canReadFlows && Boolean(connectionId),
   );
-  const intervalReconciliationQuery = useIntervalReconciliationQuery({
-    connectionId,
-    recentLimit: 1,
-  });
+  const intervalReconciliationQuery = useIntervalReconciliationQuery(
+    {
+      connectionId,
+      recentLimit: 1,
+    },
+    canReadCanonical,
+  );
   const failedTracesQuery = useRecentTracesQuery(
     { status: TraceStatus.FAILED, limit: 25 },
     canReadTraces,
@@ -110,8 +105,13 @@ export function DataExplorer({
     { status: TraceStatus.REJECTED, limit: 25 },
     canReadTraces,
   );
+  const deadLetteredTracesQuery = useRecentTracesQuery(
+    { status: TraceStatus.DEAD_LETTERED, limit: 25 },
+    canReadTraces,
+  );
 
-  const allRecords = normalizedQuery.data ?? [];
+  const allNormalized = normalizedQuery.data ?? [];
+  const allReplicas = replicaQuery.data ?? [];
   const outboundRecords = outboundQuery.data ?? [];
   const configuredEntities = connectionEntitiesView.data ?? [];
   const intervalBatchCount = intervalReconciliationQuery.data?.totalBatches ?? 0;
@@ -126,53 +126,162 @@ export function DataExplorer({
     for (const item of rejectedTracesQuery.data ?? []) {
       byTraceId.set(item.traceId, item);
     }
+    for (const item of deadLetteredTracesQuery.data ?? []) {
+      byTraceId.set(item.traceId, item);
+    }
     return Array.from(byTraceId.values()).sort((a, b) =>
       (b.createdAt ?? '').localeCompare(a.createdAt ?? ''),
     );
-  }, [failedTracesQuery.data, rejectedTracesQuery.data]);
+  }, [deadLetteredTracesQuery.data, failedTracesQuery.data, rejectedTracesQuery.data]);
 
-  // Group records by discovered business entity (avoiding cross-vertical static pollution)
+  // Unified entity catalog: real Control Plane streams + L3 canonical types + Tier B L2 replicas
   const entityGroups = useMemo<readonly EntityGroup[]>(() => {
-    const groupsMap = new Map<string, NormalizedRecord[]>();
+    const groupsByKey = new Map<
+      string,
+      {
+        streamName: string;
+        displayName: string;
+        canonicalEntityType: string | null;
+        hasCanonicalRecords: boolean;
+        primaryKey: readonly string[];
+        fields: readonly ConnectionEntityField[];
+        records: NormalizedRecord[];
+        seenRecordIds: Set<string>;
+      }
+    >();
 
-    // 1. Register Control Plane configured connection entities
+    const ensureGroup = (
+      key: string,
+      defaults: {
+        streamName: string;
+        displayName: string;
+        canonicalEntityType: string | null;
+        primaryKey: readonly string[];
+        fields: readonly ConnectionEntityField[];
+      },
+    ) => {
+      const existing = groupsByKey.get(key);
+      if (existing) return existing;
+      const records: NormalizedRecord[] = [];
+      const created = {
+        ...defaults,
+        hasCanonicalRecords: defaults.canonicalEntityType !== null,
+        records,
+        seenRecordIds: new Set<string>(),
+      };
+      groupsByKey.set(key, created);
+      return created;
+    };
+
+    // 1. Register Control Plane configured connection entities keyed stably by canonical type or stream name
+    const keyByCanonicalType = new Map<string, string>();
+    const keyByStreamName = new Map<string, string>();
     for (const ent of configuredEntities) {
-      const name = deriveFriendlyEntityName(ent.streamName);
-      if (!groupsMap.has(name)) {
-        groupsMap.set(name, []);
+      const displayName = deriveFriendlyEntityName(ent.streamName);
+      const stableKey = ent.canonicalEntityType
+        ? ent.canonicalEntityType.toLowerCase()
+        : `stream:${ent.streamName.toLowerCase()}`;
+      ensureGroup(stableKey, {
+        streamName: ent.streamName,
+        displayName,
+        canonicalEntityType: ent.canonicalEntityType ?? null,
+        primaryKey: ent.primaryKey,
+        fields: ent.fields,
+      });
+      keyByStreamName.set(ent.streamName.toLowerCase(), stableKey);
+      if (ent.canonicalEntityType) {
+        keyByCanonicalType.set(ent.canonicalEntityType.toLowerCase(), stableKey);
       }
     }
 
-    // 2. Map fetched records into their matching entity group
-    for (const record of allRecords) {
-      const friendlyName = deriveFriendlyEntityName(record.canonicalType);
-      const list = groupsMap.get(friendlyName) ?? [];
-      list.push(record);
-      groupsMap.set(friendlyName, list);
-    }
-
-    // 3. Surface Interval Readings automatically when interval data exists
-    if (hasIntervalData && !groupsMap.has('Interval Readings')) {
-      groupsMap.set('Interval Readings', []);
-    }
-
-    // 4. Preserve deep-linked entity selections
-    if (initialEntityKey && !groupsMap.has(initialEntityKey)) {
-      groupsMap.set(initialEntityKey, []);
-    }
-
-    // 5. Fallback defaults only when the tenant has zero discovered or configured entities
-    if (groupsMap.size === 0) {
-      for (const name of DEFAULT_FALLBACK_ENTITIES) {
-        groupsMap.set(name, []);
+    // 2. Attach L3 normalized records and promote group to Tier A so Tier B replicas never mix in
+    for (const record of allNormalized) {
+      const canonicalKey = record.canonicalType.toLowerCase();
+      const groupKey =
+        keyByCanonicalType.get(canonicalKey) ?? keyByStreamName.get(canonicalKey) ?? canonicalKey;
+      const group = ensureGroup(groupKey, {
+        streamName: record.canonicalType,
+        displayName: deriveFriendlyEntityName(record.canonicalType),
+        canonicalEntityType: record.canonicalType,
+        primaryKey: [],
+        fields: [],
+      });
+      if (group.canonicalEntityType === null) {
+        group.canonicalEntityType = record.canonicalType;
+      }
+      group.hasCanonicalRecords = true;
+      keyByCanonicalType.set(canonicalKey, groupKey);
+      if (!group.seenRecordIds.has(record.id)) {
+        group.seenRecordIds.add(record.id);
+        group.records.push(record);
       }
     }
 
-    return Array.from(groupsMap.entries())
-      .map(([name, recs]) => ({
-        key: name,
-        displayName: name,
-        records: recs,
+    // 3. Attach Tier B L2 replica records strictly to non-canonical (Tier B) entity groups
+    for (const rep of allReplicas) {
+      const streamKey = rep.stream.toLowerCase();
+      const groupKey =
+        keyByStreamName.get(streamKey) ??
+        keyByCanonicalType.get(streamKey) ??
+        `stream:${streamKey}`;
+      const group = ensureGroup(groupKey, {
+        streamName: rep.stream,
+        displayName: deriveFriendlyEntityName(rep.stream),
+        canonicalEntityType: null,
+        primaryKey: [],
+        fields: [],
+      });
+      if (group.canonicalEntityType !== null || group.hasCanonicalRecords) {
+        continue;
+      }
+      if (!group.seenRecordIds.has(rep.id)) {
+        group.seenRecordIds.add(rep.id);
+        group.records.push(convertReplicaToNormalizedRecord(rep));
+      }
+    }
+
+    // 4. Surface Interval Readings automatically when interval batch data exists
+    const hasExistingIntervalGroup = Array.from(groupsByKey.values()).some((g) =>
+      isIntervalEntityKey(g.streamName),
+    );
+    if (hasIntervalData && !hasExistingIntervalGroup) {
+      ensureGroup('stream:interval_readings', {
+        streamName: 'interval_readings',
+        displayName: 'Interval Readings',
+        canonicalEntityType: null,
+        primaryKey: [],
+        fields: [],
+      });
+    }
+
+    // 5. Preserve deep-linked entity selections
+    if (initialEntityKey) {
+      const loweredInit = initialEntityKey.toLowerCase();
+      const matchedExisting =
+        groupsByKey.has(initialEntityKey) ||
+        groupsByKey.has(loweredInit) ||
+        keyByStreamName.has(loweredInit) ||
+        keyByCanonicalType.has(loweredInit);
+      if (!matchedExisting) {
+        ensureGroup(initialEntityKey, {
+          streamName: initialEntityKey,
+          displayName: deriveFriendlyEntityName(initialEntityKey),
+          canonicalEntityType: null,
+          primaryKey: [],
+          fields: [],
+        });
+      }
+    }
+
+    return Array.from(groupsByKey.entries())
+      .map(([key, g]) => ({
+        key,
+        streamName: g.streamName,
+        displayName: g.displayName,
+        canonicalEntityType: g.canonicalEntityType,
+        primaryKey: g.primaryKey,
+        fields: g.fields,
+        records: g.records,
       }))
       .sort((a, b) => {
         const weightA =
@@ -192,9 +301,15 @@ export function DataExplorer({
         }
         return a.displayName.localeCompare(b.displayName);
       });
-  }, [allRecords, configuredEntities, hasIntervalData, initialEntityKey, intervalBatchCount]);
+  }, [
+    allNormalized,
+    allReplicas,
+    configuredEntities,
+    hasIntervalData,
+    initialEntityKey,
+    intervalBatchCount,
+  ]);
 
-  // Options for single SearchableSelect dropdown
   const entityOptions: readonly SearchableSelectOption[] = useMemo(() => {
     return entityGroups.map((group) => {
       const isIntervalOnly = isIntervalEntityKey(group.key) && group.records.length === 0;
@@ -214,38 +329,62 @@ export function DataExplorer({
             </span>
           </div>
         ),
-        searchString: `${group.displayName} ${group.key}`,
+        searchString: `${group.displayName} ${group.streamName} ${group.key}`,
       };
     });
   }, [entityGroups, intervalBatchCount]);
 
-  // Active entity selection - Action-driven only (No default fallback)
   const activeEntity = useMemo(() => {
     if (!selectedEntityKey) return null;
-    return entityGroups.find((g) => g.key === selectedEntityKey) ?? null;
+    const lowered = selectedEntityKey.toLowerCase();
+    return (
+      entityGroups.find(
+        (g) =>
+          g.key === selectedEntityKey ||
+          g.key === lowered ||
+          g.streamName.toLowerCase() === lowered ||
+          g.displayName.toLowerCase() === lowered ||
+          g.canonicalEntityType?.toLowerCase() === lowered,
+      ) ?? null
+    );
   }, [entityGroups, selectedEntityKey]);
 
   const combinedProblem =
-    normalizedQuery.problem ?? outboundQuery.problem ?? connectionEntitiesView.problem;
+    normalizedQuery.problem ??
+    replicaQuery.problem ??
+    outboundQuery.problem ??
+    connectionEntitiesView.problem ??
+    intervalReconciliationQuery.problem ??
+    failedTracesQuery.problem ??
+    rejectedTracesQuery.problem ??
+    deadLetteredTracesQuery.problem;
+
+  const handleRefreshAll = () => {
+    if (canReadCanonical) {
+      void normalizedQuery.refetch();
+      void outboundQuery.refetch();
+      void intervalReconciliationQuery.refetch();
+    }
+    if (canReadRaw) void replicaQuery.refetch();
+    if (canReadFlows && connectionId) {
+      void connectionEntitiesView.refetch();
+    }
+    if (canReadTraces) {
+      void failedTracesQuery.refetch();
+      void rejectedTracesQuery.refetch();
+      void deadLetteredTracesQuery.refetch();
+    }
+  };
 
   return (
     <div className="space-y-6">
-      <ApiProblemBanner
-        problem={combinedProblem}
-        onRetry={() => {
-          void normalizedQuery.refetch();
-          void outboundQuery.refetch();
-          if (canReadFlows && connectionId) {
-            void connectionEntitiesView.refetch();
-          }
-        }}
-      />
+      <ApiProblemBanner problem={combinedProblem} onRetry={handleRefreshAll} />
 
       {/* Top Toolbar: Action-Driven Searchable Entity Combobox */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-4">
         <div className="flex items-center gap-3 w-full sm:max-w-md">
           <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider whitespace-nowrap">
-            Business Entity:
+            Entity:
           </span>
           <div className="flex-1">
             <SearchableSelect
@@ -254,7 +393,7 @@ export function DataExplorer({
               onChange={handleSelectEntity}
               placeholder="Select an entity to explore..."
               searchPlaceholder="Type entity name to search..."
-              emptyText="No matching entities found."
+              emptyText="No subscribed or synced entities found."
             />
           </div>
         </div>
@@ -293,11 +432,11 @@ export function DataExplorer({
         <FailedEventsAttentionPanel
           items={attentionTraces}
           isTenantWideScope={Boolean(connectionId)}
-          onInspectTrace={(traceId) => navigation.toTraceDetail(traceId)}
+          onInspectTrace={(traceId) => navigation.toTraceDetail(traceId, { from: 'explorer' })}
         />
       ) : null}
 
-      {/* Primary View: Selected Business Entity Table, Seamless Interval View, or Placeholder */}
+      {/* Primary View: Exact Same Unified DataTable & Record Detail Flow as Connection -> Entities */}
       {activeEntity === null ? (
         <Card className="rounded-xl border border-dashed border-border p-12 text-center bg-card/20">
           <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-muted/60 text-muted-foreground mb-3">
@@ -305,65 +444,59 @@ export function DataExplorer({
           </div>
           <h3 className="text-sm font-semibold text-foreground">No Entity Selected</h3>
           <p className="text-xs text-muted-foreground mt-1">
-            Select a business entity from the dropdown above to view records.
+            {entityGroups.length > 0
+              ? 'Select an entity from the dropdown above to inspect records and delivery journeys.'
+              : 'Discover and sync entities on a connection to explore their records here.'}
           </p>
         </Card>
       ) : isIntervalEntityKey(activeEntity.key) ? (
         <div className="space-y-6">
           <IpIntervalStreamsPage embedded initialConnectionId={connectionId} />
           {activeEntity.records.length > 0 ? (
-            <RecordsTable
-              entityName={activeEntity.displayName}
+            <NormalizedEntityDataTable
+              connectionId={connectionId}
+              streamName={activeEntity.streamName}
+              canonicalEntityType={activeEntity.canonicalEntityType}
+              primaryKey={activeEntity.primaryKey}
+              fields={activeEntity.fields}
               records={activeEntity.records}
-              isLoading={normalizedQuery.isLoading}
               outboundRecords={outboundRecords}
-              onOpenTraceStitches={onOpenTraceStitches}
+              isLoading={normalizedQuery.isLoading}
+              onRefresh={handleRefreshAll}
+              connectionNamesById={connectionNamesById}
+              showConnectionColumn={!connectionId}
+              from="explorer"
+              explorerEntityKey={activeEntity.key}
             />
           ) : null}
         </div>
-      ) : normalizedQuery.isLoading || activeEntity.records.length > 0 ? (
-        <RecordsTable
-          entityName={activeEntity.displayName}
-          records={activeEntity.records}
-          isLoading={normalizedQuery.isLoading}
-          outboundRecords={outboundRecords}
-          onOpenTraceStitches={onOpenTraceStitches}
-        />
       ) : (
-        <Card className="rounded-xl border border-dashed border-border p-12 text-center bg-card/50">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-muted/60 text-muted-foreground mb-4">
-            <FileSpreadsheet className="h-6 w-6" />
-          </div>
-          <h3 className="text-sm font-semibold text-foreground mb-1">
-            No synced records found for {activeEntity.displayName}
-          </h3>
-          <p className="text-xs text-muted-foreground max-w-md mx-auto mb-4">
-            No business records for {activeEntity.displayName} have been ingested under the current
-            connection filter. Synced records appear automatically upon inbound webhook receipt or
-            scheduled extraction.
-          </p>
-          <div className="flex items-center justify-center gap-3">
+        <NormalizedEntityDataTable
+          connectionId={connectionId}
+          streamName={activeEntity.streamName}
+          canonicalEntityType={activeEntity.canonicalEntityType}
+          primaryKey={activeEntity.primaryKey}
+          fields={activeEntity.fields}
+          records={activeEntity.records}
+          outboundRecords={outboundRecords}
+          isLoading={normalizedQuery.isLoading || (canReadRaw && replicaQuery.isLoading)}
+          onRefresh={handleRefreshAll}
+          connectionNamesById={connectionNamesById}
+          showConnectionColumn={!connectionId}
+          from="explorer"
+          explorerEntityKey={activeEntity.key}
+          emptyAction={
             <Button
               type="button"
               variant="outline"
-              size="sm"
-              onClick={() => void normalizedQuery.refetch()}
-              className="text-xs gap-1.5"
-            >
-              <RefreshCw className="h-3 w-3" />
-              <span>Refresh Records</span>
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
               size="sm"
               onClick={() => handleSelectEntity('')}
               className="text-xs"
             >
               Choose Another Entity
             </Button>
-          </div>
-        </Card>
+          }
+        />
       )}
     </div>
   );

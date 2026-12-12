@@ -57,6 +57,7 @@ from ip.engine.application.use_cases.stitch.update_stitch_use_case import (
 )
 from ip.engine.bootstrap.container import (
     create_ip_control_plane_uow,
+    create_ip_handler_and_blueprint_registries,
     create_ip_workflow_uow,
 )
 from ip.engine.domain.connection.connection import Connection
@@ -70,7 +71,7 @@ from ip.engine.domain.stitch.filter_predicate import (
     FilterPredicate,
 )
 from ip.engine.domain.stitch.routing_decision import StitchRoutingDecision, StitchRoutingOutcome
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 from ip.engine.ports.outbound.entity_map_repository_port import GlobalEntityMapRepositoryPort
 from orchestration.application.services.handler_registry import InMemoryHandlerRegistry
 from orchestration.application.services.registries import InMemoryWorkflowDefinitionRegistry
@@ -159,22 +160,22 @@ async def test_postgres_stitch_routing_decisions_dispatch_with_chunked_purge(
     matched_stitch = Stitch(
         id=generate_id(IpIdPrefix.STITCH.value),
         tenant_id=tenant_id,
+        blueprint_id="erp.sync_bill_pg",
         name="Invoice to ERP",
         canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.sync_bill_pg",
-        target_connection_id="ip_conn_erp_1",
+        bindings={"destination": ("ip_conn_erp_1",)},
         condition=FilterPredicate(field="status", op=FilterOperator.EQ, value="APPROVED"),
-        is_active=True,
+        status=StitchStatus.ACTIVE,
     )
     filtered_stitch = Stitch(
         id=generate_id(IpIdPrefix.STITCH.value),
         tenant_id=tenant_id,
+        blueprint_id="erp.sync_bill_pg",
         name="Invoice to Archive",
         canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.sync_bill_pg",
-        target_connection_id="ip_conn_sftp_1",
+        bindings={"destination": ("ip_conn_sftp_1",)},
         condition=FilterPredicate(field="attachments.length", op=FilterOperator.GT, value=0),
-        is_active=True,
+        status=StitchStatus.ACTIVE,
     )
     catalog.register_stitch(matched_stitch)
     catalog.register_stitch(filtered_stitch)
@@ -479,31 +480,21 @@ async def test_postgres_config_sync_persists_recursive_condition_with_connection
     tenant_stitch = Stitch(
         id=generate_id(IpIdPrefix.STITCH.value),
         tenant_id=tenant_id,
+        blueprint_id="erp.sync_bill",
         name="Tenant Stitch",
         canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.sync_bill",
-        target_connection_id=conn.id,
+        bindings={"destination": (conn.id,)},
         condition=recursive_cond,
-        linked_stitch_id="ip_stch_linked_1",
-        is_active=True,
-    )
-    platform_stitch = Stitch(
-        id=generate_id(IpIdPrefix.STITCH.value),
-        tenant_id=PLATFORM_TENANT_ID,
-        name="Platform Blueprint",
-        canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.sync_bill",
-        is_active=True,
+        status=StitchStatus.ACTIVE,
     )
     await stitch_repo.save(tenant_stitch)
-    await stitch_repo.save(platform_stitch)
 
-    # Verify Stitch update preserves linked_stitch_id and recursive condition.
-    tenant_stitch.update_metadata(name="Tenant Stitch v2")
+    # Verify Stitch update preserves bindings and recursive condition.
+    tenant_stitch.update_activation(name="Tenant Stitch v2")
     await stitch_repo.save(tenant_stitch)
     reloaded = await stitch_repo.get_by_id(tenant_id=tenant_id, stitch_id=tenant_stitch.id)
     assert reloaded is not None
-    assert reloaded.linked_stitch_id == "ip_stch_linked_1"
+    assert reloaded.bindings == {"destination": (conn.id,)}
     assert reloaded.condition == recursive_cond
 
     @asynccontextmanager
@@ -571,11 +562,11 @@ async def test_postgres_stitch_target_connection_fk_restrict_prevents_delete(
     stitch = Stitch(
         id=generate_id(IpIdPrefix.STITCH.value),
         tenant_id=tenant_id,
+        blueprint_id="erp.sync_vendor",
         name="Bound Stitch",
         canonical_event_type="erp.vendor.upserted",
-        target_workflow_id="erp.sync_vendor",
-        target_connection_id=conn.id,
-        is_active=True,
+        bindings={"destination": (conn.id,)},
+        status=StitchStatus.ACTIVE,
     )
     await stitch_repo.save(stitch)
     await global_session.flush()
@@ -605,11 +596,11 @@ async def test_postgres_delete_connection_use_case_returns_409_for_bound_stitch(
     stitch = Stitch(
         id=generate_id(IpIdPrefix.STITCH.value),
         tenant_id=tenant_id,
+        blueprint_id="erp.sync_vendor",
         name="Bound Stitch 409",
         canonical_event_type="erp.vendor.upserted",
-        target_workflow_id="erp.sync_vendor",
-        target_connection_id=conn.id,
-        is_active=True,
+        bindings={"destination": (conn.id,)},
+        status=StitchStatus.ACTIVE,
     )
     assert (await uow.connections.save(conn)).is_ok
     await uow.stitches.save(stitch)
@@ -621,32 +612,37 @@ async def test_postgres_delete_connection_use_case_returns_409_for_bound_stitch(
     assert not res.success
     assert res.error is not None
     assert res.error.http_status == 409
-    assert res.error.details["referencing_stitch_ids"] == [stitch.id]
+    assert res.error.details["stitch_ids"] == [stitch.id]
 
 
 @pytest.mark.asyncio
-async def test_postgres_update_stitch_rejects_platform_blueprint_mutation(
+async def test_postgres_update_stitch_rejects_cross_tenant_mutation(
     global_session: GlobalSession,
 ) -> None:
-    tenant_id = f"t_bp_{generate_id('t')[:8]}"
+    tenant_a = f"t_bp_a_{generate_id('t')[:8]}"
+    tenant_b = f"t_bp_b_{generate_id('t')[:8]}"
     uow = create_ip_control_plane_uow(global_session)
-    platform_stitch = Stitch(
+    other_stitch = Stitch(
         id=generate_id(IpIdPrefix.STITCH.value),
-        tenant_id=PLATFORM_TENANT_ID,
-        name="Immutable Blueprint",
+        tenant_id=tenant_a,
+        blueprint_id="erp.sync_bill",
+        name="Tenant A Stitch",
         canonical_event_type="erp.invoice.upserted",
-        target_workflow_id="erp.sync_bill",
-        is_active=True,
+        bindings={},
+        status=StitchStatus.DRAFT,
     )
-    await uow.stitches.save(platform_stitch)
+    await uow.stitches.save(other_stitch)
     await global_session.flush()
 
-    uc = UpdateStitchUseCase(stitch_catalog=InMemoryStitchCatalogRegistry(), uow=uow)
+    _, blueprint_registry = create_ip_handler_and_blueprint_registries(
+        definition_registry=InMemoryWorkflowDefinitionRegistry(),
+    )
+    uc = UpdateStitchUseCase(uow=uow, blueprint_registry=blueprint_registry)
     res = await uc.execute(
         UpdateStitchCommand(
-            tenant_id=tenant_id,
-            stitch_id=platform_stitch.id,
-            name="Hijacked Blueprint",
+            tenant_id=tenant_b,
+            stitch_id=other_stitch.id,
+            name="Hijacked Stitch",
         )
     )
     assert res.is_err

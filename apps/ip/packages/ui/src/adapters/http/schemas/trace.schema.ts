@@ -182,6 +182,17 @@ export const TraceEventWireSchema = z.object({
   metadata: JsonRecordWireSchema.nullable().optional().default(null),
 });
 
+export const CanonicalRecordRefWireSchema = z.object({
+  canonical_type: z.string(),
+  record_id: z.string(),
+  replica_record_id: z.string(),
+  normalizer_id: z.string(),
+  outcome: z.string(),
+  trace_id: z.string(),
+  correlation_id: z.string().nullable().optional().default(null),
+  created_at: z.string().nullable().optional().default(null),
+});
+
 export const IpTraceWireSchema = z.object({
   trace_id: z.string(),
   tenant_id: z.string(),
@@ -193,7 +204,7 @@ export const IpTraceWireSchema = z.object({
   inbound_record: InboundRecordWireSchema.nullable().optional().default(null),
   replica_records: z.array(ReplicaRecordWireSchema).default([]),
   replica_rejections: z.array(ReplicaRejectionWireSchema).default([]),
-  normalized_records: z.array(NormalizedRecordWireSchema).default([]),
+  canonical_refs: z.array(CanonicalRecordRefWireSchema).default([]),
   normalization_rejections: z.array(NormalizationRejectionWireSchema).default([]),
   entity_mappings: z.array(GlobalEntityMapWireSchema).default([]),
   outbound_records: z.array(OutboundRecordWireSchema).default([]),

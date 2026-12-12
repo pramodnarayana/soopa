@@ -10,7 +10,6 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
-from identity.domain.identity_context import PLATFORM_TENANT_ID
 from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
@@ -25,7 +24,7 @@ def upgrade() -> None:
     op.create_table(
         "connections",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("app_id", sa.String(length=64), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
         sa.Column("auth_type", sa.String(length=32), nullable=False),
@@ -56,6 +55,7 @@ def upgrade() -> None:
             name="ck_ip_connections_no_auth_not_pending",
         ),
         sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("id", "tenant_id", name="uq_ip_connections_id_tenant"),
         schema="ip",
     )
     op.create_index(
@@ -76,7 +76,7 @@ def upgrade() -> None:
     op.create_table(
         "outbox",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("idempotency_key", sa.String(length=255), nullable=False),
         sa.Column("event_type", sa.String(length=100), nullable=False),
         sa.Column("trace_id", sa.String(length=128), nullable=True),
@@ -123,7 +123,7 @@ def upgrade() -> None:
     op.create_table(
         "connection_entities",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("connection_id", sa.String(length=64), nullable=False),
         sa.Column("stream_name", sa.String(length=128), nullable=False),
         sa.Column("canonical_entity_type", sa.String(length=128), nullable=True),
@@ -165,11 +165,6 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("cursor_field", sa.String(length=128), nullable=True),
-        sa.Column("cursor_value", sa.Text(), nullable=True),
-        sa.Column(
-            "records_synced_count", sa.BigInteger(), server_default=sa.text("0"), nullable=False
-        ),
-        sa.Column("last_synced_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -189,6 +184,7 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("id", "tenant_id", name="uq_ip_connection_entities_id_tenant"),
         sa.UniqueConstraint(
             "tenant_id",
             "connection_id",
@@ -212,67 +208,11 @@ def upgrade() -> None:
         postgresql_where=sa.text("is_enabled = true AND schedule != 'manual'"),
         schema="ip",
     )
-    op.create_table(
-        "sync_runs",
-        sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
-        sa.Column("connection_id", sa.String(length=64), nullable=False),
-        sa.Column("stream", sa.String(length=128), nullable=False),
-        sa.Column("kind", sa.String(length=32), nullable=False),
-        sa.Column("generation_id", sa.Integer(), server_default=sa.text("1"), nullable=False),
-        sa.Column(
-            "status",
-            sa.String(length=32),
-            server_default="PENDING",
-            nullable=False,
-        ),
-        sa.Column("start_checkpoint", sa.Text(), nullable=True),
-        sa.Column("end_checkpoint", sa.Text(), nullable=True),
-        sa.Column("pages_synced", sa.Integer(), server_default=sa.text("0"), nullable=False),
-        sa.Column("records_synced", sa.BigInteger(), server_default=sa.text("0"), nullable=False),
-        sa.Column("bytes_synced", sa.BigInteger(), server_default=sa.text("0"), nullable=False),
-        sa.Column("retries_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
-        sa.Column("error_code", sa.String(length=64), nullable=True),
-        sa.Column("error_message", sa.Text(), nullable=True),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
-        sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["connection_id"],
-            ["ip.connections.id"],
-            ondelete="CASCADE",
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        schema="ip",
-    )
-    op.create_index(
-        "uq_ip_sync_runs_active_stream",
-        "sync_runs",
-        ["connection_id", "stream"],
-        unique=True,
-        postgresql_where=sa.text("status IN ('PENDING', 'RUNNING')"),
-        schema="ip",
-    )
-    op.create_index(
-        "idx_ip_sync_runs_tenant_conn",
-        "sync_runs",
-        ["tenant_id", "connection_id"],
-        unique=False,
-        schema="ip",
-    )
-    op.create_index(
-        "idx_ip_sync_runs_status",
-        "sync_runs",
-        ["status", "created_at"],
-        unique=False,
-        schema="ip",
-    )
 
     op.create_table(
         "mapping_specs",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
         sa.Column("description", sa.Text(), server_default="", nullable=False),
         sa.Column("source_type", sa.String(length=128), nullable=False),
@@ -298,6 +238,7 @@ def upgrade() -> None:
             ondelete="RESTRICT",
         ),
         sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("id", "tenant_id", name="uq_ip_mapping_specs_id_tenant"),
         sa.UniqueConstraint(
             "tenant_id",
             "source_type",
@@ -318,17 +259,37 @@ def upgrade() -> None:
     op.create_table(
         "stitches",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
+        sa.Column("blueprint_id", sa.String(length=128), nullable=False),
+        sa.Column(
+            "blueprint_version",
+            sa.Integer(),
+            server_default=sa.text("1"),
+            nullable=False,
+        ),
         sa.Column("canonical_event_type", sa.String(length=128), nullable=False),
-        sa.Column("target_workflow_id", sa.String(length=128), nullable=False),
+        sa.Column("status", sa.String(length=16), server_default="DRAFT", nullable=False),
         sa.Column("name", sa.String(length=255), server_default="", nullable=False),
         sa.Column("description", sa.Text(), server_default="", nullable=False),
-        sa.Column("target_connection_id", sa.String(length=64), nullable=True),
+        sa.Column("source_connection_entity_id", sa.String(length=64), nullable=True),
+        sa.Column("source_canonical_type", sa.String(length=128), nullable=True),
         sa.Column("mapping_spec_id", sa.String(length=64), nullable=True),
         sa.Column(
             "condition",
             postgresql.JSONB(astext_type=sa.Text()),
             nullable=True,
+        ),
+        sa.Column(
+            "config",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'{}'::jsonb"),
+            nullable=False,
+        ),
+        sa.Column(
+            "event_routes",
+            postgresql.JSONB(astext_type=sa.Text()),
+            server_default=sa.text("'[]'::jsonb"),
+            nullable=False,
         ),
         sa.Column(
             "idempotency_key_field",
@@ -342,18 +303,20 @@ def upgrade() -> None:
             server_default="",
             nullable=False,
         ),
-        sa.Column("linked_stitch_id", sa.String(length=64), nullable=True),
-        sa.Column(
-            "is_active",
-            sa.Boolean(),
-            server_default=sa.text("true"),
-            nullable=False,
-        ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "status IN ('DRAFT', 'ACTIVE', 'PAUSED')",
+            name="ck_ip_stitches_status",
+        ),
+        sa.CheckConstraint(
+            "NOT (source_connection_entity_id IS NOT NULL AND source_canonical_type IS NOT NULL)",
+            name="ck_ip_stitches_single_source_mode",
+        ),
         sa.ForeignKeyConstraint(
-            ["target_connection_id"],
-            ["ip.connections.id"],
+            ["source_connection_entity_id", "tenant_id"],
+            ["ip.connection_entities.id", "ip.connection_entities.tenant_id"],
+            name="fk_ip_stitches_source_connection_entity",
             ondelete="RESTRICT",
         ),
         sa.ForeignKeyConstraint(
@@ -361,7 +324,8 @@ def upgrade() -> None:
             ["ip.mapping_specs.id"],
             ondelete="SET NULL",
         ),
-        sa.PrimaryKeyConstraint("id", "tenant_id"),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("id", "tenant_id", name="uq_ip_stitches_id_tenant"),
         schema="ip",
     )
     op.create_index(
@@ -372,32 +336,70 @@ def upgrade() -> None:
         schema="ip",
     )
     op.create_index(
-        "ix_ip_stitches_target_workflow",
+        "ix_ip_stitches_tenant_blueprint",
         "stitches",
-        ["target_workflow_id"],
+        ["tenant_id", "blueprint_id"],
         unique=False,
         schema="ip",
     )
     op.create_index(
-        "ix_ip_stitches_target_connection_id",
+        "ix_ip_stitches_tenant_status",
         "stitches",
-        ["target_connection_id"],
+        ["tenant_id", "status"],
         unique=False,
         schema="ip",
     )
+    op.create_table(
+        "stitch_connection_bindings",
+        sa.Column("stitch_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
+        sa.Column("slot_key", sa.String(length=64), nullable=False),
+        sa.Column("connection_id", sa.String(length=64), nullable=False),
+        sa.Column("position", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.CheckConstraint(
+            "position >= 0",
+            name="ck_ip_stitch_bindings_position_non_negative",
+        ),
+        sa.PrimaryKeyConstraint("stitch_id", "tenant_id", "slot_key", "connection_id"),
+        sa.UniqueConstraint(
+            "stitch_id",
+            "tenant_id",
+            "slot_key",
+            "position",
+            name="uq_ip_stitch_bindings_slot_position",
+        ),
+        sa.ForeignKeyConstraint(
+            ["stitch_id", "tenant_id"],
+            ["ip.stitches.id", "ip.stitches.tenant_id"],
+            name="fk_ip_stitch_bindings_stitch",
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["connection_id", "tenant_id"],
+            ["ip.connections.id", "ip.connections.tenant_id"],
+            name="fk_ip_stitch_bindings_connection",
+            ondelete="RESTRICT",
+        ),
+        schema="ip",
+    )
     op.create_index(
-        "uq_ip_stitches_concrete_id",
-        "stitches",
-        ["id"],
-        unique=True,
-        postgresql_where=sa.column("tenant_id") != sa.literal(PLATFORM_TENANT_ID),
+        "ix_ip_stitch_bindings_tenant_conn",
+        "stitch_connection_bindings",
+        ["tenant_id", "connection_id"],
+        unique=False,
         schema="ip",
     )
 
     op.create_table(
         "webhook_endpoints",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("endpoint_slug", sa.String(length=128), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
         sa.Column("description", sa.Text(), nullable=False, server_default=""),
@@ -471,7 +473,7 @@ def upgrade() -> None:
     op.create_table(
         "connection_policies",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("tenant_id", sa.String(length=64), nullable=False),
+        sa.Column("tenant_id", sa.String(length=128), nullable=False),
         sa.Column("connection_id", sa.String(length=64), nullable=False),
         sa.Column(
             "max_query_window_days",
@@ -589,19 +591,20 @@ def downgrade() -> None:
     )
     op.drop_table("webhook_endpoints", schema="ip", if_exists=True)
     op.drop_index(
-        "ix_ip_stitches_target_connection_id",
+        "ix_ip_stitch_bindings_tenant_conn",
+        table_name="stitch_connection_bindings",
+        schema="ip",
+        if_exists=True,
+    )
+    op.drop_table("stitch_connection_bindings", schema="ip", if_exists=True)
+    op.drop_index(
+        "ix_ip_stitches_tenant_status",
         table_name="stitches",
         schema="ip",
         if_exists=True,
     )
     op.drop_index(
-        "uq_ip_stitches_concrete_id",
-        table_name="stitches",
-        schema="ip",
-        if_exists=True,
-    )
-    op.drop_index(
-        "ix_ip_stitches_target_workflow",
+        "ix_ip_stitches_tenant_blueprint",
         table_name="stitches",
         schema="ip",
         if_exists=True,
@@ -620,25 +623,6 @@ def downgrade() -> None:
         if_exists=True,
     )
     op.drop_table("mapping_specs", schema="ip", if_exists=True)
-    op.drop_index(
-        "idx_ip_sync_runs_status",
-        table_name="sync_runs",
-        schema="ip",
-        if_exists=True,
-    )
-    op.drop_index(
-        "idx_ip_sync_runs_tenant_conn",
-        table_name="sync_runs",
-        schema="ip",
-        if_exists=True,
-    )
-    op.drop_index(
-        "uq_ip_sync_runs_active_stream",
-        table_name="sync_runs",
-        schema="ip",
-        if_exists=True,
-    )
-    op.drop_table("sync_runs", schema="ip", if_exists=True)
     op.drop_index(
         "idx_ip_connection_entities_due_schedule",
         table_name="connection_entities",

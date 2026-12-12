@@ -1,7 +1,8 @@
-"""Use case for updating mutable Stitch properties."""
+"""Use case for updating mutable properties and lifecycle state of a tenant Stitch activation."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import structlog
@@ -9,19 +10,27 @@ from seedwork.domain.types import JsonDict
 
 from ip.engine.application.use_cases.stitch.responses import StitchSummaryDTO, to_stitch_dto
 from ip.engine.application.use_cases.stitch.validation import (
-    validate_built_in_mapped_delivery_requirements,
+    resolve_and_validate_trigger_in_uow,
+    resolve_public_blueprint,
     validate_mapping_spec_in_uow,
-    validate_target_connection_in_uow,
+    validate_stitch_bindings_in_uow,
 )
 from ip.engine.domain.exceptions import (
+    BlueprintImmutableError,
     IpError,
     IpErrorCode,
     Result,
     StitchNotFoundError,
 )
 from ip.engine.domain.stitch.filter_predicate import ConditionGroup, StitchCondition
-from ip.engine.domain.stitch.stitch import UNSET, Stitch, _UnsetType
-from ip.engine.ports.outbound.stitch_catalog_registry_port import StitchCatalogRegistryPort
+from ip.engine.domain.stitch.stitch import (
+    UNSET,
+    StitchStatus,
+    _UnsetType,
+    normalize_bindings,
+)
+from ip.engine.ports.outbound.blueprint_registry_port import BlueprintRegistryPort
+from ip.engine.ports.outbound.catalog_registry_port import CatalogRegistryPort
 from ip.engine.ports.outbound.uow import IpControlPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -29,29 +38,34 @@ logger = structlog.get_logger(__name__)
 
 @dataclass(frozen=True)
 class UpdateStitchCommand:
-    """Command to update mutable Stitch properties (name, description, target_connection_id, mapping_spec_id, condition, state)."""
+    """Command to update mutable Stitch activation properties in place (blueprint_id is immutable)."""
 
     tenant_id: str
     stitch_id: str
+    blueprint_id: str | None = None
     name: str | None = None
     description: str | None = None
-    target_connection_id: str | None | _UnsetType = UNSET
+    bindings: Mapping[str, Sequence[str]] | _UnsetType = UNSET
+    source_connection_entity_id: str | None | _UnsetType = UNSET
     mapping_spec_id: str | None | _UnsetType = UNSET
     condition: JsonDict | None | _UnsetType = UNSET
-    is_active: bool | None = None
+    config: JsonDict | _UnsetType = UNSET
+    status: StitchStatus | None = None
 
 
 class UpdateStitchUseCase:
-    """Updates mutable configuration or activation state of an existing tenant-owned Stitch."""
+    """Updates mutable configuration, bindings, or status of an existing tenant-owned Stitch."""
 
     def __init__(
         self,
         *,
-        stitch_catalog: StitchCatalogRegistryPort,
-        uow: IpControlPlaneUnitOfWorkPort | None = None,
+        uow: IpControlPlaneUnitOfWorkPort,
+        blueprint_registry: BlueprintRegistryPort,
+        catalog_registry: CatalogRegistryPort | None = None,
     ) -> None:
-        self._stitch_catalog = stitch_catalog
         self._uow = uow
+        self._blueprint_registry = blueprint_registry
+        self._catalog_registry = catalog_registry
 
     @staticmethod
     def _normalize_optional_id(val: str | None | _UnsetType) -> str | None | _UnsetType:
@@ -61,57 +75,20 @@ class UpdateStitchUseCase:
         return stripped if stripped else None
 
     @staticmethod
-    async def _validate_updated_references(
-        uow: IpControlPlaneUnitOfWorkPort,
-        *,
-        tenant_id: str,
-        stitch: Stitch,
-        target_connection_id: str | None | _UnsetType,
-        mapping_spec_id: str | None | _UnsetType,
-        is_activating: bool,
-    ) -> Result[None, IpError]:
-        effective_target_conn = (
-            stitch.target_connection_id
-            if isinstance(target_connection_id, _UnsetType)
-            else target_connection_id
-        )
-        effective_mapping_spec = (
-            stitch.mapping_spec_id if isinstance(mapping_spec_id, _UnsetType) else mapping_spec_id
-        )
-        built_in_res = validate_built_in_mapped_delivery_requirements(
-            target_workflow_id=stitch.target_workflow_id,
-            target_connection_id=effective_target_conn,
-            mapping_spec_id=effective_mapping_spec,
-        )
-        if built_in_res.is_err:
-            return built_in_res
-
-        if effective_target_conn is not None and (
-            not isinstance(target_connection_id, _UnsetType) or is_activating
-        ):
-            conn_res = await validate_target_connection_in_uow(
-                uow,
-                tenant_id=tenant_id,
-                target_connection_id=effective_target_conn,
+    def _resolve_condition(
+        raw: JsonDict | None | _UnsetType,
+    ) -> tuple[StitchCondition | None | _UnsetType, IpError | None]:
+        if isinstance(raw, _UnsetType) or raw is None:
+            return raw, None
+        parsed = ConditionGroup.from_dict(raw)
+        if parsed.is_err:
+            err = parsed.unwrap_err()
+            return UNSET, IpError(
+                code=IpErrorCode.VALIDATION_FAILED,
+                message=err.message,
+                http_status=422,
             )
-            if conn_res.is_err:
-                return conn_res
-
-        if effective_mapping_spec is not None and (
-            not isinstance(mapping_spec_id, _UnsetType)
-            or not isinstance(target_connection_id, _UnsetType)
-            or is_activating
-        ):
-            spec_res = await validate_mapping_spec_in_uow(
-                uow,
-                tenant_id=tenant_id,
-                mapping_spec_id=effective_mapping_spec,
-                canonical_event_type=stitch.canonical_event_type,
-                target_connection_id=effective_target_conn,
-            )
-            if spec_res.is_err:
-                return spec_res
-        return Result.ok(None)
+        return parsed.unwrap(), None
 
     async def execute(self, command: UpdateStitchCommand) -> Result[StitchSummaryDTO, IpError]:
         bound = logger.bind(
@@ -120,99 +97,128 @@ class UpdateStitchUseCase:
         )
         bound.info("update_stitch.received")
 
-        normalized_target_conn = self._normalize_optional_id(command.target_connection_id)
+        parsed_condition, cond_err = self._resolve_condition(command.condition)
+        if cond_err is not None:
+            return Result.err(cond_err)
+
+        normalized_source_entity = self._normalize_optional_id(command.source_connection_entity_id)
         normalized_mapping_spec = self._normalize_optional_id(command.mapping_spec_id)
 
-        parsed_condition: StitchCondition | None | _UnsetType
-        if isinstance(command.condition, _UnsetType) or command.condition is None:
-            parsed_condition = command.condition
-        else:
-            parsed = ConditionGroup.from_dict(command.condition)
-            if parsed.is_err:
-                err = parsed.unwrap_err()
-                return Result.err(
-                    IpError(
-                        code=IpErrorCode.VALIDATION_FAILED,
-                        message=err.message,
-                        http_status=422,
-                    )
-                )
-            parsed_condition = parsed.unwrap()
-
-        stitch: Stitch | None = None
-        if self._uow is not None:
-            async with self._uow:
-                stitch = await self._uow.stitches.get_by_id(
-                    tenant_id=command.tenant_id,
-                    stitch_id=command.stitch_id,
-                )
-                if stitch is None or stitch.tenant_id != command.tenant_id:
-                    bound.error("update_stitch.not_found_or_not_owned")
-                    await self._uow.rollback()
-                    return Result.err(StitchNotFoundError.for_id(command.stitch_id))
-                is_activating = bool(command.is_active is True and not stitch.is_active)
-                ref_res = await self._validate_updated_references(
-                    self._uow,
-                    tenant_id=command.tenant_id,
-                    stitch=stitch,
-                    target_connection_id=normalized_target_conn,
-                    mapping_spec_id=normalized_mapping_spec,
-                    is_activating=is_activating,
-                )
-                if ref_res.is_err:
-                    await self._uow.rollback()
-                    return Result.err(ref_res.unwrap_err())
-                stitch.update_metadata(
-                    name=command.name,
-                    description=command.description,
-                    target_connection_id=normalized_target_conn,
-                    mapping_spec_id=normalized_mapping_spec,
-                    condition=parsed_condition,
-                    is_active=command.is_active,
-                )
-                await self._uow.stitches.save(stitch)
-                await self._uow.commit()
-        else:
-            stitch = self._stitch_catalog.get_stitch(
+        async with self._uow:
+            stitch = await self._uow.stitches.get_by_id(
                 tenant_id=command.tenant_id,
                 stitch_id=command.stitch_id,
             )
             if stitch is None or stitch.tenant_id != command.tenant_id:
                 bound.error("update_stitch.not_found")
+                await self._uow.rollback()
                 return Result.err(StitchNotFoundError.for_id(command.stitch_id))
 
-            effective_target_conn = (
-                stitch.target_connection_id
-                if isinstance(normalized_target_conn, _UnsetType)
-                else normalized_target_conn
+            if (
+                command.blueprint_id is not None
+                and command.blueprint_id.strip() != stitch.blueprint_id
+            ):
+                bound.error(
+                    "update_stitch.blueprint_immutable",
+                    current_blueprint_id=stitch.blueprint_id,
+                    requested_blueprint_id=command.blueprint_id,
+                )
+                await self._uow.rollback()
+                return Result.err(
+                    BlueprintImmutableError.for_stitch(stitch.id, stitch.blueprint_id)
+                )
+
+            blueprint_res = resolve_public_blueprint(self._blueprint_registry, stitch.blueprint_id)
+            if blueprint_res.is_err:
+                await self._uow.rollback()
+                return Result.err(blueprint_res.unwrap_err())
+            blueprint = blueprint_res.unwrap()
+
+            effective_status = command.status or stitch.status
+            effective_bindings = (
+                stitch.bindings
+                if isinstance(command.bindings, _UnsetType)
+                else normalize_bindings(command.bindings)
+            )
+            effective_source_entity = (
+                stitch.source_connection_entity_id
+                if isinstance(normalized_source_entity, _UnsetType)
+                else normalized_source_entity
             )
             effective_mapping_spec = (
                 stitch.mapping_spec_id
                 if isinstance(normalized_mapping_spec, _UnsetType)
                 else normalized_mapping_spec
             )
-            built_in_res = validate_built_in_mapped_delivery_requirements(
-                target_workflow_id=stitch.target_workflow_id,
-                target_connection_id=effective_target_conn,
-                mapping_spec_id=effective_mapping_spec,
+            effective_config = (
+                stitch.config if isinstance(command.config, _UnsetType) else command.config
             )
-            if built_in_res.is_err:
-                return Result.err(built_in_res.unwrap_err())
 
-            stitch.update_metadata(
+            config_res = blueprint.validate_config(effective_config)
+            if config_res.is_err:
+                await self._uow.rollback()
+                return Result.err(config_res.unwrap_err())
+            validated_config = config_res.unwrap()
+
+            bindings_res = await validate_stitch_bindings_in_uow(
+                self._uow,
+                tenant_id=command.tenant_id,
+                blueprint=blueprint,
+                bindings=effective_bindings,
+                target_status=effective_status,
+                catalog_registry=self._catalog_registry,
+            )
+            if bindings_res.is_err:
+                await self._uow.rollback()
+                return Result.err(bindings_res.unwrap_err())
+
+            trigger_res = await resolve_and_validate_trigger_in_uow(
+                self._uow,
+                tenant_id=command.tenant_id,
+                blueprint=blueprint,
+                source_connection_entity_id=effective_source_entity,
+                target_status=effective_status,
+            )
+            if trigger_res.is_err:
+                await self._uow.rollback()
+                return Result.err(trigger_res.unwrap_err())
+            trigger = trigger_res.unwrap()
+
+            if effective_mapping_spec is not None:
+                spec_res = await validate_mapping_spec_in_uow(
+                    self._uow,
+                    tenant_id=command.tenant_id,
+                    blueprint=blueprint,
+                    mapping_spec_id=effective_mapping_spec,
+                    canonical_event_type=trigger.canonical_event_type,
+                    bindings=effective_bindings,
+                )
+                if spec_res.is_err:
+                    await self._uow.rollback()
+                    return Result.err(spec_res.unwrap_err())
+
+            stitch.update_activation(
                 name=command.name,
                 description=command.description,
-                target_connection_id=normalized_target_conn,
-                mapping_spec_id=normalized_mapping_spec,
+                bindings=effective_bindings,
+                source_connection_entity_id=trigger.source_connection_entity_id,
+                source_canonical_type=trigger.source_canonical_type,
+                canonical_event_type=trigger.canonical_event_type,
+                idempotency_key_field=trigger.idempotency_key_field,
+                concurrency_key_field=trigger.concurrency_key_field,
+                event_routes=trigger.event_routes,
+                mapping_spec_id=effective_mapping_spec,
                 condition=parsed_condition,
-                is_active=command.is_active,
+                config=validated_config,
+                status=effective_status,
             )
+            await self._uow.stitches.save(stitch)
+            await self._uow.commit()
 
-        self._stitch_catalog.register_stitch(stitch)
         bound.info(
             "update_stitch.completed",
             stitch_id=stitch.id,
-            is_active=stitch.is_active,
+            status=stitch.status.value,
             mapping_spec_id=stitch.mapping_spec_id,
         )
         return Result.ok(to_stitch_dto(stitch))

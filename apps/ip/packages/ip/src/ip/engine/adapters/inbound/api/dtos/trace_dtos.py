@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from urllib.parse import urlsplit, urlunsplit
 
 from ip.engine.application.responses import (
+    CanonicalRecordRefDTO,
     IpTraceDTO,
     IpTraceLineageItemDTO,
 )
@@ -239,8 +242,21 @@ class TraceEventHttpResponse(BaseModel):
     metadata: JsonDict | None = None
 
 
+class CanonicalRecordRefHttpResponse(BaseModel):
+    """Engine-owned lightweight pointer from a trace to a produced L3 canonical record."""
+
+    canonical_type: str
+    record_id: str
+    replica_record_id: str
+    normalizer_id: str
+    outcome: str
+    trace_id: str
+    correlation_id: str | None = None
+    created_at: str | None = None
+
+
 class IpTraceHttpResponse(BaseModel):
-    """Full 5-layer waterfall snapshot of an Integration Platform trace."""
+    """Engine-owned 5-layer waterfall snapshot of an Integration Platform trace."""
 
     trace_id: str
     tenant_id: str
@@ -252,7 +268,7 @@ class IpTraceHttpResponse(BaseModel):
     inbound_record: InboundRecordHttpResponse | None = None
     replica_records: list[ReplicaRecordHttpResponse] = Field(default_factory=list)
     replica_rejections: list[ReplicaRejectionHttpResponse] = Field(default_factory=list)
-    normalized_records: list[NormalizedRecordHttpResponse] = Field(default_factory=list)
+    canonical_refs: list[CanonicalRecordRefHttpResponse] = Field(default_factory=list)
     normalization_rejections: list[NormalizationRejectionHttpResponse] = Field(default_factory=list)
     entity_mappings: list[GlobalEntityMapHttpResponse] = Field(default_factory=list)
     outbound_records: list[OutboundRecordHttpResponse] = Field(default_factory=list)
@@ -273,7 +289,11 @@ class IpTraceLineageItemHttpResponse(BaseModel):
     original_trace_id: str | None = None
 
 
-def map_inbound_record_to_http(record: InboundRecord) -> InboundRecordHttpResponse:
+def map_inbound_record_to_http(
+    record: InboundRecord,
+    *,
+    include_raw_wire: bool = False,
+) -> InboundRecordHttpResponse:
     return InboundRecordHttpResponse(
         id=record.id,
         tenant_id=record.tenant_id,
@@ -289,17 +309,27 @@ def map_inbound_record_to_http(record: InboundRecord) -> InboundRecordHttpRespon
         sync_run_id=record.sync_run_id,
         generation_id=record.generation_id,
         external_event_id=record.external_event_id,
-        request_headers=dict(record.request_headers),
-        request_body=dict(record.request_body) if record.request_body is not None else None,
-        request_s3_key=record.request_s3_key,
+        request_headers=dict(record.request_headers) if include_raw_wire else {},
+        request_body=(
+            dict(record.request_body)
+            if include_raw_wire and record.request_body is not None
+            else None
+        ),
+        request_s3_key=record.request_s3_key if include_raw_wire else None,
         request_size_bytes=record.request_size_bytes,
         request_sha256=record.request_sha256,
         response_status_code=record.response_status_code,
         response_headers=(
-            dict(record.response_headers) if record.response_headers is not None else None
+            dict(record.response_headers)
+            if include_raw_wire and record.response_headers is not None
+            else None
         ),
-        response_body=dict(record.response_body) if record.response_body is not None else None,
-        response_s3_key=record.response_s3_key,
+        response_body=(
+            dict(record.response_body)
+            if include_raw_wire and record.response_body is not None
+            else None
+        ),
+        response_s3_key=record.response_s3_key if include_raw_wire else None,
         duration_ms=record.duration_ms,
         received_at=record.received_at.isoformat(),
     )
@@ -333,7 +363,89 @@ def map_replica_record_to_http(record: ReplicaRecord) -> ReplicaRecordHttpRespon
     )
 
 
-def map_replica_rejection_to_http(rejection: ReplicaRejection) -> ReplicaRejectionHttpResponse:
+_REDACTED_DETAIL_TEXT = "Redacted"
+_SENSITIVE_EVENT_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "target_url",
+        "error_message",
+        "detail",
+        "request_headers",
+        "response_headers",
+        "request_body",
+        "response_body",
+    }
+)
+
+
+@dataclass(frozen=True)
+class TraceProjectionPolicy:
+    """Explicit RBAC projection policy governing field visibility on HTTP trace responses."""
+
+    can_read_raw: bool = False
+    can_read_canonical: bool = False
+
+
+_SENSITIVE_METADATA_SUBSTRINGS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "token",
+        "secret",
+        "password",
+        "api_key",
+        "apikey",
+        "cookie",
+        "credential",
+        "modified_payload",
+    }
+)
+
+
+def _sanitize_target_url(url: str) -> str:
+    """Strips userinfo credentials, query-string parameters, and fragments from target URLs."""
+    if not url:
+        return url
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _is_sensitive_metadata_key(key: str) -> bool:
+    lowered = key.lower()
+    return lowered in _SENSITIVE_EVENT_METADATA_KEYS or any(
+        token in lowered for token in _SENSITIVE_METADATA_SUBSTRINGS
+    )
+
+
+def _redact_trace_event_metadata(
+    metadata: JsonDict | None,
+    *,
+    include_raw_wire: bool = False,
+) -> JsonDict | None:
+    if metadata is None:
+        return None
+    if include_raw_wire:
+        return dict(metadata)
+    sanitized: JsonDict = {}
+    for key, val in metadata.items():
+        if _is_sensitive_metadata_key(key):
+            continue
+        if isinstance(val, dict):
+            nested = _redact_trace_event_metadata(val, include_raw_wire=False)
+            if nested is not None:
+                sanitized[key] = nested
+        else:
+            sanitized[key] = val
+    return sanitized or None
+
+
+def map_replica_rejection_to_http(
+    rejection: ReplicaRejection,
+    *,
+    include_raw_wire: bool = False,
+) -> ReplicaRejectionHttpResponse:
     return ReplicaRejectionHttpResponse(
         id=rejection.id,
         tenant_id=rejection.tenant_id,
@@ -342,7 +454,7 @@ def map_replica_rejection_to_http(rejection: ReplicaRejection) -> ReplicaRejecti
         inbound_record_id=rejection.inbound_record_id,
         record_index=rejection.record_index,
         reason=rejection.reason,
-        detail=rejection.detail,
+        detail=rejection.detail if include_raw_wire else _REDACTED_DETAIL_TEXT,
         trace_id=rejection.trace_id,
         created_at=rejection.created_at.isoformat(),
     )
@@ -367,6 +479,8 @@ def map_normalized_record_to_http(record: NormalizedRecord) -> NormalizedRecordH
 
 def map_normalization_rejection_to_http(
     rejection: NormalizationRejectionEntry,
+    *,
+    include_canonical_data: bool = False,
 ) -> NormalizationRejectionHttpResponse:
     return NormalizationRejectionHttpResponse(
         id=rejection.id,
@@ -375,8 +489,8 @@ def map_normalization_rejection_to_http(
         stream=rejection.stream,
         normalizer_id=rejection.normalizer_id,
         reason_code=rejection.reason_code,
-        field_path=rejection.field_path,
-        detail=rejection.detail,
+        field_path=rejection.field_path if include_canonical_data else None,
+        detail=rejection.detail if include_canonical_data else _REDACTED_DETAIL_TEXT,
         trace_id=rejection.trace_id,
         correlation_id=rejection.correlation_id,
         created_at=rejection.created_at.isoformat(),
@@ -427,7 +541,11 @@ def map_entity_mapping_to_http(mapping: GlobalEntityMap) -> GlobalEntityMapHttpR
     )
 
 
-def map_outbound_record_to_http(record: OutboundRecord) -> OutboundRecordHttpResponse:
+def map_outbound_record_to_http(
+    record: OutboundRecord,
+    *,
+    include_raw_wire: bool = False,
+) -> OutboundRecordHttpResponse:
     return OutboundRecordHttpResponse(
         id=record.id,
         tenant_id=record.tenant_id,
@@ -442,25 +560,37 @@ def map_outbound_record_to_http(record: OutboundRecord) -> OutboundRecordHttpRes
         operation=record.operation,
         idempotency_key=record.idempotency_key,
         external_record_id=record.external_record_id,
-        target_url=record.target_url,
+        target_url=record.target_url
+        if include_raw_wire
+        else _sanitize_target_url(record.target_url),
         http_method=record.http_method,
-        request_headers=dict(record.request_headers),
-        request_body=dict(record.request_body) if record.request_body is not None else None,
-        request_s3_key=record.request_s3_key,
+        request_headers=dict(record.request_headers) if include_raw_wire else {},
+        request_body=(
+            dict(record.request_body)
+            if include_raw_wire and record.request_body is not None
+            else None
+        ),
+        request_s3_key=record.request_s3_key if include_raw_wire else None,
         request_size_bytes=record.request_size_bytes,
         request_sha256=record.request_sha256,
         status=record.status.value,
         response_status_code=record.response_status_code,
         response_headers=(
-            dict(record.response_headers) if record.response_headers is not None else None
+            dict(record.response_headers)
+            if include_raw_wire and record.response_headers is not None
+            else None
         ),
-        response_body=dict(record.response_body) if record.response_body is not None else None,
-        response_s3_key=record.response_s3_key,
+        response_body=(
+            dict(record.response_body)
+            if include_raw_wire and record.response_body is not None
+            else None
+        ),
+        response_s3_key=record.response_s3_key if include_raw_wire else None,
         duration_ms=record.duration_ms,
         attempt_number=record.attempt_number,
         failure_category=record.failure_category,
         retry_after_seconds=record.retry_after_seconds,
-        error_message=record.error_message,
+        error_message=record.error_message if include_raw_wire else None,
         sent_at=record.sent_at.isoformat(),
     )
 
@@ -482,7 +612,11 @@ def map_stitch_routing_decision_to_http(
     )
 
 
-def map_trace_event_to_http(event: TraceEvent) -> TraceEventHttpResponse:
+def map_trace_event_to_http(
+    event: TraceEvent,
+    *,
+    include_raw_wire: bool = False,
+) -> TraceEventHttpResponse:
     return TraceEventHttpResponse(
         id=event.id,
         tenant_id=event.tenant_id,
@@ -491,11 +625,30 @@ def map_trace_event_to_http(event: TraceEvent) -> TraceEventHttpResponse:
         actor=event.actor,
         correlation_id=event.correlation_id,
         created_at=event.created_at.isoformat(),
-        metadata=dict(event.metadata) if event.metadata is not None else None,
+        metadata=_redact_trace_event_metadata(event.metadata, include_raw_wire=include_raw_wire),
     )
 
 
-def map_ip_trace_dto_to_http(dto: IpTraceDTO) -> IpTraceHttpResponse:
+def map_canonical_ref_to_http(ref: CanonicalRecordRefDTO) -> CanonicalRecordRefHttpResponse:
+    return CanonicalRecordRefHttpResponse(
+        canonical_type=ref.canonical_type,
+        record_id=ref.record_id,
+        replica_record_id=ref.replica_record_id,
+        normalizer_id=ref.normalizer_id,
+        outcome=ref.outcome,
+        trace_id=ref.trace_id,
+        correlation_id=ref.correlation_id,
+        created_at=_format_dt(ref.created_at),
+    )
+
+
+def map_ip_trace_dto_to_http(
+    dto: IpTraceDTO,
+    *,
+    policy: TraceProjectionPolicy | None = None,
+) -> IpTraceHttpResponse:
+    effective = policy or TraceProjectionPolicy()
+    can_view_pipeline_io = effective.can_read_raw or effective.can_read_canonical
     return IpTraceHttpResponse(
         trace_id=dto.trace_id,
         tenant_id=dto.tenant_id,
@@ -505,22 +658,50 @@ def map_ip_trace_dto_to_http(dto: IpTraceDTO) -> IpTraceHttpResponse:
         replay_count=dto.replay_count,
         status=dto.status.value,
         inbound_record=(
-            map_inbound_record_to_http(dto.inbound_record)
-            if dto.inbound_record is not None
+            map_inbound_record_to_http(dto.inbound_record, include_raw_wire=effective.can_read_raw)
+            if can_view_pipeline_io and dto.inbound_record is not None
             else None
         ),
-        replica_records=[map_replica_record_to_http(r) for r in dto.replica_records],
-        replica_rejections=[map_replica_rejection_to_http(r) for r in dto.replica_rejections],
-        normalized_records=[map_normalized_record_to_http(r) for r in dto.normalized_records],
-        normalization_rejections=[
-            map_normalization_rejection_to_http(r) for r in dto.normalization_rejections
+        replica_records=(
+            [map_replica_record_to_http(r) for r in dto.replica_records]
+            if effective.can_read_raw
+            else []
+        ),
+        replica_rejections=[
+            map_replica_rejection_to_http(r, include_raw_wire=effective.can_read_raw)
+            for r in dto.replica_rejections
         ],
-        entity_mappings=[map_entity_mapping_to_http(m) for m in dto.entity_mappings],
-        outbound_records=[map_outbound_record_to_http(r) for r in dto.outbound_records],
+        canonical_refs=(
+            [map_canonical_ref_to_http(r) for r in dto.canonical_refs]
+            if effective.can_read_canonical
+            else []
+        ),
+        normalization_rejections=[
+            map_normalization_rejection_to_http(
+                r, include_canonical_data=effective.can_read_canonical
+            )
+            for r in dto.normalization_rejections
+        ],
+        entity_mappings=(
+            [map_entity_mapping_to_http(m) for m in dto.entity_mappings]
+            if effective.can_read_canonical
+            else []
+        ),
+        outbound_records=(
+            [
+                map_outbound_record_to_http(r, include_raw_wire=effective.can_read_raw)
+                for r in dto.outbound_records
+            ]
+            if can_view_pipeline_io
+            else []
+        ),
         stitch_routing_decisions=[
             map_stitch_routing_decision_to_http(d) for d in dto.stitch_routing_decisions
         ],
-        trace_events=[map_trace_event_to_http(e) for e in dto.trace_events],
+        trace_events=[
+            map_trace_event_to_http(e, include_raw_wire=effective.can_read_raw)
+            for e in dto.trace_events
+        ],
     )
 
 
@@ -538,6 +719,7 @@ def map_lineage_item_to_http(item: IpTraceLineageItemDTO) -> IpTraceLineageItemH
 
 
 __all__ = [
+    "CanonicalRecordRefHttpResponse",
     "GlobalEntityMapHttpResponse",
     "InboundRecordHttpResponse",
     "IpTraceHttpResponse",
@@ -549,9 +731,18 @@ __all__ = [
     "ReplicaRejectionHttpResponse",
     "StitchRoutingDecisionHttpResponse",
     "TraceEventHttpResponse",
+    "TraceProjectionPolicy",
+    "map_canonical_ref_to_http",
+    "map_entity_mapping_to_http",
     "map_gem_dto_to_http",
     "map_inbound_record_to_http",
     "map_ip_trace_dto_to_http",
     "map_lineage_item_to_http",
+    "map_normalization_rejection_to_http",
+    "map_normalized_record_to_http",
+    "map_outbound_record_to_http",
+    "map_replica_record_to_http",
+    "map_replica_rejection_to_http",
     "map_stitch_routing_decision_to_http",
+    "map_trace_event_to_http",
 ]

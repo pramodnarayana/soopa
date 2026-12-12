@@ -19,6 +19,8 @@ class ConnectionEntityScheduleHttp(StrEnum):
     """HTTP wire enumeration for connection entity sync cadence."""
 
     MANUAL = "manual"
+    EVERY_30S = "30s"
+    EVERY_1M = "1m"
     EVERY_5M = "5m"
     EVERY_15M = "15m"
     HOURLY = "1h"

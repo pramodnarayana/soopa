@@ -7,6 +7,7 @@ from typing import Annotated
 
 import structlog
 from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 from identity.domain.identity_context import IdentityContext
 from ip.engine.adapters.inbound.api.dependencies import (
     get_effective_ucp_tenant_id,
@@ -29,7 +30,12 @@ from ip.engine.application.use_cases.connections.token_manager_service import (
 from ip.engine.application.use_cases.ingestion.receive_push_use_case import (
     ReceivePushExecutorFactory,
 )
-from ip.engine.domain.exceptions import IpError, IpErrorCode, Result
+from ip.engine.domain.exceptions import (
+    ConnectionNotFoundError,
+    IpError,
+    IpErrorCode,
+    Result,
+)
 from ip.engine.ports.outbound.uow import (
     IpControlPlaneUnitOfWorkPort,
     IpDataPlaneUnitOfWorkProviderPort,
@@ -297,6 +303,20 @@ class PaginatedSliceHttpResponse(BaseModel):
     page_info: PaginatedSlicePageInfoHttpResponse
 
 
+class SimulatorCanonicalPresetHttpResponse(BaseModel):
+    """HTTP response DTO describing a predefined normalized entity preset for simulation."""
+
+    canonical_type: str
+    display_name: str
+    domain: str
+    table_name: str
+    stream_name: str
+    primary_key: str
+    cursor_field: str
+    description: str
+    sample_payload: dict[str, JsonValue]
+
+
 def _map_entity_response(dto: SimulatorEntityDTO) -> SimulatorEntityHttpResponse:
     return SimulatorEntityHttpResponse(
         id=dto.id,
@@ -323,6 +343,55 @@ router = APIRouter(
     prefix="/api/v1/tenants/{tenant_id}/ip/connections",
     tags=["Integration Platform - Sandbox Simulator"],
 )
+
+
+@router.get(
+    "/{connection_id}/simulator/canonical-presets",
+    response_model=list[SimulatorCanonicalPresetHttpResponse],
+    status_code=status.HTTP_200_OK,
+    responses={
+        status.HTTP_404_NOT_FOUND: {"model": ApiErrorHttpResponse},
+    },
+)
+async def list_simulator_canonical_entity_presets(
+    connection_id: str,
+    request: Request,
+    _context: Annotated[IdentityContext, Depends(require_flows_read)],
+    effective_tenant_id: Annotated[str, Depends(get_effective_ucp_tenant_id)],
+    cp_uow: Annotated[IpControlPlaneUnitOfWorkPort, Depends(get_ip_control_plane_uow)],
+) -> list[SimulatorCanonicalPresetHttpResponse] | JSONResponse:
+    """Lists all predefined normalized entity tables available to simulate with ready-to-use blueprints."""
+    async with cp_uow:
+        conn = await cp_uow.connections.get_by_id(connection_id)
+        if conn is None or conn.tenant_id != effective_tenant_id:
+            logger.error(
+                "ip_list_simulator_canonical_presets_http.connection_not_found",
+                tenant_id=effective_tenant_id,
+                connection_id=connection_id,
+            )
+            return from_ip_error(ConnectionNotFoundError.for_id(connection_id))
+
+    presets = _get_simulator_provider(request).list_canonical_presets()
+    logger.info(
+        "ip_list_simulator_canonical_presets_http.completed",
+        tenant_id=effective_tenant_id,
+        connection_id=connection_id,
+        preset_count=len(presets),
+    )
+    return [
+        SimulatorCanonicalPresetHttpResponse(
+            canonical_type=preset.canonical_type,
+            display_name=preset.display_name,
+            domain=preset.domain,
+            table_name=preset.table_name,
+            stream_name=preset.stream_name,
+            primary_key=preset.primary_key,
+            cursor_field=preset.cursor_field,
+            description=preset.description,
+            sample_payload=dict(preset.sample_payload),
+        )
+        for preset in presets
+    ]
 
 
 @router.post(
@@ -720,6 +789,7 @@ __all__ = [
     "PaginatedSliceRecordHttpResponse",
     "SimulatePushHttpRequest",
     "SimulatePushHttpResponse",
+    "SimulatorCanonicalPresetHttpResponse",
     "SimulatorEntityHttpResponse",
     "UpdateSimulatorEntityHttpRequest",
     "get_create_simulator_entity_use_case",

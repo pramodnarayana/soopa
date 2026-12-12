@@ -9,6 +9,7 @@ from database.models.identity import Tenant as TenantORM
 from database.testing import TransactionalTestRouter
 from database.types import GlobalSession, TenantSession
 from fastapi import FastAPI, Request
+from helpers.pdp_fakes import wire_dynamic_pdp_runtime
 from httpx import ASGITransport, AsyncClient
 from identity.domain.authorization import StandardRole
 from identity.domain.constants import IdentityIdPrefix
@@ -55,6 +56,7 @@ def _build_test_app(
     app.dependency_overrides[get_ip_global_session] = _override_global_session
     app.dependency_overrides[require_tenant_member] = _override_identity
     app.dependency_overrides[get_cipher] = lambda: cipher
+    wire_dynamic_pdp_runtime(app, active_identity)
     return app
 
 

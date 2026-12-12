@@ -17,6 +17,34 @@ import type {
 import { useIpWorkspace } from '../provider/IpRepositoriesContext';
 import { ipQueryKeys } from './query-keys';
 
+export function useNormalizedRecordDetailQuery(
+  recordId: string,
+  canonicalType?: string,
+  enabled = true,
+): PlatformResultQueryView<NormalizedRecord> {
+  const { tenantId, repositories } = useIpWorkspace();
+  const query = useQuery({
+    queryKey: ipQueryKeys.records.normalizedDetail(tenantId, recordId, canonicalType),
+    queryFn: ({ signal }) =>
+      repositories.records.getNormalizedRecord(tenantId, recordId, canonicalType, signal),
+    enabled: Boolean(tenantId && recordId) && enabled,
+  });
+  return projectPlatformResultQuery(query);
+}
+
+export function useReplicaRecordDetailQuery(
+  recordId: string,
+  enabled = true,
+): PlatformResultQueryView<ReplicaRecord> {
+  const { tenantId, repositories } = useIpWorkspace();
+  const query = useQuery({
+    queryKey: ipQueryKeys.records.replicaDetail(tenantId, recordId),
+    queryFn: ({ signal }) => repositories.records.getReplicaRecord(tenantId, recordId, signal),
+    enabled: Boolean(tenantId && recordId) && enabled,
+  });
+  return projectPlatformResultQuery(query);
+}
+
 export function useNormalizedRecordsQuery(
   filter?: ListNormalizedRecordsFilter,
   enabled = true,

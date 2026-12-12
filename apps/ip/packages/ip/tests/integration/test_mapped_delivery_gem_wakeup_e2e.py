@@ -93,7 +93,7 @@ from ip.engine.bootstrap.container import (
 from ip.engine.bootstrap.publisher_factory import build_ip_dp_outbox_router
 from ip.engine.domain.connection.connection import Connection
 from ip.engine.domain.connection.enums import AuthType
-from ip.engine.domain.constants import BUILT_IN_MAPPED_DELIVERY_HANDLER_ID
+from ip.engine.domain.constants import BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID
 from ip.engine.domain.dispatch.enums import OutboundDispatchStatus
 from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpEventType, IpIdPrefix, IpOutboxSource
 from ip.engine.domain.exceptions import IpError, IpErrorCode, Result
@@ -117,7 +117,7 @@ from ip.engine.domain.replication.connection_entity import ConnectionEntity
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.inbound_record import InboundRecord
 from ip.engine.domain.replication.replica_record import ReplicaRecord
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 from ip.engine.domain.trace.enums import IpTraceEventType
 from ip.engine.ports.outbound.canonical_writer_port import CanonicalWriterPort
 from ip.engine.ports.outbound.notification_outbox_port import NotificationOutboxPort
@@ -321,13 +321,16 @@ async def test_mapped_delivery_parks_on_wait_for_gem_then_resumes_after_confirm(
     stitch = Stitch(
         id=generate_id(IpIdPrefix.STITCH.value),
         tenant_id=tenant_id,
+        blueprint_id=BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID,
         name="Asset Reading Mapped Delivery",
         canonical_event_type="CANONICAL_ASSET_READING",
-        target_workflow_id=BUILT_IN_MAPPED_DELIVERY_HANDLER_ID,
-        target_connection_id=dest_conn.id,
+        bindings={"destination": (dest_conn.id,)},
+        source_connection_entity_id=source_entity.id,
+        source_canonical_type=None,
         mapping_spec_id=mapping_spec.id,
+        config={"target_path": "equipment_readings", "write_operation": "UPSERT"},
         idempotency_key_field="reading_id",
-        is_active=True,
+        status=StitchStatus.ACTIVE,
     )
 
     async with create_ip_control_plane_uow(global_session) as cp_uow:

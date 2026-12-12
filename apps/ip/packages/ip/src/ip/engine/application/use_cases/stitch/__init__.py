@@ -1,4 +1,4 @@
-"""Stitch orchestration use cases for Layer 4 of the Integration Platform."""
+"""Blueprint and Stitch orchestration use cases for Layer 4 of the Integration Platform."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from ip.engine.application.use_cases.stitch.dispatch_canonical_event_to_stitches
     DispatchCanonicalEventToStitchesCommand,
     DispatchCanonicalEventToStitchesUseCase,
 )
-from ip.engine.application.use_cases.stitch.get_stitch_definition_use_case import (
-    GetStitchDefinitionQuery,
-    GetStitchDefinitionUseCase,
+from ip.engine.application.use_cases.stitch.get_blueprint_use_case import (
+    GetBlueprintQuery,
+    GetBlueprintUseCase,
 )
 from ip.engine.application.use_cases.stitch.get_stitch_run_use_case import (
     GetStitchRunQuery,
@@ -23,15 +23,9 @@ from ip.engine.application.use_cases.stitch.get_stitch_use_case import (
     GetStitchQuery,
     GetStitchUseCase,
 )
-from ip.engine.application.use_cases.stitch.list_handlers_use_case import (
-    GetHandlerQuery,
-    GetHandlerUseCase,
-    HandlerSummaryDTO,
-    ListHandlersUseCase,
-    to_handler_summary_dto,
-)
-from ip.engine.application.use_cases.stitch.list_stitch_definitions_use_case import (
-    ListStitchDefinitionsUseCase,
+from ip.engine.application.use_cases.stitch.list_blueprints_use_case import (
+    ListBlueprintsQuery,
+    ListBlueprintsUseCase,
 )
 from ip.engine.application.use_cases.stitch.list_stitch_runs_use_case import (
     ListStitchRunsQuery,
@@ -46,20 +40,18 @@ from ip.engine.application.use_cases.stitch.register_stitch_use_case import (
     RegisterStitchUseCase,
 )
 from ip.engine.application.use_cases.stitch.responses import (
-    StitchDefinitionSummaryDTO,
-    StitchNodeSummaryDTO,
+    BlueprintConfigFieldSummaryDTO,
+    BlueprintEventRouteSummaryDTO,
+    BlueprintStepSummaryDTO,
+    BlueprintSummaryDTO,
+    ConnectionSlotSummaryDTO,
     StitchRunSummaryDTO,
     StitchStepRunSummaryDTO,
     StitchSummaryDTO,
-    to_definition_dto,
-    to_node_dto,
+    to_blueprint_dto,
     to_run_dto,
     to_step_dto,
     to_stitch_dto,
-)
-from ip.engine.application.use_cases.stitch.toggle_stitch_state_use_case import (
-    ToggleStitchStateCommand,
-    ToggleStitchStateUseCase,
 )
 from ip.engine.application.use_cases.stitch.trigger_stitch_event_use_case import (
     TriggerStitchEventCommand,
@@ -71,42 +63,38 @@ from ip.engine.application.use_cases.stitch.update_stitch_use_case import (
 )
 
 __all__ = [
+    "BlueprintConfigFieldSummaryDTO",
+    "BlueprintEventRouteSummaryDTO",
+    "BlueprintStepSummaryDTO",
+    "BlueprintSummaryDTO",
+    "ConnectionSlotSummaryDTO",
     "DeleteStitchCommand",
     "DeleteStitchUseCase",
     "DispatchCanonicalEventResultDTO",
     "DispatchCanonicalEventToStitchesCommand",
     "DispatchCanonicalEventToStitchesUseCase",
-    "GetHandlerQuery",
-    "GetHandlerUseCase",
-    "GetStitchDefinitionQuery",
-    "GetStitchDefinitionUseCase",
+    "GetBlueprintQuery",
+    "GetBlueprintUseCase",
     "GetStitchQuery",
     "GetStitchRunQuery",
     "GetStitchRunUseCase",
     "GetStitchUseCase",
-    "HandlerSummaryDTO",
-    "ListHandlersUseCase",
-    "ListStitchDefinitionsUseCase",
+    "ListBlueprintsQuery",
+    "ListBlueprintsUseCase",
     "ListStitchRunsQuery",
     "ListStitchRunsUseCase",
     "ListStitchesQuery",
     "ListStitchesUseCase",
     "RegisterStitchCommand",
     "RegisterStitchUseCase",
-    "StitchDefinitionSummaryDTO",
-    "StitchNodeSummaryDTO",
     "StitchRunSummaryDTO",
     "StitchStepRunSummaryDTO",
     "StitchSummaryDTO",
-    "ToggleStitchStateCommand",
-    "ToggleStitchStateUseCase",
     "TriggerStitchEventCommand",
     "TriggerStitchEventUseCase",
     "UpdateStitchCommand",
     "UpdateStitchUseCase",
-    "to_definition_dto",
-    "to_handler_summary_dto",
-    "to_node_dto",
+    "to_blueprint_dto",
     "to_run_dto",
     "to_step_dto",
     "to_stitch_dto",

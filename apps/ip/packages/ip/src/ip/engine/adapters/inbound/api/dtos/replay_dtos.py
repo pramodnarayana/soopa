@@ -33,6 +33,10 @@ class ModifyAndReplayHttpRequest(BaseModel):
         ...,
         description="Replacement JSON object for the Ingest request body or Stitch canonical data",
     )
+    target_record_id: str | None = Field(
+        default=None,
+        description="Optional canonical record ID to target within a multi-record batch on RETRY_STITCH",
+    )
 
 
 class ReplayStageHttpResponse(BaseModel):

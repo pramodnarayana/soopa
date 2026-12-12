@@ -58,7 +58,7 @@ from ip.engine.domain.enums import IP_CONFIG_APP_ID, IpConfigEntityType
 from ip.engine.domain.mapping.enums import MappingRuleType
 from ip.engine.domain.mapping.mapping_spec import MappingRule, MappingSpec
 from ip.engine.domain.stitch.filter_predicate import FilterOperator, FilterPredicate
-from ip.engine.domain.stitch.stitch import Stitch
+from ip.engine.domain.stitch.stitch import Stitch, StitchStatus
 from scheduler.domain.constants import JobStatus
 from scheduler.domain.scheduled_job import ScheduledJob
 from scheduler_worker.bootstrap.container import create_job_dispatcher
@@ -520,9 +520,9 @@ async def test_ip_control_plane_to_data_plane_dynamic_watch_end_to_end(
                 description="Syncs orders",
                 mapping_spec_id=spec_id,
                 canonical_event_type="shopify.order.created",
-                target_workflow_id="wf_sync_order",
+                blueprint_id="wf_sync_order",
                 condition=FilterPredicate(field="channel", op=FilterOperator.EQ, value="web"),
-                is_active=True,
+                status=StitchStatus.ACTIVE,
             )
         )
         await session.commit()
@@ -577,7 +577,7 @@ async def test_ip_control_plane_to_data_plane_dynamic_watch_end_to_end(
 
     hydrated = registry.get_stitch(tenant_id=tenant_id, stitch_id=stitch_id)
     assert hydrated is not None
-    assert hydrated.target_workflow_id == "wf_sync_order"
+    assert hydrated.blueprint_id == "wf_sync_order"
     assert len(lkg_sink.list_by_type(IpConfigEntityType.MAPPING_SPEC.value)) == 1
     assert lkg_file.exists()
 
@@ -585,7 +585,9 @@ async def test_ip_control_plane_to_data_plane_dynamic_watch_end_to_end(
     async with isolated_session_factory() as session:
         session.info["session_type"] = "global"
         stitch_repo = SqlAlchemyStitchRepository(session)
-        await stitch_repo.delete(tenant_id=tenant_id, stitch_id=stitch_id)
+        persisted_stitch = await stitch_repo.get_by_id(tenant_id=tenant_id, stitch_id=stitch_id)
+        assert persisted_stitch is not None
+        await stitch_repo.delete(persisted_stitch)
         await session.commit()
 
     deltas = await ip_provider.get_deltas_since(

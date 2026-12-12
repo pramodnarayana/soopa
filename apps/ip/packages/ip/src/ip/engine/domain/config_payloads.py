@@ -48,21 +48,37 @@ def connection_policy_to_config_payload(policy: ConnectionPolicy) -> JsonDict:
 
 
 def stitch_to_config_payload(stitch: Stitch) -> JsonDict:
-    """Explicit Data Mapper from `Stitch` aggregate to canonical Dynamic Watch payload."""
+    """Explicit deterministic Data Mapper from `Stitch` aggregate to Dynamic Watch payload."""
+    sorted_bindings: JsonDict = {
+        slot_key: list(conn_ids) for slot_key, conn_ids in sorted(stitch.bindings.items())
+    }
+    routes_value: list[JsonValue] = [
+        {
+            "canonical_event_type": route.canonical_event_type,
+            "target_handler_id": route.target_handler_id,
+            "idempotency_key_field": route.idempotency_key_field,
+            "concurrency_key_field": route.concurrency_key_field,
+        }
+        for route in stitch.event_routes
+    ]
     return {
         "id": stitch.id,
         "tenant_id": stitch.tenant_id,
+        "blueprint_id": stitch.blueprint_id,
+        "blueprint_version": stitch.blueprint_version,
         "canonical_event_type": stitch.canonical_event_type,
-        "target_workflow_id": stitch.target_workflow_id,
+        "status": stitch.status.value,
         "name": stitch.name,
         "description": stitch.description,
-        "target_connection_id": stitch.target_connection_id,
+        "bindings": sorted_bindings,
+        "source_connection_entity_id": stitch.source_connection_entity_id,
+        "source_canonical_type": stitch.source_canonical_type,
         "mapping_spec_id": stitch.mapping_spec_id,
         "condition": stitch.condition.to_dict() if stitch.condition is not None else None,
-        "is_active": stitch.is_active,
+        "config": dict(sorted(stitch.config.items())),
         "idempotency_key_field": stitch.idempotency_key_field,
         "concurrency_key_field": stitch.concurrency_key_field,
-        "linked_stitch_id": stitch.linked_stitch_id,
+        "event_routes": routes_value,
     }
 
 

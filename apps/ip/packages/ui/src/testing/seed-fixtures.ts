@@ -5,16 +5,24 @@ import type { IpDashboardSummary } from '../domain/dashboard';
 import {
   AuthType,
   BatchManifestStatus,
+  BlueprintTriggerMode,
+  BlueprintVisibility,
+  BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID,
   CimQualityStatus,
+  ConfigFieldType,
   ConnectionStatus,
   ConnectorPropertyType,
+  ConnectorRole,
   ConnectorRuntimeArchitecture,
   EntitySyncFrom,
   EntitySyncSchedule,
   PipelineLayer,
   PriorityLane,
-  StitchNodeKind,
+  ProcessingLane,
+  SlotCardinality,
+  SlotRole,
   StitchRunStatus,
+  StitchStatus,
   SyncRunKind,
   SyncRunStatus,
   TariffBucket,
@@ -29,9 +37,9 @@ import type {
   IntervalWindowCompleteness,
 } from '../domain/intervals';
 import { PushCadenceMode, type SimulatorEntity, SimulatorVelocityMode } from '../domain/simulator';
-import type { HandlerSpecSummary, Stitch, StitchDefinition, StitchRun } from '../domain/stitch';
+import type { BlueprintSummary, Stitch, StitchRun, TenantHubEntity } from '../domain/stitch';
 import type { SyncRun } from '../domain/sync-run';
-import type { IpTrace, IpTraceLineageItem } from '../domain/trace';
+import type { IpTrace, IpTraceLineageItem, NormalizedRecord } from '../domain/trace';
 
 export const SEED_TENANT_ID = 'ten_9f8e7d6c5b4a3f2e1d0c9b8a';
 export const SEED_CONNECTION_ID = 'conn_4a3b2c1d0e9f8a7b6c5d4e3f';
@@ -53,6 +61,7 @@ export const SEED_CATALOG_APPS: readonly CatalogAppSummary[] = [
     description: 'Synthetic REST source connector for structured event streams',
     runtimeArchitecture: ConnectorRuntimeArchitecture.DECLARATIVE_HTTP,
     iconUrl: null,
+    role: ConnectorRole.OUTBOUND_CLIENT,
   },
   {
     appId: 'globex_dest',
@@ -62,6 +71,7 @@ export const SEED_CATALOG_APPS: readonly CatalogAppSummary[] = [
     description: 'Synthetic destination connector for normalized canonical records',
     runtimeArchitecture: ConnectorRuntimeArchitecture.DECLARATIVE_HTTP,
     iconUrl: null,
+    role: ConnectorRole.OUTBOUND_CLIENT,
   },
 ];
 
@@ -254,62 +264,287 @@ export const SEED_CONNECTION_ENTITY: ConnectionEntity = {
   updatedAt: '2026-10-29T08:00:09Z',
 };
 
-export const SEED_HANDLERS: readonly HandlerSpecSummary[] = [
+export const SEED_BLUEPRINTS: readonly BlueprintSummary[] = [
+  {
+    id: BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID,
+    name: 'Hub Entity to Destination Sync',
+    description:
+      'Deliver any subscribed Hub Entity or Replica stream to a destination connection with optional field mapping and filter rules.',
+    category: 'Built-in Sync',
+    visibility: BlueprintVisibility.PUBLIC,
+    processingLane: ProcessingLane.GEAR_1_TRANSACTIONAL,
+    triggerMode: BlueprintTriggerMode.HUB_ENTITY_PICKER,
+    eventRoutes: [],
+    connectionSlots: [
+      {
+        key: 'destination',
+        label: 'Destination Connection',
+        description: 'Target system that receives outbound records.',
+        role: SlotRole.DESTINATION,
+        cardinality: SlotCardinality.SINGLE,
+        required: true,
+        allowedAppIds: [],
+        allowedCategories: [],
+      },
+    ],
+    supportsMappingSpec: true,
+    mappingTargetSlotKey: 'destination',
+    supportsFilterCondition: true,
+    configFields: [
+      {
+        key: 'target_path',
+        label: 'Destination Endpoint Path',
+        fieldType: ConfigFieldType.STRING,
+        description: 'Relative HTTP path or destination resource name.',
+        required: true,
+        defaultValue: '/api/v1/records',
+        enumValues: [],
+        minValue: null,
+        maxValue: null,
+      },
+      {
+        key: 'write_operation',
+        label: 'Write Operation',
+        fieldType: ConfigFieldType.SELECT,
+        description: 'Outbound mutation semantics for destination delivery.',
+        required: false,
+        defaultValue: 'UPSERT',
+        enumValues: ['CREATE', 'UPSERT', 'UPDATE'],
+        minValue: null,
+        maxValue: null,
+      },
+      {
+        key: 'response_id_path',
+        label: 'Response External ID Path',
+        fieldType: ConfigFieldType.STRING,
+        description: 'Optional dot-path to extract external ID for crosswalk linking.',
+        required: false,
+        defaultValue: '',
+        enumValues: [],
+        minValue: null,
+        maxValue: null,
+      },
+    ],
+    steps: [
+      {
+        stepId: 'project_payload',
+        label: 'Project Mapped Payload',
+        handlerId: BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID,
+        description: 'Evaluate optional field mapping and resolve crosswalk identifiers.',
+      },
+      {
+        stepId: 'deliver_destination',
+        label: 'Deliver to Destination',
+        handlerId: BUILT_IN_ENTITY_SYNC_BLUEPRINT_ID,
+        description: 'Execute idempotent outbound delivery to the bound destination connection.',
+      },
+    ],
+    tags: ['sync', 'built-in'],
+    version: 1,
+  },
   {
     id: SEED_WORKFLOW_ID,
     name: 'Sync Alpha to Globex Sink',
     description: 'Validates canonical alpha records and dispatches payloads to Globex Sink.',
-    priority: 'REALTIME',
-    timeoutSeconds: 120,
-    tags: ['ip.gem'],
+    category: 'Core Workflows',
+    visibility: BlueprintVisibility.PUBLIC,
+    processingLane: ProcessingLane.GEAR_1_TRANSACTIONAL,
+    triggerMode: BlueprintTriggerMode.FIXED_EVENT,
+    eventRoutes: [
+      {
+        canonicalEventType: 'canonical.record_alpha.v1',
+        targetHandlerId: SEED_WORKFLOW_ID,
+        idempotencyKeyField: 'source_id',
+        concurrencyKeyField: 'record_id',
+      },
+    ],
+    connectionSlots: [
+      {
+        key: 'destination',
+        label: 'Destination Connection',
+        description: 'Target sink connection for alpha records.',
+        role: SlotRole.DESTINATION,
+        cardinality: SlotCardinality.SINGLE,
+        required: true,
+        allowedAppIds: [],
+        allowedCategories: [],
+      },
+    ],
+    supportsMappingSpec: true,
+    mappingTargetSlotKey: 'destination',
+    supportsFilterCondition: true,
+    configFields: [],
+    steps: [
+      {
+        stepId: 'validate_payload',
+        label: 'Validate Canonical Record',
+        handlerId: SEED_WORKFLOW_ID,
+        description: 'Validate incoming record schema and filter criteria.',
+      },
+      {
+        stepId: 'deliver_globex_sink',
+        label: 'Deliver to Globex Sink',
+        handlerId: SEED_WORKFLOW_ID,
+        description: 'Send projected payload to the bound destination sink.',
+      },
+    ],
+    tags: ['transactional'],
+    version: 1,
   },
   {
-    id: 'workflow.archive_payload_to_sftp',
-    name: 'Archive Payload to SFTP',
-    description: 'Bundles record attachments and uploads them to partner SFTP.',
-    priority: 'BULK',
-    timeoutSeconds: 300,
-    tags: [],
+    id: 'workflow.batch_multi_source_extract',
+    name: 'Multi-Source Historical Batch Extract',
+    description:
+      'Fan out extraction commands across multiple source systems and stream normalized batches back to the primary hub.',
+    category: 'Batch Pipelines',
+    visibility: BlueprintVisibility.PUBLIC,
+    processingLane: ProcessingLane.GEAR_2_BATCH_COLUMNAR,
+    triggerMode: BlueprintTriggerMode.INBOUND_COMMAND,
+    eventRoutes: [
+      {
+        canonicalEventType: 'command.hub.batch_extract',
+        targetHandlerId: 'workflow.batch_multi_source_extract',
+        idempotencyKeyField: 'correlation_id',
+        concurrencyKeyField: 'correlation_id',
+      },
+      {
+        canonicalEventType: 'ip.interval_batch.processed',
+        targetHandlerId: 'workflow.deliver_batch_to_hub',
+        idempotencyKeyField: 'batch_id',
+        concurrencyKeyField: 'correlation_id',
+      },
+    ],
+    connectionSlots: [
+      {
+        key: 'primary_hub',
+        label: 'Primary Hub Connection',
+        description: 'System issuing extraction requests and receiving normalized batches.',
+        role: SlotRole.BIDIRECTIONAL,
+        cardinality: SlotCardinality.SINGLE,
+        required: true,
+        allowedAppIds: [],
+        allowedCategories: [],
+      },
+      {
+        key: 'data_sources',
+        label: 'Source Systems',
+        description: 'One or more upstream sources to fan out extraction commands.',
+        role: SlotRole.SOURCE,
+        cardinality: SlotCardinality.MULTIPLE,
+        required: true,
+        allowedAppIds: [],
+        allowedCategories: [],
+      },
+      {
+        key: 'pickup_channels',
+        label: 'Pickup Channels',
+        description: 'Optional transport channels for bulk file retrieval.',
+        role: SlotRole.TRANSPORT,
+        cardinality: SlotCardinality.MULTIPLE,
+        required: false,
+        allowedAppIds: [],
+        allowedCategories: [],
+      },
+    ],
+    supportsMappingSpec: false,
+    mappingTargetSlotKey: null,
+    supportsFilterCondition: true,
+    configFields: [
+      {
+        key: 'delivery_topic',
+        label: 'Delivery Topic',
+        fieldType: ConfigFieldType.STRING,
+        description: 'Destination topic for streamed batch payloads.',
+        required: true,
+        defaultValue: 'hub.records.v1',
+        enumValues: [],
+        minValue: null,
+        maxValue: null,
+      },
+      {
+        key: 'large_batch_threshold_mb',
+        label: 'Large Batch Threshold (MB)',
+        fieldType: ConfigFieldType.INTEGER,
+        description: 'Payloads exceeding this threshold switch to claim-check delivery.',
+        required: false,
+        defaultValue: 10,
+        enumValues: [],
+        minValue: 1,
+        maxValue: 1000,
+      },
+    ],
+    steps: [
+      {
+        stepId: 'fanout_sources',
+        label: 'Fan-Out Extraction Commands',
+        handlerId: 'workflow.batch_multi_source_extract',
+        description: 'Dispatch time-sliced extraction requests to bound source systems.',
+      },
+      {
+        stepId: 'stream_normalized_batch',
+        label: 'Stream Normalized Batch',
+        handlerId: 'workflow.deliver_batch_to_hub',
+        description: 'Immediately deliver each normalized batch to the bound primary hub.',
+      },
+    ],
+    tags: ['batch', 'columnar'],
+    version: 1,
   },
 ];
 
-export const SEED_STITCH_DEFINITION: StitchDefinition = {
-  workflowId: SEED_WORKFLOW_ID,
-  version: 1,
-  defaultPriority: 'HIGH',
-  description: 'Validates canonical alpha records and dispatches payloads to Globex Sink.',
-  nodes: [
-    {
-      nodeKey: 'validate_payload',
-      kind: StitchNodeKind.TASK,
-      stepType: 'ip.stitch.validate_schema',
-      parents: [],
-      edgeCondition: 'ON_SUCCESS',
-      effectPolicy: 'PURE',
-      waitEventKey: null,
-      queueName: 'ip-dp-default',
-    },
-    {
-      nodeKey: 'deliver_globex_sink',
-      kind: StitchNodeKind.TASK,
-      stepType: 'ip.stitch.outbound_http',
-      parents: ['validate_payload'],
-      edgeCondition: 'ON_SUCCESS',
-      effectPolicy: 'IDEMPOTENT_OUTBOUND',
-      waitEventKey: null,
-      queueName: 'ip-dp-outbound',
-    },
-  ],
-};
+export const SEED_BLUEPRINT: BlueprintSummary = SEED_BLUEPRINTS[1];
+
+export const SEED_TENANT_HUB_ENTITIES: readonly TenantHubEntity[] = [
+  {
+    entityId: SEED_CONNECTION_ENTITY.entityId,
+    connectionId: SEED_CONNECTION_ID,
+    connectionName: SEED_CONNECTION.name,
+    appId: SEED_CONNECTION.appId,
+    streamName: 'records_alpha',
+    canonicalEntityType: 'canonical.record_alpha.v1',
+    isCanonical: true,
+    eventType: 'canonical.record_alpha.v1',
+    isEnabled: true,
+    fields: [
+      { name: 'record_id', dataType: 'string', nullable: false, description: 'Source Record ID' },
+      { name: 'value_num', dataType: 'number', nullable: false, description: 'Numeric Metric' },
+    ],
+  },
+  {
+    entityId: 'ip_cent_custom_orders_01',
+    connectionId: SEED_CONNECTION_ID,
+    connectionName: SEED_CONNECTION.name,
+    appId: SEED_CONNECTION.appId,
+    streamName: 'custom_orders',
+    canonicalEntityType: null,
+    isCanonical: false,
+    eventType: 'entity:ip_cent_custom_orders_01',
+    isEnabled: true,
+    fields: [
+      { name: 'order_id', dataType: 'string', nullable: false, description: 'Order Identifier' },
+      { name: 'total_amount', dataType: 'number', nullable: true, description: 'Order Total' },
+    ],
+  },
+];
 
 export const SEED_STITCH: Stitch = {
   id: 'stc_aabbccddeeff001122334455',
   tenantId: SEED_TENANT_ID,
-  workflowId: SEED_WORKFLOW_ID,
+  blueprintId: SEED_WORKFLOW_ID,
+  blueprintVersion: 1,
   canonicalEventType: 'canonical.record_alpha.v1',
+  status: StitchStatus.ACTIVE,
+  isActive: true,
+  name: 'Alpha to Globex Sync',
+  description: 'Delivers validated alpha records to Globex Sink.',
+  bindings: { destination: [SEED_CONNECTION_ID] },
+  sourceConnectionEntityId: SEED_CONNECTION_ENTITY.entityId,
+  sourceCanonicalType: 'canonical.record_alpha.v1',
+  mappingSpecId: null,
+  condition: null,
+  config: {},
   idempotencyKeyField: 'source_id',
   concurrencyKeyField: 'record_id',
-  isActive: true,
 };
 
 export const SEED_STITCH_RUN: StitchRun = {
@@ -317,6 +552,7 @@ export const SEED_STITCH_RUN: StitchRun = {
   tenantId: SEED_TENANT_ID,
   workflowId: SEED_WORKFLOW_ID,
   workflowVersion: 1,
+  stitchId: SEED_STITCH.id,
   status: StitchRunStatus.WAITING,
   priority: 'HIGH',
   concurrencyKey: 'REC-77410',
@@ -444,20 +680,16 @@ export const SEED_TRACE: IpTrace = {
     },
   ],
   replicaRejections: [],
-  normalizedRecords: [
+  canonicalRefs: [
     {
-      id: 'nrm_11223344556677889900aabb',
-      tenantId: SEED_TENANT_ID,
+      canonicalType: 'canonical.record_alpha.v1',
+      recordId: 'nrm_11223344556677889900aabb',
+      replicaRecordId: 'rep_11223344556677889900aabb',
+      normalizerId: 'norm.record_alpha',
+      outcome: 'NORMALIZED',
       traceId: SEED_TRACE_ID,
       correlationId: 'REC-77410',
-      parentTraceId: null,
-      originalTraceId: SEED_TRACE_ID,
-      replayCount: 0,
-      connectionId: SEED_CONNECTION_ID,
-      canonicalType: 'canonical.record_alpha.v1',
-      sourceId: 'REC-77410',
-      canonicalData: { recordId: 'REC-77410', valueNum: 42.85, unit: 'COUNT' },
-      normalizedAt: '2026-10-29T08:01:02Z',
+      createdAt: '2026-10-29T08:01:02Z',
     },
   ],
   normalizationRejections: [],
@@ -697,6 +929,23 @@ export const SEED_INTERVAL_LINEAGE_TRACE: IntervalLineageTrace = {
     },
   ],
 };
+
+export const SEED_NORMALIZED_RECORDS: readonly NormalizedRecord[] = [
+  {
+    id: 'nrm_11223344556677889900aabb',
+    tenantId: SEED_TENANT_ID,
+    traceId: SEED_TRACE_ID,
+    correlationId: 'REC-77410',
+    parentTraceId: null,
+    originalTraceId: SEED_TRACE_ID,
+    replayCount: 0,
+    connectionId: SEED_CONNECTION_ID,
+    canonicalType: 'canonical.record_alpha.v1',
+    sourceId: 'REC-77410',
+    canonicalData: { recordId: 'REC-77410', valueNum: 42.85, unit: 'COUNT' },
+    normalizedAt: '2026-10-29T08:01:02Z',
+  },
+];
 
 export const SEED_DASHBOARD_SUMMARY: IpDashboardSummary = {
   window: '24h',

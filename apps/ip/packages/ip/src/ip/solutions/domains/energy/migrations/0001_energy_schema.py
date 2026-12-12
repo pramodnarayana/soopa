@@ -31,10 +31,10 @@ def upgrade() -> None:
         "mdm_meter_readings",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
@@ -68,15 +68,25 @@ def upgrade() -> None:
         "mdm_meter_readings",
         ["tenant_id", "source_connection_id", "source_id"],
     )
+    op.create_index(
+        "idx_mdm_readings_tenant_recorded",
+        "mdm_meter_readings",
+        ["tenant_id", sa.text("recorded_at DESC"), "id"],
+    )
+    op.create_index(
+        "idx_mdm_readings_conn_recorded",
+        "mdm_meter_readings",
+        ["tenant_id", "source_connection_id", sa.text("recorded_at DESC"), "id"],
+    )
 
     op.create_table(
         "mdm_service_points",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
@@ -102,15 +112,25 @@ def upgrade() -> None:
     )
     op.create_index("idx_mdm_sp_meter", "mdm_service_points", ["tenant_id", "meter_serial_number"])
     op.create_index("idx_mdm_sp_trace", "mdm_service_points", ["tenant_id", "trace_id"])
+    op.create_index(
+        "idx_mdm_sp_tenant_updated",
+        "mdm_service_points",
+        ["tenant_id", sa.text("updated_at DESC"), "id"],
+    )
+    op.create_index(
+        "idx_mdm_sp_conn_updated",
+        "mdm_service_points",
+        ["tenant_id", "source_connection_id", sa.text("updated_at DESC"), "id"],
+    )
 
     op.create_table(
         "mdm_billing_readings",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("tenant_id", sa.String(length=128), nullable=False),
-        sa.Column("trace_id", sa.String(length=64), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("correlation_id", sa.String(length=255), nullable=True),
-        sa.Column("parent_trace_id", sa.String(length=64), nullable=True),
-        sa.Column("original_trace_id", sa.String(length=64), nullable=True),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
         sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("source_connection_id", sa.String(length=64), nullable=False),
         sa.Column("source_replica_id", sa.String(length=64), nullable=False),
@@ -137,6 +157,16 @@ def upgrade() -> None:
     op.create_index("idx_mdm_billing_sp", "mdm_billing_readings", ["tenant_id", "service_point_id"])
     op.create_index("idx_mdm_billing_trace", "mdm_billing_readings", ["tenant_id", "trace_id"])
     op.create_index("idx_mdm_billing_reading_id", "mdm_billing_readings", ["tenant_id", "reading_id"])
+    op.create_index(
+        "idx_mdm_billing_tenant_recorded",
+        "mdm_billing_readings",
+        ["tenant_id", sa.text("recorded_at DESC"), "id"],
+    )
+    op.create_index(
+        "idx_mdm_billing_conn_recorded",
+        "mdm_billing_readings",
+        ["tenant_id", "source_connection_id", sa.text("recorded_at DESC"), "id"],
+    )
 
     for table_name in _ENERGY_TABLES:
         apply_tenant_isolation(op, table_name)

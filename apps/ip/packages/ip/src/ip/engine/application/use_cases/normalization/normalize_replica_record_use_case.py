@@ -13,8 +13,13 @@ from dataclasses import dataclass, field
 
 import structlog
 from seedwork.domain.types import JsonDict
+from seedwork.utils import generate_id
 from structlog.typing import FilteringBoundLogger
 
+from ip.engine.application.use_cases.stitch.gem_dependency_coordinator import (
+    format_gem_source_lock_key,
+)
+from ip.engine.domain.constants import RETURN_LEG_STREAM_SUFFIX, IpIdPrefix
 from ip.engine.domain.dispatch.enums import FailureDisposition
 from ip.engine.domain.exceptions import (
     IpError,
@@ -42,8 +47,11 @@ from ip.engine.domain.normalization.ledger import (
     NormalizationLedgerEntry,
     NormalizationRejectionEntry,
     PendingReferenceEntry,
+    ProducedCanonicalRef,
 )
-from ip.engine.domain.normalization.normalized_record import NormalizedRecord
+from ip.engine.domain.normalization.normalized_record import (
+    GlobalEntityMap,
+)
 from ip.engine.domain.replication.replica_record import ReplicaRecord
 from ip.engine.ports.outbound.canonical_writer_port import (
     CanonicalEntityRegistryPort,
@@ -81,6 +89,7 @@ class NormalizeReplicaRecordCommand:
     trace_id: str
     app_id: str = ""
     canonical_entity_type: str | None = None
+    connection_entity_id: str | None = None
     correlation_id: str | None = None
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
@@ -92,7 +101,7 @@ class NormalizeReplicaRecordResultDTO:
     """Result payload from the universal Layer 3 normalization engine."""
 
     outcome: NormalizationOutcome
-    canonical_refs_produced: tuple[tuple[str, str], ...] = ()
+    canonical_refs_produced: tuple[ProducedCanonicalRef, ...] = ()
     canonical_events: tuple[CanonicalRecordChangedEvent, ...] = ()
     rejections_count: int = 0
     resolved_references_count: int = 0
@@ -301,12 +310,27 @@ class NormalizeReplicaRecordUseCase:
             data=resolved_replica.data,
             is_deleted=resolved_replica.deleted_at is not None,
         )
+        resolved_entity_id = (
+            command.connection_entity_id.strip()
+            if command.connection_entity_id and command.connection_entity_id.strip()
+            else None
+        )
+        if resolved_entity_id is None and self._runtime_config_registry is not None:
+            entity_meta = self._runtime_config_registry.get_connection_entity(
+                tenant_id=command.tenant_id,
+                connection_id=command.connection_id,
+                stream_name=command.stream,
+            )
+            if entity_meta is not None:
+                resolved_entity_id = entity_meta.id
+
         context = TransformationContext(
             connection_id=command.connection_id,
             stream=command.stream,
             tenant_id=command.tenant_id,
             trace_id=command.trace_id,
             correlation_id=command.correlation_id,
+            connection_entity_id=resolved_entity_id,
         )
 
         # 4. Execute pure normalizer
@@ -491,14 +515,14 @@ class NormalizeReplicaRecordUseCase:
             original_trace_id=command.original_trace_id,
             replay_count=command.replay_count,
         )
-        for canonical_type, source_id in previous_refs:
-            writer = self._writer_registry.get(canonical_type)
+        for ref in previous_refs:
+            writer = self._writer_registry.get(ref.canonical_type)
             if writer is not None:
                 await writer.soft_delete(
                     uow,
                     tenant_id=command.tenant_id,
                     connection_id=command.connection_id,
-                    source_id=source_id,
+                    source_id=ref.source_id,
                     trace_id=command.trace_id,
                     correlation_id=command.correlation_id,
                     parent_trace_id=command.parent_trace_id,
@@ -507,8 +531,8 @@ class NormalizeReplicaRecordUseCase:
                 )
             ledger_entry.record_canonical_tombstone(
                 connection_id=command.connection_id,
-                canonical_type=canonical_type,
-                source_id=source_id,
+                canonical_type=ref.canonical_type,
+                source_id=ref.source_id,
             )
 
         outcome = ledger_entry.complete_tombstone(tombstoned_count=len(previous_refs))
@@ -559,8 +583,8 @@ class NormalizeReplicaRecordUseCase:
         command: NormalizeReplicaRecordCommand,
         normalizer_id: str,
         drafts: tuple[CanonicalDraft, ...],
-    ) -> tuple[list[tuple[str, str]], int, dict[tuple[str, str], JsonDict]]:
-        produced_refs: list[tuple[str, str]] = []
+    ) -> tuple[list[ProducedCanonicalRef], int, dict[tuple[str, str], JsonDict]]:
+        produced_refs: list[ProducedCanonicalRef] = []
         accepted_payloads: dict[tuple[str, str], JsonDict] = {}
         rejected_count = 0
 
@@ -583,8 +607,18 @@ class NormalizeReplicaRecordUseCase:
             )
 
             writer = self._writer_registry.get(draft.canonical_type)
+            entity_id_prefix = (
+                writer.id_prefix if writer is not None else IpIdPrefix.NORMALIZED.value
+            )
+            canonical_id = await self._resolve_or_upsert_source_entity_map(
+                uow=uow,
+                command=command,
+                draft=draft,
+                id_prefix=entity_id_prefix,
+            )
+
             if writer is not None:
-                await writer.upsert(
+                persisted_record_id = await writer.upsert(
                     uow,
                     tenant_id=command.tenant_id,
                     connection_id=command.connection_id,
@@ -599,33 +633,95 @@ class NormalizeReplicaRecordUseCase:
                     normalizer_id=normalizer_id,
                     replica_id=command.replica_record_id,
                     replica_version=command.replica_version,
+                    canonical_id=canonical_id,
                 )
             else:
-                generic_record = NormalizedRecord.create(
+                persisted_record_id = canonical_id or command.replica_record_id
+                logger.info(
+                    "l3_normalization_tier_b_replica_only",
                     tenant_id=command.tenant_id,
                     connection_id=command.connection_id,
+                    stream=command.stream,
                     canonical_type=draft.canonical_type,
                     source_id=draft.source_id,
-                    canonical_data=dict(fields_dict),
                     trace_id=command.trace_id,
-                    correlation_id=command.correlation_id,
-                    parent_trace_id=command.parent_trace_id,
-                    original_trace_id=command.original_trace_id,
-                    replay_count=command.replay_count,
                 )
-                generic_record.clear_domain_events()
-                await uow.normalized_records.save(generic_record)
 
-            produced_refs.append((draft.canonical_type, draft.source_id))
+            produced_ref = ProducedCanonicalRef(
+                canonical_type=draft.canonical_type,
+                record_id=persisted_record_id,
+                source_id=draft.source_id,
+            )
+            produced_refs.append(produced_ref)
             accepted_payloads[(draft.canonical_type, draft.source_id)] = dict(fields_dict)
             ledger_entry.record_canonical_upsert(
                 connection_id=command.connection_id,
                 canonical_type=draft.canonical_type,
+                record_id=persisted_record_id,
                 source_id=draft.source_id,
                 changed_fields=tuple(fields_dict.keys()),
             )
 
         return produced_refs, rejected_count, accepted_payloads
+
+    @staticmethod
+    async def _resolve_or_upsert_source_entity_map(
+        *,
+        uow: IpDataPlaneUnitOfWorkPort,
+        command: NormalizeReplicaRecordCommand,
+        draft: CanonicalDraft,
+        id_prefix: str = IpIdPrefix.NORMALIZED.value,
+    ) -> str | None:
+        """Single source of truth resolving or registering the L3 source GEM entry for a draft.
+
+        Skips synthetic L5 -> L1 return-leg callback streams so internal response envelopes never
+        pollute the tenant's GEM crosswalk table.
+        """
+        if command.stream.endswith(RETURN_LEG_STREAM_SUFFIX):
+            return None
+
+        await uow.acquire_advisory_xact_lock(
+            format_gem_source_lock_key(
+                command.tenant_id,
+                draft.canonical_type,
+                command.connection_id,
+                draft.source_id,
+            )
+        )
+
+        existing = await uow.entity_maps.get_by_source(
+            tenant_id=command.tenant_id,
+            entity_domain=draft.canonical_type,
+            source_connection_id=command.connection_id,
+            source_entity_id=draft.source_id,
+        )
+        cleaned_natural_key = (
+            draft.natural_key.strip()
+            if draft.natural_key is not None and draft.natural_key.strip()
+            else None
+        )
+        if existing is not None:
+            if cleaned_natural_key and cleaned_natural_key != existing.natural_key:
+                existing.update_natural_key(cleaned_natural_key)
+                await uow.entity_maps.save(existing)
+            return existing.canonical_id
+
+        new_canonical_id = generate_id(id_prefix)
+        gem_entry = GlobalEntityMap.create(
+            tenant_id=command.tenant_id,
+            trace_id=command.trace_id,
+            correlation_id=command.correlation_id,
+            parent_trace_id=command.parent_trace_id,
+            original_trace_id=command.original_trace_id,
+            replay_count=command.replay_count,
+            entity_domain=draft.canonical_type,
+            canonical_id=new_canonical_id,
+            source_connection_id=command.connection_id,
+            source_entity_id=draft.source_id,
+            natural_key=cleaned_natural_key,
+        )
+        await uow.entity_maps.save(gem_entry)
+        return new_canonical_id
 
     async def _resolve_or_record_draft_references(
         self,
@@ -707,14 +803,16 @@ class NormalizeReplicaRecordUseCase:
         ledger_entry: NormalizationLedgerEntry,
         command: NormalizeReplicaRecordCommand,
         normalizer_id: str,
-        current_produced_refs: list[tuple[str, str]],
+        current_produced_refs: list[ProducedCanonicalRef],
     ) -> None:
         previous_refs = await uow.normalization_ledger.get_produced_refs(
             tenant_id=command.tenant_id,
             replica_record_id=command.replica_record_id,
             normalizer_id=normalizer_id,
         )
-        unseen_refs = set(previous_refs) - set(current_produced_refs)
+        current_source_keys = {(ref.canonical_type, ref.source_id) for ref in current_produced_refs}
+        previous_source_keys = {(ref.canonical_type, ref.source_id) for ref in previous_refs}
+        unseen_refs = previous_source_keys - current_source_keys
         for canonical_type, source_id in unseen_refs:
             writer = self._writer_registry.get(canonical_type)
             if writer is not None:
@@ -741,10 +839,12 @@ class NormalizeReplicaRecordUseCase:
         uow: IpDataPlaneUnitOfWorkPort,
         ledger_entry: NormalizationLedgerEntry,
         command: NormalizeReplicaRecordCommand,
-        current_produced_refs: list[tuple[str, str]],
+        current_produced_refs: list[ProducedCanonicalRef],
     ) -> int:
         resolved_count = 0
-        for canonical_type, source_id in current_produced_refs:
+        for produced_ref in current_produced_refs:
+            canonical_type = produced_ref.canonical_type
+            source_id = produced_ref.source_id
             resolved_entries = await uow.pending_references.resolve_pending_for_target(
                 tenant_id=command.tenant_id,
                 source_connection_id=command.connection_id,

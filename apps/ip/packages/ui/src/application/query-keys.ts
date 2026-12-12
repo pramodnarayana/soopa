@@ -2,7 +2,12 @@ import type { CatalogAppsFilter } from '../domain/catalog';
 import type { IpDashboardWindow } from '../domain/dashboard';
 import type { ListGemEntriesFilter } from '../domain/gem';
 import type { ListMappingSpecsFilter } from '../domain/mapping-spec';
-import type { ListStitchRunsFilter } from '../domain/stitch';
+import type {
+  ListBlueprintsFilter,
+  ListStitchesFilter,
+  ListStitchRunsFilter,
+  ListTenantHubEntitiesFilter,
+} from '../domain/stitch';
 import type { ListRecentTracesFilter } from '../domain/trace';
 import type {
   GetCompletenessParams,
@@ -86,22 +91,42 @@ export const ipQueryKeys = {
       ] as const,
   },
   stitches: {
-    handlers: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'handlers'] as const,
-    handler: (tenantId: string, handlerId: string) =>
-      ['ip', 'tenant', tenantId, 'stitches', 'handler', handlerId] as const,
-    definitions: (tenantId: string) =>
-      ['ip', 'tenant', tenantId, 'stitches', 'definitions'] as const,
-    definition: (tenantId: string, workflowId: string, version?: number) =>
+    all: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches'] as const,
+    blueprints: (tenantId: string, filter?: ListBlueprintsFilter) =>
       [
         'ip',
         'tenant',
         tenantId,
         'stitches',
-        'definition',
-        workflowId,
-        version ?? 'latest',
+        'blueprints',
+        filter?.category ?? 'ALL',
+        filter?.processingLane ?? 'ALL',
+        filter?.search ?? '',
       ] as const,
-    list: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'list'] as const,
+    blueprint: (tenantId: string, blueprintId: string) =>
+      ['ip', 'tenant', tenantId, 'stitches', 'blueprint', blueprintId] as const,
+    hubEntities: (tenantId: string, filter?: ListTenantHubEntitiesFilter) =>
+      [
+        'ip',
+        'tenant',
+        tenantId,
+        'stitches',
+        'hub-entities',
+        filter?.connectionId ?? 'ALL',
+        filter?.enabledOnly ?? false,
+      ] as const,
+    listAll: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'list'] as const,
+    list: (tenantId: string, filter?: ListStitchesFilter) =>
+      [
+        'ip',
+        'tenant',
+        tenantId,
+        'stitches',
+        'list',
+        filter?.connectionId ?? 'ALL',
+        filter?.blueprintId ?? 'ALL',
+        filter?.status ?? 'ALL',
+      ] as const,
     detail: (tenantId: string, stitchId: string) =>
       ['ip', 'tenant', tenantId, 'stitches', 'detail', stitchId] as const,
     runsAll: (tenantId: string) => ['ip', 'tenant', tenantId, 'stitches', 'runs'] as const,
@@ -113,6 +138,7 @@ export const ipQueryKeys = {
         'stitches',
         'runs',
         filter?.workflowId ?? 'ALL',
+        filter?.stitchId ?? 'ALL',
         filter?.status ?? 'ALL',
         filter?.traceId ?? 'ALL',
         filter?.limit ?? 50,
@@ -157,6 +183,19 @@ export const ipQueryKeys = {
   },
   records: {
     all: (tenantId: string) => ['ip', 'tenant', tenantId, 'records'] as const,
+    normalizedDetail: (tenantId: string, recordId: string, canonicalType?: string) =>
+      [
+        'ip',
+        'tenant',
+        tenantId,
+        'records',
+        'normalized',
+        'detail',
+        recordId,
+        canonicalType ?? '__ANY__',
+      ] as const,
+    replicaDetail: (tenantId: string, recordId: string) =>
+      ['ip', 'tenant', tenantId, 'records', 'replica', 'detail', recordId] as const,
     normalized: (tenantId: string, filter?: ListNormalizedRecordsFilter) =>
       [
         'ip',
@@ -166,6 +205,7 @@ export const ipQueryKeys = {
         'normalized',
         filter?.connectionId ?? '__ALL__',
         filter?.canonicalType ?? '__ALL__',
+        filter?.traceId ?? '__ALL__',
         filter?.limit ?? 50,
         filter?.offset ?? 0,
       ] as const,
@@ -270,7 +310,17 @@ export const ipQueryKeys = {
   },
   simulator: {
     all: (tenantId: string) => ['ip', 'tenant', tenantId, 'simulator'] as const,
+    canonicalPresets: (tenantId: string, connectionId: string) =>
+      [
+        'ip',
+        'tenant',
+        tenantId,
+        'simulator',
+        'connections',
+        connectionId,
+        'canonical-presets',
+      ] as const,
     entities: (tenantId: string, connectionId: string) =>
-      ['ip', 'tenant', tenantId, 'connections', connectionId, 'simulator-entities'] as const,
+      ['ip', 'tenant', tenantId, 'simulator', 'connections', connectionId, 'entities'] as const,
   },
 } as const;

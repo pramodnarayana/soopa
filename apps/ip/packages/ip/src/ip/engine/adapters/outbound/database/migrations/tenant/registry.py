@@ -17,7 +17,6 @@ ENGINE_CORE = DomainMigrationModule(
         "inbound_records",
         "replica_records",
         "replica_rejections",
-        "normalized_records",
         "normalization_ledger",
         "normalization_rejections",
         "pending_references",
@@ -30,6 +29,8 @@ ENGINE_CORE = DomainMigrationModule(
         "ip_batch_manifests",
         "ip_replay_ledger",
         "ip_stitch_routing_decisions",
+        "sync_runs",
+        "stream_sync_state",
     ),
 )
 

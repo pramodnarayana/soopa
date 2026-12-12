@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol
 
-from ip.engine.domain.normalization.ledger import NormalizationLedgerEntry
+from ip.engine.domain.normalization.ledger import (
+    NormalizationLedgerEntry,
+    ProducedCanonicalRef,
+)
 
 
 class NormalizationLedgerRepositoryPort(Protocol):
@@ -26,10 +30,38 @@ class NormalizationLedgerRepositoryPort(Protocol):
         tenant_id: str,
         replica_record_id: str,
         normalizer_id: str,
-    ) -> tuple[tuple[str, str], ...]:
+    ) -> tuple[ProducedCanonicalRef, ...]:
         """Retrieve the canonical references produced by the most recent normalization run."""
         ...
 
     async def record_entry(self, entry: NormalizationLedgerEntry) -> None:
-        """Insert or update a normalization ledger entry."""
+        """Persist an append-only normalization ledger execution entry."""
+        ...
+
+    async def list_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        limit: int | None = None,
+    ) -> Sequence[NormalizationLedgerEntry]:
+        """Returns normalization ledger entries associated with a trace_id."""
+        ...
+
+    async def list_canonical_refs_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> tuple[ProducedCanonicalRef, ...]:
+        """Returns deduplicated canonical references produced during normalization for a trace."""
+        ...
+
+    async def list_canonical_types_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+    ) -> tuple[str, ...]:
+        """Returns deduplicated canonical entity types produced during normalization for a trace."""
         ...

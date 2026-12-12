@@ -1,17 +1,20 @@
-import { Button, cn, StatusBadge, StatusTone } from '@soopa/ui';
+import { Button, cn, StatusBadge } from '@soopa/ui';
 import { Cpu, Database, Hourglass, RotateCcw, Send, Workflow } from 'lucide-react';
 import React, { useId, useMemo, useState } from 'react';
 import { computeDagLayout, type DagLayoutEdge } from '../../domain/dag/compute-dag-layout';
 import { StitchNodeKind } from '../../domain/enums';
-import type { Stitch, StitchDefinition, StitchNode, StitchStepRun } from '../../domain/stitch';
-import { mapStitchRunStatusTone } from '../shared/status-mapping';
+import {
+  type BlueprintSummary,
+  buildNodesFromBlueprint,
+  formatProcessingLaneLabel,
+  type Stitch,
+  type StitchNode,
+  type StitchStepRun,
+} from '../../domain/stitch';
+import { mapStitchRunStatusTone, mapStitchStatusTone } from '../shared/status-mapping';
 
 export type NodeArchetype = 'ASYNC_GATE' | 'STATE_MUTATION' | 'DATA_QUERY' | 'GENERIC_TASK';
 
-/**
- * Deterministically resolves a node's visual and semantic archetype
- * from strongly-typed domain properties without substring heuristics.
- */
 export function resolveNodeArchetype(node: StitchNode): NodeArchetype {
   if (node.kind === StitchNodeKind.WAIT_FOR_EVENT || Boolean(node.waitEventKey)) {
     return 'ASYNC_GATE';
@@ -32,23 +35,21 @@ export function resolveNodeArchetype(node: StitchNode): NodeArchetype {
 
 function buildSvgPath(edge: DagLayoutEdge): string {
   if (edge.isCrossTrack) {
-    // Cross-track concentric U-turn returning arc
     const curveOffset = edge.curveOffset ?? 90;
     return `M ${edge.sourceX} ${edge.sourceY} C ${edge.sourceX + curveOffset} ${edge.sourceY}, ${edge.targetX + curveOffset} ${edge.targetY}, ${edge.targetX} ${edge.targetY}`;
   }
   if (edge.direction === 'rtl') {
-    // Inbound track: flows Right -> Left
     const deltaX = Math.max(48, (edge.sourceX - edge.targetX) * 0.5);
     return `M ${edge.sourceX} ${edge.sourceY} C ${edge.sourceX - deltaX} ${edge.sourceY}, ${edge.targetX + deltaX} ${edge.targetY}, ${edge.targetX} ${edge.targetY}`;
   }
-  // Outbound track: flows Left -> Right
   const deltaX = Math.max(48, (edge.targetX - edge.sourceX) * 0.5);
   return `M ${edge.sourceX} ${edge.sourceY} C ${edge.sourceX + deltaX} ${edge.sourceY}, ${edge.targetX - deltaX} ${edge.targetY}, ${edge.targetX} ${edge.targetY}`;
 }
 
 export interface VisualStitchPipelineProps {
   readonly stitch?: Stitch | null;
-  readonly definition?: StitchDefinition | null;
+  readonly blueprint?: BlueprintSummary | null;
+  readonly nodes?: readonly StitchNode[];
   readonly stepRuns?: readonly StitchStepRun[];
   readonly selectedNodeKey?: string | null;
   readonly onSelectNode?: (nodeKey: string) => void;
@@ -58,13 +59,14 @@ export interface VisualStitchPipelineProps {
 
 export function VisualStitchPipeline({
   stitch,
-  definition,
+  blueprint,
+  nodes,
   stepRuns = [],
   selectedNodeKey,
   onSelectNode,
   onResetSelection,
   onSelectStage,
-}: VisualStitchPipelineProps) {
+}: VisualStitchPipelineProps): React.JSX.Element {
   const [internalSelectedKey, setInternalSelectedKey] = useState<string | null>(null);
   const markerBaseId = useId();
   const arrowId = `${markerBaseId}-dagster-arrow`;
@@ -72,19 +74,22 @@ export function VisualStitchPipeline({
   const arrowReturnId = `${markerBaseId}-dagster-arrow-return`;
   const activeSelectedKey = selectedNodeKey ?? internalSelectedKey;
 
-  // Pure mathematical graph without synthetic node mutation
-  const rawNodes = useMemo(() => definition?.nodes ?? [], [definition]);
+  const rawNodes = useMemo(() => {
+    if (nodes && nodes.length > 0) return nodes;
+    if (blueprint) return buildNodesFromBlueprint(blueprint);
+    return [];
+  }, [nodes, blueprint]);
+
   const layout = useMemo(() => computeDagLayout(rawNodes), [rawNodes]);
   const stepByNodeKey = useMemo(() => new Map(stepRuns.map((sr) => [sr.nodeKey, sr])), [stepRuns]);
 
-  const workflowId = definition?.workflowId ?? stitch?.workflowId ?? 'stitch_workflow';
-  const canonicalType = stitch?.canonicalEventType;
+  const pipelineTitle = stitch?.name?.trim() || blueprint?.name || 'Stitch Pipeline';
+  const pipelineVersion = blueprint?.version ?? stitch?.blueprintVersion ?? 1;
 
-  const handleCardClick = (node: StitchNode) => {
+  const handleCardClick = (node: StitchNode): void => {
     setInternalSelectedKey(node.nodeKey);
     onSelectNode?.(node.nodeKey);
 
-    // Contextual lens: Trigger appropriate Data Plane stage
     if (onSelectStage) {
       const k = node.nodeKey.toLowerCase();
       if (node.boundary === 'source' || k.startsWith('source:') || k.includes('inbound')) {
@@ -92,12 +97,13 @@ export function VisualStitchPipeline({
       } else if (
         node.boundary === 'destination' ||
         k.includes('dispatch') ||
+        k.includes('deliver') ||
         k.includes('outbound')
       ) {
         onSelectStage('outbound');
       } else if (k.includes('replica') || k.includes('stage')) {
         onSelectStage('replica');
-      } else if (k.includes('normalize') || k.includes('cim') || k.includes('transform')) {
+      } else if (k.includes('normalize') || k.includes('transform')) {
         onSelectStage('normalized');
       } else {
         const archetype = resolveNodeArchetype(node);
@@ -112,78 +118,73 @@ export function VisualStitchPipeline({
     }
   };
 
-  const handleResetSelection = () => {
+  const handleResetSelection = (): void => {
     setInternalSelectedKey(null);
     onResetSelection?.();
   };
 
   return (
-    <div className="rounded-xl border border-border bg-card/60 shadow-sm overflow-hidden">
-      {/* Dagster-Style Canvas Top Header Toolbar */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-4 py-3 border-b border-border/70 bg-card">
+    <div className="overflow-hidden rounded-xl border border-border bg-card/60 shadow-sm">
+      <div className="flex flex-col items-start justify-between gap-3 border-b border-border/70 bg-card px-4 py-3 sm:flex-row sm:items-center">
         <div className="flex items-center gap-3">
-          <div className="h-8 w-8 rounded-lg flex items-center justify-center border bg-primary/10 text-brand-ink border-primary/20">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-primary/20 bg-primary/10 text-brand-ink">
             <Workflow className="h-4 w-4" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <span className="font-mono font-semibold text-xs text-foreground">{workflowId}</span>
-              <span className="font-mono text-[10px] px-1.5 py-0.2 bg-muted text-muted-foreground rounded border border-border/60">
-                v{definition?.version ?? 1}
+              <span className="text-xs font-semibold text-foreground">{pipelineTitle}</span>
+              <span className="rounded border border-border/60 bg-muted px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground">
+                v{pipelineVersion}
               </span>
-              {stitch?.isActive !== undefined && (
-                <StatusBadge
-                  label={stitch.isActive ? 'ACTIVE' : 'PAUSED'}
-                  tone={stitch.isActive ? StatusTone.HEALTHY : StatusTone.WARNING}
-                />
-              )}
+              {stitch ? (
+                <StatusBadge label={stitch.status} tone={mapStitchStatusTone(stitch.status)} />
+              ) : null}
             </div>
-            {canonicalType && (
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground mt-0.5">
-                <span>Trigger:</span>
-                <span className="font-mono font-medium text-foreground">{canonicalType}</span>
+            {blueprint ? (
+              <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>{blueprint.category}</span>
+                <span>·</span>
+                <span>{formatProcessingLaneLabel(blueprint.processingLane)}</span>
               </div>
-            )}
+            ) : null}
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="font-mono text-[11px] text-muted-foreground px-2 py-1 rounded bg-muted/50 border border-border/50">
-            {rawNodes.length} {rawNodes.length === 1 ? 'DAG Node' : 'DAG Nodes'} ·{' '}
-            {layout.edges.length} {layout.edges.length === 1 ? 'Edge' : 'Edges'}
+          <span className="rounded border border-border/50 bg-muted/50 px-2 py-1 font-mono text-[11px] text-muted-foreground">
+            {rawNodes.length} {rawNodes.length === 1 ? 'Step' : 'Steps'} · {layout.edges.length}{' '}
+            {layout.edges.length === 1 ? 'Edge' : 'Edges'}
           </span>
-          {activeSelectedKey && (
+          {activeSelectedKey ? (
             <Button
               type="button"
               variant="ghost"
               size="sm"
               onClick={handleResetSelection}
-              className="h-7 text-xs gap-1 text-muted-foreground hover:text-foreground"
+              className="h-7 gap-1 text-xs text-muted-foreground hover:text-foreground"
             >
               <RotateCcw className="h-3 w-3" />
               <span>Reset Selection</span>
             </Button>
-          )}
+          ) : null}
         </div>
       </div>
 
-      {/* Dagster-Style Interactive Canvas Area */}
       <div
         tabIndex={0}
         role="region"
         aria-label="Interactive Stitch Topological DAG Canvas"
-        className="relative overflow-x-auto overflow-y-auto p-6 min-h-[260px] max-h-[720px] bg-muted/20 [background-image:radial-gradient(color-mix(in_oklab,var(--border)_65%,transparent)_1px,transparent_1px)] [background-size:16px_16px] focus-visible:outline-none"
+        className="relative max-h-[720px] min-h-[260px] overflow-x-auto overflow-y-auto bg-muted/20 p-6 [background-image:radial-gradient(color-mix(in_oklab,var(--border)_65%,transparent)_1px,transparent_1px)] [background-size:16px_16px] focus-visible:outline-none"
       >
         {rawNodes.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border p-10 text-center text-xs text-muted-foreground bg-card/60">
-            This stitch workflow definition currently has no registered DAG nodes.
+          <div className="rounded-xl border border-dashed border-border bg-card/60 p-10 text-center text-xs text-muted-foreground">
+            This Blueprint currently has no pipeline steps configured.
           </div>
         ) : (
           <div
             style={{ width: Math.max(layout.width, 760), height: Math.max(layout.height, 240) }}
             className="relative mx-auto"
           >
-            {/* Dynamic System Boundary Dividers & Two-Perimeter Bounded Corridor */}
             {layout.boundaries.map((boundary) => {
               const isSource = boundary.type === 'source-perimeter';
               const isDest = boundary.type === 'destination-perimeter';
@@ -192,10 +193,10 @@ export function VisualStitchPipeline({
                   key={boundary.id}
                   style={{ left: boundary.x, top: 0, height: layout.height }}
                   className={cn(
-                    'pointer-events-none absolute border-l z-0',
+                    'pointer-events-none absolute z-0 border-l',
                     isSource || isDest
-                      ? 'border-primary/40 border-dashed'
-                      : 'border-border/80 border-dashed',
+                      ? 'border-dashed border-primary/40'
+                      : 'border-dashed border-border/80',
                   )}
                 >
                   <div
@@ -208,11 +209,11 @@ export function VisualStitchPipeline({
                   >
                     <span
                       className={cn(
-                        'font-mono text-[10px] font-semibold px-2.5 py-0.5 rounded-full border shadow-xs',
-                        isSource && 'bg-primary/10 border-primary/30 text-brand-ink',
+                        'rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold shadow-xs',
+                        isSource && 'border-primary/30 bg-primary/10 text-brand-ink',
                         isDest &&
-                          'bg-[var(--status-warning-bg)] border-[var(--status-warning-border)] text-[var(--status-warning-fg)]',
-                        !isSource && !isDest && 'bg-background border-border text-muted-foreground',
+                          'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]',
+                        !isSource && !isDest && 'border-border bg-background text-muted-foreground',
                       )}
                     >
                       {boundary.label}
@@ -222,15 +223,13 @@ export function VisualStitchPipeline({
               );
             })}
 
-            {/* SVG Connecting Bezier Paths */}
             <svg
               width={Math.max(layout.width, 760)}
               height={Math.max(layout.height, 240)}
-              className="pointer-events-none absolute inset-0 text-muted-foreground/60 z-0"
+              className="pointer-events-none absolute inset-0 z-0 text-muted-foreground/60"
               aria-hidden="true"
             >
               <defs>
-                {/* Arrow pointing right (LTR) */}
                 <marker
                   id={arrowId}
                   viewBox="0 0 10 10"
@@ -242,8 +241,6 @@ export function VisualStitchPipeline({
                 >
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
                 </marker>
-
-                {/* Arrow pointing left (RTL) */}
                 <marker
                   id={arrowRtlId}
                   viewBox="0 0 10 10"
@@ -255,8 +252,6 @@ export function VisualStitchPipeline({
                 >
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
                 </marker>
-
-                {/* Returning Arc Arrow */}
                 <marker
                   id={arrowReturnId}
                   viewBox="0 0 10 10"
@@ -291,7 +286,7 @@ export function VisualStitchPipeline({
                     className={cn(
                       'transition-colors',
                       isCross
-                        ? 'stroke-[var(--status-warning-fg)] animate-pulse'
+                        ? 'animate-pulse stroke-[var(--status-warning-fg)]'
                         : 'stroke-muted-foreground/70 dark:stroke-muted-foreground/60',
                     )}
                   />
@@ -299,7 +294,6 @@ export function VisualStitchPipeline({
               })}
             </svg>
 
-            {/* Dynamic Dagster-Style Node Cards */}
             {layout.nodes.map((item) => {
               const node = item.node;
               const archetype = resolveNodeArchetype(node);
@@ -325,9 +319,9 @@ export function VisualStitchPipeline({
                     variant="ghost"
                     onClick={() => handleCardClick(node)}
                     className={cn(
-                      'group w-full h-full items-stretch text-left rounded-xl border p-0 shadow-xs transition-all overflow-hidden flex flex-col justify-between bg-card hover:bg-card cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      'group flex h-full w-full cursor-pointer flex-col items-stretch justify-between overflow-hidden rounded-xl border bg-card p-0 text-left shadow-xs transition-all hover:bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                       isAsyncGate &&
-                        'border-dashed border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] hover:bg-[var(--status-warning-bg)] hover:border-[var(--status-warning-fg)]',
+                        'border-dashed border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] hover:border-[var(--status-warning-fg)] hover:bg-[var(--status-warning-bg)]',
                       isStateMutation &&
                         !isAsyncGate &&
                         'border-border/80 hover:border-[var(--status-replay-border)] hover:shadow-md',
@@ -338,63 +332,61 @@ export function VisualStitchPipeline({
                         !isStateMutation &&
                         !isDataQuery &&
                         'border-border/80 hover:border-primary/80 hover:shadow-md',
-                      isSelected && 'border-primary ring-2 ring-primary/40 shadow-md bg-accent/40',
+                      isSelected && 'border-primary bg-accent/40 shadow-md ring-2 ring-primary/40',
                     )}
                   >
-                    {/* Card Header Strip */}
                     <span
                       className={cn(
-                        'flex w-full items-center justify-between px-3 py-1.5 text-[10px] font-semibold border-b',
+                        'flex w-full items-center justify-between border-b px-3 py-1.5 text-[10px] font-semibold',
                         isAsyncGate &&
-                          'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)] border-[var(--status-warning-border)]',
+                          'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]',
                         isStateMutation &&
                           !isAsyncGate &&
-                          'bg-[var(--status-replay-bg)] text-[var(--status-replay-fg)] border-[var(--status-replay-border)]',
+                          'border-[var(--status-replay-border)] bg-[var(--status-replay-bg)] text-[var(--status-replay-fg)]',
                         isDataQuery &&
                           !isAsyncGate &&
-                          'bg-[var(--status-shadow-bg)] text-[var(--status-shadow-fg)] border-[var(--status-shadow-border)]',
+                          'border-[var(--status-shadow-border)] bg-[var(--status-shadow-bg)] text-[var(--status-shadow-fg)]',
                         !isAsyncGate &&
                           !isStateMutation &&
                           !isDataQuery &&
-                          'bg-muted/70 text-muted-foreground border-border/50',
+                          'border-border/50 bg-muted/70 text-muted-foreground',
                       )}
                     >
                       <span className="inline-flex items-center gap-1.5 uppercase tracking-wide">
-                        {isAsyncGate && <Hourglass className="h-3 w-3 animate-pulse" />}
-                        {isStateMutation && !isAsyncGate && <Send className="h-3 w-3" />}
-                        {isDataQuery && !isAsyncGate && <Database className="h-3 w-3" />}
-                        {!isAsyncGate && !isStateMutation && !isDataQuery && (
+                        {isAsyncGate ? <Hourglass className="h-3 w-3 animate-pulse" /> : null}
+                        {isStateMutation && !isAsyncGate ? <Send className="h-3 w-3" /> : null}
+                        {isDataQuery && !isAsyncGate ? <Database className="h-3 w-3" /> : null}
+                        {!isAsyncGate && !isStateMutation && !isDataQuery ? (
                           <Cpu className="h-3 w-3" />
-                        )}
+                        ) : null}
                         <span>
                           {isAsyncGate
                             ? 'ASYNC GATE'
                             : isStateMutation
-                              ? 'DISPATCH'
+                              ? 'DELIVER'
                               : isDataQuery
                                 ? 'QUERY'
-                                : node.kind}
+                                : 'STEP'}
                         </span>
                       </span>
-                      <span className="font-mono font-normal opacity-80 text-[9px]">
-                        {node.stepType.split('.').pop() || node.queueName}
+                      <span className="font-mono text-[9px] font-normal opacity-80">
+                        {node.queueName}
                       </span>
                     </span>
 
-                    {/* Card Body */}
-                    <span className="px-3 py-2 flex flex-col justify-between flex-1 w-full">
+                    <span className="flex w-full flex-1 flex-col justify-between px-3 py-2">
                       <span className="block">
-                        <span className="block font-mono text-xs font-semibold text-foreground truncate group-hover:text-brand-ink transition-colors">
-                          {node.nodeKey}
+                        <span className="block truncate text-xs font-semibold text-foreground transition-colors group-hover:text-brand-ink">
+                          {node.label || node.nodeKey}
                         </span>
-                        <span className="block font-mono text-[10px] text-muted-foreground truncate mt-0.5">
-                          {node.waitEventKey ? `wait_for: ${node.waitEventKey}` : node.stepType}
+                        <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">
+                          {node.description ||
+                            (node.waitEventKey ? `Wait: ${node.waitEventKey}` : node.stepType)}
                         </span>
                       </span>
 
-                      {/* Clean Card Footer: No 'PURE', No 'Configured' */}
-                      <span className="flex items-center justify-between pt-1 border-t border-border/30 text-[9px] text-muted-foreground">
-                        <span className="font-mono px-1 py-0.2 rounded bg-muted/60 border border-border/40 truncate max-w-[140px]">
+                      <span className="flex items-center justify-between border-t border-border/30 pt-1 text-[9px] text-muted-foreground">
+                        <span className="max-w-[140px] truncate rounded border border-border/40 bg-muted/60 px-1 py-0.2 font-mono">
                           {node.boundary ?? (item.track === 0 ? 'Outbound' : 'Inbound')}
                         </span>
                         {stepRun ? (
@@ -404,7 +396,7 @@ export function VisualStitchPipeline({
                           />
                         ) : (
                           <span className="font-mono text-[9px] text-muted-foreground">
-                            {item.track === 0 ? '→ Out' : '← In'}
+                            {item.track === 0 ? '→ Next' : '← Return'}
                           </span>
                         )}
                       </span>

@@ -328,6 +328,7 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
             priority=int(run.priority),
             trigger_id=run.trigger_id,
             resource_scope_id=run.resource_scope_id,
+            context_metadata=dict(run.context_metadata),
             concurrency_key=run.concurrency_key,
             idempotency_key=run.idempotency_key,
             parent_run_id=run.parent_run_id,
@@ -350,6 +351,7 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
         record.priority = int(run.priority)
         record.trigger_id = run.trigger_id
         record.resource_scope_id = run.resource_scope_id
+        record.context_metadata = dict(run.context_metadata)
         record.parent_step_run_id = run.parent_step_run_id
         record.concurrency_key = run.concurrency_key
         record.failure_code = run.failure_code
@@ -375,6 +377,9 @@ class SqlAlchemyWorkflowRunRepository(BaseSqlAlchemyRepository, WorkflowRunRepos
             priority=Priority(record.priority),
             trigger_id=record.trigger_id,
             resource_scope_id=record.resource_scope_id,
+            context_metadata=(
+                dict(record.context_metadata) if isinstance(record.context_metadata, dict) else {}
+            ),
             concurrency_key=record.concurrency_key,
             idempotency_key=record.idempotency_key,
             parent_run_id=record.parent_run_id,

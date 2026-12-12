@@ -69,4 +69,23 @@ export class HttpSyncRunRepository implements SyncRunRepositoryPort {
       this.logger,
     );
   }
+
+  public async cancelSyncRun(
+    tenantId: string,
+    connectionId: string,
+    runId: string,
+    reason = 'Cancelled by user',
+  ): Promise<Result<SyncRun, ApiProblem>> {
+    const raw = await this.httpClient.post<unknown>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/ip/connections/${encodeURIComponent(connectionId)}/sync-runs/${encodeURIComponent(runId)}/cancel`,
+      { reason },
+    );
+    return parseAndMapResult(
+      raw,
+      SyncRunWireSchema,
+      mapSyncRunFromWire,
+      `POST /ip/connections/${connectionId}/sync-runs/${runId}/cancel`,
+      this.logger,
+    );
+  }
 }

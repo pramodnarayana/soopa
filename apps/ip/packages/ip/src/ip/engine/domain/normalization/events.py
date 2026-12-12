@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from seedwork.domain.types import JsonDict
 from seedwork.events import DomainEvent, EventProcessingLane
 
 from ip.engine.domain.enums import IpEventType
@@ -22,6 +23,7 @@ class NormalizedRecordCreatedEvent(DomainEvent):
     original_trace_id: str | None = None
     replay_count: int = 0
     record_ids: tuple[str, ...] = ()
+    canonical_data: JsonDict | None = None
     lane: EventProcessingLane | None = None
 
     def __post_init__(self) -> None:

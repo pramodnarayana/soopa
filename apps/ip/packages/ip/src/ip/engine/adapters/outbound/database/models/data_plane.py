@@ -34,6 +34,12 @@ class InboundRecordModel(IpTenantBase, TenantTraceableOrmModel):
         PrimaryKeyConstraint("id", "received_at"),
         Index("idx_inbound_batch_range", "tenant_id", "batch_id", "batch_seq", "id"),
         Index("idx_inbound_trace", "tenant_id", "trace_id"),
+        Index(
+            "idx_inbound_orig_trace",
+            "tenant_id",
+            "original_trace_id",
+            postgresql_where=text("original_trace_id IS NOT NULL"),
+        ),
         Index("idx_inbound_corr", "tenant_id", "correlation_id"),
         Index("idx_inbound_conn", "tenant_id", "connection_id"),
         Index("idx_inbound_app", "tenant_id", "app_id"),
@@ -90,8 +96,21 @@ class ReplicaRecordModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_replica_tenant_stream", "tenant_id", "stream"),
         Index("idx_replica_data_hash", "tenant_id", "data_hash"),
         Index("idx_replica_trace", "tenant_id", "trace_id"),
+        Index(
+            "idx_replica_orig_trace",
+            "tenant_id",
+            "original_trace_id",
+            postgresql_where=text("original_trace_id IS NOT NULL"),
+        ),
         Index("idx_replica_corr", "tenant_id", "correlation_id"),
         Index("idx_replica_gen", "tenant_id", "connection_id", "stream", "last_seen_generation"),
+        Index(
+            "idx_replica_tenant_conn_stream_updated",
+            "tenant_id",
+            "connection_id",
+            "stream",
+            text("updated_at DESC"),
+        ),
         Index("idx_replica_tenant_updated_at", "tenant_id", text("updated_at DESC")),
     )
 
@@ -137,35 +156,6 @@ class ReplicaRejectionModel(IpTenantBase, TenantTraceableOrmModel):
     reason: Mapped[str] = mapped_column(String(64), nullable=False)
     detail: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
-class NormalizedRecordModel(IpTenantBase, TenantTraceableOrmModel):
-    """Database record representation of the normalized_records table (Layer 3 Universal Canonical Index)."""
-
-    __tablename__ = "normalized_records"
-    __table_args__ = (
-        Index("idx_norm_tenant_type", "tenant_id", "canonical_type"),
-        Index("idx_norm_source_id", "tenant_id", "canonical_type", "source_id"),
-        Index("idx_norm_trace", "tenant_id", "trace_id"),
-        Index("idx_norm_corr", "tenant_id", "correlation_id"),
-        Index("idx_norm_tenant_normalized_at", "tenant_id", text("normalized_at DESC")),
-        Index(
-            "idx_norm_tenant_conn_type_ts",
-            "tenant_id",
-            "connection_id",
-            "canonical_type",
-            text("normalized_at DESC"),
-            "id",
-        ),
-    )
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    canonical_type: Mapped[str] = mapped_column(String(128), nullable=False)
-    source_id: Mapped[str] = mapped_column(String(255), nullable=False)
-    canonical_data: Mapped[JsonDict] = mapped_column(JSONB, nullable=False, default=dict)
-    normalized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class GlobalEntityMapModel(IpTenantBase, TenantTraceableOrmModel):
@@ -217,6 +207,12 @@ class OutboundRecordModel(IpTenantBase, TenantTraceableOrmModel):
     __table_args__ = (
         PrimaryKeyConstraint("id", "sent_at"),
         Index("idx_outbound_trace", "tenant_id", "trace_id"),
+        Index(
+            "idx_outbound_orig_trace",
+            "tenant_id",
+            "original_trace_id",
+            postgresql_where=text("original_trace_id IS NOT NULL"),
+        ),
         Index("idx_outbound_corr", "tenant_id", "correlation_id"),
         Index("idx_outbound_conn", "tenant_id", "connection_id"),
         Index("idx_outbound_app", "tenant_id", "app_id"),
@@ -252,6 +248,9 @@ class OutboundRecordModel(IpTenantBase, TenantTraceableOrmModel):
     retry_after_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     causation_depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    in_flight_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -267,25 +266,25 @@ class IpTraceEventModel(IpTenantBase, TraceEventMixin):
     )
 
     id: Mapped[str] = mapped_column(String(64), nullable=False)
-    correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
-
-
-TimelineEntryModel = IpTraceEventModel
+    correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class NormalizationLedgerModel(IpTenantBase):
-    """Database record representation of the normalization_ledger table on tenant shards."""
+    """Database record representation of the append-only normalization_ledger table on tenant shards."""
 
     __tablename__ = "normalization_ledger"
     __table_args__ = (
         UniqueConstraint(
             "tenant_id",
             "replica_record_id",
+            "replica_version",
             "normalizer_id",
-            name="uq_ip_norm_ledger_replica_normalizer",
+            "trace_id",
+            name="uq_ip_norm_ledger_execution",
         ),
         Index("idx_norm_ledger_replica", "tenant_id", "replica_record_id"),
         Index("idx_norm_ledger_trace", "tenant_id", "trace_id"),
+        Index("idx_norm_ledger_tenant_created_at", "tenant_id", text("created_at DESC")),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -293,11 +292,11 @@ class NormalizationLedgerModel(IpTenantBase):
     replica_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
     replica_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
     normalizer_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    produced_canonical_refs: Mapped[list[list[str]]] = mapped_column(
+    produced_canonical_refs: Mapped[list[dict[str, str]]] = mapped_column(
         JSONB, nullable=False, default=list
     )
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -320,7 +319,7 @@ class NormalizationRejectionModel(IpTenantBase):
     reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
     field_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
     detail: Mapped[str] = mapped_column(Text, nullable=False)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -349,7 +348,7 @@ class PendingReferenceModel(IpTenantBase):
     referencing_source_id: Mapped[str] = mapped_column(String(255), nullable=False)
     referencing_field: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -394,7 +393,7 @@ class QuarantineRecordModel(IpTenantBase):
     outbound_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
     stream_name: Mapped[str] = mapped_column(String(128), nullable=False)
     idempotency_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     failure_category: Mapped[str] = mapped_column(String(64), nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -433,6 +432,12 @@ class BatchManifestModel(IpTenantBase, TenantTraceableOrmModel):
         Index("idx_ip_batch_manifests_tenant_conn", "tenant_id", "connection_id", "created_at"),
         Index("idx_ip_batch_manifests_tenant_created_at", "tenant_id", text("created_at DESC")),
         Index("idx_ip_batch_manifests_trace", "tenant_id", "trace_id"),
+        Index(
+            "idx_ip_batch_manifests_orig_trace",
+            "tenant_id",
+            "original_trace_id",
+            postgresql_where=text("original_trace_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -485,16 +490,16 @@ class IpReplayLedgerModel(IpTenantBase):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     target_type: Mapped[str] = mapped_column(String(32), nullable=False)
     target_id: Mapped[str] = mapped_column(String(64), nullable=False)
     target_stage: Mapped[str] = mapped_column(String(32), nullable=False)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    parent_trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    original_trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    parent_trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    original_trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor: Mapped[str] = mapped_column(String(255), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     payload_override: Mapped[JsonDict | None] = mapped_column(JSONB, nullable=True)
     affected_records: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -502,9 +507,6 @@ class IpReplayLedgerModel(IpTenantBase):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-IpReplayAuditLogModel = IpReplayLedgerModel
 
 
 class StitchRoutingDecisionModel(IpTenantBase):
@@ -521,7 +523,7 @@ class StitchRoutingDecisionModel(IpTenantBase):
     id: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    trace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     stitch_id: Mapped[str] = mapped_column(String(64), nullable=False)
     canonical_event_type: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -530,23 +532,131 @@ class StitchRoutingDecisionModel(IpTenantBase):
     workflow_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
+class SyncRunModel(IpTenantBase):
+    """Database representation of the Data Plane public.sync_runs table for pull sync tracking."""
+
+    __tablename__ = "sync_runs"
+    __table_args__ = (
+        Index(
+            "uq_ip_sync_runs_active_stream",
+            "tenant_id",
+            "connection_id",
+            "stream",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING', 'RUNNING')"),
+        ),
+        Index(
+            "idx_ip_sync_runs_tenant_conn_created",
+            "tenant_id",
+            "connection_id",
+            text("created_at DESC"),
+        ),
+        Index("idx_ip_sync_runs_trace", "tenant_id", "trace_id"),
+        Index("idx_ip_sync_runs_status_updated", "tenant_id", "status", "updated_at"),
+        Index(
+            "idx_ip_sync_runs_stream_generation",
+            "tenant_id",
+            "connection_id",
+            "stream",
+            text("generation_id DESC"),
+        ),
+        Index(
+            "idx_ip_sync_runs_active_watchdog",
+            "tenant_id",
+            "status",
+            "updated_at",
+            "created_at",
+            postgresql_where=text("status IN ('PENDING', 'RUNNING')"),
+        ),
+        Index("idx_ip_sync_runs_tenant_created_at", "tenant_id", text("created_at DESC")),
+        Index("idx_ip_sync_runs_corr", "tenant_id", "correlation_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    stream: Mapped[str] = mapped_column(String(128), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    generation_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="PENDING", server_default="PENDING"
+    )
+    start_checkpoint: Mapped[str | None] = mapped_column(Text, nullable=True)
+    end_checkpoint: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pages_count: Mapped[int] = mapped_column(
+        "pages_synced", Integer, nullable=False, default=0, server_default=text("0")
+    )
+    records_count: Mapped[int] = mapped_column(
+        "records_synced", BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    bytes_count: Mapped[int] = mapped_column(
+        "bytes_synced", BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    retry_count: Mapped[int] = mapped_column(
+        "retries_count", Integer, nullable=False, default=0, server_default=text("0")
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    correlation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class StreamSyncStateModel(IpTenantBase):
+    """Database representation of the Data Plane public.stream_sync_state watermark table."""
+
+    __tablename__ = "stream_sync_state"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "connection_id",
+            "stream_name",
+            name="uq_ip_stream_sync_state_stream",
+        ),
+        Index("idx_ip_stream_sync_state_tenant_conn", "tenant_id", "connection_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    connection_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    stream_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    cursor_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    records_synced_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    latest_generation_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 __all__ = [
     "BatchManifestModel",
     "GlobalEntityMapModel",
     "InboundRecordModel",
     "IpDataPlaneOutboxRecord",
     "IpProcessedEventModel",
-    "IpReplayAuditLogModel",
     "IpReplayLedgerModel",
     "IpTraceEventModel",
     "NormalizationLedgerModel",
     "NormalizationRejectionModel",
-    "NormalizedRecordModel",
     "OutboundRecordModel",
     "PendingReferenceModel",
     "QuarantineRecordModel",
     "ReplicaRecordModel",
     "ReplicaRejectionModel",
     "StitchRoutingDecisionModel",
-    "TimelineEntryModel",
+    "StreamSyncStateModel",
+    "SyncRunModel",
 ]

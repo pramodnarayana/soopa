@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -24,6 +24,7 @@ from ip.engine.application.use_cases.records.list_records_use_cases import (
 from ip.engine.domain.dispatch.enums import OutboundDispatchStatus, OutboundFailureCategory
 from ip.engine.domain.dispatch.outbound_record import OutboundRecord
 from ip.engine.domain.exceptions import Result, TenantShardNotFoundError
+from ip.engine.domain.normalization.ledger import ProducedCanonicalRef
 from ip.engine.domain.normalization.normalized_record import GlobalEntityMap, NormalizedRecord
 from ip.engine.domain.replication.enums import IngestionMode
 from ip.engine.domain.replication.inbound_record import InboundRecord
@@ -33,7 +34,8 @@ from ip.engine.domain.replication.replica_record import ReplicaRecord
 class FakeNormalizedRepo:
     def __init__(self, records: Sequence[NormalizedRecord]) -> None:
         self._records = records
-        self.last_query: dict[str, str | int | None] = {}
+        self.last_query: dict[str, object] = {}
+        self.get_by_ids_calls = 0
 
     async def list_records(
         self,
@@ -52,6 +54,54 @@ class FakeNormalizedRepo:
             "offset": offset,
         }
         return self._records
+
+    async def get_by_ids(
+        self,
+        tenant_id: str,
+        *,
+        refs_by_type: Mapping[str, Sequence[str]],
+        connection_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Sequence[NormalizedRecord]:
+        self.get_by_ids_calls += 1
+        self.last_query = {
+            "tenant_id": tenant_id,
+            "refs_by_type": {k: tuple(v) for k, v in refs_by_type.items()},
+            "connection_id": connection_id,
+            "limit": limit,
+            "offset": offset,
+        }
+        matched: list[NormalizedRecord] = []
+        for canonical_type, ids in refs_by_type.items():
+            id_set = set(ids)
+            for rec in self._records:
+                if (
+                    rec.tenant_id == tenant_id
+                    and rec.canonical_type == canonical_type
+                    and rec.id in id_set
+                    and (connection_id is None or rec.connection_id == connection_id)
+                ):
+                    matched.append(rec)
+        sliced = matched[offset:]
+        return sliced[:limit] if limit is not None else sliced
+
+
+class FakeLedgerRepo:
+    def __init__(self, refs: Sequence[ProducedCanonicalRef] = ()) -> None:
+        self._refs = tuple(refs)
+
+    async def list_canonical_refs_by_trace_id(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str,
+        canonical_type: str | None = None,
+    ) -> tuple[ProducedCanonicalRef, ...]:
+        _ = (tenant_id, trace_id)
+        if canonical_type is None:
+            return self._refs
+        return tuple(r for r in self._refs if r.canonical_type == canonical_type)
 
 
 class FakeGemRepo:
@@ -169,8 +219,10 @@ class FakeDataPlaneUoW:
         replica_records: Sequence[ReplicaRecord] | None = None,
         inbound_records: Sequence[InboundRecord] | None = None,
         outbound_records: Sequence[OutboundRecord] | None = None,
+        ledger_refs: Sequence[ProducedCanonicalRef] = (),
     ) -> None:
         self.normalized_records = FakeNormalizedRepo(normalized_records or ())
+        self.normalization_ledger = FakeLedgerRepo(ledger_refs)
         self.entity_maps = FakeGemRepo(gem_entries or ())
         self.replica_records = FakeReplicaRepo(replica_records or ())
         self.inbound_records = FakeInboundRepo(inbound_records or ())
@@ -364,7 +416,7 @@ async def test_list_inbound_records_use_case_success() -> None:
         "stream_name": "records_alpha",
         "limit": 30,
         "offset": 4,
-        "hydrate_payloads": True,
+        "hydrate_payloads": False,
     }
 
 
@@ -416,7 +468,7 @@ async def test_list_outbound_records_use_case_success() -> None:
         "status": "FAILED",
         "limit": 25,
         "offset": 0,
-        "hydrate_payloads": True,
+        "hydrate_payloads": False,
     }
 
 
@@ -430,3 +482,73 @@ async def test_records_use_case_handles_shard_error() -> None:
     res = await use_case.execute(ListNormalizedRecordsQuery(tenant_id="ten_missing"))
     assert res.is_err
     assert res.unwrap_err() == err
+
+
+@pytest.mark.asyncio
+async def test_list_normalized_records_short_circuits_empty_ledger_for_trace_id() -> None:
+    uow = FakeDataPlaneUoW(ledger_refs=())
+    provider = FakeUoWProvider(uow)
+    use_case = ListNormalizedRecordsUseCase(uow_provider=provider)
+
+    res = await use_case.execute(
+        ListNormalizedRecordsQuery(tenant_id="ten_01", trace_id="trc_empty")
+    )
+    assert res.is_ok
+    assert res.unwrap() == ()
+    assert uow.normalized_records.get_by_ids_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_list_normalized_records_by_trace_id_fetches_exact_ids_with_offset() -> None:
+    rec1 = NormalizedRecord(
+        id="ip_alpha_01",
+        tenant_id="ten_01",
+        trace_id="trc_01",
+        connection_id="conn_01",
+        canonical_type="RECORD_ALPHA",
+        source_id="SRC-1",
+        canonical_data={"value": 1},
+        normalized_at=datetime.now(UTC),
+    )
+    rec2 = NormalizedRecord(
+        id="ip_alpha_02",
+        tenant_id="ten_01",
+        trace_id="trc_01",
+        connection_id="conn_01",
+        canonical_type="RECORD_ALPHA",
+        source_id="SRC-2",
+        canonical_data={"value": 2},
+        normalized_at=datetime.now(UTC),
+    )
+    uow = FakeDataPlaneUoW(
+        normalized_records=[rec1, rec2],
+        ledger_refs=(
+            ProducedCanonicalRef(
+                canonical_type="RECORD_ALPHA",
+                record_id="ip_alpha_01",
+                source_id="SRC-1",
+            ),
+            ProducedCanonicalRef(
+                canonical_type="RECORD_ALPHA",
+                record_id="ip_alpha_02",
+                source_id="SRC-2",
+            ),
+        ),
+    )
+    provider = FakeUoWProvider(uow)
+    use_case = ListNormalizedRecordsUseCase(uow_provider=provider)
+
+    res = await use_case.execute(
+        ListNormalizedRecordsQuery(
+            tenant_id="ten_01",
+            trace_id="trc_01",
+            connection_id="conn_01",
+            limit=1,
+            offset=1,
+        )
+    )
+    assert res.is_ok
+    rows = res.unwrap()
+    assert len(rows) == 1
+    assert rows[0].id == "ip_alpha_02"
+    assert uow.normalized_records.get_by_ids_calls == 1

@@ -1,63 +1,87 @@
-import { zodResolver } from '@hookform/resolvers/zod';
 import {
   type ApiProblem,
+  Badge,
   Button,
-  Form,
-  FormControl,
-  FormDescription,
-  FormField,
-  FormItem,
-  FormLabel,
-  FormMessage,
+  cn,
   FormSection,
   Input,
+  Label,
   PageHeader,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   Skeleton,
   StatusBadge,
   StatusTone,
-  Switch,
   Textarea,
 } from '@soopa/ui';
-import React, { useEffect, useState } from 'react';
-import { useForm } from 'react-hook-form';
+import { CheckCircle2, Layers, Search, Workflow } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
-import { z } from 'zod';
 import { useCatalogAppLookup } from '../../application/use-catalog-queries';
 import { useConnectionsQuery } from '../../application/use-connection-queries';
 import { useMappingSpecsQuery } from '../../application/use-mapping-spec-queries';
-import { useHandlersQuery, useRegisterStitchMutation } from '../../application/use-stitch-queries';
+import {
+  useBlueprintsQuery,
+  useRegisterStitchMutation,
+  useTenantHubEntitiesQuery,
+} from '../../application/use-stitch-queries';
 import { IpCapability } from '../../domain/capabilities';
-import type { Stitch, StitchCondition } from '../../domain/stitch';
+import {
+  BlueprintTriggerMode,
+  ProcessingLane,
+  SlotCardinality,
+  StitchStatus,
+  type StitchStatusValue,
+} from '../../domain/enums';
+import {
+  type BlueprintSummary,
+  formatProcessingLaneLabel,
+  resolveDefaultBlueprintConfig,
+  type Stitch,
+  type StitchCondition,
+} from '../../domain/stitch';
 import { useIpWorkspace } from '../../provider/IpRepositoriesContext';
 import { ApiProblemBanner } from '../shared/ApiProblemBanner';
-import { ConnectorIcon } from '../shared/ConnectorIcon';
 import { IpAccessRestrictedCard } from '../shared/IpAccessRestrictedCard';
-import { ConditionRuleBuilder, sanitizeConditionForWire } from './ConditionRuleBuilder';
-
-const NONE_OPTION_VALUE = '__none__';
-
-const createStitchSchema = z.object({
-  workflowId: z.string().trim().min(1, 'Select an integration handler.'),
-  name: z.string().trim().max(120, 'Pipeline name must be 120 characters or fewer.'),
-  description: z.string().max(500, 'Description must be 500 characters or fewer.'),
-  canonicalEventType: z.string().trim().min(1, 'L3 canonical event type is required.'),
-  targetConnectionId: z.string().min(1),
-  mappingSpecId: z.string().min(1),
-  idempotencyKeyField: z.string().trim().min(1, 'Idempotency key field is required.'),
-  concurrencyKeyField: z.string().trim().optional(),
-  isActive: z.boolean(),
-});
-
-type CreateStitchFormValues = z.infer<typeof createStitchSchema>;
+import { sanitizeConditionForWire } from './ConditionRuleBuilder';
+import { StitchBindingFields } from './StitchBindingFields';
 
 export interface CreateStitchPageProps {
   readonly onBack?: () => void;
   readonly onCreated?: (stitch: Stitch) => void;
+}
+
+function validateBeforeCreate(
+  blueprint: BlueprintSummary,
+  bindings: Readonly<Record<string, readonly string[]>>,
+  sourceConnectionEntityId: string | null,
+  config: Readonly<Record<string, unknown>>,
+  status: StitchStatusValue,
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (
+    status === StitchStatus.ACTIVE &&
+    blueprint.triggerMode === BlueprintTriggerMode.HUB_ENTITY_PICKER &&
+    !sourceConnectionEntityId
+  ) {
+    errors.sourceConnectionEntityId = 'Select a source Hub Entity before activating.';
+  }
+
+  if (status === StitchStatus.ACTIVE) {
+    for (const slot of blueprint.connectionSlots) {
+      const bound = bindings[slot.key] ?? [];
+      if (slot.required && bound.length === 0) {
+        errors[`slot:${slot.key}`] = `${slot.label} is required to activate this Stitch.`;
+      }
+    }
+    for (const field of blueprint.configFields) {
+      if (!field.required) continue;
+      const val = config[field.key];
+      if (val === undefined || val === null || String(val).trim() === '') {
+        errors[`config:${field.key}`] = `${field.label} is required.`;
+      }
+    }
+  }
+
+  return errors;
 }
 
 export function CreateStitchPage({
@@ -66,45 +90,67 @@ export function CreateStitchPage({
 }: CreateStitchPageProps = {}): React.JSX.Element {
   const { navigation, hasCapability } = useIpWorkspace();
   const canWriteFlows = hasCapability(IpCapability.FLOWS_WRITE);
-  const [problem, setProblem] = useState<ApiProblem | null>(null);
-  const [condition, setCondition] = useState<StitchCondition | null>(null);
 
-  const handlersView = useHandlersQuery(canWriteFlows);
+  const [problem, setProblem] = useState<ApiProblem | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>('');
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [bindings, setBindings] = useState<Record<string, readonly string[]>>({});
+  const [sourceConnectionEntityId, setSourceConnectionEntityId] = useState<string | null>(null);
+  const [mappingSpecId, setMappingSpecId] = useState<string | null>(null);
+  const [condition, setCondition] = useState<StitchCondition | null>(null);
+  const [config, setConfig] = useState<Record<string, unknown>>({});
+  const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
+
+  const blueprintsView = useBlueprintsQuery(undefined, canWriteFlows);
   const connectionsView = useConnectionsQuery(undefined, canWriteFlows);
   const catalogAppsById = useCatalogAppLookup(canWriteFlows);
+  const hubEntitiesView = useTenantHubEntitiesQuery(undefined, canWriteFlows);
   const mappingSpecsView = useMappingSpecsQuery(undefined, canWriteFlows);
   const registerMutation = useRegisterStitchMutation();
 
-  const handlerOptions = handlersView.data ?? [];
+  const blueprints = blueprintsView.data ?? [];
   const connections = connectionsView.data ?? [];
+  const hubEntities = hubEntitiesView.data ?? [];
   const mappingSpecs = mappingSpecsView.data ?? [];
 
-  const firstHandlerId = handlerOptions[0]?.id ?? '';
-
-  const form = useForm<CreateStitchFormValues>({
-    resolver: zodResolver(createStitchSchema),
-    defaultValues: {
-      workflowId: firstHandlerId,
-      name: '',
-      description: '',
-      canonicalEventType: 'RECORD_EVENT',
-      targetConnectionId: NONE_OPTION_VALUE,
-      mappingSpecId: NONE_OPTION_VALUE,
-      idempotencyKeyField: 'id',
-      concurrencyKeyField: '',
-      isActive: true,
-    },
-  });
-
-  useEffect(() => {
-    if (!form.getValues('workflowId') && firstHandlerId) {
-      form.setValue('workflowId', firstHandlerId, { shouldValidate: true });
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    for (const bp of blueprints) {
+      if (bp.category) set.add(bp.category);
     }
-  }, [firstHandlerId, form]);
+    return Array.from(set).sort();
+  }, [blueprints]);
 
-  const selectedHandlerId = form.watch('workflowId');
-  const selectedHandler = handlerOptions.find((h) => h.id === selectedHandlerId) ?? null;
-  const isActive = form.watch('isActive');
+  const filteredBlueprints = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return blueprints.filter((bp) => {
+      if (categoryFilter !== 'ALL' && bp.category !== categoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = `${bp.name} ${bp.description} ${bp.category} ${bp.tags.join(' ')}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [blueprints, categoryFilter, searchQuery]);
+
+  const selectedBlueprint = useMemo(
+    () => blueprints.find((bp) => bp.id === selectedBlueprintId) ?? null,
+    [blueprints, selectedBlueprintId],
+  );
+
+  const handleSelectBlueprint = (bp: BlueprintSummary): void => {
+    setSelectedBlueprintId(bp.id);
+    setBindings({});
+    setSourceConnectionEntityId(null);
+    setMappingSpecId(null);
+    setCondition(null);
+    setConfig(resolveDefaultBlueprintConfig(bp));
+    setValidationErrors({});
+    setProblem(null);
+  };
 
   const handleBack = (): void => {
     if (onBack) {
@@ -114,19 +160,65 @@ export function CreateStitchPage({
     }
   };
 
+  const handleSubmit = async (targetStatus: StitchStatusValue): Promise<void> => {
+    if (!selectedBlueprint) {
+      return;
+    }
+    setProblem(null);
+    const errors = validateBeforeCreate(
+      selectedBlueprint,
+      bindings,
+      sourceConnectionEntityId,
+      config,
+      targetStatus,
+    );
+    setValidationErrors(errors);
+    if (Object.keys(errors).length > 0) {
+      return;
+    }
+
+    const res = await registerMutation.mutateAsync({
+      blueprintId: selectedBlueprint.id,
+      name: name.trim(),
+      description: description.trim(),
+      bindings,
+      sourceConnectionEntityId,
+      mappingSpecId,
+      condition: sanitizeConditionForWire(condition),
+      config,
+      status: targetStatus,
+    });
+
+    if (!res.ok) {
+      setProblem(res.error);
+      return;
+    }
+
+    toast.success(
+      targetStatus === StitchStatus.DRAFT
+        ? `Saved draft Stitch '${res.value.name || selectedBlueprint.name}'.`
+        : `Activated Stitch '${res.value.name || selectedBlueprint.name}'.`,
+    );
+    if (onCreated) {
+      onCreated(res.value);
+    } else {
+      navigation.toStitchDetail(res.value.id);
+    }
+  };
+
   if (!canWriteFlows) {
     return (
       <div className="space-y-6">
         <PageHeader
-          title="Register Stitch Pipeline"
+          title="Create Stitch"
           backButton={{
             label: 'Stitches',
             onClick: handleBack,
           }}
         />
         <IpAccessRestrictedCard
-          title="Stitch Registration Restricted"
-          description="Registering or modifying Stitch workflows requires flow write permissions in this tenant."
+          title="Stitch Creation Restricted"
+          description="Creating or activating Stitches requires flow write permissions in this tenant."
           requiredCapability={IpCapability.FLOWS_WRITE}
           backLabel="Back to Stitches"
           onBack={handleBack}
@@ -135,42 +227,11 @@ export function CreateStitchPage({
     );
   }
 
-  const onSubmit = form.handleSubmit(async (values) => {
-    setProblem(null);
-    const res = await registerMutation.mutateAsync({
-      workflowId: values.workflowId,
-      name: values.name,
-      description: values.description.trim(),
-      targetConnectionId:
-        values.targetConnectionId !== NONE_OPTION_VALUE ? values.targetConnectionId : null,
-      mappingSpecId: values.mappingSpecId !== NONE_OPTION_VALUE ? values.mappingSpecId : null,
-      condition: sanitizeConditionForWire(condition),
-      canonicalEventType: values.canonicalEventType,
-      idempotencyKeyField: values.idempotencyKeyField || 'id',
-      concurrencyKeyField: values.concurrencyKeyField?.trim() || null,
-      isActive: values.isActive,
-    });
-
-    if (!res.ok) {
-      setProblem(res.error);
-      return;
-    }
-
-    toast.success(`Registered Stitch pipeline '${res.value.name || res.value.id}'.`);
-    if (onCreated) {
-      onCreated(res.value);
-    } else {
-      navigation.toStitches();
-    }
-  });
-
-  const isCatalogLoading = handlersView.isLoading;
-
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Register Stitch Pipeline"
-        description="Bind an L3 Canonical Event Type to a registered integration handler, target connection, and optional declarative routing rules."
+        title="Create Stitch"
+        description="Choose a Workflow Blueprint, bind your tenant connections, and save as a draft or activate immediately."
         backButton={{
           label: 'Stitches',
           onClick: handleBack,
@@ -179,306 +240,219 @@ export function CreateStitchPage({
 
       <ApiProblemBanner
         problem={
-          problem ?? handlersView.problem ?? connectionsView.problem ?? mappingSpecsView.problem
+          problem ??
+          blueprintsView.problem ??
+          connectionsView.problem ??
+          hubEntitiesView.problem ??
+          mappingSpecsView.problem
         }
         onRetry={() => {
           setProblem(null);
-          void handlersView.refetch();
+          void blueprintsView.refetch();
           void connectionsView.refetch();
+          void hubEntitiesView.refetch();
           void mappingSpecsView.refetch();
         }}
       />
 
-      {isCatalogLoading ? (
-        <Skeleton className="h-72 w-full rounded-xl" />
-      ) : (
-        <Form {...form}>
-          <form onSubmit={(e) => void onSubmit(e)} className="space-y-6">
-            <FormSection
-              title="Pipeline Binding"
-              description="Choose the integration handler, canonical event trigger, destination connection, and optional mapping specification."
+      <FormSection
+        title="1. Choose a Blueprint"
+        description="Select a code-authored workflow template to activate for your tenant."
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              variant={categoryFilter === 'ALL' ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={() => setCategoryFilter('ALL')}
+              className="h-7 px-2.5 text-xs"
             >
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <FormField
-                  control={form.control}
-                  name="name"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Pipeline Name</FormLabel>
-                      <FormControl>
-                        <Input {...field} placeholder="e.g. Outbound Device Reading Sync" />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
+              All ({blueprints.length})
+            </Button>
+            {categories.map((cat) => (
+              <Button
+                key={cat}
+                type="button"
+                variant={categoryFilter === cat ? 'secondary' : 'ghost'}
+                size="sm"
+                onClick={() => setCategoryFilter(cat)}
+                className="h-7 px-2.5 text-xs"
+              >
+                {cat}
+              </Button>
+            ))}
+          </div>
 
-                <FormField
-                  control={form.control}
-                  name="workflowId"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Integration Handler</FormLabel>
-                      <Select
-                        value={field.value}
-                        onValueChange={(val) => {
-                          if (val) field.onChange(val);
-                        }}
-                      >
-                        <FormControl>
-                          <SelectTrigger aria-label="Select integration handler">
-                            <SelectValue placeholder="Choose integration handler" />
-                          </SelectTrigger>
-                        </FormControl>
-                        <SelectContent>
-                          {handlerOptions.map((handler) => (
-                            <SelectItem key={handler.id} value={handler.id}>
-                              {handler.name} ({handler.id})
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      {selectedHandler ? (
-                        <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[0.8rem] text-muted-foreground">
-                          <StatusBadge
-                            label={selectedHandler.priority}
-                            tone={
-                              selectedHandler.priority === 'REALTIME'
-                                ? StatusTone.HEALTHY
-                                : StatusTone.NEUTRAL
-                            }
-                          />
-                          {selectedHandler.tags.map((tag) => (
-                            <StatusBadge key={tag} label={tag} tone={StatusTone.REPLAY} />
-                          ))}
-                          {selectedHandler.description ? (
-                            <span className="text-xs text-muted-foreground">
-                              {selectedHandler.description}
-                            </span>
-                          ) : null}
+          <div className="relative">
+            <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search blueprints..."
+              aria-label="Search blueprints"
+              className="h-8 w-full pl-8 text-xs sm:w-56"
+            />
+          </div>
+        </div>
+
+        {blueprintsView.isLoading ? (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <Skeleton className="h-32 w-full rounded-xl" />
+            <Skeleton className="h-32 w-full rounded-xl" />
+          </div>
+        ) : filteredBlueprints.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
+            No workflow blueprints match your search criteria.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {filteredBlueprints.map((bp) => {
+              const isSelected = bp.id === selectedBlueprintId;
+              const isBatchLane = bp.processingLane === ProcessingLane.GEAR_2_BATCH_COLUMNAR;
+              return (
+                <button
+                  key={bp.id}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => handleSelectBlueprint(bp)}
+                  className={cn(
+                    'flex flex-col justify-between gap-3 rounded-xl border p-4 text-left transition-all hover:border-primary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    isSelected
+                      ? 'border-primary bg-primary/5 ring-1 ring-primary/30'
+                      : 'border-border bg-card',
+                  )}
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10 text-brand-ink">
+                          {isBatchLane ? (
+                            <Layers className="h-3.5 w-3.5" />
+                          ) : (
+                            <Workflow className="h-3.5 w-3.5" />
+                          )}
                         </div>
-                      ) : null}
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              </div>
-
-              <FormField
-                control={form.control}
-                name="description"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>Description</FormLabel>
-                    <FormControl>
-                      <Textarea
-                        {...field}
-                        placeholder="Operational purpose, SLA, and target systems..."
-                        className="resize-none"
-                        rows={2}
-                      />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <FormField
-                  control={form.control}
-                  name="canonicalEventType"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>L3 Canonical Event Type</FormLabel>
-                      <FormControl>
-                        <Input {...field} placeholder="e.g. ASSET_EVENT" className="font-mono" />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="targetConnectionId"
-                  render={({ field }) => {
-                    const selectedTargetConn =
-                      field.value && field.value !== NONE_OPTION_VALUE
-                        ? connections.find((c) => c.id === field.value)
-                        : undefined;
-                    const selectedTargetApp = selectedTargetConn
-                      ? catalogAppsById.get(selectedTargetConn.appId)
-                      : undefined;
-                    return (
-                      <FormItem>
-                        <FormLabel>Target Connection</FormLabel>
-                        <Select
-                          value={field.value}
-                          onValueChange={(val) => {
-                            if (val) field.onChange(val);
-                          }}
-                        >
-                          <FormControl>
-                            <SelectTrigger aria-label="Select target connection">
-                              <SelectValue placeholder="None (Resolved dynamically)">
-                                {selectedTargetConn ? (
-                                  <span className="inline-flex items-center gap-2 truncate">
-                                    <ConnectorIcon
-                                      appId={selectedTargetConn.appId}
-                                      displayName={selectedTargetConn.name}
-                                      iconUrl={selectedTargetApp?.iconUrl}
-                                      category={selectedTargetApp?.category}
-                                      runtimeArchitecture={selectedTargetApp?.runtimeArchitecture}
-                                      size="xs"
-                                    />
-                                    <span className="truncate">
-                                      {selectedTargetConn.name} ({selectedTargetConn.appId})
-                                    </span>
-                                  </span>
-                                ) : field.value === NONE_OPTION_VALUE ? (
-                                  'None (Resolved by Handler)'
-                                ) : undefined}
-                              </SelectValue>
-                            </SelectTrigger>
-                          </FormControl>
-                          <SelectContent>
-                            <SelectItem value={NONE_OPTION_VALUE}>
-                              None (Resolved by Handler)
-                            </SelectItem>
-                            {connections.map((conn) => {
-                              const catalogApp = catalogAppsById.get(conn.appId);
-                              return (
-                                <SelectItem key={conn.id} value={conn.id}>
-                                  <span className="inline-flex items-center gap-2">
-                                    <ConnectorIcon
-                                      appId={conn.appId}
-                                      displayName={conn.name}
-                                      iconUrl={catalogApp?.iconUrl}
-                                      category={catalogApp?.category}
-                                      runtimeArchitecture={catalogApp?.runtimeArchitecture}
-                                      size="xs"
-                                    />
-                                    <span>
-                                      {conn.name} ({conn.appId})
-                                    </span>
-                                  </span>
-                                </SelectItem>
-                              );
-                            })}
-                          </SelectContent>
-                        </Select>
-                        <FormMessage />
-                      </FormItem>
-                    );
-                  }}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="mappingSpecId"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Associated Field Mapping Spec</FormLabel>
-                      <Select
-                        value={field.value}
-                        onValueChange={(val) => {
-                          if (val) field.onChange(val);
-                        }}
-                      >
-                        <FormControl>
-                          <SelectTrigger aria-label="Select mapping specification">
-                            <SelectValue placeholder="None (direct canonical projection)" />
-                          </SelectTrigger>
-                        </FormControl>
-                        <SelectContent>
-                          <SelectItem value={NONE_OPTION_VALUE}>
-                            None (Direct Canonical Pass-Through)
-                          </SelectItem>
-                          {mappingSpecs.map((spec) => (
-                            <SelectItem key={spec.id} value={spec.id}>
-                              {spec.name} ({spec.targetEntityName})
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              </div>
-            </FormSection>
-
-            <FormSection
-              title="Routing Conditions & Execution Controls"
-              description="Define optional recursive routing filters, idempotency deduplication, concurrency keys, and initial dispatch state."
-              footer={
-                <>
-                  <Button type="button" variant="outline" size="sm" onClick={handleBack}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" size="sm" disabled={registerMutation.isPending}>
-                    {registerMutation.isPending ? 'Registering...' : 'Register Stitch'}
-                  </Button>
-                </>
-              }
-            >
-              <ConditionRuleBuilder value={condition} onChange={setCondition} />
-
-              <div className="grid grid-cols-1 gap-4 pt-2 sm:grid-cols-2">
-                <FormField
-                  control={form.control}
-                  name="idempotencyKeyField"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Idempotency Key Field</FormLabel>
-                      <FormControl>
-                        <Input {...field} placeholder="id" className="font-mono" />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="concurrencyKeyField"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Concurrency Key Field (Optional)</FormLabel>
-                      <FormControl>
-                        <Input {...field} placeholder="e.g. device_id" className="font-mono" />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              </div>
-
-              <div className="rounded-lg border border-border bg-muted/20 p-4">
-                <FormField
-                  control={form.control}
-                  name="isActive"
-                  render={({ field }) => (
-                    <FormItem className="flex items-center justify-between space-y-0">
-                      <div>
-                        <FormLabel className="font-semibold">Initial Pipeline State</FormLabel>
-                        <FormDescription>
-                          {isActive
-                            ? 'Active and processing inbound events'
-                            : 'Paused (events will not trigger runs)'}
-                        </FormDescription>
+                        <span className="text-sm font-semibold text-foreground">{bp.name}</span>
                       </div>
-                      <FormControl>
-                        <Switch checked={field.value} onCheckedChange={field.onChange} />
-                      </FormControl>
-                    </FormItem>
-                  )}
+                      {isSelected ? (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-brand-ink" />
+                      ) : null}
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {bp.description}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <StatusBadge
+                      label={formatProcessingLaneLabel(bp.processingLane)}
+                      tone={isBatchLane ? StatusTone.REPLAY : StatusTone.HEALTHY}
+                    />
+                    <Badge variant="outline" className="text-[10px] font-normal">
+                      {bp.category}
+                    </Badge>
+                    {bp.connectionSlots.map((slot) => (
+                      <Badge key={slot.key} variant="secondary" className="text-[10px] font-normal">
+                        {slot.label}
+                        {slot.cardinality === SlotCardinality.MULTIPLE ? ' (Multi)' : ''}
+                      </Badge>
+                    ))}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </FormSection>
+
+      {selectedBlueprint ? (
+        <>
+          <FormSection
+            title="2. Bind Connections & Configure"
+            description={`Configure tenant connections and parameters for "${selectedBlueprint.name}".`}
+          >
+            <StitchBindingFields
+              blueprint={selectedBlueprint}
+              connections={connections}
+              catalogAppsById={catalogAppsById}
+              hubEntities={hubEntities}
+              mappingSpecs={mappingSpecs}
+              bindings={bindings}
+              onBindingsChange={setBindings}
+              sourceConnectionEntityId={sourceConnectionEntityId}
+              onSourceConnectionEntityIdChange={setSourceConnectionEntityId}
+              mappingSpecId={mappingSpecId}
+              onMappingSpecIdChange={setMappingSpecId}
+              condition={condition}
+              onConditionChange={setCondition}
+              config={config}
+              onConfigChange={setConfig}
+              onOpenFieldMapper={
+                navigation.toStitchMapper ? () => navigation.toStitchMapper?.() : undefined
+              }
+              validationErrors={validationErrors}
+            />
+          </FormSection>
+
+          <FormSection
+            title="3. Name & Launch"
+            description="Give this Stitch a clear operational name, then save as a draft or activate it immediately."
+            footer={
+              <>
+                <Button type="button" variant="outline" size="sm" onClick={handleBack}>
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={registerMutation.isPending}
+                  onClick={() => void handleSubmit(StitchStatus.DRAFT)}
+                >
+                  {registerMutation.isPending ? 'Saving...' : 'Save as Draft'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={registerMutation.isPending}
+                  onClick={() => void handleSubmit(StitchStatus.ACTIVE)}
+                >
+                  {registerMutation.isPending ? 'Creating...' : 'Create & Activate'}
+                </Button>
+              </>
+            }
+          >
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="stitch-name" className="text-xs font-medium">
+                  Stitch Name
+                </Label>
+                <Input
+                  id="stitch-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={`e.g. ${selectedBlueprint.name}`}
                 />
               </div>
-            </FormSection>
-          </form>
-        </Form>
-      )}
+
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label htmlFor="stitch-description" className="text-xs font-medium">
+                  Description
+                </Label>
+                <Textarea
+                  id="stitch-description"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Operational purpose, SLA, and routing notes..."
+                  className="resize-none"
+                  rows={2}
+                />
+              </div>
+            </div>
+          </FormSection>
+        </>
+      ) : null}
     </div>
   );
 }

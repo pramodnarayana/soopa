@@ -16,24 +16,32 @@ export {
   type ConnectionOverviewTabProps,
 } from './presentation/connections/ConnectionOverviewTab';
 export {
-  ConnectionSyncRunsSection,
-  type ConnectionSyncRunsSectionProps,
-} from './presentation/connections/ConnectionSyncRunsSection';
-export {
   CreateConnectionPage,
   type CreateConnectionPageProps,
 } from './presentation/connections/CreateConnectionPage';
+export {
+  EntityInspectorTab,
+  type EntityInspectorTabValue,
+} from './presentation/connections/connection-entities-types';
 export {
   CONNECTION_OVERVIEW_EXTENSIONS,
   type ConnectionOverviewExtensionProps,
   resolveConnectionOverviewExtension,
 } from './presentation/connections/connection-overview-extensions';
 export {
+  DiscoverEntitiesDialog,
+  type DiscoverEntitiesDialogProps,
+} from './presentation/connections/DiscoverEntitiesDialog';
+export {
   ConnectionDetailTab,
   type ConnectionDetailTabValue,
   IpConnectionDetailPage,
   type IpConnectionDetailPageProps,
 } from './presentation/connections/IpConnectionDetailPage';
+export {
+  IpConnectionEntityDetailPage,
+  type IpConnectionEntityDetailPageProps,
+} from './presentation/connections/IpConnectionEntityDetailPage';
 export { IpConnectionsPage } from './presentation/connections/IpConnectionsPage';
 export {
   SimulatorEntitiesSection,
@@ -79,6 +87,10 @@ export {
   isIntervalEntityKey,
 } from './presentation/records/DataExplorer';
 export {
+  EntityRecordDetailPage,
+  type EntityRecordDetailPageProps,
+} from './presentation/records/EntityRecordDetailPage';
+export {
   IpDataExplorerPage,
   type IpDataExplorerPageProps,
 } from './presentation/records/IpDataExplorerPage';
@@ -86,15 +98,6 @@ export {
   NormalizedEntityDataTable,
   type NormalizedEntityDataTableProps,
 } from './presentation/records/NormalizedEntityDataTable';
-export {
-  type PipelineStage,
-  RecordDetail,
-  type RecordDetailProps,
-} from './presentation/records/RecordDetail';
-export {
-  RecordsTable,
-  type RecordsTableProps,
-} from './presentation/records/RecordsTable';
 export {
   ConnectorIcon,
   type ConnectorIconProps,
@@ -137,14 +140,18 @@ export {
   type EditStitchPageProps,
 } from './presentation/stitches/EditStitchPage';
 export {
-  IpStitchDefinitionPage,
-  type IpStitchDefinitionPageProps,
-} from './presentation/stitches/IpStitchDefinitionPage';
+  IpStitchDetailPage,
+  type IpStitchDetailPageProps,
+} from './presentation/stitches/IpStitchDetailPage';
 export { IpStitchesPage, type IpStitchesPageProps } from './presentation/stitches/IpStitchesPage';
 export {
   IpStitchRunPage,
   type IpStitchRunPageProps,
 } from './presentation/stitches/IpStitchRunPage';
+export {
+  StitchBindingFields,
+  type StitchBindingFieldsProps,
+} from './presentation/stitches/StitchBindingFields';
 export {
   StitchExecutionsTable,
   type StitchExecutionsTableProps,
@@ -155,10 +162,6 @@ export {
   VisualStitchPipeline,
   type VisualStitchPipelineProps,
 } from './presentation/stitches/VisualStitchPipeline';
-export {
-  IpTraceStitchesPage,
-  type IpTraceStitchesPageProps,
-} from './presentation/traces/IpTraceStitchesPage';
 export {
   IpTracesTimelinePage,
   type IpTracesTimelinePageProps,
@@ -172,7 +175,7 @@ export {
   type IpRepositoriesBundle,
   IpWorkspaceContext,
   type IpWorkspaceContextValue,
-  type StitchDefinitionNavParams,
+  type StitchDetailNavParams,
   type StitchMapperParams,
   useIpWorkspace,
   useOptionalIpWorkspace,

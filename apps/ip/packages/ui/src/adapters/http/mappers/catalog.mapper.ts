@@ -46,6 +46,7 @@ export function mapCatalogAppSummaryFromWire(wire: CatalogAppSummaryWire): Catal
     description: wire.description,
     runtimeArchitecture: wire.connector_type,
     iconUrl: wire.icon_url,
+    role: wire.role,
   };
 }
 

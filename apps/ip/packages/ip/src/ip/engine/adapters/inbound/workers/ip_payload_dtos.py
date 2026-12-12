@@ -234,6 +234,7 @@ class IpNormalizedRecordChunkPayloadDTO:
     parent_trace_id: str | None = None
     original_trace_id: str | None = None
     replay_count: int = 0
+    canonical_data: JsonDict | None = None
 
     @classmethod
     def from_envelope(
@@ -246,6 +247,10 @@ class IpNormalizedRecordChunkPayloadDTO:
         source_id = _extract_non_empty_str(p, "source_id")
         record_ids = _extract_record_ids(p, single_fallback_key="record_id")
         trace_id = envelope.trace_id or _extract_non_empty_str(p, "trace_id") or envelope.id
+        raw_canonical_data = p.get("canonical_data")
+        canonical_data: JsonDict | None = (
+            dict(raw_canonical_data) if isinstance(raw_canonical_data, dict) else None
+        )
         if not tenant_id or not canonical_type or not record_ids:
             return Result.err(
                 _validation_error(
@@ -266,6 +271,7 @@ class IpNormalizedRecordChunkPayloadDTO:
                 parent_trace_id=_extract_optional_str(p, "parent_trace_id"),
                 original_trace_id=_extract_optional_str(p, "original_trace_id"),
                 replay_count=max(0, _extract_int(p, "replay_count", 0)),
+                canonical_data=canonical_data,
             )
         )
 
@@ -611,6 +617,65 @@ class IpIntervalBatchIngestedPayloadDTO:
 
 
 @dataclass(frozen=True)
+class IpIntervalBatchProcessedPayloadDTO:
+    """Typed payload for `ip.interval_batch.processed` (Gear-2 L3 normalized batch completion)."""
+
+    tenant_id: str
+    batch_id: str
+    connection_id: str
+    stream_name: str
+    raw_ingested_count: int
+    duplicates_dropped_count: int
+    valid_canonical_count: int
+    quarantined_held_count: int
+    promoted_outage_clusters_count: int
+    l2_replica_uri: str | None
+    l3_canonical_uri: str | None
+    trace_id: str
+    correlation_id: str | None = None
+
+    @classmethod
+    def from_envelope(
+        cls, envelope: EventEnvelope
+    ) -> Result[IpIntervalBatchProcessedPayloadDTO, IpError]:
+        p = envelope.payload
+        tenant_id = envelope.tenant_id or _extract_non_empty_str(p, "tenant_id")
+        batch_id = _extract_non_empty_str(p, "batch_id")
+        connection_id = _extract_non_empty_str(p, "connection_id")
+        stream_name = _extract_non_empty_str(p, "stream_name") or _extract_non_empty_str(
+            p, "stream"
+        )
+        trace_id = envelope.trace_id or _extract_non_empty_str(p, "trace_id") or envelope.id
+        if not tenant_id or not batch_id:
+            return Result.err(
+                _validation_error(
+                    "Invalid ip.interval_batch.processed payload: missing tenant_id or batch_id.",
+                    {"event_id": envelope.id},
+                )
+            )
+        return Result.ok(
+            cls(
+                tenant_id=tenant_id,
+                batch_id=batch_id,
+                connection_id=connection_id,
+                stream_name=stream_name,
+                raw_ingested_count=max(0, _extract_int(p, "raw_ingested_count", 0)),
+                duplicates_dropped_count=max(0, _extract_int(p, "duplicates_dropped_count", 0)),
+                valid_canonical_count=max(0, _extract_int(p, "valid_canonical_count", 0)),
+                quarantined_held_count=max(0, _extract_int(p, "quarantined_held_count", 0)),
+                promoted_outage_clusters_count=max(
+                    0, _extract_int(p, "promoted_outage_clusters_count", 0)
+                ),
+                l2_replica_uri=_extract_optional_str(p, "l2_replica_uri"),
+                l3_canonical_uri=_extract_optional_str(p, "l3_canonical_uri"),
+                trace_id=trace_id,
+                correlation_id=envelope.correlation_id
+                or _extract_optional_str(p, "correlation_id"),
+            )
+        )
+
+
+@dataclass(frozen=True)
 class IpFeederOutageDetectedPayloadDTO:
     """Typed payload for `ip.feeder_outage.detected` (P0_CRITICAL real-time outage cluster bridge)."""
 
@@ -741,6 +806,7 @@ __all__ = [
     "IpGenerationCompletedPayloadDTO",
     "IpInboundRecordChunkPayloadDTO",
     "IpIntervalBatchIngestedPayloadDTO",
+    "IpIntervalBatchProcessedPayloadDTO",
     "IpNormalizedRecordChunkPayloadDTO",
     "IpOutboundRecordChunkPayloadDTO",
     "IpReplicaRecordChunkPayloadDTO",
