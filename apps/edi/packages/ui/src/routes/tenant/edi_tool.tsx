@@ -1,3 +1,4 @@
+import { ApiErrorCode, ApiProblemError } from '@soopa/ui';
 import { Badge } from '@soopa/ui/components/ui/badge';
 import {
   Select,
@@ -340,20 +341,27 @@ export function EdiToolPage() {
         return;
       }
 
-      setValidationErrors([]);
+      const isClientValidationError =
+        error instanceof ApiProblemError &&
+        (error.problem.code === ApiErrorCode.BAD_REQUEST ||
+          error.problem.code === ApiErrorCode.VALIDATION_ERROR);
+      const errorDetail = error instanceof ApiProblemError ? error.problem.message : error.message;
+
+      setValidationErrors(isClientValidationError ? [errorDetail] : []);
       setIsValid(false);
       setApiPayload('');
       setDetectedStandard(null);
       setDetectedVersion(null);
       setDetectedTransactionType(null);
-
-      const errorDetail = typeof error.message === 'string' ? error.message : JSON.stringify(error);
       setOutputResult(errorDetail);
-      toast({
-        title: 'API Error',
-        description: 'Failed to communicate with the EDI tool endpoint.',
-        variant: 'destructive',
-      });
+
+      if (!isClientValidationError) {
+        toast({
+          title: 'API Error',
+          description: errorDetail || 'Failed to communicate with the EDI tool endpoint.',
+          variant: 'destructive',
+        });
+      }
     },
   });
 

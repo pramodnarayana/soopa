@@ -6,6 +6,7 @@ from seedwork.domain.types import JsonValue
 
 from edi.domain.transaction.edi_tool_payload import (
     DEFAULT_TOOL_ACCOUNT_PLACEHOLDER,
+    NormalizedTransactionsInput,
     apply_version_to_ast,
     detect_edi_standard_from_raw,
     extract_edi_tool_metadata,
@@ -153,7 +154,7 @@ def test_normalize_json_to_edi_input_unwraps_postman_api_payload() -> None:
     normalized = normalize_json_to_edi_input(postman_json)
 
     assert normalized is not None
-    assert normalized.is_full_ast is False
+    assert isinstance(normalized, NormalizedTransactionsInput)
     assert normalized.standard == EdiStandard.X12
     assert normalized.transaction_type == "204"
     assert normalized.transactions == [

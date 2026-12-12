@@ -24,14 +24,24 @@ class ExtractedEdiToolMetadata:
 
 
 @dataclass(frozen=True, kw_only=True)
-class NormalizedJsonToEdiInput:
-    """Normalized JSON->EDI input supporting both full Bots ASTs and Postman API payloads."""
+class NormalizedAstInput:
+    """Normalized full Bots AST JSON input ready for version override and serialization."""
 
-    is_full_ast: bool
-    ast_dict: JsonDict | None
-    transactions: JsonDict | list[JsonDict] | None
+    ast_dict: JsonDict
     standard: EdiStandard
     transaction_type: str | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedTransactionsInput:
+    """Normalized inner transaction or Postman API JSON input requiring envelope wrapping."""
+
+    transactions: JsonDict | list[JsonDict]
+    standard: EdiStandard
+    transaction_type: str | None
+
+
+NormalizedJsonToEdiInput = NormalizedAstInput | NormalizedTransactionsInput
 
 
 def detect_edi_standard_from_raw(
@@ -398,10 +408,8 @@ def normalize_json_to_edi_input(
     ):
         resolved_std = EdiStandard.EDIFACT if "interchange_UNB" in unwrapped else EdiStandard.X12
         extracted = extract_edi_tool_metadata(unwrapped)
-        return NormalizedJsonToEdiInput(
-            is_full_ast=True,
+        return NormalizedAstInput(
             ast_dict=unwrapped,
-            transactions=None,
             standard=resolved_std,
             transaction_type=_as_clean_str(explicit_transaction_type) or extracted.transaction_type,
         )
@@ -426,9 +434,7 @@ def normalize_json_to_edi_input(
             or payload_tx_type
             or _extract_tx_type_from_transactions(tx_nodes)
         )
-        return NormalizedJsonToEdiInput(
-            is_full_ast=False,
-            ast_dict=None,
+        return NormalizedTransactionsInput(
             transactions=tx_nodes,
             standard=resolved_std,
             transaction_type=resolved_tx,
@@ -443,9 +449,7 @@ def normalize_json_to_edi_input(
     resolved_tx = _as_clean_str(explicit_transaction_type) or _extract_tx_type_from_transactions(
         tx_nodes_bare
     )
-    return NormalizedJsonToEdiInput(
-        is_full_ast=False,
-        ast_dict=None,
+    return NormalizedTransactionsInput(
         transactions=tx_nodes_bare,
         standard=resolved_std,
         transaction_type=resolved_tx,

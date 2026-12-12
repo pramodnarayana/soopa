@@ -16,10 +16,12 @@ from edi.core.pipeline.transaction_type_resolver import TransactionTypeResolver
 from edi.domain.exceptions import (
     EdiError,
     EdiTransformationError,
+    EdiValidationError,
     InvalidMessageFormatError,
     OrchestrationError,
 )
 from edi.domain.transaction.edi_tool_payload import (
+    NormalizedAstInput,
     apply_version_to_ast,
     detect_edi_standard_from_raw,
     extract_edi_tool_metadata,
@@ -79,11 +81,11 @@ class TransformEdiToolPayloadUseCase:
     ) -> Result[TransformEdiToolResult, EdiError]:
         try:
             if command.action == EdiToolAction.EDI_TO_JSON:
-                return Result.ok(await self._edi_to_json(command))
-            return Result.ok(await self._json_to_edi(command))
+                return await self._edi_to_json(command)
+            return await self._json_to_edi(command)
         except EdiTransformationError as exc:
             if exc.errors:
-                logger.info("edi_tool.validation_failed", errors=exc.errors)
+                logger.error("edi_tool.validation_failed", errors=exc.errors)
                 return Result.ok(
                     TransformEdiToolResult(
                         result=None,
@@ -100,7 +102,7 @@ class TransformEdiToolPayloadUseCase:
                 )
             )
         except json.JSONDecodeError as exc:
-            logger.info("edi_tool.invalid_json_syntax", error=str(exc))
+            logger.error("edi_tool.invalid_json_syntax", error=str(exc))
             return Result.ok(
                 TransformEdiToolResult(
                     result=None,
@@ -109,7 +111,7 @@ class TransformEdiToolPayloadUseCase:
                 )
             )
         except InvalidMessageFormatError as exc:
-            logger.info("edi_tool.invalid_format", error=str(exc))
+            logger.error("edi_tool.invalid_format", error=str(exc))
             return Result.ok(
                 TransformEdiToolResult(
                     result=None,
@@ -127,7 +129,9 @@ class TransformEdiToolPayloadUseCase:
                 )
             )
 
-    async def _edi_to_json(self, command: TransformEdiToolCommand) -> TransformEdiToolResult:
+    async def _edi_to_json(
+        self, command: TransformEdiToolCommand
+    ) -> Result[TransformEdiToolResult, EdiError]:
         raw_bytes = command.payload.encode("utf-8")
         target_standard = detect_edi_standard_from_raw(raw_bytes, explicit=command.standard)
         logger.info(
@@ -165,17 +169,21 @@ class TransformEdiToolPayloadUseCase:
                 result_length=len(result_str),
             )
 
-        return TransformEdiToolResult(
-            result=result_str,
-            valid=not errors,
-            error="\n".join(errors) if errors else None,
-            detected_standard=detected_std_label,
-            detected_version=extracted.version,
-            detected_transaction_type=extracted.transaction_type,
-            api_payload=api_payload_str,
+        return Result.ok(
+            TransformEdiToolResult(
+                result=result_str,
+                valid=not errors,
+                error="\n".join(errors) if errors else None,
+                detected_standard=detected_std_label,
+                detected_version=extracted.version,
+                detected_transaction_type=extracted.transaction_type,
+                api_payload=api_payload_str,
+            )
         )
 
-    async def _json_to_edi(self, command: TransformEdiToolCommand) -> TransformEdiToolResult:
+    async def _json_to_edi(
+        self, command: TransformEdiToolCommand
+    ) -> Result[TransformEdiToolResult, EdiError]:
         parsed_json = cast("JsonValue", json.loads(command.payload))
         normalized = normalize_json_to_edi_input(
             parsed_json,
@@ -183,18 +191,17 @@ class TransformEdiToolPayloadUseCase:
             explicit_transaction_type=command.transaction_type,
         )
         if normalized is None:
-            return TransformEdiToolResult(
-                result=None,
-                valid=False,
-                error=_build_structured_error(
-                    "invalid_json",
-                    errors=[
-                        "Invalid JSON payload structure. Must be a non-empty object or list of objects."
-                    ],
-                ),
+            logger.error(
+                "edi_tool.invalid_payload_structure",
+                standard=command.standard.value if command.standard else None,
+            )
+            return Result.fail(
+                EdiValidationError.with_message(
+                    "Invalid JSON payload structure. Must be a non-empty object or list of objects."
+                )
             )
 
-        if normalized.is_full_ast and normalized.ast_dict is not None:
+        if isinstance(normalized, NormalizedAstInput):
             ast_dict = normalized.ast_dict
             if command.version and command.version.strip():
                 ast_dict = apply_version_to_ast(
@@ -206,22 +213,28 @@ class TransformEdiToolPayloadUseCase:
                 normalized.standard, command.version
             )
             tx_type = normalized.transaction_type
-        elif normalized.transactions is not None:
+        else:
             tx_type = normalized.transaction_type or TransactionTypeResolver.resolve(
                 explicit_type=command.transaction_type,
                 payload=cast("JsonValue", normalized.transactions),
             )
             if not tx_type:
-                return TransformEdiToolResult(
-                    result=None,
-                    valid=False,
-                    error=_build_structured_error(
-                        "fatal_validation_failed",
-                        errors=[
-                            "Missing transaction_type for inner transaction payload (e.g., '204', '850', 'ORDERS')."
-                        ],
-                    ),
-                    detected_standard=normalized.standard.value.upper(),
+                logger.error(
+                    "edi_tool.missing_transaction_type",
+                    standard=normalized.standard.value,
+                )
+                return Result.ok(
+                    TransformEdiToolResult(
+                        result=None,
+                        valid=False,
+                        error=_build_structured_error(
+                            "fatal_validation_failed",
+                            errors=[
+                                "Missing transaction_type for inner transaction payload (e.g., '204', '850', 'ORDERS')."
+                            ],
+                        ),
+                        detected_standard=normalized.standard.value.upper(),
+                    )
                 )
             target_version = resolve_default_version(normalized.standard, command.version)
             ast_dict = self._codec.build_envelope_ast(
@@ -229,14 +242,6 @@ class TransformEdiToolPayloadUseCase:
                 standard=normalized.standard,
                 transaction_type=tx_type,
                 version=target_version,
-            )
-        else:
-            return TransformEdiToolResult(
-                result=None,
-                valid=False,
-                error=_build_structured_error(
-                    "invalid_json", errors=["Invalid JSON payload structure."]
-                ),
             )
 
         edi_str, errors = await asyncio.to_thread(
@@ -246,19 +251,23 @@ class TransformEdiToolPayloadUseCase:
         detected_std_label = normalized.standard.value.upper()
 
         if fatal_errors:
-            return TransformEdiToolResult(
+            return Result.ok(
+                TransformEdiToolResult(
+                    result=edi_str,
+                    valid=False,
+                    error="\n".join(fatal_errors),
+                    detected_standard=detected_std_label,
+                    detected_version=target_version,
+                    detected_transaction_type=tx_type,
+                )
+            )
+
+        return Result.ok(
+            TransformEdiToolResult(
                 result=edi_str,
-                valid=False,
-                error="\n".join(fatal_errors),
+                valid=True,
                 detected_standard=detected_std_label,
                 detected_version=target_version,
                 detected_transaction_type=tx_type,
             )
-
-        return TransformEdiToolResult(
-            result=edi_str,
-            valid=True,
-            detected_standard=detected_std_label,
-            detected_version=target_version,
-            detected_transaction_type=tx_type,
         )

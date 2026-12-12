@@ -299,3 +299,19 @@ def test_transform_json_to_edi_returns_structured_invalid_json_error(
     parsed_error = json.loads(data["error"])
     assert parsed_error["status"] == "invalid_json"
     assert "Expecting property name" in parsed_error["message"]
+
+
+def test_transform_json_to_edi_rejects_non_object_structure_with_400(
+    client: TestClient,
+) -> None:
+    primitive_res = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": json.dumps("plain-string")},
+    )
+    assert primitive_res.status_code == 400
+
+    bad_list_res = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": json.dumps([123])},
+    )
+    assert bad_list_res.status_code == 400
