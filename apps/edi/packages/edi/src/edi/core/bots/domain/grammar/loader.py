@@ -1,4 +1,5 @@
 import importlib
+import re
 from typing import TYPE_CHECKING
 
 from edi.core.bots.config.botsconfig import (
@@ -171,16 +172,18 @@ def do_recorddefs(grammar_obj):
             not hasattr(grammar_obj, "recorddefs")
             and getattr(grammar_obj, "editype", None) == "edifact"
             and grammar_obj.grammarname != "envelope"
-            and "D" in grammar_obj.grammarname
-            and "UN" in grammar_obj.grammarname
         ):
-            version = grammar_obj.grammarname.split("D", 1)[1].split("UN")[0]
-            recorddefs_module_path = f"edi.core.grammar.edifact.D{version}.recordsD{version}UN"
-            try:
-                records_module = importlib.import_module(recorddefs_module_path)
-                grammar_obj.recorddefs = records_module.recorddefs
-            except ImportError:
-                pass
+            version_match = re.search(r"(D\d{2}[A-Z])", grammar_obj.grammarname)
+            if version_match:
+                edifact_ver = version_match.group(1)
+                recorddefs_module_path = (
+                    f"edi.core.grammar.edifact.{edifact_ver}.records{edifact_ver}UN"
+                )
+                try:
+                    records_module = importlib.import_module(recorddefs_module_path)
+                    grammar_obj.recorddefs = records_module.recorddefs
+                except ImportError:
+                    pass
 
         if not hasattr(grammar_obj, "recorddefs"):
             _exception = GrammarPartMissing(

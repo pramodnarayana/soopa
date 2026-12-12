@@ -14,6 +14,7 @@ from edi.domain.exceptions import (
     LocalAs2ProfileNotFoundEdiError,
 )
 from edi.domain.partner.as2.local_profile import (
+    DEFAULT_LOCAL_AS2_HTTP_PORT,
     As2CapabilitySpec,
     build_local_as2_endpoint_urls,
     get_local_as2_capabilities,
@@ -29,6 +30,7 @@ class ExportLocalAs2ProfileQuery:
     profile_id: str
     as2_base_domain: str
     tenant_slug: str | None = None
+    local_http_port: int | None = DEFAULT_LOCAL_AS2_HTTP_PORT
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,10 @@ class ExportLocalAs2ProfileUseCase:
             )
 
         urls = build_local_as2_endpoint_urls(
-            slug, query.as2_base_domain, environment=profile.environment
+            slug,
+            query.as2_base_domain,
+            environment=profile.environment,
+            local_http_port=query.local_http_port,
         )
         capabilities = get_local_as2_capabilities()
 

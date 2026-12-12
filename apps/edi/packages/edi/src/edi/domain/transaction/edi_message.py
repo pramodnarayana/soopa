@@ -173,6 +173,7 @@ class EdiMessage(EdiRecordBase):
         trading_partner_id: str | None,
         envelope_version: str | None = None,
         usage_indicator: str | None = None,
+        interchange_control_no: str | None = None,
     ) -> None:
         self.edi_data = edi_data
         self.format_standard = format_standard
@@ -187,6 +188,8 @@ class EdiMessage(EdiRecordBase):
             self.envelope_version = envelope_version
         if usage_indicator is not None:
             self.usage_indicator = usage_indicator
+        if interchange_control_no is not None:
+            self.interchange_control_no = interchange_control_no
 
     @classmethod
     def create_outbound(
@@ -208,6 +211,7 @@ class EdiMessage(EdiRecordBase):
         trading_partner_id: str | None,
         envelope_version: str | None = None,
         usage_indicator: str | None = None,
+        interchange_control_no: str | None = None,
     ) -> EdiMessage:
         instance = cls(
             id=id,
@@ -230,8 +234,51 @@ class EdiMessage(EdiRecordBase):
             trading_partner_id=trading_partner_id,
             envelope_version=envelope_version,
             usage_indicator=usage_indicator,
+            interchange_control_no=interchange_control_no,
         )
         return instance
+
+    def mark_inbound_ack_completed(
+        self,
+        *,
+        outbound_trace_id: str | None = None,
+        control_number: str | None = None,
+        reconciled: bool = True,
+    ) -> None:
+        """Complete an inbound functional ACK stored/reconciled without a delivery route."""
+        self.status = MessageStatus.SUCCESS
+        self.status_message = None
+        self.error_code = None
+        self.error_details = None
+        event_type = (
+            EdiTraceEventType.ACK_RECONCILED
+            if reconciled
+            else EdiTraceEventType.ACK_STORED_UNMATCHED
+        )
+        self._append_trace(
+            event_type,
+            outbound_trace_id=outbound_trace_id,
+            control_number=control_number,
+        )
+
+    def record_transform_succeeded(self) -> None:
+        """Record a successful transformation trace event on this EDI wire message."""
+        self._append_trace(EdiTraceEventType.TRANSFORMATION_SUCCESSFUL)
+
+    def record_outbound_ack_reconciled(
+        self,
+        *,
+        ack_trace_id: str,
+        control_number: str | None = None,
+        ack_status: str | None = None,
+    ) -> None:
+        """Record an audit trace event when a partner's inbound 997/CONTRL reconciles this outbound trace."""
+        self._append_trace(
+            EdiTraceEventType.ACK_RECONCILED,
+            ack_trace_id=ack_trace_id,
+            control_number=control_number,
+            ack_status=ack_status,
+        )
 
     @classmethod
     def create_inbound(

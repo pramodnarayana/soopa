@@ -30,7 +30,10 @@ function deriveStandardAndVersion(data: EdiDocument | EdiDocument[]): {
   if (doc?.interchange_ISA) {
     return { standard: 'x12', version: extractX12Version(doc.interchange_ISA) };
   }
-  if (doc?.interchange_UNB) {
+  if (
+    doc?.interchange_UNB ||
+    (doc && ('UNH' in doc || 'UNG' in doc || 'BGM' in doc || 'DTM' in doc))
+  ) {
     return { standard: 'edifact', version: 'd96a' };
   }
   return { standard: 'x12', version: '5011' };

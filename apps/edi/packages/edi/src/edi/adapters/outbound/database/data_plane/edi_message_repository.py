@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import structlog
 from seedwork.events import EventEnvelope
 from seedwork.utils import generate_id
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 
 from database.exceptions import DuplicateEntityError
 from database.outbox_serializer import serialize_domain_event
@@ -22,6 +22,10 @@ from edi.domain.enums import EdiOutboxSource
 from edi.domain.routing.enums import Direction, EdiDirection
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import MessageStatus, RecordStatus
+from edi.domain.transaction.functional_ack_parser import (
+    build_control_number_candidates,
+    outbound_message_matches_ack,
+)
 from edi.ports.outbound.edi_message_repository import EdiMessageRepositoryPort
 
 logger = structlog.get_logger(__name__)
@@ -188,9 +192,12 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
         await self.session.execute(stmt)
 
     async def update_outbound_delivery_metadata(self, aggregate: EdiMessage) -> None:
+        conditions = [OrmEdiMessage.id == str(aggregate.id)]
+        if aggregate.tenant_id:
+            conditions.append(OrmEdiMessage.tenant_id == str(aggregate.tenant_id))
         stmt = (
             update(OrmEdiMessage)
-            .where(OrmEdiMessage.id == str(aggregate.id))
+            .where(*conditions)
             .values(
                 status=aggregate.status.value if aggregate.status else None,
                 connection_type=aggregate.connection_type,
@@ -213,6 +220,7 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
                 content_type=aggregate.content_type,
                 envelope_version=aggregate.envelope_version,
                 usage_indicator=aggregate.usage_indicator,
+                interchange_control_no=aggregate.interchange_control_no,
             )
         )
         await self.session.execute(stmt)
@@ -302,6 +310,70 @@ class SqlAlchemyEdiMessageRepository(DataPlaneStageSqlAlchemyRepository, EdiMess
 
         hydrated_payload = await hydrate_edi_data(self.storage, record.storage_uri, record.edi_data)
         return self._to_domain_model(record, hydrated_payload)
+
+    async def find_outbound_for_ack_reconciliation(
+        self,
+        *,
+        tenant_id: str,
+        control_number: str,
+        trading_partner_id: str | None = None,
+        functional_group_id: str | None = None,
+    ) -> EdiMessage | None:
+        base_filters = [
+            OrmEdiMessage.tenant_id == tenant_id,
+            OrmEdiMessage.direction == EdiDirection.OUTBOUND.value,
+            OrmEdiMessage.status.notin_((MessageStatus.FAILED.value, MessageStatus.ERROR.value)),
+        ]
+        if trading_partner_id:
+            base_filters.append(OrmEdiMessage.trading_partner_id == trading_partner_id)
+
+        delivered_priority = case(
+            (
+                OrmEdiMessage.status.in_(
+                    (MessageStatus.DELIVERED.value, MessageStatus.SUCCESS.value)
+                ),
+                0,
+            ),
+            else_=1,
+        )
+
+        candidates = build_control_number_candidates(control_number)
+        if candidates:
+            indexed_stmt = (
+                select(OrmEdiMessage)
+                .where(*base_filters, OrmEdiMessage.interchange_control_no.in_(candidates))
+                .order_by(delivered_priority, OrmEdiMessage.created_at.desc())
+                .limit(20)
+            )
+            indexed_records = (await self.session.execute(indexed_stmt)).scalars().all()
+            for record in indexed_records:
+                hydrated = await hydrate_edi_data(self.storage, record.storage_uri, record.edi_data)
+                if outbound_message_matches_ack(
+                    hydrated,
+                    record.interchange_control_no,
+                    control_number=control_number,
+                    functional_group_id=functional_group_id,
+                ):
+                    return self._to_domain_model(record, hydrated)
+
+        # Fallback covers legacy NULL rows as well as X12 interchanges where GS06 != ISA13.
+        fallback_stmt = (
+            select(OrmEdiMessage)
+            .where(*base_filters)
+            .order_by(delivered_priority, OrmEdiMessage.created_at.desc())
+            .limit(100)
+        )
+        fallback_records = (await self.session.execute(fallback_stmt)).scalars().all()
+        for record in fallback_records:
+            hydrated = await hydrate_edi_data(self.storage, record.storage_uri, record.edi_data)
+            if outbound_message_matches_ack(
+                hydrated,
+                record.interchange_control_no,
+                control_number=control_number,
+                functional_group_id=functional_group_id,
+            ):
+                return self._to_domain_model(record, hydrated)
+        return None
 
     async def get_edi_messages_by_traces(
         self, tenant_id: str, trace_ids: Sequence[str]

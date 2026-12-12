@@ -255,7 +255,11 @@ export function EdiDashboardPage({
                 }
                 onClick={
                   onViewTransactions
-                    ? () => onViewTransactions({ statuses: ['DELIVERED'], timeRange: timeWindow })
+                    ? () =>
+                        onViewTransactions({
+                          statuses: ['DELIVERED', 'COMPLETED'],
+                          timeRange: timeWindow,
+                        })
                     : undefined
                 }
               />

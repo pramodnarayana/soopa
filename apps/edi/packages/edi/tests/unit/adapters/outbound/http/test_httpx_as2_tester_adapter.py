@@ -4,7 +4,11 @@ import pytest
 from pytest_httpserver import HTTPServer
 from shttp import HttpClient
 
-from edi.adapters.outbound.http.httpx_as2_tester_adapter import HttpxAS2TesterAdapter
+from edi.adapters.outbound.http.httpx_as2_tester_adapter import (
+    _MAX_CUSTOM_TEST_PAYLOAD_BYTES,
+    HttpxAS2TesterAdapter,
+    _detect_payload_content_type,
+)
 from edi.adapters.outbound.security.smime_crypto_service import SmimeCryptoService
 
 
@@ -252,3 +256,102 @@ async def test_as2_tester_adapter_ownership_and_close() -> None:
     await adapter2.close()
     assert not shared_client._client.is_closed
     await shared_client.close()
+
+
+@pytest.mark.asyncio
+async def test_test_connection_localhost_subdomain_blocked_without_allow_private_ips(
+    adapter: HttpxAS2TesterAdapter,
+    httpserver: HTTPServer,
+) -> None:
+    target_url = f"http://greatlakes.as2.localhost:{httpserver.port}/inbox"
+
+    blocked_ok, blocked_reason, _, _ = await adapter.test_connection(
+        remote_url=target_url,
+        as2_from="CHROBINSON_AS2",
+        as2_to="GREATLAKES_AS2",
+        local_private_key_pem=None,
+        local_cert_pem=None,
+        remote_cert_pem=None,
+        encryption_algorithm="none",
+        signature_algorithm="none",
+    )
+    assert blocked_ok is False
+    assert blocked_reason is not None and "SSRF validation failed" in blocked_reason
+
+
+@pytest.mark.asyncio
+async def test_test_connection_localhost_subdomain_allowed_with_allow_private_ips(
+    local_adapter: HttpxAS2TesterAdapter,
+    httpserver: HTTPServer,
+) -> None:
+    httpserver.expect_request("/inbox", method="POST").respond_with_data(
+        VALID_MDN,
+        status=200,
+        headers={
+            "Content-Type": 'multipart/report; report-type=disposition-notification; boundary="----=_Part_0"'
+        },
+    )
+    target_url = f"http://greatlakes.as2.localhost:{httpserver.port}/inbox"
+
+    dev_ok, disposition, _, _ = await local_adapter.test_connection(
+        remote_url=target_url,
+        as2_from="CHROBINSON_AS2",
+        as2_to="GREATLAKES_AS2",
+        local_private_key_pem=None,
+        local_cert_pem=None,
+        remote_cert_pem=None,
+        encryption_algorithm="none",
+        signature_algorithm="none",
+    )
+    assert dev_ok is True
+    assert disposition == "automatic-action/MDN-sent-automatically; processed"
+
+
+def test_detect_payload_content_type_maps_edi_and_structured_formats() -> None:
+    assert _detect_payload_content_type("ISA*00*...") == "application/edi-x12"
+    assert _detect_payload_content_type("UNB+UNOA:1+...") == "application/edifact"
+    assert _detect_payload_content_type('{"id": 1}') == "application/json"
+    assert _detect_payload_content_type("<Order />") == "application/xml"
+    assert _detect_payload_content_type("hello") == "text/plain"
+
+
+@pytest.mark.asyncio
+async def test_test_connection_rejects_whitespace_only_custom_payload(
+    local_adapter: HttpxAS2TesterAdapter,
+) -> None:
+    ok, reason, sent_payload, raw_mdn = await local_adapter.test_connection(
+        remote_url="https://partner.example.com/as2",
+        as2_from="ME",
+        as2_to="YOU",
+        local_private_key_pem=None,
+        local_cert_pem=None,
+        remote_cert_pem=None,
+        encryption_algorithm="none",
+        signature_algorithm="none",
+        custom_payload="   \n\t ",
+    )
+    assert ok is False
+    assert reason == "Custom payload cannot be empty or whitespace-only."
+    assert sent_payload is None
+    assert raw_mdn is None
+
+
+@pytest.mark.asyncio
+async def test_test_connection_rejects_oversized_custom_payload(
+    local_adapter: HttpxAS2TesterAdapter,
+) -> None:
+    ok, reason, sent_payload, raw_mdn = await local_adapter.test_connection(
+        remote_url="https://partner.example.com/as2",
+        as2_from="ME",
+        as2_to="YOU",
+        local_private_key_pem=None,
+        local_cert_pem=None,
+        remote_cert_pem=None,
+        encryption_algorithm="none",
+        signature_algorithm="none",
+        custom_payload="A" * (_MAX_CUSTOM_TEST_PAYLOAD_BYTES + 1),
+    )
+    assert ok is False
+    assert reason is not None and "exceeds maximum size" in reason
+    assert sent_payload is None
+    assert raw_mdn is None

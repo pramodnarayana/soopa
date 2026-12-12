@@ -17,6 +17,15 @@ class EdiMessageRepositoryPort(Protocol):
         self, trace_id: str, tenant_id: str | None = None
     ) -> EdiMessage | None: ...
 
+    async def find_outbound_for_ack_reconciliation(
+        self,
+        *,
+        tenant_id: str,
+        control_number: str,
+        trading_partner_id: str | None = None,
+        functional_group_id: str | None = None,
+    ) -> EdiMessage | None: ...
+
     async def get_edi_messages_by_traces(
         self, tenant_id: str, trace_ids: Sequence[str]
     ) -> Sequence[EdiMessage]: ...

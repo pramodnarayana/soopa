@@ -133,7 +133,7 @@ class X12FunctionalAckAdapter(FunctionalAckGeneratorPort):
             try:
                 ast_dict, _errors = self._bots.get_raw_ast(
                     request.raw_edi,
-                    editype=EdiStandard.X12.value,
+                    standard=EdiStandard.X12,
                     messagetype=EdiTransactionType.ENVELOPE.value,
                 )
                 groups = _extract_groups_from_ast(ast_dict)

@@ -156,8 +156,6 @@ class Message:
 
     def _checkifrecordsingrammar(self, node_instance, structure, grammarname):
         """check for every node if in grammar recursive"""
-        # list of records not in the grammar; these records are deleted at end of function
-        deletelist = []
         # check if fields are known in grammar
         self._checkiffieldsingrammar(node_instance, structure)
         if "messagetype" in node_instance.queries:
@@ -186,73 +184,26 @@ class Message:
                 node_instance.children = []
                 return
 
+        self._check_children_against_structure(node_instance, structure.level, grammarname)
+
+    def _check_children_against_structure(self, node_instance, structure_level, grammarname):
+        """Validate child nodes against a grammar level and remove unknown children."""
+        deletelist = []
         for childnode in node_instance.children:
-            # for every record/childnode:
-            if not structure.level:
+            if not structure_level:
                 continue
 
-            for record_definition in structure.level:
-                # search in grammar-records
-                if childnode.record["BOTSID"] == record_definition.id:
-                    # check if this record triggers a subtranslation
-                    if record_definition.subtranslation:
-                        messagetype = childnode.enhancedget(record_definition.subtranslation)
-                        if not messagetype:
-                            raise MessageError(
-                                _('Could not find SUBTRANSLATION "%(sub)s" in (sub)message.')
-                                % {"sub": record_definition.subtranslation}
-                            )
-                        if isinstance(messagetype, (dict, list)):
-                            pass
-
-                        # Use the parent node_instance to extract version info (like GS08)
-                        messagetype = self._manipulatemessagetype(messagetype, node_instance)
-
-                        try:
-                            subdefmessage = grammar.grammarread(
-                                self.ta_info.get("editype", "x12"),
-                                messagetype,
-                                typeofgrammarfile="grammars",
-                            )
-                            # Now we validate the subtranslation node against the outer grammar
-                            self._checkifrecordsingrammar(childnode, record_definition, grammarname)
-
-                            # Mark as subtranslation start so the recursive check doesn't try to validate its children against the outer grammar
-                            childnode.queries = {"messagetype": messagetype}
-
-                            # Validate the children of the subtranslation node
-                            for subchild in childnode.children:
-                                for sub_record_definition in subdefmessage.structure[0].level:
-                                    if subchild.record["BOTSID"] == sub_record_definition.id:
-                                        self._checkifrecordsingrammar(
-                                            subchild,
-                                            sub_record_definition,
-                                            subdefmessage.grammarname,
-                                        )
-                                        break
-                                else:
-                                    if self.ta_info.get("checkunknownentities", True):
-                                        self.add2errorlist(
-                                            _(
-                                                '[S02]%(linpos)s: Unknown record "%(record)s" in message.\n'
-                                            )
-                                            % {
-                                                "linpos": subchild.linpos(),
-                                                "record": subchild.record["BOTSID"],
-                                            }
-                                        )
-                                        deletelist.append(subchild)
-                        except BotsImportError as exc:
-                            raise MessageError(
-                                _('No (valid) grammar for messagetype "%(messagetype)s".')
-                                % {"messagetype": messagetype}
-                            ) from exc
-                    else:
-                        # Normal recursive check
-                        self._checkifrecordsingrammar(childnode, record_definition, grammarname)
-                    break
+            for record_definition in structure_level:
+                if childnode.record["BOTSID"] != record_definition.id:
+                    continue
+                if record_definition.subtranslation:
+                    self._check_subtranslation(
+                        node_instance, childnode, record_definition, grammarname
+                    )
+                else:
+                    self._checkifrecordsingrammar(childnode, record_definition, grammarname)
+                break
             else:
-                # record/childnode is not in grammar
                 if self.ta_info["checkunknownentities"]:
                     self.add2errorlist(
                         _('[S02]%(linpos)s: Unknown record "%(record)s" in message.\n')
@@ -261,6 +212,43 @@ class Message:
                 deletelist.append(childnode)
         for child in deletelist:
             node_instance.children.remove(child)
+
+    def _check_subtranslation(self, parent_node, childnode, record_definition, grammarname):
+        """Validate and canonicalize a subtranslation subtree (e.g., ST/UNH) in place."""
+        if "messagetype" in childnode.queries:
+            return
+
+        messagetype = childnode.enhancedget(record_definition.subtranslation)
+        if not messagetype:
+            raise MessageError(
+                _('Could not find SUBTRANSLATION "%(sub)s" in (sub)message.')
+                % {"sub": record_definition.subtranslation}
+            )
+        if isinstance(messagetype, (dict, list)):
+            pass
+
+        messagetype = self._manipulatemessagetype(messagetype, parent_node)
+
+        try:
+            subdefmessage = grammar.grammarread(
+                self.ta_info.get("editype", "x12"),
+                messagetype,
+                typeofgrammarfile="grammars",
+            )
+        except BotsImportError as exc:
+            raise MessageError(
+                _('No (valid) grammar for messagetype "%(messagetype)s".')
+                % {"messagetype": messagetype}
+            ) from exc
+
+        # Validate the subtranslation header against the outer envelope grammar,
+        # then validate and sort all nested subchildren against the inner message grammar.
+        self._checkifrecordsingrammar(childnode, record_definition, grammarname)
+        self._check_children_against_structure(
+            childnode, subdefmessage.structure[0].level, subdefmessage.grammarname
+        )
+        self._canonicaltree(childnode, subdefmessage.structure[0])
+        childnode.queries = {"messagetype": messagetype}
 
     def _checkiffieldsingrammar(self, node_instance, record_definition):
         """

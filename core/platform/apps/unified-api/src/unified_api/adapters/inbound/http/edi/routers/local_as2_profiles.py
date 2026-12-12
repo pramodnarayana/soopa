@@ -103,6 +103,7 @@ async def list_local_as2_profiles(
             p,
             tenant_slug=slug,
             as2_base_domain=settings.as2_base_domain,
+            local_http_port=settings.as2_local_http_port,
             cert_inspector=cert_inspector,
         )
         for p in profiles
@@ -151,6 +152,7 @@ async def initialize_local_as2_stations(
             profile,
             tenant_slug=slug,
             as2_base_domain=settings.as2_base_domain,
+            local_http_port=settings.as2_local_http_port,
             cert_inspector=cert_inspector,
         )
         for profile in (prod_profile, test_profile)
@@ -204,6 +206,7 @@ async def create_local_as2_profile(
         profile,
         tenant_slug=slug,
         as2_base_domain=settings.as2_base_domain,
+        local_http_port=settings.as2_local_http_port,
         cert_inspector=cert_inspector,
     )
 
@@ -245,6 +248,7 @@ async def update_local_as2_profile(
         profile,
         tenant_slug=slug,
         as2_base_domain=settings.as2_base_domain,
+        local_http_port=settings.as2_local_http_port,
         cert_inspector=cert_inspector,
     )
 
@@ -293,6 +297,7 @@ async def rotate_local_as2_profile_certificate(
         profile,
         tenant_slug=slug,
         as2_base_domain=settings.as2_base_domain,
+        local_http_port=settings.as2_local_http_port,
         cert_inspector=cert_inspector,
     )
 
@@ -327,6 +332,7 @@ async def clear_local_as2_profile_rollover_certificate(
         profile,
         tenant_slug=slug,
         as2_base_domain=settings.as2_base_domain,
+        local_http_port=settings.as2_local_http_port,
         cert_inspector=cert_inspector,
     )
 
@@ -372,6 +378,7 @@ async def export_local_as2_profile(
                 profile_id=profile_id,
                 as2_base_domain=settings.as2_base_domain,
                 tenant_slug=slug,
+                local_http_port=settings.as2_local_http_port,
             )
         )
         if res.is_err:

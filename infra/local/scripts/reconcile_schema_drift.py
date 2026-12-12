@@ -2014,8 +2014,10 @@ async def _reconcile_edi_ack_receipts_table(shard_session: AsyncSession) -> None
         edi_reconcile_metadata,
         Column("tenant_id", String(128)),
         Column("trace_id", String(128)),
+        Column("ack_trace_id", String(128)),
         Column("type", String(50)),
         Column("direction", String(16)),
+        Column("control_number", String(64)),
         schema="public",
     )
     outbound_ack_idx = Index(
@@ -2027,6 +2029,17 @@ async def _reconcile_edi_ack_receipts_table(shard_session: AsyncSession) -> None
         postgresql_where=column("direction") == literal("OUTBOUND"),
     )
     await shard_session.execute(CreateIndex(outbound_ack_idx, if_not_exists=True))
+
+    inbound_ack_idx = Index(
+        "uq_ack_receipts_inbound_trace_ack_ctrl",
+        ack_receipts_table.c.tenant_id,
+        ack_receipts_table.c.trace_id,
+        ack_receipts_table.c.ack_trace_id,
+        text("COALESCE(control_number, '')"),
+        unique=True,
+        postgresql_where=column("direction") == literal("INBOUND"),
+    )
+    await shard_session.execute(CreateIndex(inbound_ack_idx, if_not_exists=True))
 
     await shard_session.execute(text("ALTER TABLE public.ack_receipts ENABLE ROW LEVEL SECURITY;"))
     await shard_session.execute(
@@ -2043,6 +2056,18 @@ async def _reconcile_edi_ack_receipts_table(shard_session: AsyncSession) -> None
     )
 
 
+async def _reconcile_edi_messages_table(shard_session: AsyncSession) -> None:
+    """Idempotently reconciles public.edi_messages lookup indexes on edi_shard."""
+    if not await _table_exists(shard_session, "public.edi_messages"):
+        return
+    await shard_session.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_edi_messages_tenant_dir_ctrl "
+            "ON public.edi_messages (tenant_id, direction, interchange_control_no);"
+        )
+    )
+
+
 async def _reconcile_edi_shard(shard_url: str) -> None:
     """Reconciles amended single-migration EDI columns, indexes, and RLS on an edi_shard DB."""
     shard_provider = DatabaseProvider.from_url(shard_url)
@@ -2050,6 +2075,7 @@ async def _reconcile_edi_shard(shard_url: str) -> None:
         async with shard_provider.session() as shard_session:
             await _reconcile_edi_ack_mode_columns(shard_session, schema_name="public")
             await _reconcile_edi_ack_receipts_table(shard_session)
+            await _reconcile_edi_messages_table(shard_session)
             await shard_session.commit()
     finally:
         await shard_provider.close()

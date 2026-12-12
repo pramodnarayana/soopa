@@ -332,12 +332,24 @@ export function useDeleteAs2ConnectionMutation() {
   });
 }
 
+export interface TestAs2ConnectionInput {
+  readonly connectionId: string;
+  readonly customPayload?: string;
+}
+
 export function useTestAs2ConnectionMutation() {
   const api = useEdiNetwork();
 
   return useMutation({
-    mutationFn: async (connectionId: string): Promise<TestAs2ConnectionResponse> => {
-      const res = await api.post(`as2/connections/${connectionId}/test`, {});
+    mutationFn: async ({
+      connectionId,
+      customPayload,
+    }: TestAs2ConnectionInput): Promise<TestAs2ConnectionResponse> => {
+      const body =
+        customPayload !== undefined && customPayload.trim().length > 0
+          ? { custom_payload: customPayload }
+          : {};
+      const res = await api.post(`as2/connections/${connectionId}/test`, body);
       return TestAs2ConnectionResponseSchema.parse(res.data);
     },
   });

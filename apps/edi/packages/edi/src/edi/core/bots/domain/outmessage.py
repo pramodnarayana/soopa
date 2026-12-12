@@ -781,7 +781,7 @@ class Outmessage(message.Message):
         sfield_sep = self.ta_info["sfield_sep"]
         if self.ta_info.get("record_tag_sep"):
             record_tag_sep = self.ta_info["record_tag_sep"]
-        elif self.ta_info.get("editype") == "x12":
+        elif self.ta_info.get("editype") in ("x12", "edifact"):
             record_tag_sep = self.ta_info["field_sep"]
         else:
             record_tag_sep = ""

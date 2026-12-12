@@ -34,6 +34,26 @@ async def test_as2_delivery_allows_private_ip_when_enabled(httpserver: HTTPServe
     assert body == b"accepted"
 
 
+async def test_as2_delivery_allows_localhost_subdomain_when_private_ips_enabled(
+    httpserver: HTTPServer,
+) -> None:
+    httpserver.expect_request("/inbox", method="POST").respond_with_data("accepted", status=200)
+    client = HttpxAS2DeliveryClient(
+        validator=partial(validate_target_url, allow_private_ips=True),
+        allow_private_ips=True,
+    )
+    try:
+        status, _headers, body = await client.deliver(
+            f"http://chrobinson.as2.localhost:{httpserver.port}/inbox",
+            b"payload",
+            {"Content-Type": "application/edi-x12"},
+        )
+        assert status == 200
+        assert body == b"accepted"
+    finally:
+        await client.close()
+
+
 async def test_as2_delivery_adapter_ownership_and_zero_retries() -> None:
     # 1. Owned client has zero retries configured
     client = HttpxAS2DeliveryClient()

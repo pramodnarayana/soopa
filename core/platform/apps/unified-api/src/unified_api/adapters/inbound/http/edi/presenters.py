@@ -122,10 +122,14 @@ def to_local_as2_profile_response(
     *,
     tenant_slug: str,
     as2_base_domain: str,
+    local_http_port: int | None,
     cert_inspector: CertificateInspectorPort | None = None,
 ) -> LocalAs2ProfileResponse:
     urls = build_local_as2_endpoint_urls(
-        tenant_slug, as2_base_domain, environment=profile.environment
+        tenant_slug,
+        as2_base_domain,
+        environment=profile.environment,
+        local_http_port=local_http_port,
     )
     capabilities = to_capabilities_payload(get_local_as2_capabilities())
     rollover_certificate = _build_certificate_detail_payload(

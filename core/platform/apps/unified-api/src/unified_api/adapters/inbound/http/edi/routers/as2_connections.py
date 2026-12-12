@@ -246,21 +246,20 @@ async def test_as2_connection(
     secret_store: SecretStorePort = Depends(get_secret_store),
     as2_tester: AS2TesterPort = Depends(get_as2_tester),
 ) -> TestAS2ConnectionResponse:
-    """Sends a live signed/encrypted synthetic AS2 ping to the remote partner's endpoint."""
-    async with uow:
-        use_case = TestAs2ConnectionUseCase(
-            uow=uow,
-            secret_store=secret_store,
-            as2_tester=as2_tester,
-        )
-        res = await use_case.execute(
-            tenant_id,
-            connection_id,
-            TestAs2ConnectionCmd(custom_payload=request.custom_payload if request else None),
-        )
-        if res.is_err:
-            raise_http_for_edi_error(res.unwrap_err())
-        out = res.unwrap()
+    """Sends a live signed/encrypted AS2 ping or custom test payload to the remote endpoint."""
+    use_case = TestAs2ConnectionUseCase(
+        uow=uow,
+        secret_store=secret_store,
+        as2_tester=as2_tester,
+    )
+    res = await use_case.execute(
+        tenant_id,
+        connection_id,
+        TestAs2ConnectionCmd(custom_payload=request.custom_payload if request else None),
+    )
+    if res.is_err:
+        raise_http_for_edi_error(res.unwrap_err())
+    out = res.unwrap()
 
     return TestAS2ConnectionResponse(
         success=out.success,

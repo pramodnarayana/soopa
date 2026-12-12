@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 from functools import lru_cache
 from typing import Literal, cast
 
 from identity import PlatformIdentitySettings
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 from secret_store import PlatformSecretStoreSettings
 from seedwork.infra.config import CleanBaseSettings, load_settings_safely
@@ -66,11 +68,33 @@ class ApiSettings(CleanBaseSettings):
         validation_alias="AS2_BASE_DOMAIN",
         description="Wildcard base domain for Host-routed tenant AS2 ingress (e.g., as2.soopa.io)",
     )
+    as2_local_http_port: int = Field(
+        default=8001,
+        validation_alias="AS2_LOCAL_HTTP_PORT",
+        gt=0,
+        le=65535,
+        description="HTTP port appended to generated AS2 URLs when AS2_BASE_DOMAIN is *.localhost",
+    )
     config_sync_internal_token: str = Field(
         default="",
         validation_alias="CONFIG_SYNC_INTERNAL_TOKEN",
         description="Shared Bearer token authenticating Data Plane Dynamic Watch connections",
     )
+
+    @model_validator(mode="after")
+    def _enforce_non_dev_as2_guardrails(self) -> ApiSettings:
+        if self.env != "development":
+            normalized = self.as2_base_domain.strip().lower()
+            if "://" in normalized:
+                normalized = normalized.split("://", 1)[1]
+            normalized = normalized.split("/", 1)[0].split(":", 1)[0].rstrip(".")
+            if normalized == "localhost" or normalized.endswith(".localhost"):
+                raise ValueError(
+                    "AS2_BASE_DOMAIN cannot be a localhost domain outside development."
+                )
+            if self.allow_private_ips:
+                raise ValueError("EDI_ALLOW_PRIVATE_IPS cannot be enabled outside development.")
+        return self
 
 
 @lru_cache

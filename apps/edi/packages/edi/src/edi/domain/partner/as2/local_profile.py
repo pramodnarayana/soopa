@@ -26,6 +26,7 @@ from edi.domain.partner.enums import PartnerEnvironment
 from edi.domain.security.certificate import X509CertificateMetadata
 
 __all__ = [
+    "DEFAULT_LOCAL_AS2_HTTP_PORT",
     "As2AlgorithmSpec",
     "As2CapabilitySpec",
     "LocalAs2EndpointUrls",
@@ -41,6 +42,7 @@ __all__ = [
 _AS2_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SLUG_STRIP_PATTERN = re.compile(r"[^A-Za-z0-9]+")
 _RFC1123_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+DEFAULT_LOCAL_AS2_HTTP_PORT = 8001
 
 
 @dataclass(frozen=True)
@@ -203,16 +205,29 @@ def build_local_as2_endpoint_urls(
     tenant_slug: str,
     as2_base_domain: str,
     environment: PartnerEnvironment = PartnerEnvironment.PROD,
+    *,
+    local_http_port: int | None = DEFAULT_LOCAL_AS2_HTTP_PORT,
 ) -> LocalAs2EndpointUrls:
     """Compute canonical environment-scoped inbound AS2 URLs (`<slug>.<base>/inbox` or `<slug>.test.<base>/inbox`)."""
     slug = tenant_slug.strip().lower()
-    base = (
+    base_without_scheme = (
         as2_base_domain.strip().lower().removeprefix("https://").removeprefix("http://").strip("/")
     )
-    host = f"{slug}.test.{base}" if environment == PartnerEnvironment.TEST else f"{slug}.{base}"
+    base_host = base_without_scheme.split(":", maxsplit=1)[0].rstrip(".")
+    host = (
+        f"{slug}.test.{base_host}"
+        if environment == PartnerEnvironment.TEST
+        else f"{slug}.{base_host}"
+    )
+    is_localhost = base_host == "localhost" or base_host.endswith(".localhost")
+    http_port_suffix = (
+        f":{local_http_port}"
+        if is_localhost and local_http_port is not None and local_http_port != 80
+        else ""
+    )
     return LocalAs2EndpointUrls(
         https_url=f"https://{host}/inbox",
-        http_url=f"http://{host}/inbox",
+        http_url=f"http://{host}{http_port_suffix}/inbox",
     )
 
 

@@ -67,6 +67,11 @@ class EdiRecordBase(TracedAggregateRoot):
         self.error_code = error.code.value
         self.error_details = dict(error.details)
 
+    def fail_ingestion(self, error: EdiError) -> None:
+        """Transition record to FAILED at ingestion/routing and attach structured error details."""
+        self.status = MessageStatus.FAILED
+        self.attach_error(error)
+
     def mark_delivery_attempt_failed(
         self,
         reason: str,

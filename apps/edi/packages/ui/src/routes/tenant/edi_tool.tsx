@@ -1,6 +1,13 @@
+import { Badge } from '@soopa/ui/components/ui/badge';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@soopa/ui/components/ui/select';
 import { useMutation } from '@tanstack/react-query';
 import { createRoute } from '@tanstack/react-router';
-
 import { AlertTriangle, CheckCircle, Copy, FileCode, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { CodeViewer } from '../../components/ui/code-viewer';
@@ -9,8 +16,19 @@ import { useUcpNetwork } from '../../contexts/UcpNetworkContext';
 import { useToast } from '../../hooks/use-toast';
 import { Route as appRoute } from '../tenant';
 import { EdiHumanReadableViewer } from './-components/EdiHumanReadableViewer';
+import {
+  type EdiToolInputFormat,
+  type EdiToolOutputFormat,
+  type EdiToolTransformResponse,
+  type EdiToolTransformVariables,
+  formatDetectedSpecBadge,
+  getAvailableVersionsForStandard,
+  inferJsonInputStandard,
+  inferJsonInputVersion,
+  parseTransformSuccessResult,
+  resolveCopyableOutput,
+} from './-components/ediToolHelpers';
 
-// Simple useDebounce hook for auto-running
 function useDebounce<T>(value: T, delay: number): T {
   const [debouncedValue, setDebouncedValue] = useState<T>(value);
   useEffect(() => {
@@ -30,189 +48,188 @@ export const Route = createRoute({
   component: EdiToolPage,
 });
 
-interface TransformResponse {
-  valid: boolean;
-  result?: string;
-  error?: string;
-}
-
-interface ProcessResultPayload {
-  data: TransformResponse;
-  variables: { payload: string; action: string };
-  debouncedPayload: string;
-  currentAction: string;
-}
-
-function _parseTransformSuccessResult(data: TransformResponse): {
-  outputResult: string;
-  validationErrors: string[];
-} {
-  if (!data.result) {
-    let parsedErrors: string[] = [];
-    if (data.error) {
-      try {
-        const parsedError = JSON.parse(data.error);
-        if (parsedError.errors && Array.isArray(parsedError.errors)) {
-          parsedErrors = parsedError.errors;
-        }
-      } catch {
-        // Ignore parse errors on the error string
-      }
-    }
-    return {
-      outputResult: data.valid ? 'Valid format.' : data.error || 'Unknown error occurred.',
-      validationErrors: parsedErrors,
-    };
-  }
-
-  try {
-    const parsed = JSON.parse(data.result) as {
-      data?: unknown;
-      meta?: { validation_errors?: string[] };
-    };
-
-    if (parsed.data !== undefined && parsed.meta) {
-      const resultString =
-        typeof parsed.data === 'string' ? parsed.data : JSON.stringify(parsed.data, null, 2);
-      return {
-        outputResult: resultString,
-        validationErrors: parsed.meta.validation_errors || [],
-      };
-    }
-  } catch (err) {
-    // Ignore JSON parse errors and return raw result
-  }
-
-  return { outputResult: data.result, validationErrors: [] };
-}
-
-function processTransformSuccess({
-  data,
-  variables,
-  debouncedPayload,
-  currentAction,
-}: ProcessResultPayload): {
-  ignored: boolean;
-  isValid: boolean | null;
-  validationErrors: string[];
-  outputResult: string;
-} {
-  if (variables.payload !== debouncedPayload || variables.action !== currentAction) {
-    return { ignored: true, isValid: null, validationErrors: [], outputResult: '' };
-  }
-
-  const { outputResult, validationErrors } = _parseTransformSuccessResult(data);
-  return { ignored: false, isValid: data.valid, validationErrors, outputResult };
-}
-
-const FormatToggleButton = ({
+function FormatToggleButton({
   active,
   onClick,
   children,
 }: {
-  active: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
-}) => (
-  <button
-    onClick={onClick}
-    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all duration-150 ${
-      active
-        ? 'bg-background shadow-sm text-foreground border border-border/60'
-        : 'text-muted-foreground hover:text-foreground'
-    }`}
-  >
-    {children}
-  </button>
-);
+  readonly active: boolean;
+  readonly onClick: () => void;
+  readonly children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${
+        active
+          ? 'border border-border/60 bg-background text-foreground shadow-sm'
+          : 'text-muted-foreground hover:text-foreground'
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
 
-const EdiHumanReadableContainer = ({
+type HumanReadableAst = Record<string, unknown> | unknown[];
+
+function isHumanReadableAst(value: unknown): value is HumanReadableAst {
+  return typeof value === 'object' && value !== null;
+}
+
+function extractMetaValidationErrors(metaField: unknown, fallback: string[]): string[] {
+  if (!isHumanReadableAst(metaField) || Array.isArray(metaField)) {
+    return fallback;
+  }
+  const raw = metaField.validation_errors;
+  return Array.isArray(raw) ? raw.map(String) : fallback;
+}
+
+function parseHumanReadableAst(
+  inputFormat: EdiToolInputFormat,
+  inputPayload: string,
+  outputResult: string,
+  validationErrors: string[],
+):
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'error' }
+  | {
+      readonly kind: 'ready';
+      readonly ast: HumanReadableAst;
+      readonly errors: string[];
+    } {
+  const sourceData = inputFormat === 'JSON' ? inputPayload : outputResult;
+  if (!sourceData.trim()) {
+    return { kind: 'empty' };
+  }
+
+  try {
+    const parsedData = JSON.parse(sourceData) as unknown;
+    if (!isHumanReadableAst(parsedData)) {
+      return { kind: 'error' };
+    }
+    if (
+      inputFormat === 'EDI' &&
+      !Array.isArray(parsedData) &&
+      typeof parsedData.status === 'string' &&
+      parsedData.data === undefined &&
+      parsedData.payload === undefined
+    ) {
+      return { kind: 'error' };
+    }
+
+    if (!Array.isArray(parsedData)) {
+      const dataField = parsedData.data;
+      const payloadField = parsedData.payload;
+      const metaErrors = extractMetaValidationErrors(parsedData.meta, validationErrors);
+
+      if (inputFormat === 'JSON' && isHumanReadableAst(dataField)) {
+        return {
+          kind: 'ready',
+          ast: dataField,
+          errors: metaErrors,
+        };
+      }
+
+      if (inputFormat === 'JSON' && isHumanReadableAst(payloadField)) {
+        return {
+          kind: 'ready',
+          ast: payloadField,
+          errors: validationErrors,
+        };
+      }
+    }
+
+    return { kind: 'ready', ast: parsedData, errors: validationErrors };
+  } catch {
+    return { kind: 'error' };
+  }
+}
+
+function EdiHumanReadableContainer({
   inputFormat,
   inputPayload,
   outputResult,
   validationErrors,
 }: {
-  inputFormat: 'EDI' | 'JSON';
-  inputPayload: string;
-  outputResult: string;
-  validationErrors: string[];
-}) => {
-  try {
-    const sourceData = inputFormat === 'JSON' ? inputPayload : outputResult;
-    if (!sourceData) return <div className="p-4 text-slate-500">No data to display.</div>;
+  readonly inputFormat: EdiToolInputFormat;
+  readonly inputPayload: string;
+  readonly outputResult: string;
+  readonly validationErrors: string[];
+}) {
+  const resolved = parseHumanReadableAst(inputFormat, inputPayload, outputResult, validationErrors);
 
-    const parsedData = JSON.parse(sourceData) as {
-      data?: unknown;
-      meta?: { validation_errors?: string[] };
-    };
+  if (resolved.kind === 'empty') {
+    return <div className="p-4 text-sm text-muted-foreground">No data to display.</div>;
+  }
 
-    let astToRender = parsedData;
-    let errorsToRender = validationErrors;
-
-    if (inputFormat === 'JSON' && parsedData.data) {
-      astToRender = parsedData.data;
-      if (parsedData.meta && parsedData.meta.validation_errors) {
-        errorsToRender = parsedData.meta.validation_errors;
-      }
-    }
-
-    return <EdiHumanReadableViewer data={astToRender} validationErrors={errorsToRender} />;
-  } catch {
+  if (resolved.kind === 'error') {
     return (
-      <div className="p-4 text-red-500 font-medium">
+      <div className="p-4 text-sm font-medium text-[var(--status-critical-fg)]">
         Could not parse JSON for human-readable viewing.
       </div>
     );
   }
-};
 
-const EdiCodeViewer = ({
-  outputFormat,
-  outputResult,
+  return <EdiHumanReadableViewer data={resolved.ast} validationErrors={resolved.errors} />;
+}
+
+function EdiCodeViewer({
+  language,
+  value,
   validationErrors,
 }: {
-  outputFormat: 'JSON' | 'EDI';
-  outputResult: string;
-  validationErrors: string[];
-}) => (
-  <div className="flex flex-col w-full h-full relative">
-    {validationErrors.length > 0 && (
-      <div className="bg-red-50 border-b border-red-200 p-3 shrink-0">
-        <div className="flex items-center gap-2 text-red-800 font-bold text-sm mb-2">
-          <AlertTriangle className="w-4 h-4" />
-          Validation Errors
+  readonly language: 'edi' | 'json';
+  readonly value: string;
+  readonly validationErrors: string[];
+}) {
+  return (
+    <div className="relative flex h-full w-full flex-col">
+      {validationErrors.length > 0 ? (
+        <div
+          role="alert"
+          className="shrink-0 border-b border-[var(--status-critical-border)] bg-[var(--status-critical-bg)] p-3 text-[var(--status-critical-fg)]"
+        >
+          <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold">
+            <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0" />
+            <span>Validation Errors</span>
+          </div>
+          <ul className="max-h-32 list-inside list-disc space-y-1 overflow-y-auto text-xs font-medium">
+            {validationErrors.map((err, i) => (
+              <li key={i}>{err}</li>
+            ))}
+          </ul>
         </div>
-        <ul className="list-disc list-inside text-red-600 text-xs font-medium space-y-1 overflow-y-auto max-h-32">
-          {validationErrors.map((err, i) => (
-            <li key={i}>{err}</li>
-          ))}
-        </ul>
+      ) : null}
+      <div className="min-h-0 flex-1">
+        <CodeViewer
+          height="100%"
+          language={language}
+          value={value}
+          className="rounded-none border-0"
+        />
       </div>
-    )}
-    <div className="flex-1 min-h-0">
-      <CodeViewer
-        height="100%"
-        language={outputFormat === 'EDI' ? 'edi' : 'json'}
-        value={outputResult}
-        className="rounded-none border-0"
-      />
     </div>
-  </div>
-);
+  );
+}
 
-const EdiOutputViewer = ({
+function EdiOutputViewer({
   outputFormat,
   inputFormat,
   inputPayload,
   outputResult,
+  apiPayload,
   validationErrors,
 }: {
-  outputFormat: 'JSON' | 'Human Readable' | 'EDI';
-  inputFormat: 'EDI' | 'JSON';
-  inputPayload: string;
-  outputResult: string;
-  validationErrors: string[];
-}) => {
+  readonly outputFormat: EdiToolOutputFormat;
+  readonly inputFormat: EdiToolInputFormat;
+  readonly inputPayload: string;
+  readonly outputResult: string;
+  readonly apiPayload: string;
+  readonly validationErrors: string[];
+}) {
   if (outputFormat === 'Human Readable') {
     return (
       <EdiHumanReadableContainer
@@ -224,101 +241,150 @@ const EdiOutputViewer = ({
     );
   }
 
+  if (outputFormat === 'API Payload') {
+    if (!apiPayload && validationErrors.length === 0) {
+      return (
+        <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
+          {outputResult
+            ? 'API Payload is only generated for homogeneous single-type interchanges.'
+            : 'Paste an EDI payload to generate an outbound API payload.'}
+        </div>
+      );
+    }
+    return <EdiCodeViewer language="json" value={apiPayload} validationErrors={validationErrors} />;
+  }
+
   return (
     <EdiCodeViewer
-      outputFormat={outputFormat}
-      outputResult={outputResult}
+      language={outputFormat === 'EDI' ? 'edi' : 'json'}
+      value={outputResult}
       validationErrors={validationErrors}
     />
   );
-};
+}
 
 export function EdiToolPage() {
-  const [inputFormat, setInputFormat] = useState<'EDI' | 'JSON'>('EDI');
-  const [outputFormat, setOutputFormat] = useState<'JSON' | 'Human Readable' | 'EDI'>('JSON');
+  const [inputFormat, setInputFormat] = useState<EdiToolInputFormat>('EDI');
+  const [outputFormat, setOutputFormat] = useState<EdiToolOutputFormat>('JSON');
+  const [targetVersion, setTargetVersion] = useState<string>('005010');
 
   const [inputPayload, setInputPayload] = useState('');
   const debouncedPayload = useDebounce(inputPayload, 500);
 
   const [outputResult, setOutputResult] = useState('');
+  const [apiPayload, setApiPayload] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [isValid, setIsValid] = useState<boolean | null>(null);
+  const [detectedStandard, setDetectedStandard] = useState<string | null>(null);
+  const [detectedVersion, setDetectedVersion] = useState<string | null>(null);
+  const [detectedTransactionType, setDetectedTransactionType] = useState<string | null>(null);
 
   const { toast } = useToast();
-
   const api = useUcpNetwork();
 
-  interface TransformResponse {
-    valid: boolean;
-    result?: string;
-    error?: string;
-  }
+  const jsonStandard = inferJsonInputStandard(inputPayload);
+  const requestStandard: 'x12' | 'edifact' = jsonStandard === 'EDIFACT' ? 'edifact' : 'x12';
+  const versionOptions = getAvailableVersionsForStandard(jsonStandard);
+  const resolvedTargetVersion = versionOptions.includes(targetVersion)
+    ? targetVersion
+    : (versionOptions[0] ?? '005010');
+
+  const resetOutputState = () => {
+    setOutputResult('');
+    setApiPayload('');
+    setValidationErrors([]);
+    setIsValid(null);
+    setDetectedStandard(null);
+    setDetectedVersion(null);
+    setDetectedTransactionType(null);
+  };
 
   const transformMutation = useMutation({
-    mutationFn: async (variables: { action: string; payload: string }) => {
-      const response = await api.post<TransformResponse>('/edi-tools/transform', {
+    mutationFn: async (variables: EdiToolTransformVariables) => {
+      const response = await api.post<EdiToolTransformResponse>('/edi-tools/transform', {
         action: variables.action,
         payload: variables.payload,
+        ...(variables.standard ? { standard: variables.standard } : {}),
+        ...(variables.version ? { version: variables.version } : {}),
       });
       return { data: response.data, variables };
     },
     onSuccess: ({ data, variables }) => {
       const currentAction = inputFormat === 'EDI' ? 'EDI_TO_JSON' : 'JSON_TO_EDI';
-      const res = processTransformSuccess({ data, variables, debouncedPayload, currentAction });
+      if (
+        variables.payload !== debouncedPayload ||
+        variables.action !== currentAction ||
+        (currentAction === 'JSON_TO_EDI' &&
+          (variables.version !== resolvedTargetVersion || variables.standard !== requestStandard))
+      ) {
+        return;
+      }
 
-      if (res.ignored) return;
-
-      setIsValid(res.isValid);
-      setValidationErrors(res.validationErrors);
-      setOutputResult(res.outputResult);
+      const parsed = parseTransformSuccessResult(data);
+      setIsValid(data.valid);
+      setValidationErrors(parsed.validationErrors);
+      setOutputResult(parsed.outputResult);
+      setApiPayload(parsed.apiPayload);
+      setDetectedStandard(parsed.detectedStandard);
+      setDetectedVersion(parsed.detectedVersion);
+      setDetectedTransactionType(parsed.detectedTransactionType);
     },
-    onError: (error: Error, variables: { action: string; payload: string }) => {
+    onError: (error: Error, variables: EdiToolTransformVariables) => {
       const currentAction = inputFormat === 'EDI' ? 'EDI_TO_JSON' : 'JSON_TO_EDI';
-      if (variables.payload !== debouncedPayload || variables.action !== currentAction) {
-        return; // Ignore stale error responses
+      if (
+        variables.payload !== debouncedPayload ||
+        variables.action !== currentAction ||
+        (currentAction === 'JSON_TO_EDI' &&
+          (variables.version !== resolvedTargetVersion || variables.standard !== requestStandard))
+      ) {
+        return;
       }
 
       setValidationErrors([]);
       setIsValid(false);
+      setApiPayload('');
+      setDetectedStandard(null);
+      setDetectedVersion(null);
+      setDetectedTransactionType(null);
 
-      let errorDetail = error.message;
-      if (typeof errorDetail !== 'string') {
-        errorDetail = JSON.stringify(errorDetail);
-      }
+      const errorDetail = typeof error.message === 'string' ? error.message : JSON.stringify(error);
       setOutputResult(errorDetail);
       toast({
         title: 'API Error',
-        description: 'Failed to communicate with the testing endpoint.',
+        description: 'Failed to communicate with the EDI tool endpoint.',
         variant: 'destructive',
       });
     },
   });
 
-  const [prevDebouncedPayload, setPrevDebouncedPayload] = useState(debouncedPayload);
-  const [prevInputFormat, setPrevInputFormat] = useState(inputFormat);
+  const { mutate: runTransform } = transformMutation;
 
-  if (debouncedPayload !== prevDebouncedPayload || inputFormat !== prevInputFormat) {
-    setPrevDebouncedPayload(debouncedPayload);
-    setPrevInputFormat(inputFormat);
-    if (debouncedPayload.trim()) {
-      transformMutation.mutate({
-        action: inputFormat === 'EDI' ? 'EDI_TO_JSON' : 'JSON_TO_EDI',
-        payload: debouncedPayload,
-      });
-    } else {
-      setOutputResult('');
-      setValidationErrors([]);
-      setIsValid(null);
+  useEffect(() => {
+    if (!debouncedPayload.trim() || inputPayload !== debouncedPayload) {
+      return;
     }
-  }
+    runTransform({
+      action: inputFormat === 'EDI' ? 'EDI_TO_JSON' : 'JSON_TO_EDI',
+      payload: debouncedPayload,
+      standard: inputFormat === 'JSON' ? requestStandard : undefined,
+      version: inputFormat === 'JSON' ? resolvedTargetVersion : undefined,
+    });
+  }, [
+    debouncedPayload,
+    inputFormat,
+    inputPayload,
+    requestStandard,
+    resolvedTargetVersion,
+    runTransform,
+  ]);
 
   const handleCopy = async (text: string, paneName: string) => {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
       toast({
-        title: 'Copied',
-        description: `${paneName} copied to clipboard.`,
+        title: `${paneName} copied`,
+        variant: 'success',
       });
     } catch {
       toast({
@@ -329,81 +395,123 @@ export function EdiToolPage() {
     }
   };
 
-  // EdiOutputViewer component extracted
+  const detectedSpecLabel = formatDetectedSpecBadge(
+    detectedStandard,
+    detectedVersion,
+    detectedTransactionType,
+  );
+  const copyTarget = resolveCopyableOutput(outputFormat, outputResult, apiPayload);
 
   return (
-    <div className="space-y-4 flex flex-col h-[calc(100vh-8rem)]">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-border">
-        <div>
-          <h2 className="text-3xl font-extrabold tracking-tight text-foreground flex items-center gap-3">
-            <FileCode className="w-7 h-7 text-primary" />
-            EDI Tool
-          </h2>
-          <p className="text-muted-foreground text-sm mt-1">
-            Paste EDI or JSON to instantly validate and transform between formats.
-          </p>
-        </div>
+    <div className="flex flex-col space-y-4 lg:h-[calc(100vh-8rem)]">
+      <div className="flex flex-col justify-between gap-4 border-b border-border pb-4 sm:flex-row sm:items-center">
+        <h2 className="flex items-center gap-3 text-3xl font-extrabold tracking-tight text-foreground">
+          <FileCode aria-hidden="true" className="h-7 w-7 text-primary" />
+          EDI Tool
+        </h2>
       </div>
 
-      <div className="flex-1 grid grid-cols-2 gap-4 min-h-0">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Left Pane (Input) */}
-        <div className="flex flex-col border border-border rounded-xl bg-card shadow-sm overflow-hidden">
-          <div className="bg-muted/50 px-4 py-2.5 border-b border-border flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-1 bg-muted p-1 rounded-lg border border-border/40">
-              <FormatToggleButton
-                active={inputFormat === 'EDI'}
-                onClick={() => {
-                  setInputFormat('EDI');
-                  setOutputFormat('JSON');
-                }}
-              >
-                EDI Input
-              </FormatToggleButton>
-              <FormatToggleButton
-                active={inputFormat === 'JSON'}
-                onClick={() => {
-                  setInputFormat('JSON');
-                  setOutputFormat('EDI');
-                }}
-              >
-                JSON Input
-              </FormatToggleButton>
+        <div className="flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1 rounded-lg border border-border/40 bg-muted p-1">
+                <FormatToggleButton
+                  active={inputFormat === 'EDI'}
+                  onClick={() => {
+                    setInputFormat('EDI');
+                    setOutputFormat((prev) =>
+                      prev === 'Human Readable' ? 'Human Readable' : 'JSON',
+                    );
+                  }}
+                >
+                  EDI Input
+                </FormatToggleButton>
+                <FormatToggleButton
+                  active={inputFormat === 'JSON'}
+                  onClick={() => {
+                    setInputFormat('JSON');
+                    setOutputFormat((prev) =>
+                      prev === 'Human Readable' ? 'Human Readable' : 'EDI',
+                    );
+                  }}
+                >
+                  JSON Input
+                </FormatToggleButton>
+              </div>
+
+              {inputFormat === 'JSON' ? (
+                <Select value={resolvedTargetVersion} onValueChange={setTargetVersion}>
+                  <SelectTrigger
+                    aria-label="Target EDI Version"
+                    className="h-8 w-auto min-w-[148px] bg-background font-mono text-xs"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {versionOptions.map((ver) => (
+                      <SelectItem key={ver} value={ver} className="font-mono text-xs">
+                        {jsonStandard} · {ver}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : null}
             </div>
 
             <div className="flex items-center gap-1">
-              {transformMutation.isPending && (
-                <span className="text-xs text-muted-foreground font-medium mr-2 animate-pulse">
+              {transformMutation.isPending ? (
+                <span className="mr-2 animate-pulse text-xs font-medium text-muted-foreground">
                   Processing...
                 </span>
-              )}
+              ) : null}
               <button
-                onClick={() => setInputPayload('')}
-                className="p-1.5 hover:bg-muted rounded-md text-muted-foreground hover:text-destructive transition-colors flex items-center justify-center"
+                type="button"
+                aria-label="Clear Input"
+                disabled={!inputPayload}
+                onClick={() => {
+                  setInputPayload('');
+                  resetOutputState();
+                }}
+                className="flex items-center justify-center rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive disabled:pointer-events-none disabled:opacity-40"
                 title="Clear Input"
               >
-                <Trash2 className="w-4 h-4" />
+                <Trash2 aria-hidden="true" className="h-4 w-4" />
               </button>
               <button
-                onClick={() => handleCopy(inputPayload, 'Input')}
-                className="p-1.5 hover:bg-muted rounded-md text-muted-foreground hover:text-foreground transition-colors flex items-center justify-center"
+                type="button"
+                aria-label="Copy Input"
+                disabled={!inputPayload}
+                onClick={() => void handleCopy(inputPayload, 'Input')}
+                className="flex items-center justify-center rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
                 title="Copy Input"
               >
-                <Copy className="w-4 h-4" />
+                <Copy aria-hidden="true" className="h-4 w-4" />
               </button>
             </div>
           </div>
           <EdiEditorPane
             value={inputPayload}
             onChange={(value: string) => {
-              // Auto-detect if user pasted full JSON while in EDI mode
-              if (value && inputFormat === 'EDI' && value.trim().startsWith('{')) {
+              const trimmed = value.trim();
+              if (!trimmed) {
+                resetOutputState();
+              } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
                 try {
                   JSON.parse(value);
-                  setInputFormat('JSON');
-                  setOutputFormat('EDI');
+                  if (inputFormat === 'EDI') {
+                    setInputFormat('JSON');
+                    setOutputFormat((prev) =>
+                      prev === 'Human Readable' ? 'Human Readable' : 'EDI',
+                    );
+                  }
+                  const inferredVer = inferJsonInputVersion(value);
+                  if (inferredVer) {
+                    setTargetVersion(inferredVer);
+                  }
                 } catch {
-                  // Not valid JSON yet, do nothing
+                  // Partial JSON while typing.
                 }
               }
               setInputPayload(value);
@@ -413,9 +521,9 @@ export function EdiToolPage() {
         </div>
 
         {/* Right Pane (Output) */}
-        <div className="flex flex-col border border-border rounded-xl bg-card shadow-sm overflow-hidden">
-          <div className="bg-muted/50 px-4 py-2.5 border-b border-border flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-1 bg-muted p-1 rounded-lg border border-border/40">
+        <div className="flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-2.5">
+            <div className="flex items-center gap-1 rounded-lg border border-border/40 bg-muted p-1">
               <FormatToggleButton
                 active={outputFormat === 'Human Readable'}
                 onClick={() => setOutputFormat('Human Readable')}
@@ -424,12 +532,20 @@ export function EdiToolPage() {
               </FormatToggleButton>
 
               {inputFormat === 'EDI' ? (
-                <FormatToggleButton
-                  active={outputFormat === 'JSON'}
-                  onClick={() => setOutputFormat('JSON')}
-                >
-                  JSON Output
-                </FormatToggleButton>
+                <>
+                  <FormatToggleButton
+                    active={outputFormat === 'JSON'}
+                    onClick={() => setOutputFormat('JSON')}
+                  >
+                    JSON Output
+                  </FormatToggleButton>
+                  <FormatToggleButton
+                    active={outputFormat === 'API Payload'}
+                    onClick={() => setOutputFormat('API Payload')}
+                  >
+                    API Payload
+                  </FormatToggleButton>
+                </>
               ) : (
                 <FormatToggleButton
                   active={outputFormat === 'EDI'}
@@ -440,43 +556,60 @@ export function EdiToolPage() {
               )}
             </div>
 
-            <div className="flex items-center gap-3">
-              {isValid === true && (
-                <div className="flex items-center gap-1.5 text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200">
-                  <CheckCircle className="w-3.5 h-3.5" />
-                  <span className="text-xs font-bold uppercase tracking-wider">Valid</span>
+            <div className="flex items-center gap-2">
+              {detectedSpecLabel ? (
+                <Badge variant="outline" className="font-mono text-[11px]">
+                  {detectedSpecLabel}
+                </Badge>
+              ) : null}
+
+              {isValid === true ? (
+                <div className="flex items-center gap-1.5 rounded-full border border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] px-2.5 py-1 text-[var(--status-healthy-fg)]">
+                  <CheckCircle className="h-3.5 w-3.5" />
+                  <span className="text-xs font-bold tracking-wider uppercase">Valid</span>
                 </div>
-              )}
-              {isValid === false && (
-                <div className="flex items-center gap-1.5 text-destructive bg-destructive/10 px-2.5 py-1 rounded-full border border-destructive/20">
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  <span className="text-xs font-bold uppercase tracking-wider">Error</span>
+              ) : null}
+              {isValid === false ? (
+                <div className="flex items-center gap-1.5 rounded-full border border-[var(--status-critical-border)] bg-[var(--status-critical-bg)] px-2.5 py-1 text-[var(--status-critical-fg)]">
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  <span className="text-xs font-bold tracking-wider uppercase">Error</span>
                 </div>
-              )}
-              <div className="flex items-center gap-1 border-l border-border pl-3">
+              ) : null}
+
+              <div className="flex items-center gap-1 border-l border-border pl-2">
                 <button
-                  onClick={() => setInputPayload('')}
-                  className="p-1.5 hover:bg-muted rounded-md text-muted-foreground hover:text-destructive transition-colors flex items-center justify-center"
+                  type="button"
+                  aria-label="Clear All"
+                  disabled={!inputPayload && !outputResult && !apiPayload}
+                  onClick={() => {
+                    setInputPayload('');
+                    resetOutputState();
+                  }}
+                  className="flex items-center justify-center rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive disabled:pointer-events-none disabled:opacity-40"
                   title="Clear All"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <Trash2 aria-hidden="true" className="h-4 w-4" />
                 </button>
                 <button
-                  onClick={() => handleCopy(outputResult, 'Output')}
-                  className="p-1.5 hover:bg-muted rounded-md text-muted-foreground hover:text-foreground transition-colors flex items-center justify-center"
-                  title="Copy Output"
+                  type="button"
+                  aria-label={`Copy ${copyTarget.label}`}
+                  disabled={!copyTarget.content}
+                  onClick={() => void handleCopy(copyTarget.content, copyTarget.label)}
+                  className="flex items-center justify-center rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+                  title={`Copy ${copyTarget.label}`}
                 >
-                  <Copy className="w-4 h-4" />
+                  <Copy aria-hidden="true" className="h-4 w-4" />
                 </button>
               </div>
             </div>
           </div>
-          <div className="flex-1 p-0 bg-card min-h-0 flex flex-col">
+          <div className="flex min-h-0 flex-1 flex-col bg-card p-0">
             <EdiOutputViewer
               outputFormat={outputFormat}
               inputFormat={inputFormat}
               inputPayload={inputPayload}
               outputResult={outputResult}
+              apiPayload={apiPayload}
               validationErrors={validationErrors}
             />
           </div>

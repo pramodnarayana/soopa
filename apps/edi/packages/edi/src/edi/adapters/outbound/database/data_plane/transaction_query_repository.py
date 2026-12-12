@@ -69,6 +69,8 @@ from edi.domain.transaction.enums import MessageStatus
 from edi.domain.transaction.summary import (
     DELIVERED_STATUSES,
     FAILED_STATUSES,
+    INGEST_FAILURE_ERROR_CODES,
+    SUCCEEDED_OVERALL_STATUSES,
     TRANSFORMED_OR_LATER_STATUSES,
     SortOrder,
     TransactionListCriteria,
@@ -86,6 +88,9 @@ from edi.ports.outbound.transaction_query_repository import TransactionQueryRepo
 _FEED_KIND_ATTENTION = "attention"
 _FEED_KIND_RECENT = "recent"
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_SUCCEEDED_STATUS_VALUES: tuple[str, ...] = tuple(
+    status.value for status in SUCCEEDED_OVERALL_STATUSES
+)
 
 
 @dataclass
@@ -138,11 +143,25 @@ def _derive_sql_pipeline_columns(
     msg_status_upper: ColumnElement[str],
     json_status_upper: ColumnElement[str],
     gw_status_upper: ColumnElement[str],
+    msg_error_code_upper: ColumnElement[str],
 ) -> _SqlPipelineColumns:
     """Mirror _derive_inbound_stages / _derive_outbound_stages in domain/transaction/summary.py."""
     is_outbound = resolved_direction == EdiDirection.OUTBOUND.value
 
+    msg_norm = func.coalesce(msg_status_upper, literal(""))
+    json_norm = func.coalesce(json_status_upper, literal(""))
+    gw_norm = func.coalesce(gw_status_upper, literal(""))
+    err_norm = func.coalesce(msg_error_code_upper, literal(""))
+
+    ingest_failed = and_(
+        ~is_outbound,
+        json_status_upper.is_(None),
+        msg_norm.in_(FAILED_STATUSES),
+        err_norm.in_(INGEST_FAILURE_ERROR_CODES),
+    )
+
     ingest_status = case(
+        (ingest_failed, literal(TransactionStageState.FAILED.value)),
         (
             or_(msg_status_upper.is_not(None), json_status_upper.is_not(None)),
             literal(TransactionStageState.COMPLETED.value),
@@ -153,12 +172,13 @@ def _derive_sql_pipeline_columns(
     outbound_transform_failed = and_(
         is_outbound,
         msg_status_upper.is_(None),
-        json_status_upper.in_(FAILED_STATUSES),
+        json_norm.in_(FAILED_STATUSES),
     )
     inbound_transform_failed = and_(
         ~is_outbound,
+        ~ingest_failed,
         json_status_upper.is_(None),
-        msg_status_upper.in_(FAILED_STATUSES),
+        msg_norm.in_(FAILED_STATUSES),
     )
     transform_failed = or_(outbound_transform_failed, inbound_transform_failed)
 
@@ -167,65 +187,79 @@ def _derive_sql_pipeline_columns(
             is_outbound,
             or_(
                 msg_status_upper.is_not(None),
-                json_status_upper.in_(TRANSFORMED_OR_LATER_STATUSES),
+                json_norm.in_(TRANSFORMED_OR_LATER_STATUSES),
             ),
         ),
         and_(~is_outbound, json_status_upper.is_not(None)),
     )
 
     transform_status = case(
+        (ingest_failed, literal(TransactionStageState.SKIPPED.value)),
         (transform_completed, literal(TransactionStageState.COMPLETED.value)),
         (transform_failed, literal(TransactionStageState.FAILED.value)),
         else_=literal(TransactionStageState.PENDING.value),
     )
 
     delivery_failed = and_(
+        ~ingest_failed,
         ~transform_failed,
         or_(
-            and_(is_outbound, msg_status_upper.in_(FAILED_STATUSES)),
+            and_(is_outbound, msg_norm.in_(FAILED_STATUSES)),
             and_(
                 ~is_outbound,
                 or_(
-                    gw_status_upper.in_(FAILED_STATUSES),
-                    json_status_upper.in_(FAILED_STATUSES),
+                    gw_norm.in_(FAILED_STATUSES),
+                    json_norm.in_(FAILED_STATUSES),
                 ),
             ),
         ),
     )
 
     delivery_completed = and_(
+        ~ingest_failed,
         ~transform_failed,
         ~delivery_failed,
         or_(
-            and_(is_outbound, msg_status_upper.in_(DELIVERED_STATUSES)),
+            and_(is_outbound, msg_norm.in_(DELIVERED_STATUSES)),
             and_(
                 ~is_outbound,
                 or_(
-                    gw_status_upper.in_(DELIVERED_STATUSES),
-                    json_status_upper.in_(DELIVERED_STATUSES),
+                    gw_norm.in_(DELIVERED_STATUSES),
+                    json_norm.in_(DELIVERED_STATUSES),
                 ),
             ),
         ),
     )
 
     delivery_status = case(
-        (transform_failed, literal(TransactionStageState.SKIPPED.value)),
+        (or_(ingest_failed, transform_failed), literal(TransactionStageState.SKIPPED.value)),
         (delivery_failed, literal(TransactionStageState.FAILED.value)),
         (delivery_completed, literal(TransactionStageState.COMPLETED.value)),
         else_=literal(TransactionStageState.PENDING.value),
     )
 
     failed_stage = case(
+        (ingest_failed, literal(TransactionStageName.INGEST.value)),
         (transform_failed, literal(TransactionStageName.TRANSFORM.value)),
         (delivery_failed, literal(TransactionStageName.DELIVERY.value)),
         else_=literal(None),
     )
 
+    completed_without_delivery = and_(
+        ~ingest_failed,
+        ~transform_failed,
+        ~delivery_failed,
+        ~is_outbound,
+        json_norm == literal(MessageStatus.SUCCESS.value),
+        ~gw_norm.in_(DELIVERED_STATUSES),
+    )
+
     overall_status = case(
         (
-            or_(transform_failed, delivery_failed),
+            or_(ingest_failed, transform_failed, delivery_failed),
             literal(TransactionOverallStatus.FAILED.value),
         ),
+        (completed_without_delivery, literal(TransactionOverallStatus.COMPLETED.value)),
         (delivery_completed, literal(TransactionOverallStatus.DELIVERED.value)),
         else_=literal(TransactionOverallStatus.IN_PROGRESS.value),
     )
@@ -255,6 +289,7 @@ class SqlAlchemyTransactionQueryRepository(
                 OrmEdiMessage.trace_id.label("trace_id"),
                 OrmEdiMessage.direction.label("direction"),
                 OrmEdiMessage.status.label("status"),
+                OrmEdiMessage.error_code.label("error_code"),
                 OrmEdiMessage.transaction_type.label("transaction_type"),
                 OrmEdiMessage.replay_count.label("replay_count"),
                 OrmEdiMessage.created_at.label("created_at"),
@@ -270,6 +305,9 @@ class SqlAlchemyTransactionQueryRepository(
                 OrmEdiJson.trace_id.label("trace_id"),
                 func.bool_or(OrmEdiJson.status.in_(FAILED_STATUSES)).label("any_failed"),
                 func.bool_and(OrmEdiJson.status.in_(DELIVERED_STATUSES)).label("all_delivered"),
+                func.bool_and(func.upper(OrmEdiJson.status) == MessageStatus.SUCCESS.value).label(
+                    "all_success"
+                ),
                 func.max(OrmEdiJson.replay_count).label("max_replay_count"),
                 func.min(OrmEdiJson.created_at).label("first_created_at"),
             )
@@ -336,6 +374,10 @@ class SqlAlchemyTransactionQueryRepository(
                 literal(MessageStatus.FAILED.value),
             ),
             (
+                sa_cast(json_agg_cte.c.all_success, Boolean).is_(True),
+                literal(MessageStatus.SUCCESS.value),
+            ),
+            (
                 sa_cast(json_agg_cte.c.all_delivered, Boolean).is_(True),
                 literal(MessageStatus.DELIVERED.value),
             ),
@@ -346,6 +388,7 @@ class SqlAlchemyTransactionQueryRepository(
             msg_status_upper=func.upper(msg_cte.c.status),
             json_status_upper=func.upper(effective_json_status),
             gw_status_upper=func.upper(gw_latest_cte.c.status),
+            msg_error_code_upper=func.upper(msg_cte.c.error_code),
         )
         resolved_txn_type = func.coalesce(
             json_first_cte.c.transaction_type,
@@ -423,6 +466,9 @@ class SqlAlchemyTransactionQueryRepository(
                 func.count(OrmEdiJson.id).label("document_count"),
                 func.bool_or(OrmEdiJson.status.in_(FAILED_STATUSES)).label("any_failed"),
                 func.bool_and(OrmEdiJson.status.in_(DELIVERED_STATUSES)).label("all_delivered"),
+                func.bool_and(func.upper(OrmEdiJson.status) == MessageStatus.SUCCESS.value).label(
+                    "all_success"
+                ),
                 func.max(OrmEdiJson.replay_count).label("max_replay_count"),
                 func.min(OrmEdiJson.created_at).label("first_created_at"),
                 func.max(OrmEdiJson.updated_at).label("last_updated_at"),
@@ -520,6 +566,8 @@ class SqlAlchemyTransactionQueryRepository(
                             EdiTraceEventType.DELIVERY_SUCCESSFUL.value,
                             EdiTraceEventType.DELIVERY_FAILED.value,
                             EdiTraceEventType.TRANSFORMATION_FAILED.value,
+                            EdiTraceEventType.ACK_RECONCILED.value,
+                            EdiTraceEventType.ACK_STORED_UNMATCHED.value,
                         )
                     )
                 )
@@ -552,6 +600,10 @@ class SqlAlchemyTransactionQueryRepository(
                 literal(MessageStatus.FAILED.value),
             ),
             (
+                sa_cast(json_agg_cte.c.all_success, Boolean).is_(True),
+                literal(MessageStatus.SUCCESS.value),
+            ),
+            (
                 sa_cast(json_agg_cte.c.all_delivered, Boolean).is_(True),
                 literal(MessageStatus.DELIVERED.value),
             ),
@@ -566,6 +618,7 @@ class SqlAlchemyTransactionQueryRepository(
             msg_status_upper=func.upper(msg_cte.c.status),
             json_status_upper=func.upper(effective_json_status),
             gw_status_upper=func.upper(effective_gw_status),
+            msg_error_code_upper=func.upper(msg_cte.c.error_code),
         )
 
         resolved_partner_id = func.coalesce(
@@ -624,6 +677,7 @@ class SqlAlchemyTransactionQueryRepository(
                 pipeline.overall_status.in_(
                     (
                         TransactionOverallStatus.DELIVERED.value,
+                        TransactionOverallStatus.COMPLETED.value,
                         TransactionOverallStatus.FAILED.value,
                     )
                 ),
@@ -666,6 +720,7 @@ class SqlAlchemyTransactionQueryRepository(
                 pipeline.delivery_status.label("delivery_status"),
                 pipeline.failed_stage.label("failed_stage"),
                 msg_cte.c.status.label("msg_status"),
+                msg_cte.c.error_code.label("msg_error_code"),
                 effective_json_status.label("json_status"),
                 effective_gw_status.label("gw_status"),
                 resolved_txn_type.label("transaction_type"),
@@ -887,9 +942,7 @@ class SqlAlchemyTransactionQueryRepository(
             .filter(windowed_metrics_cte.c.direction == EdiDirection.OUTBOUND.value)
             .label("outbound_count"),
             func.count()
-            .filter(
-                windowed_metrics_cte.c.overall_status == TransactionOverallStatus.DELIVERED.value
-            )
+            .filter(windowed_metrics_cte.c.overall_status.in_(_SUCCEEDED_STATUS_VALUES))
             .label("delivered_count"),
             func.count()
             .filter(windowed_metrics_cte.c.overall_status == TransactionOverallStatus.FAILED.value)
@@ -992,10 +1045,7 @@ class SqlAlchemyTransactionQueryRepository(
                 .filter(windowed_metrics_cte.c.direction == EdiDirection.OUTBOUND.value)
                 .label("outbound"),
                 func.count()
-                .filter(
-                    windowed_metrics_cte.c.overall_status
-                    == TransactionOverallStatus.DELIVERED.value
-                )
+                .filter(windowed_metrics_cte.c.overall_status.in_(_SUCCEEDED_STATUS_VALUES))
                 .label("delivered"),
                 func.count()
                 .filter(
@@ -1164,11 +1214,13 @@ class SqlAlchemyTransactionQueryRepository(
         msg_status = str(row["msg_status"]) if row["msg_status"] is not None else None
         json_status = str(row["json_status"]) if row["json_status"] is not None else None
         gw_status = str(row["gw_status"]) if row["gw_status"] is not None else None
+        msg_error_code = str(row["msg_error_code"]) if row["msg_error_code"] is not None else None
         pipeline = derive_transaction_pipeline_state(
             direction=direction,
             msg_status=msg_status,
             json_status=json_status,
             gw_status=gw_status,
+            msg_error_code=msg_error_code,
         )
         raw_metadata = row["business_metadata"]
         metadata: JsonDict | None = (
