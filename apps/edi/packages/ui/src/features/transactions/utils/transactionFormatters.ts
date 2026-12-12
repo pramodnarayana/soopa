@@ -213,6 +213,24 @@ export function deriveDetailPipelineStages(
           ? 'COMPLETED'
           : 'PENDING';
 
+  const hasInboundAckReceipt = (detail.ack_receipts ?? []).some((a) => a.direction === 'INBOUND');
+  const isCompletedWithoutDelivery =
+    detail.overall_status === 'COMPLETED' && !latestGw?.http_status_code;
+  const isAckTx =
+    msg?.transaction_type === '997' ||
+    msg?.transaction_type === '999' ||
+    msg?.transaction_type === 'CONTRL';
+  const deliverLabel = isCompletedWithoutDelivery ? 'Completed' : 'Delivered';
+  const deliverSubtitle = latestGw?.http_status_code
+    ? `Webhook · HTTP ${latestGw.http_status_code}`
+    : isCompletedWithoutDelivery
+      ? hasInboundAckReceipt
+        ? 'ACK Reconciled'
+        : isAckTx
+          ? 'ACK Stored'
+          : 'Completed'
+      : 'Webhook Delivery';
+
   return [
     {
       id: 'ingest',
@@ -253,10 +271,8 @@ export function deriveDetailPipelineStages(
     },
     {
       id: 'deliver',
-      label: 'Delivered',
-      subtitle: latestGw?.http_status_code
-        ? `Webhook · HTTP ${latestGw.http_status_code}`
-        : 'Webhook Delivery',
+      label: deliverLabel,
+      subtitle: deliverSubtitle,
       state: deliverState,
       timestamp:
         latestGw?.created_at ??
@@ -391,7 +407,13 @@ const TRACE_EVENT_LABELS: Readonly<Record<string, string>> = {
   MODIFY_AND_REPLAY_DELIVER: 'Edited & Replayed (Delivery)',
   CREATED_FROM_MODIFICATION: 'Created from Payload Edit',
   MODIFIED_AND_REPLAYED: 'Modified & Replayed',
+  ACK_RECONCILED: 'Functional ACK Reconciled',
+  ACK_STORED_UNMATCHED: 'Functional ACK Stored (Unmatched)',
 };
+
+export function isSucceededOverallStatus(status: TransactionOverallStatus): boolean {
+  return status === 'DELIVERED' || status === 'COMPLETED';
+}
 
 export function getLineageAttemptOverallStatus(item: TraceLineageItem): TransactionOverallStatus {
   if (item.overall_status) {
@@ -400,6 +422,21 @@ export function getLineageAttemptOverallStatus(item: TraceLineageItem): Transact
   const normalized = item.status.toUpperCase();
   if (normalized === 'FAILED' || normalized === 'ERROR' || normalized.endsWith('_FAILED')) {
     return 'FAILED';
+  }
+  if (normalized === 'COMPLETED') {
+    return 'COMPLETED';
+  }
+  const hasAckTerminalEvent = item.events.some((ev) => {
+    const type = ev.event_type.toUpperCase();
+    return type === 'ACK_RECONCILED' || type === 'ACK_STORED_UNMATCHED';
+  });
+  if (
+    normalized === 'SUCCESS' &&
+    item.http_status_code == null &&
+    !item.mdn_id &&
+    hasAckTerminalEvent
+  ) {
+    return 'COMPLETED';
   }
   if (normalized === 'DELIVERED' || normalized === 'SUCCESS' || normalized === 'PROCESSED') {
     return 'DELIVERED';
@@ -436,7 +473,7 @@ export function filterVisibleTimelineEvents(
   events: readonly TraceEventItem[],
   overallStatus: TransactionOverallStatus,
 ): readonly TraceEventItem[] {
-  if (overallStatus !== 'DELIVERED') {
+  if (!isSucceededOverallStatus(overallStatus)) {
     return events;
   }
   return events.filter((ev) => !isFailureTraceEvent(ev.event_type));
@@ -460,7 +497,7 @@ export function summarizeLineageAttempts(lineage: readonly TraceLineageItem[]): 
   let latestFailedAttempt: NormalizedLineageAttempt | null = null;
 
   for (const attempt of attempts) {
-    if (attempt.overallStatus === 'DELIVERED') {
+    if (isSucceededOverallStatus(attempt.overallStatus)) {
       succeededCount += 1;
       latestSucceededAttempt = attempt;
     } else if (attempt.overallStatus === 'FAILED') {
@@ -473,7 +510,9 @@ export function summarizeLineageAttempts(lineage: readonly TraceLineageItem[]): 
 
   const latestAttempt = attempts[attempts.length - 1] ?? null;
   const isRecovered =
-    failedCount > 0 && latestAttempt !== null && latestAttempt.overallStatus === 'DELIVERED';
+    failedCount > 0 &&
+    latestAttempt !== null &&
+    isSucceededOverallStatus(latestAttempt.overallStatus);
   const isUnresolvedFailure =
     failedCount > 0 && latestAttempt !== null && latestAttempt.overallStatus === 'FAILED';
 

@@ -271,6 +271,7 @@ async def onboard_as2_trading_partner(
             out.local_as2_profile,
             tenant_slug=slug,
             as2_base_domain=settings.as2_base_domain,
+            local_http_port=settings.as2_local_http_port,
             cert_inspector=cert_inspector,
         ),
         as2_connection=to_as2_connection_response(

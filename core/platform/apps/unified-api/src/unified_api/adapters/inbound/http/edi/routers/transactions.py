@@ -186,7 +186,7 @@ async def list_transactions(
     uow: DataPlaneUnitOfWorkPort = Depends(get_data_plane_uow),
     direction: list[str] | None = Query(None, description="Filter by INBOUND and/or OUTBOUND"),
     status: list[TransactionOverallStatus] | None = Query(
-        None, description="Filter by DELIVERED, FAILED, IN_PROGRESS"
+        None, description="Filter by DELIVERED, COMPLETED, FAILED, IN_PROGRESS"
     ),
     trading_partner_id: list[str] | None = Query(
         None, description="Filter by Trading Partner ID(s)"

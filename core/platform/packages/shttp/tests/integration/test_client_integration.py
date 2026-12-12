@@ -217,3 +217,42 @@ async def test_integration_timeout_error_translation(httpserver: HTTPServer) -> 
 
     assert exc_info.value.kind in (TimeoutKind.READ, TimeoutKind.CONNECT)
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_integration_localhost_subdomain_blocked_when_private_ips_disallowed(
+    httpserver: HTTPServer,
+) -> None:
+    target_url = f"http://greatlakes.as2.localhost:{httpserver.port}/inbox"
+
+    blocked_client = HttpClient(allow_private_ips=False)
+    try:
+        with pytest.raises(SsrfSecurityError):
+            await blocked_client.post(target_url, content=b"ping")
+    finally:
+        await blocked_client.close()
+
+
+@pytest.mark.asyncio
+async def test_integration_localhost_subdomain_preserves_host_header(
+    httpserver: HTTPServer,
+) -> None:
+    captured_host: str | None = None
+
+    def capture_host_handler(request: Request) -> Response:
+        nonlocal captured_host
+        captured_host = request.headers.get("Host")
+        return Response("ok", status=200)
+
+    httpserver.expect_request("/inbox", method="POST").respond_with_handler(capture_host_handler)
+
+    target_url = f"http://greatlakes.as2.localhost:{httpserver.port}/inbox"
+
+    dev_client = HttpClient(allow_private_ips=True)
+    try:
+        resp = await dev_client.post(target_url, content=b"ping")
+        assert resp.status_code == 200
+        assert resp.text == "ok"
+        assert captured_host == f"greatlakes.as2.localhost:{httpserver.port}"
+    finally:
+        await dev_client.close()

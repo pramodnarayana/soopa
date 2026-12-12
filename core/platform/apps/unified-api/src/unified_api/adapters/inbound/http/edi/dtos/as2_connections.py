@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from unified_api.adapters.inbound.http.edi.dtos.certificates import X509CertificateDetailPayload
 
@@ -58,8 +58,25 @@ class RotateAs2ConnectionCertRequest(BaseModel):
     slot: Literal["SIGNING", "ENCRYPTION"] = Field(default="SIGNING")
 
 
+_MAX_TEST_AS2_PAYLOAD_CHARS = 1_048_576  # Matches DropzoneTextarea 1 MiB limit
+
+
 class TestAS2ConnectionRequest(BaseModel):
-    custom_payload: str | None = Field(None, description="Optional custom EDI payload to send")
+    model_config = ConfigDict(extra="forbid")
+
+    custom_payload: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=_MAX_TEST_AS2_PAYLOAD_CHARS,
+        description="Optional custom EDI payload to send",
+    )
+
+    @field_validator("custom_payload")
+    @classmethod
+    def _reject_whitespace_only_payload(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("custom_payload cannot be whitespace-only.")
+        return value
 
 
 class TestAS2ConnectionResponse(BaseModel):

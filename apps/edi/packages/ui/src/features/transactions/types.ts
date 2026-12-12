@@ -3,7 +3,12 @@ import { z } from 'zod';
 export const EdiDirectionSchema = z.enum(['INBOUND', 'OUTBOUND']);
 export type EdiDirection = z.infer<typeof EdiDirectionSchema>;
 
-export const TransactionOverallStatusSchema = z.enum(['DELIVERED', 'FAILED', 'IN_PROGRESS']);
+export const TransactionOverallStatusSchema = z.enum([
+  'DELIVERED',
+  'COMPLETED',
+  'FAILED',
+  'IN_PROGRESS',
+]);
 export type TransactionOverallStatus = z.infer<typeof TransactionOverallStatusSchema>;
 
 export const TransactionStageStateSchema = z.enum(['COMPLETED', 'FAILED', 'PENDING', 'SKIPPED']);

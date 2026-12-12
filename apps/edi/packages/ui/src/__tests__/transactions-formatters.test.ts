@@ -295,6 +295,26 @@ describe('lineage normalization and summary helpers', () => {
     expect(getLineageAttemptOverallStatus(makeLineageAttempt({ status: 'PROCESSED' }))).toBe(
       'DELIVERED',
     );
+    expect(getLineageAttemptOverallStatus(makeLineageAttempt({ status: 'SUCCESS' }))).toBe(
+      'DELIVERED',
+    );
+    expect(
+      getLineageAttemptOverallStatus(
+        makeLineageAttempt({
+          status: 'SUCCESS',
+          events: [
+            {
+              id: 'ev_ack',
+              trace_id: 'trc_1',
+              event_type: 'ACK_RECONCILED',
+              actor: 'edi-worker',
+              created_at: '2026-04-08T10:00:05Z',
+              metadata: {},
+            },
+          ],
+        }),
+      ),
+    ).toBe('COMPLETED');
     expect(getLineageAttemptOverallStatus(makeLineageAttempt({ status: 'PENDING_DELIVERY' }))).toBe(
       'IN_PROGRESS',
     );
@@ -337,8 +357,11 @@ describe('lineage normalization and summary helpers', () => {
   it('prioritizes MODIFIED trigger label and filters failure events only for DELIVERED status', () => {
     expect(formatReplayTriggerLabel('MODIFIED', 0)).toBe('Edit & Replay');
     expect(formatReplayTriggerLabel('MODIFIED', 1)).toBe('Edit & Replay');
+    expect(formatTraceEventLabel('ACK_RECONCILED')).toBe('Functional ACK Reconciled');
+    expect(formatTraceEventLabel('ACK_STORED_UNMATCHED')).toBe('Functional ACK Stored (Unmatched)');
     expect(formatTraceEventLabel('DELIVERY_SUCCESSFUL')).toBe('Delivery Succeeded');
     expect(formatTraceEventLabel('CUSTOM_AUDIT_STEP')).toBe('Custom Audit Step');
+    expect(filterVisibleTimelineEvents([], 'COMPLETED')).toEqual([]);
 
     const mixedEvents = [
       {

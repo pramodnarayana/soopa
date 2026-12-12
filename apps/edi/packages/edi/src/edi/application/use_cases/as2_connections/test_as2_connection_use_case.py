@@ -36,7 +36,7 @@ class TestAs2ConnectionResult:
 
 
 class TestAs2ConnectionUseCase:
-    """Sends a live synthetic AS2 ping and evaluates the partner's RFC 4130 MDN response."""
+    """Sends a live AS2 ping or custom payload and evaluates the partner's RFC 4130 MDN response."""
 
     def __init__(
         self,
@@ -54,7 +54,9 @@ class TestAs2ConnectionUseCase:
         connection_id: str,
         cmd: TestAs2ConnectionCmd | None = None,
     ) -> Result[TestAs2ConnectionResult, EdiError]:
-        pair = await self._uow.as2_connections.get_with_local_profile(tenant_id, connection_id)
+        # Release Control Plane DB connection immediately before secret-store & outbound HTTP calls.
+        async with self._uow:
+            pair = await self._uow.as2_connections.get_with_local_profile(tenant_id, connection_id)
         if pair is None:
             return Result.fail(As2ConnectionNotFoundEdiError.for_id(connection_id, tenant_id))
 

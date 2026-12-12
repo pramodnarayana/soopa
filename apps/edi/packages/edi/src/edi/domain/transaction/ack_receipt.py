@@ -16,6 +16,7 @@ class AckReceiptType(StrEnum):
     """Canonical EDI acknowledgment protocol types."""
 
     X12_997 = "997"
+    X12_999 = "999"
     MDN = "MDN"
     CONTRL = "CONTRL"
 
@@ -98,6 +99,34 @@ class AckReceipt:
             direction=EdiDirection.OUTBOUND,
             control_number=None,
             status=AckReceiptStatus.FAILED,
+            raw_content=raw_content,
+            received_at=now,
+            updated_at=now,
+        )
+
+    @classmethod
+    def create_inbound_reconciled(
+        cls,
+        *,
+        tenant_id: str,
+        outbound_trace_id: str,
+        ack_trace_id: str,
+        ack_type: AckReceiptType,
+        control_number: str | None,
+        status: AckReceiptStatus,
+        raw_content: str | None = None,
+    ) -> AckReceipt:
+        """Create an inbound functional acknowledgment receipt linked to its original outbound trace."""
+        now = datetime.now(UTC)
+        return cls(
+            id=cls.new_id(),
+            tenant_id=tenant_id,
+            trace_id=outbound_trace_id,
+            ack_trace_id=ack_trace_id,
+            type=ack_type,
+            direction=EdiDirection.INBOUND,
+            control_number=trim(control_number),
+            status=status,
             raw_content=raw_content,
             received_at=now,
             updated_at=now,

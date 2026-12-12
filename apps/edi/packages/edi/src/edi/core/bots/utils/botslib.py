@@ -13,6 +13,7 @@ import gettext as std_gettext
 import importlib
 import os
 import platform
+import re
 import socket
 
 import structlog
@@ -108,6 +109,21 @@ def botsimport(*args: str) -> tuple[object, str]:
                 modulepath = f"edi.core.grammar.x12.{version}.{grammarname}"
             else:
                 modulepath = f"edi.core.grammar.x12.{grammarname}"
+        elif (
+            len(args) == 3
+            and args[1] == EdiStandard.EDIFACT
+            and args[2]
+            not in (
+                EdiTransactionType.ENVELOPE,
+                EdiStandard.EDIFACT,
+            )
+        ):
+            grammarname = args[2]
+            version_match = re.search(r"(D\d{2}[A-Z])", grammarname)
+            if version_match:
+                modulepath = f"edi.core.grammar.edifact.{version_match.group(1)}.{grammarname}"
+            else:
+                modulepath = f"edi.core.grammar.edifact.{grammarname}"
         else:
             modulepath = ".".join(("edi.core.grammar", *args[1:]))
     else:

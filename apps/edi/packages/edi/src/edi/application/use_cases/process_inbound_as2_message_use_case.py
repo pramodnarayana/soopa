@@ -31,8 +31,10 @@ from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.exceptions import (
     As2InboundError,
     EdiError,
+    InvalidPayloadEdiError,
     OrchestrationError,
     RouteNotActiveEdiError,
+    RouteNotFoundEdiError,
 )
 from edi.domain.partner.as2.connection import As2Connection
 from edi.domain.partner.as2.local_profile import LocalAs2Profile, parse_as2_host
@@ -43,8 +45,11 @@ from edi.domain.routing.inbound_resolution import (
     InboundRouteResolution,
     InboundRouteResolutionStatus,
 )
+from edi.domain.transaction.ack_policy import is_functional_acknowledgment
 from edi.domain.transaction.edi_message import EdiMessage
+from edi.domain.transaction.edifact_wire import parse_edifact_wire_envelope
 from edi.domain.transaction.enums import EdiStandard, MessageStatus, RecordStatus
+from edi.domain.transaction.x12_wire import parse_x12_wire_envelope
 from edi.ports.outbound.crypto_service_port import CryptoServicePort
 from edi.ports.outbound.tenant_slug_resolver_port import TenantSlugResolverPort
 
@@ -135,6 +140,7 @@ class _ExtractedIsaMetadata:
     isa_receiver: str
     transaction_type: str | None
     interchange_control_no: str | None
+    gs_functional_id: str | None = None
     gs_sender: str | None = None
     gs_receiver: str | None = None
 
@@ -249,16 +255,20 @@ class ProcessInboundAs2MessageUseCase:
             return Result.fail(isa_res.unwrap_err())
         isa_meta = isa_res.unwrap()
 
-        # 7. Unified tenant-scoped InboundRoute resolution (explicit ISA/GS headers + optional content rule)
-        route_res = await self._resolve_tenant_inbound_route(
-            tenant_id=tenant_id,
-            trading_partner_id=as2_connection.trading_partner_id,
-            isa_sender=isa_meta.isa_sender,
-            isa_receiver=isa_meta.isa_receiver,
-            gs_sender=isa_meta.gs_sender,
-            gs_receiver=isa_meta.gs_receiver,
-            transaction_type=isa_meta.transaction_type,
-            as2_msg=as2_msg,
+        # 7. Unified tenant-scoped InboundRoute resolution (skip lookup on empty interchanges without ST)
+        route_res = (
+            await self._resolve_tenant_inbound_route(
+                tenant_id=tenant_id,
+                trading_partner_id=as2_connection.trading_partner_id,
+                isa_sender=isa_meta.isa_sender,
+                isa_receiver=isa_meta.isa_receiver,
+                gs_sender=isa_meta.gs_sender,
+                gs_receiver=isa_meta.gs_receiver,
+                transaction_type=isa_meta.transaction_type,
+                as2_msg=as2_msg,
+            )
+            if isa_meta.transaction_type is not None
+            else Result.ok(InboundRouteResolution(status=InboundRouteResolutionStatus.NOT_FOUND))
         )
         if route_res.is_err:
             return Result.fail(route_res.unwrap_err())
@@ -287,22 +297,10 @@ class ProcessInboundAs2MessageUseCase:
         )
 
         # 9. Persist EdiMessage to Tenant Data Plane
-        routing_error: EdiError | None = (
-            RouteNotActiveEdiError.for_isa_pair(
-                isa_sender=isa_meta.isa_sender,
-                isa_receiver=isa_meta.isa_receiver,
-                inactive_route_ids=resolution.inactive_route_ids,
-                inactive_route_names=resolution.inactive_route_names,
-                as2_from=as2_msg.as2_from,
-                as2_to=as2_msg.as2_to,
-                message_id=as2_msg.message_id,
-            )
-            if resolution.status
-            in (
-                InboundRouteResolutionStatus.INACTIVE,
-                InboundRouteResolutionStatus.NOT_FOUND,
-            )
-            else None
+        routing_error = self._resolve_inbound_processing_error(
+            isa_meta=isa_meta,
+            resolution=resolution,
+            as2_msg=as2_msg,
         )
 
         edi_message_id = await self._save_inbound_message(
@@ -769,22 +767,50 @@ class ProcessInboundAs2MessageUseCase:
         as2_to: str,
         message_id: str,
     ) -> Result[_ExtractedIsaMetadata, As2InboundError]:
-        content = pure_edi_bytes.decode("ascii", errors="ignore")
-        if not content.startswith("ISA"):
+        stripped_bytes = pure_edi_bytes.lstrip()
+        if stripped_bytes.startswith((b"UNA", b"UNB")):
+            edifact_env = parse_edifact_wire_envelope(stripped_bytes)
+            if not edifact_env.sender_id or not edifact_env.receiver_id:
+                return Result.fail(
+                    As2InboundError.invalid_payload(
+                        reason="Malformed EDIFACT UNB interchange header",
+                        as2_from=as2_from,
+                        as2_to=as2_to,
+                        message_id=message_id,
+                    )
+                )
+            return Result.ok(
+                _ExtractedIsaMetadata(
+                    isa_sender=edifact_env.sender_id,
+                    isa_receiver=edifact_env.receiver_id,
+                    transaction_type=edifact_env.transaction_type,
+                    interchange_control_no=edifact_env.interchange_control_no,
+                )
+            )
+
+        try:
+            content = pure_edi_bytes.decode("ascii")
+        except UnicodeDecodeError:
             return Result.fail(
                 As2InboundError.invalid_payload(
-                    reason="Payload does not begin with ISA segment",
+                    reason="Payload contains non-ASCII bytes",
+                    as2_from=as2_from,
+                    as2_to=as2_to,
+                    message_id=message_id,
+                )
+            )
+        if len(content) < 106 or not content.startswith("ISA"):
+            return Result.fail(
+                As2InboundError.invalid_payload(
+                    reason="Payload does not begin with a valid 106-character ISA segment",
                     as2_from=as2_from,
                     as2_to=as2_to,
                     message_id=message_id,
                 )
             )
 
-        element_separator = content[3]
-        isa_segment = content[:106]
-        elements = isa_segment.split(element_separator)
-
-        if len(elements) < 9:
+        x12_env = parse_x12_wire_envelope(content)
+        if not x12_env.isa_sender_id or not x12_env.isa_receiver_id:
             return Result.fail(
                 As2InboundError.invalid_payload(
                     reason="Malformed ISA segment",
@@ -794,33 +820,18 @@ class ProcessInboundAs2MessageUseCase:
                 )
             )
 
-        isa_sender = elements[6].strip()
-        isa_receiver = elements[8].strip()
-        interchange_control_no = (
-            elements[13].strip() if len(elements) > 13 and elements[13].strip() else None
-        )
-
-        seg_term = isa_segment[105] if len(isa_segment) >= 106 else "~"
-        escaped_sep = re.escape(element_separator)
-        escaped_term = re.escape(seg_term)
-        gs_match = re.search(
-            rf"(?:^|{escaped_term}|\r|\n)GS{escaped_sep}[^{escaped_sep}{escaped_term}\r\n]*{escaped_sep}([^{escaped_sep}{escaped_term}\r\n]+){escaped_sep}([^{escaped_sep}{escaped_term}\r\n]+)",
-            content,
-        )
-        gs_sender = gs_match.group(1).strip() if gs_match else None
-        gs_receiver = gs_match.group(2).strip() if gs_match else None
-
-        st_match = re.search(rf"ST{escaped_sep}(.*?){escaped_sep}", content)
-        transaction_type = st_match.group(1).strip() if st_match else None
-
+        first_raw_gs = x12_env.raw_groups[0] if x12_env.raw_groups else None
         return Result.ok(
             _ExtractedIsaMetadata(
-                isa_sender=isa_sender,
-                isa_receiver=isa_receiver,
-                gs_sender=gs_sender,
-                gs_receiver=gs_receiver,
-                transaction_type=transaction_type,
-                interchange_control_no=interchange_control_no,
+                isa_sender=x12_env.isa_sender_id,
+                isa_receiver=x12_env.isa_receiver_id,
+                gs_functional_id=first_raw_gs.functional_id if first_raw_gs else None,
+                gs_sender=first_raw_gs.sender_id if first_raw_gs else None,
+                gs_receiver=first_raw_gs.receiver_id if first_raw_gs else None,
+                transaction_type=(
+                    x12_env.transaction_types[0] if x12_env.transaction_types else None
+                ),
+                interchange_control_no=x12_env.isa_control_number,
             )
         )
 
@@ -873,6 +884,55 @@ class ProcessInboundAs2MessageUseCase:
             )
         return Result.ok(resolution)
 
+    def _resolve_inbound_processing_error(
+        self,
+        *,
+        isa_meta: _ExtractedIsaMetadata,
+        resolution: InboundRouteResolution,
+        as2_msg: AS2Message,
+    ) -> EdiError | None:
+        if isa_meta.transaction_type is None:
+            return InvalidPayloadEdiError.with_message(
+                "Empty X12 interchange: no transaction sets (ST) or functional groups found to process.",
+                details={
+                    "isa_sender": isa_meta.isa_sender,
+                    "isa_receiver": isa_meta.isa_receiver,
+                    "as2_from": as2_msg.as2_from,
+                    "as2_to": as2_msg.as2_to,
+                    "message_id": as2_msg.message_id,
+                },
+            )
+        if is_functional_acknowledgment(
+            isa_meta.transaction_type, gs_functional_id=isa_meta.gs_functional_id
+        ) and resolution.status in (
+            InboundRouteResolutionStatus.NOT_FOUND,
+            InboundRouteResolutionStatus.INACTIVE,
+        ):
+            # Functional ACKs (997/999/CONTRL) are accepted, stored, and reconciled even
+            # without an inbound delivery route; optional delivery happens downstream only
+            # if an explicit active InboundRoute exists.
+            return None
+
+        if resolution.status == InboundRouteResolutionStatus.INACTIVE:
+            return RouteNotActiveEdiError.for_isa_pair(
+                isa_sender=isa_meta.isa_sender,
+                isa_receiver=isa_meta.isa_receiver,
+                inactive_route_ids=resolution.inactive_route_ids,
+                inactive_route_names=resolution.inactive_route_names,
+                as2_from=as2_msg.as2_from,
+                as2_to=as2_msg.as2_to,
+                message_id=as2_msg.message_id,
+            )
+        if resolution.status == InboundRouteResolutionStatus.NOT_FOUND:
+            return RouteNotFoundEdiError.for_isa_pair(
+                isa_sender=isa_meta.isa_sender,
+                isa_receiver=isa_meta.isa_receiver,
+                as2_from=as2_msg.as2_from,
+                as2_to=as2_msg.as2_to,
+                message_id=as2_msg.message_id,
+            )
+        return None
+
     async def _save_inbound_message(
         self,
         *,
@@ -897,9 +957,10 @@ class ProcessInboundAs2MessageUseCase:
         )
 
         format_standard: str | None = None
-        if pure_edi_bytes.startswith(b"ISA"):
+        stripped_wire = pure_edi_bytes.lstrip()
+        if stripped_wire.startswith(b"ISA"):
             format_standard = EdiStandard.X12.value.upper()
-        elif pure_edi_bytes.startswith((b"UNA", b"UNB")):
+        elif stripped_wire.startswith((b"UNA", b"UNB")):
             format_standard = EdiStandard.EDIFACT.value.upper()
 
         file_name = None
@@ -959,7 +1020,7 @@ class ProcessInboundAs2MessageUseCase:
                     idempotency_key=edi_message_id,
                 )
             else:
-                edi_message_aggregate.attach_error(routing_error)
+                edi_message_aggregate.fail_ingestion(routing_error)
                 edi_message_aggregate.record_received(
                     as2_sender=as2_msg.as2_from,
                     as2_receiver=as2_msg.as2_to,

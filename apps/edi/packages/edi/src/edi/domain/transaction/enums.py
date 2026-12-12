@@ -47,6 +47,8 @@ class EdiTransactionType(StrEnum):
     X12_850 = "850"
     X12_990 = "990"
     X12_997 = "997"
+    X12_999 = "999"
+    CONTRL = "CONTRL"
 
 
 class PipelineEventType(StrEnum):

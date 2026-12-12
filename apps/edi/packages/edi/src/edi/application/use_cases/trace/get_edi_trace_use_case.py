@@ -264,11 +264,11 @@ class GetEdiTraceUseCase:
             await self._uow.ack_receipts.get_by_trace_id(query.tenant_id, query.trace_id)
         )
         if not ack_records:
-            linked_ack = await self._uow.ack_receipts.get_by_ack_trace_id(
-                query.tenant_id, query.trace_id
+            ack_records = list(
+                await self._uow.ack_receipts.get_all_by_ack_trace_id(
+                    query.tenant_id, query.trace_id
+                )
             )
-            if linked_ack is not None:
-                ack_records = [linked_ack]
 
         return Result.ok(
             EdiTraceDTO(

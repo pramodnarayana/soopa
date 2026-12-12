@@ -10,6 +10,27 @@ from edi.domain.transaction.enums import EdiStandard, EdiTransactionType
 
 _FUNCTIONAL_GROUP_FA = "FA"
 
+FUNCTIONAL_ACK_TRANSACTION_TYPES: frozenset[str] = frozenset(
+    {
+        EdiTransactionType.X12_997.value,
+        EdiTransactionType.X12_999.value,
+        EdiTransactionType.CONTRL.value,
+    }
+)
+
+
+def is_functional_acknowledgment(
+    transaction_type: str | None,
+    *,
+    gs_functional_id: str | None = None,
+) -> bool:
+    """Return True when transaction headers identify a protocol/functional ACK (997, 999, CONTRL)."""
+    if transaction_type is not None:
+        normalized = transaction_type.strip().upper()
+        if normalized in FUNCTIONAL_ACK_TRANSACTION_TYPES:
+            return True
+    return gs_functional_id is not None and gs_functional_id.strip().upper() == _FUNCTIONAL_GROUP_FA
+
 
 @dataclass(frozen=True, kw_only=True)
 class FunctionalAckDecision:
@@ -45,10 +66,11 @@ def should_issue_x12_997(
             skip_reason="non_x12_standard",
         )
 
-    normalized_types = {t.strip().upper() for t in transaction_types if t and t.strip()}
-    if EdiTransactionType.X12_997.value in normalized_types or (
-        gs_functional_id is not None and gs_functional_id.strip().upper() == _FUNCTIONAL_GROUP_FA
-    ):
+    is_ack_doc = any(
+        is_functional_acknowledgment(t, gs_functional_id=gs_functional_id)
+        for t in transaction_types
+    ) or is_functional_acknowledgment(None, gs_functional_id=gs_functional_id)
+    if is_ack_doc:
         return FunctionalAckDecision(
             should_issue=False,
             skip_reason="inbound_is_already_997",
@@ -73,7 +95,9 @@ def should_issue_x12_997(
 
 
 __all__ = [
+    "FUNCTIONAL_ACK_TRANSACTION_TYPES",
     "FunctionalAckDecision",
+    "is_functional_acknowledgment",
     "resolve_effective_functional_ack_mode",
     "should_issue_x12_997",
 ]

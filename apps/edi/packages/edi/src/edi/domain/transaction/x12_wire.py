@@ -36,9 +36,20 @@ class X12GroupRef:
 
 
 @dataclass(frozen=True, kw_only=True)
+class X12RawGroupHeader:
+    """Lossless raw X12 GS header tuple without synthetic fallback defaults."""
+
+    functional_id: str | None = None
+    sender_id: str | None = None
+    receiver_id: str | None = None
+    control_number: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class ParsedX12WireEnvelope:
     """Lossless X12 wire-header metadata and group/transaction control structure."""
 
+    isa_control_number: str | None = None
     isa_sender_qualifier: str | None = None
     isa_sender_id: str | None = None
     isa_receiver_qualifier: str | None = None
@@ -50,6 +61,7 @@ class ParsedX12WireEnvelope:
     usage_indicator: str | None = None
     transaction_types: tuple[str, ...] = ()
     groups: tuple[X12GroupRef, ...] = ()
+    raw_groups: tuple[X12RawGroupHeader, ...] = ()
     segment_terminator: str | None = None
     element_separator: str | None = None
     subelement_separator: str | None = None
@@ -102,10 +114,17 @@ def _decode_wire_text(raw_edi: str | bytes | None) -> str:
 def _scan_wire_segments(
     segments: Sequence[str],
     elem_sep: str,
-) -> tuple[list[str], list[str], tuple[X12GroupRef, ...], tuple[str, ...]]:
+) -> tuple[
+    list[str],
+    list[str],
+    tuple[X12GroupRef, ...],
+    tuple[X12RawGroupHeader, ...],
+    tuple[str, ...],
+]:
     isa_parts: list[str] = []
     first_gs_parts: list[str] = []
     groups: list[X12GroupRef] = []
+    raw_groups: list[X12RawGroupHeader] = []
     txn_types: list[str] = []
     current_gs: tuple[str, str | None, str | None, str, str] | None = None
     current_txns: list[X12TransactionRef] = []
@@ -136,6 +155,14 @@ def _scan_wire_segments(
             _flush_group()
             if not first_gs_parts:
                 first_gs_parts = parts
+            raw_groups.append(
+                X12RawGroupHeader(
+                    functional_id=_part(parts, 1),
+                    sender_id=_part(parts, 2),
+                    receiver_id=_part(parts, 3),
+                    control_number=_part(parts, 6),
+                )
+            )
             current_gs = (
                 _part(parts, 1) or "PO",
                 _part(parts, 2),
@@ -153,7 +180,7 @@ def _scan_wire_segments(
             _flush_group()
 
     _flush_group()
-    return isa_parts, first_gs_parts, tuple(groups), tuple(txn_types)
+    return isa_parts, first_gs_parts, tuple(groups), tuple(raw_groups), tuple(txn_types)
 
 
 def parse_x12_wire_envelope(raw_edi: str | bytes | None) -> ParsedX12WireEnvelope:
@@ -166,10 +193,13 @@ def parse_x12_wire_envelope(raw_edi: str | bytes | None) -> ParsedX12WireEnvelop
     sub_sep = text[104]
     split_sep, canonical_term = detect_x12_wire_terminator(text)
     segments = [s.strip("\r\n ") for s in text.split(split_sep) if s.strip("\r\n ")]
-    isa_parts, first_gs_parts, groups, txn_types = _scan_wire_segments(segments, elem_sep)
+    isa_parts, first_gs_parts, groups, raw_groups, txn_types = _scan_wire_segments(
+        segments, elem_sep
+    )
 
     raw_ver = _part(first_gs_parts, 8) or _part(isa_parts, 12)
     return ParsedX12WireEnvelope(
+        isa_control_number=_part(isa_parts, 13),
         isa_sender_qualifier=_part(isa_parts, 5),
         isa_sender_id=_part(isa_parts, 6),
         isa_receiver_qualifier=_part(isa_parts, 7),
@@ -181,6 +211,7 @@ def parse_x12_wire_envelope(raw_edi: str | bytes | None) -> ParsedX12WireEnvelop
         usage_indicator=_part(isa_parts, 15),
         transaction_types=txn_types,
         groups=groups,
+        raw_groups=raw_groups,
         segment_terminator=canonical_term,
         element_separator=elem_sep,
         subelement_separator=sub_sep,
@@ -190,6 +221,7 @@ def parse_x12_wire_envelope(raw_edi: str | bytes | None) -> ParsedX12WireEnvelop
 __all__ = [
     "ParsedX12WireEnvelope",
     "X12GroupRef",
+    "X12RawGroupHeader",
     "X12TransactionRef",
     "detect_x12_wire_terminator",
     "normalize_x12_version",

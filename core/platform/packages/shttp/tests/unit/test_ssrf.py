@@ -8,6 +8,7 @@ import socket
 import pytest
 from shttp.exceptions import SsrfSecurityError, SsrfViolationReason
 from shttp.security.ssrf import (
+    _is_localhost_domain,
     get_safe_ip,
     is_ip_private_or_restricted,
     ssrf_safe_context,
@@ -97,3 +98,73 @@ def test_ssrf_safe_context_unresolvable_hostname() -> None:
     ):
         pass
     assert exc_info.value.reason == SsrfViolationReason.UNRESOLVABLE_HOST
+
+
+def test_validate_target_url_localhost_subdomain_allowed_when_private_ips_enabled() -> None:
+    url = "http://greatlakes.as2.localhost:8001/inbox"
+    assert validate_target_url(url, allow_private_ips=False) is False
+    assert validate_target_url(url, allow_private_ips=True) is True
+
+
+def test_get_safe_ip_localhost_subdomain_falls_back_to_loopback_when_private_ips_enabled() -> None:
+    host = "chrobinson.test.as2.localhost"
+    assert get_safe_ip(host, allow_private_ips=False) is None
+    assert get_safe_ip(host, allow_private_ips=True) == "127.0.0.1"
+
+
+def test_ssrf_safe_context_pins_localhost_subdomain_when_private_ips_enabled() -> None:
+    url = "http://greatlakes.as2.localhost:8001/inbox"
+    with (
+        pytest.raises(SsrfSecurityError),
+        ssrf_safe_context(url, allow_private_ips=False),
+    ):
+        pass
+
+    with ssrf_safe_context(url, allow_private_ips=True):
+        res_str = socket.getaddrinfo("greatlakes.as2.localhost", 8001)
+        assert res_str[0][4][0] == "127.0.0.1"
+        res_bytes = socket.getaddrinfo(b"GREATLAKES.AS2.LOCALHOST", 8001)
+        assert res_bytes[0][4][0] == "127.0.0.1"
+
+
+def test_is_localhost_domain_rejects_empty_dns_labels() -> None:
+    assert _is_localhost_domain("localhost") is True
+    assert _is_localhost_domain("greatlakes.as2.localhost.") is True
+    assert _is_localhost_domain(".localhost") is False
+    assert _is_localhost_domain("a..localhost") is False
+
+
+def test_patched_getaddrinfo_does_not_fall_back_to_os_dns_when_pinned_family_mismatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fallback_calls: list[object] = []
+
+    def fake_orig(
+        host: bytes | str | None,
+        port: bytes | str | int | None,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[
+        tuple[
+            socket.AddressFamily,
+            socket.SocketKind,
+            int,
+            str,
+            tuple[str, int] | tuple[str, int, int, int],
+        ]
+    ]:
+        if host == "greatlakes.as2.localhost":
+            fallback_calls.append((host, family))
+            return []
+        if host == "127.0.0.1" and family == socket.AF_INET6:
+            raise socket.gaierror(socket.EAI_NONAME, "no IPv6 match")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8001))]
+
+    with ssrf_safe_context("http://greatlakes.as2.localhost:8001/inbox", allow_private_ips=True):
+        monkeypatch.setattr("shttp.security.ssrf._orig_getaddrinfo", fake_orig)
+        with pytest.raises(socket.gaierror):
+            socket.getaddrinfo("greatlakes.as2.localhost", 8001, family=socket.AF_INET6)
+
+    assert fallback_calls == []

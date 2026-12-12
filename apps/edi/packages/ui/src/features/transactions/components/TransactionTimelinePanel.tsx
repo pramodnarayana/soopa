@@ -17,6 +17,7 @@ import {
   formatRelativeTime,
   formatTraceEventLabel,
   formatUtcTimestamp,
+  isSucceededOverallStatus,
   type LineageSummary,
   type NormalizedLineageAttempt,
 } from '../utils/transactionFormatters';
@@ -58,6 +59,9 @@ function formatDeliveryProof(attempt: NormalizedLineageAttempt): string {
   }
   if (httpCode !== null && httpCode !== undefined) {
     return `Webhook delivered · HTTP ${httpCode}`;
+  }
+  if (attempt.overallStatus === 'COMPLETED') {
+    return 'Completed — functional acknowledgment stored cleanly.';
   }
   return 'Completed delivery pipeline without errors.';
 }
@@ -103,7 +107,7 @@ function AttemptOutcomeBanner({ attempt }: { readonly attempt: NormalizedLineage
     );
   }
 
-  if (attempt.overallStatus === 'DELIVERED') {
+  if (isSucceededOverallStatus(attempt.overallStatus)) {
     return (
       <div className="rounded-md border border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] px-4 py-3 text-xs font-medium text-[var(--status-healthy-fg)]">
         {formatDeliveryProof(attempt)}
@@ -122,7 +126,7 @@ function toTimelineItems(
   events: readonly TraceEventItem[],
   overallStatus: TransactionOverallStatus,
 ): readonly TraceEventTimelineItem[] {
-  const isSucceeded = overallStatus === 'DELIVERED';
+  const isSucceeded = isSucceededOverallStatus(overallStatus);
   return filterVisibleTimelineEvents(events, overallStatus).map((ev) => ({
     id: ev.id,
     label: formatTraceEventLabel(ev.event_type),

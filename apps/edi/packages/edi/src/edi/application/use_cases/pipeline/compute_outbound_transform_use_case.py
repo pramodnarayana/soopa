@@ -10,13 +10,13 @@ from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_deterministic_id, generate_id
 
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
-from edi.domain.enums import EdiTraceEventType
 from edi.domain.exceptions import TraceNotFoundError
 from edi.domain.routing.edi_envelope import EdiEnvelopeHeaders
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import EdiStandard, PipelineEventType
+from edi.domain.transaction.functional_ack_parser import extract_edi_control_numbers
 from edi.domain.types import AstNode
 from edi.ports.outbound.transformer_port import TransformerPort
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
@@ -75,6 +75,7 @@ class ComputeOutboundTransformUseCase:
                 tp_id = routing_meta.get("trading_partner_id")
                 trading_partner_id = str(tp_id) if tp_id else None
 
+        interchange_control_no, _group_control_no = extract_edi_control_numbers(edi_str)
         existing_msg = await uow.edi_messages.get_edi_message(trace_id)
         if existing_msg:
             edi_msg = existing_msg
@@ -89,6 +90,7 @@ class ComputeOutboundTransformUseCase:
                 trading_partner_id=trading_partner_id,
                 envelope_version=edi_headers.version,
                 usage_indicator=edi_headers.usage_indicator,
+                interchange_control_no=interchange_control_no,
             )
         else:
             edi_msg = EdiMessage.create_outbound(
@@ -108,9 +110,10 @@ class ComputeOutboundTransformUseCase:
                 trading_partner_id=trading_partner_id,
                 envelope_version=edi_headers.version,
                 usage_indicator=edi_headers.usage_indicator,
+                interchange_control_no=interchange_control_no,
             )
 
-        edi_msg._append_trace(EdiTraceEventType.TRANSFORMATION_SUCCESSFUL)
+        edi_msg.record_transform_succeeded()
 
         return await uow.edi_messages.save(edi_msg)
 

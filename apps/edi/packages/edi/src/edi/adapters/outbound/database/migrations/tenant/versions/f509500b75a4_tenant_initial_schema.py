@@ -54,6 +54,13 @@ def upgrade() -> None:
         unique=True,
         postgresql_where=sa.text("direction = 'OUTBOUND'"),
     )
+    op.create_index(
+        "uq_ack_receipts_inbound_trace_ack_ctrl",
+        "ack_receipts",
+        ["tenant_id", "trace_id", "ack_trace_id", sa.text("COALESCE(control_number, '')")],
+        unique=True,
+        postgresql_where=sa.text("direction = 'INBOUND'"),
+    )
     op.create_table(
         "api_gateway",
         sa.Column("id", sa.String(length=128), nullable=False),
@@ -305,6 +312,12 @@ def upgrade() -> None:
         "ix_edi_msgs_sender_recv",
         "edi_messages",
         ["sender_id", "receiver_id", "created_at"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_edi_messages_tenant_dir_ctrl",
+        "edi_messages",
+        ["tenant_id", "direction", "interchange_control_no"],
         unique=False,
     )
     op.create_table(

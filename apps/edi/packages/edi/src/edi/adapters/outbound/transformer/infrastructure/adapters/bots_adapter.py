@@ -5,6 +5,8 @@ import structlog
 from seedwork.domain.types import JsonDict
 
 from edi.adapters.outbound.transformer.application.ports import EDITransformerPort
+from edi.adapters.outbound.transformer.domain.envelope.edifact import EdifactEnvelopeBuilder
+from edi.adapters.outbound.transformer.domain.envelope.x12 import X12EnvelopeBuilder
 from edi.adapters.outbound.transformer.domain.exceptions import TransformationError
 from edi.adapters.outbound.transformer.domain.parsed_payload import (
     ParsedEdiPayload,
@@ -12,7 +14,12 @@ from edi.adapters.outbound.transformer.domain.parsed_payload import (
 )
 from edi.core.bots.facade import edi_to_json, json_to_edi
 from edi.domain.exceptions import InvalidMessageFormatError
-from edi.domain.routing.edi_envelope import resolve_segment_terminator_syntax
+from edi.domain.routing.edi_envelope import (
+    DEFAULT_EDIFACT_SYNTAX,
+    EdiEnvelopeHeaders,
+    resolve_segment_terminator_syntax,
+)
+from edi.domain.transaction.edi_tool_payload import resolve_default_version
 from edi.domain.transaction.enums import EdiStandard, EdiTransactionType
 from edi.ports.outbound.edi_ast_codec_port import EdiAstCodecPort
 
@@ -54,10 +61,11 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
     def get_raw_ast(
         self,
         raw_edi: bytes,
-        editype: str = EdiStandard.X12,
+        standard: EdiStandard | str = EdiStandard.X12,
         messagetype: str = EdiTransactionType.ENVELOPE,
     ) -> tuple[JsonDict, list[str]]:
         """Returns the raw AST dictionary and any validation errors."""
+        editype = standard.value if isinstance(standard, EdiStandard) else str(standard).lower()
         try:
             json_result = edi_to_json(
                 raw_edi=raw_edi, editype=editype, messagetype=messagetype, return_errors=True
@@ -117,6 +125,30 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
         except Exception as e:
             logger.exception("Bots error during EDI serialization")
             raise TransformationError(f"EDI serialization failed: {e}") from e
+
+    def build_envelope_ast(
+        self,
+        payload: JsonDict | list[JsonDict],
+        *,
+        standard: EdiStandard,
+        transaction_type: str,
+        version: str | None = None,
+    ) -> JsonDict:
+        """Wraps inner transaction JSON payloads inside an X12 or EDIFACT interchange envelope AST."""
+        resolved_version = resolve_default_version(standard, version)
+        headers = EdiEnvelopeHeaders(
+            interchange_sender_id="TOOL_SENDER",
+            interchange_receiver_id="TOOL_RECEIVER",
+            gs_sender_id="TOOL_SENDER",
+            gs_receiver_id="TOOL_RECEIVER",
+            transaction_type=transaction_type,
+            version=resolved_version,
+            usage_indicator="T",
+            syntax_identifier=DEFAULT_EDIFACT_SYNTAX if standard == EdiStandard.EDIFACT else None,
+        )
+        if standard == EdiStandard.EDIFACT:
+            return EdifactEnvelopeBuilder.build(headers, payload)
+        return X12EnvelopeBuilder.build(headers, payload)
 
     def _extract_x12_metadata(
         self, ast_dict: JsonDict
@@ -215,20 +247,30 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
                 unh = self._get_dict(unh_node, "UNH")
                 if unh:
                     unh02 = self._get_dict(unh, "UNH02")
-                    txn_type = self._get_str(unh02, "UNH02.01") if unh02 else None
+                    txn_type = (
+                        self._get_str(unh, "S009.0065")
+                        or (self._get_str(unh02, "UNH02.01") if unh02 else "")
+                        or None
+                    )
                     if not txn_type:
                         raise InvalidMessageFormatError(
-                            "Missing transaction type (UNH02.01) in EDIFACT payload"
+                            "Missing transaction type (S009.0065 / UNH02.01) in EDIFACT payload"
                         )
-                    ver_part = self._get_str(unh02, "UNH02.02") if unh02 else ""
-                    rel_part = self._get_str(unh02, "UNH02.03") if unh02 else ""
+                    ver_part = self._get_str(unh, "S009.0052") or (
+                        self._get_str(unh02, "UNH02.02") if unh02 else ""
+                    )
+                    rel_part = self._get_str(unh, "S009.0054") or (
+                        self._get_str(unh02, "UNH02.03") if unh02 else ""
+                    )
                     txn_version = f"{ver_part}{rel_part}" or envelope_version
                     if ver_part or rel_part:
                         envelope_version = txn_version
                     transactions.append(
                         TransactionSet(
                             transaction_type=txn_type,
-                            control_number=self._get_str(unh, "UNH01") or "",
+                            control_number=self._get_str(unh, "0062")
+                            or self._get_str(unh, "UNH01")
+                            or "",
                             envelope_version=txn_version,
                             data=unh_node,
                         )
@@ -272,7 +314,7 @@ class BotsEDIAdapter(EDITransformerPort, EdiAstCodecPort):
 
         try:
             ast_dict, errors = await asyncio.to_thread(
-                self.get_raw_ast, raw_edi, editype=editype, messagetype=messagetype
+                self.get_raw_ast, raw_edi, standard=editype, messagetype=messagetype
             )
             if errors:
                 raise TransformationError(

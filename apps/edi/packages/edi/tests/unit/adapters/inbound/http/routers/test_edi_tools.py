@@ -12,7 +12,7 @@ from tests.test_settings import get_test_settings
 
 
 @pytest.fixture
-def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def client() -> TestClient:
     app = create_edi_app(settings=get_test_settings())
     identity = IdentityContext(
         subject="usr_edi_tools",
@@ -65,6 +65,14 @@ def test_transform_edi_to_json_valid(client: TestClient):
     data = response.json()
     assert data["valid"] is True
     assert "interchange_ISA" in data["result"]
+    assert data["detected_standard"] == "X12"
+    assert data["detected_version"] == "004010"
+    assert data["detected_transaction_type"] == "997"
+    api_payload = json.loads(data["api_payload"])
+    assert api_payload["transaction_type"] == "997"
+    assert "ST" not in api_payload["payload"][0]
+    assert "SE" not in api_payload["payload"][0]
+    assert "AK1" in api_payload["payload"][0]
 
 
 def test_transform_edi_to_json_invalid_edi(client: TestClient):
@@ -113,3 +121,197 @@ def test_transform_invalid_action(client: TestClient):
         "/api/v1/edi-tools/transform", json={"action": "INVALID_ACTION", "payload": "data"}
     )
     assert response.status_code in (422, 400)
+
+
+LEGACY_204_API_PAYLOAD = json.dumps(
+    {
+        "account_id": "LOGIFLOW",
+        "transaction_type": "204",
+        "payload": [
+            {
+                "B2": {"B202": "TOHL", "B206": "30773883", "B208": "DF"},
+                "B2A": {"B2A01": "00", "B2A02": "LT"},
+                "N9": [{"N901": "F9", "N902": "030773883"}],
+                "R3": [{"R301": "TOHL", "R302": "B", "R304": "J"}],
+                "H3": [{"H301": "MR"}],
+                "H6": [{"H601": "H1"}],
+                "K1": [{"K101": "Load has draught"}],
+                "loop_S5": [{"S5": {"S501": "1", "S502": "CL"}}],
+                "loop_LX": [{"LX": {"LX01": "1"}, "N9": [{"N901": "QN", "N902": "02"}]}],
+                "L3": {"L301": "41524", "L302": "E"},
+            }
+        ],
+    }
+)
+
+
+def test_transform_json_to_edi_rejects_legacy_204_under_004010(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": LEGACY_204_API_PAYLOAD, "version": "004010"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["valid"] is False
+    assert data["detected_version"] == "004010"
+    assert "Unknown record" in data["error"]
+
+
+def test_transform_json_to_edi_succeeds_legacy_204_under_003040(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": LEGACY_204_API_PAYLOAD, "version": "003040"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["valid"] is True
+    assert data["detected_standard"] == "X12"
+    assert data["detected_version"] == "003040"
+    assert data["detected_transaction_type"] == "204"
+    assert "003040~" in data["result"]
+    assert "H3*MR~" in data["result"]
+    assert "LX*1~" in data["result"]
+
+
+def test_transform_json_to_edi_requires_transaction_type_for_bare_payload(
+    client: TestClient,
+) -> None:
+    bare_payload = json.dumps([{"B2": {"B202": "TOHL"}}])
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": bare_payload, "version": "005010"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["valid"] is False
+    assert "Missing transaction_type" in data["error"]
+
+
+SAMPLE_EDIFACT_APERAK = (
+    "UNA:+.? '"
+    "UNB+UNOC:3+SENDER:14+RECEIVER:14+260101:1200+1'"
+    "UNH+1+APERAK:D:96A:UN'"
+    "BGM+23+ACK001+9'"
+    "DTM+137:20260101:102'"
+    "UNT+4+1'"
+    "UNZ+1+1'"
+)
+
+
+def test_transform_edifact_round_trip_produces_valid_interchange(client: TestClient) -> None:
+    to_json = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "EDI_TO_JSON", "payload": SAMPLE_EDIFACT_APERAK},
+    )
+    assert to_json.status_code == 200
+    json_data = to_json.json()
+    assert json_data["valid"] is True, json_data["error"]
+    assert json_data["detected_standard"] == "EDIFACT"
+    assert json_data["detected_version"] == "D96A"
+    assert json_data["detected_transaction_type"] == "APERAK"
+    api_payload = json.loads(json_data["api_payload"])
+    assert api_payload["transaction_type"] == "APERAK"
+    assert "UNH" not in api_payload["payload"][0]
+    assert "UNT" not in api_payload["payload"][0]
+    assert "BGM" in api_payload["payload"][0]
+
+    to_edi = client.post(
+        "/api/v1/edi-tools/transform",
+        json={
+            "action": "JSON_TO_EDI",
+            "standard": "edifact",
+            "version": "D96A",
+            "payload": json_data["api_payload"],
+        },
+    )
+    assert to_edi.status_code == 200
+    edi_data = to_edi.json()
+    assert edi_data["valid"] is True, edi_data["error"]
+    assert edi_data["detected_standard"] == "EDIFACT"
+    assert edi_data["detected_version"] == "D96A"
+    assert edi_data["detected_transaction_type"] == "APERAK"
+    assert "UNB+UNOA:3+" in edi_data["result"]
+    assert "UNH+0001+APERAK:D:96A:UN'" in edi_data["result"]
+    assert "UNT+" in edi_data["result"]
+    assert "UNZ+1+" in edi_data["result"]
+
+
+def test_transform_json_to_edi_unwraps_meta_data_envelope(client: TestClient) -> None:
+    res = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "EDI_TO_JSON", "payload": SAMPLE_X12.decode("utf-8")},
+    )
+    wrapped_ast_json = res.json()["result"]
+
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": wrapped_ast_json},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["valid"] is True
+    assert "ISA*00*" in data["result"]
+
+
+def test_transform_json_to_edi_resolves_transaction_type_from_st_segment(
+    client: TestClient,
+) -> None:
+    payload_with_st = json.dumps(
+        {
+            "account_id": "PARTNER_A",
+            "payload": [
+                {
+                    "ST": {"ST01": "997", "ST02": "0001"},
+                    "AK1": {"AK101": "PO", "AK102": "1"},
+                    "AK9": {"AK901": "A", "AK902": "1", "AK903": "1", "AK904": "1"},
+                }
+            ],
+        }
+    )
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": payload_with_st, "version": "004010"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["valid"] is True, data["error"]
+    assert data["detected_transaction_type"] == "997"
+
+
+def test_transform_rejects_whitespace_payload(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "EDI_TO_JSON", "payload": "   \n\t  "},
+    )
+    assert response.status_code == 422
+
+
+def test_transform_json_to_edi_returns_structured_invalid_json_error(
+    client: TestClient,
+) -> None:
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": "{invalid"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["valid"] is False
+    parsed_error = json.loads(data["error"])
+    assert parsed_error["status"] == "invalid_json"
+    assert "Expecting property name" in parsed_error["message"]
+
+
+def test_transform_json_to_edi_rejects_non_object_structure_with_400(
+    client: TestClient,
+) -> None:
+    primitive_res = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": json.dumps("plain-string")},
+    )
+    assert primitive_res.status_code == 400
+
+    bad_list_res = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": json.dumps([123])},
+    )
+    assert bad_list_res.status_code == 400

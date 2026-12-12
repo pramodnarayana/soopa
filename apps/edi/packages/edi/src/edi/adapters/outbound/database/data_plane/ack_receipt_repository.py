@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from database.types import TenantSession
 from edi.adapters.outbound.database.base_repository import TenantSqlAlchemyRepository
@@ -68,6 +69,36 @@ class SqlAlchemyAckReceiptRepository(TenantSqlAlchemyRepository, AckReceiptRepos
             await self.flush()
             return self._to_domain_model(record)
 
+    async def save_inbound_idempotent(self, receipt: AckReceipt) -> bool:
+        stmt = (
+            pg_insert(OrmAckReceipt)
+            .values(
+                id=receipt.id,
+                tenant_id=receipt.tenant_id,
+                trace_id=receipt.trace_id,
+                ack_trace_id=receipt.ack_trace_id,
+                type=receipt.type.value,
+                direction=receipt.direction.value,
+                control_number=receipt.control_number,
+                status=receipt.status.value,
+                raw_content=receipt.raw_content,
+                received_at=receipt.received_at,
+                updated_at=receipt.updated_at,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    OrmAckReceipt.tenant_id,
+                    OrmAckReceipt.trace_id,
+                    OrmAckReceipt.ack_trace_id,
+                    text("COALESCE(control_number, '')"),
+                ],
+                index_where=text("direction = 'INBOUND'"),
+            )
+            .returning(OrmAckReceipt.id)
+        )
+        inserted_id = (await self.session.execute(stmt)).scalar_one_or_none()
+        return inserted_id is not None
+
     async def get_by_trace_id(self, tenant_id: str, trace_id: str) -> Sequence[AckReceipt]:
         stmt = (
             select(OrmAckReceipt)
@@ -80,10 +111,36 @@ class SqlAlchemyAckReceiptRepository(TenantSqlAlchemyRepository, AckReceiptRepos
         rows = (await self.session.execute(stmt)).scalars().all()
         return [self._to_domain_model(r) for r in rows]
 
+    async def get_all_by_ack_trace_id(
+        self, tenant_id: str, ack_trace_id: str
+    ) -> Sequence[AckReceipt]:
+        stmt = (
+            select(OrmAckReceipt)
+            .where(
+                OrmAckReceipt.tenant_id == tenant_id,
+                OrmAckReceipt.ack_trace_id == ack_trace_id,
+            )
+            .order_by(OrmAckReceipt.received_at.asc())
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [self._to_domain_model(r) for r in rows]
+
     async def get_by_ack_trace_id(self, tenant_id: str, ack_trace_id: str) -> AckReceipt | None:
+        rows = await self.get_all_by_ack_trace_id(tenant_id, ack_trace_id)
+        return rows[0] if rows else None
+
+    async def get_by_trace_and_ack_trace(
+        self,
+        tenant_id: str,
+        trace_id: str,
+        ack_trace_id: str,
+        direction: EdiDirection,
+    ) -> AckReceipt | None:
         stmt = select(OrmAckReceipt).where(
             OrmAckReceipt.tenant_id == tenant_id,
+            OrmAckReceipt.trace_id == trace_id,
             OrmAckReceipt.ack_trace_id == ack_trace_id,
+            OrmAckReceipt.direction == direction.value,
         )
         record = (await self.session.execute(stmt)).scalars().first()
         return self._to_domain_model(record) if record else None
@@ -97,6 +154,7 @@ class SqlAlchemyAckReceiptRepository(TenantSqlAlchemyRepository, AckReceiptRepos
         stmt = select(OrmAckReceipt).where(
             OrmAckReceipt.tenant_id == tenant_id,
             OrmAckReceipt.ack_trace_id == ack_trace_id,
+            OrmAckReceipt.direction == EdiDirection.OUTBOUND.value,
         )
         record = (await self.session.execute(stmt)).scalars().first()
         if record is None:

@@ -8,6 +8,9 @@ from seedwork.events import EventEnvelope
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_deterministic_id
 
+from edi.application.use_cases.pipeline.reconcile_inbound_functional_ack_use_case import (
+    InboundFunctionalAckReconciler,
+)
 from edi.domain.exceptions import (
     MissingRoutingInformationError,
     RouteNotFoundError,
@@ -17,8 +20,11 @@ from edi.domain.partner.enums import TradingPartnerStatus
 from edi.domain.routing.enums import EdiConnectionType, EdiDirection
 from edi.domain.routing.inbound_route import InboundRoute
 from edi.domain.routing.outbound_route import OutboundRoute
+from edi.domain.transaction.ack_policy import is_functional_acknowledgment
+from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import PipelineEventType
+from edi.domain.transaction.enums import MessageStatus, PipelineEventType
+from edi.domain.transaction.functional_ack_parser import extract_x12_gs_headers
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -34,9 +40,11 @@ class DeliveryRouterUseCase:
         self,
         uow_factory: Callable[[], contextlib.AbstractAsyncContextManager[DataPlaneUnitOfWorkPort]],
         publisher: OutboxPublisherPort | None = None,
+        ack_reconciler: InboundFunctionalAckReconciler | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.publisher = publisher
+        self._ack_reconciler = ack_reconciler or InboundFunctionalAckReconciler()
 
     async def deliver(self, trace_id: str, idempotency_key: str | None = None) -> None:
         """
@@ -60,9 +68,68 @@ class DeliveryRouterUseCase:
                     logger.info("delivery_router.duplicate_skipped", trace_id=trace_id)
                     return
 
-            partner_account_id, sample_payload = await self._resolve_json_routing_context(
-                trace_id, edi_msg, uow
+            (
+                partner_account_id,
+                sample_payload,
+                edi_jsons,
+            ) = await self._resolve_json_routing_context(trace_id, edi_msg, uow)
+
+            gs_functional_id = (
+                extract_x12_gs_headers(edi_msg.edi_data)[0] if edi_msg.edi_data else None
             )
+            if edi_msg.direction == EdiDirection.INBOUND and is_functional_acknowledgment(
+                edi_msg.transaction_type,
+                gs_functional_id=gs_functional_id,
+            ):
+                reconciled = await self._ack_reconciler.reconcile_in_uow(
+                    uow,
+                    tenant_id=edi_msg.tenant_id,
+                    inbound_trace_id=trace_id,
+                    edi_msg=edi_msg,
+                    edi_jsons=edi_jsons,
+                )
+                optional_route = await self._find_optional_inbound_route(
+                    edi_msg,
+                    uow,
+                    partner_account_id=partner_account_id,
+                    payload=sample_payload,
+                )
+                if optional_route is None:
+                    has_match = bool(reconciled.reconciled_outbound_trace_ids)
+                    primary_outbound_trace = (
+                        reconciled.reconciled_outbound_trace_ids[0] if has_match else None
+                    )
+                    primary_control_no = (
+                        reconciled.matched_control_numbers[0]
+                        if reconciled.matched_control_numbers
+                        else None
+                    )
+                    edi_msg.mark_inbound_ack_completed(
+                        outbound_trace_id=primary_outbound_trace,
+                        control_number=primary_control_no,
+                        reconciled=has_match,
+                    )
+                    await uow.edi_messages.update_outbound_delivery_metadata(edi_msg)
+                    await uow.edi_messages.flush_events(edi_msg)
+                    await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.SUCCESS)
+                    await uow.commit()
+                    logger.info(
+                        "delivery_router.inbound_ack_completed_without_route",
+                        trace_id=trace_id,
+                        transaction_type=edi_msg.transaction_type,
+                        reconciled=has_match,
+                        reconciled_outbound_trace_ids=list(
+                            reconciled.reconciled_outbound_trace_ids
+                        ),
+                        unmatched_control_numbers=list(reconciled.unmatched_control_numbers),
+                    )
+                    return
+
+                await self._dispatch_to_outbox(
+                    trace_id, optional_route, edi_msg, uow, idempotency_key
+                )
+                await uow.commit()
+                return
 
             route = await self._resolve_route(
                 edi_msg,
@@ -79,10 +146,10 @@ class DeliveryRouterUseCase:
         trace_id: str,
         edi_msg: EdiMessage,
         uow: DataPlaneUnitOfWorkPort,
-    ) -> tuple[str | None, JsonValue]:
+    ) -> tuple[str | None, JsonValue, list[EdiJson]]:
         edi_jsons = await uow.edi_jsons.get_edi_jsons_by_trace_id(trace_id, edi_msg.tenant_id)
         if not edi_jsons:
-            return None, None
+            return None, None, []
 
         distinct_ids = sorted({j.partner_account_id for j in edi_jsons if j.partner_account_id})
         if len(distinct_ids) > 1:
@@ -92,9 +159,9 @@ class DeliveryRouterUseCase:
                 tenant_id=edi_msg.tenant_id,
                 partner_account_ids=distinct_ids,
             )
-            return None, None
+            return None, None, edi_jsons
         resolved_account_id = distinct_ids[0] if len(distinct_ids) == 1 else None
-        return resolved_account_id, edi_jsons[0].payload
+        return resolved_account_id, edi_jsons[0].payload, edi_jsons
 
     async def _resolve_route(
         self,
@@ -173,6 +240,30 @@ class DeliveryRouterUseCase:
             )
         return route
 
+    async def _find_optional_inbound_route(
+        self,
+        edi_msg: EdiMessage,
+        uow: DataPlaneUnitOfWorkPort,
+        *,
+        partner_account_id: str | None = None,
+        payload: JsonValue = None,
+    ) -> InboundRoute | None:
+        if not edi_msg.trading_partner_id:
+            return None
+
+        await self._ensure_active_trading_partner(edi_msg, edi_msg.trading_partner_id, uow)
+        return await uow.inbound_routes.get_inbound_route(
+            isa_sender_id=edi_msg.sender_id,
+            isa_receiver_id=edi_msg.receiver_id,
+            tenant_id=str(edi_msg.tenant_id),
+            transaction_type=str(edi_msg.transaction_type) if edi_msg.transaction_type else None,
+            trading_partner_id=edi_msg.trading_partner_id,
+            partner_account_id=partner_account_id,
+            gs_sender_id=edi_msg.gs_sender_id,
+            gs_receiver_id=edi_msg.gs_receiver_id,
+            payload=payload,
+        )
+
     async def _get_inbound_route(
         self,
         edi_msg: EdiMessage,
@@ -188,8 +279,6 @@ class DeliveryRouterUseCase:
         if not edi_msg.trading_partner_id:
             raise MissingRoutingInformationError(trace_id=edi_msg.trace_id)
 
-        await self._ensure_active_trading_partner(edi_msg, edi_msg.trading_partner_id, uow)
-
         logger.debug(
             "looking_up_inbound_route",
             trading_partner_id=edi_msg.trading_partner_id,
@@ -202,15 +291,10 @@ class DeliveryRouterUseCase:
             transaction_type=transaction_type,
         )
 
-        route = await uow.inbound_routes.get_inbound_route(
-            isa_sender_id=sender_id,
-            isa_receiver_id=receiver_id,
-            tenant_id=str(edi_msg.tenant_id),
-            transaction_type=str(transaction_type) if transaction_type else None,
-            trading_partner_id=edi_msg.trading_partner_id,
+        route = await self._find_optional_inbound_route(
+            edi_msg,
+            uow,
             partner_account_id=partner_account_id,
-            gs_sender_id=edi_msg.gs_sender_id,
-            gs_receiver_id=edi_msg.gs_receiver_id,
             payload=payload,
         )
         if not route:

@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from types import TracebackType
 
+import httpcore
 import httpx
 
 from .auth import BearerTokenProvider
 from .policy import HttpResponsePolicy, PassThroughPolicy
 from .resilience import HttpBackoffHandler
-from .security import ssrf_safe_context
+from .security import get_pinned_ips_for_host, ssrf_safe_context
 from .types import FormData, HttpRequest, JsonValue, QueryParams
 
 DEFAULT_LIMITS = httpx.Limits(
@@ -21,18 +22,79 @@ DEFAULT_LIMITS = httpx.Limits(
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
 
+class _SsrfPinnedNetworkBackend(httpcore.AnyIOBackend):
+    """Applies active `ssrf_safe_context` IP pinning during async TCP connection setup.
+
+    `asyncio.loop.getaddrinfo` executes in a threadpool without copying `ContextVar` state
+    and `uvloop` resolves via libuv directly, bypassing `socket.getaddrinfo` monkeypatches.
+    Pinning the remote host here preserves `Host` headers and TLS SNI `server_hostname`.
+    """
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        pinned_ips = get_pinned_ips_for_host(host)
+        if not pinned_ips:
+            return await super().connect_tcp(
+                host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        for pinned_ip in pinned_ips[:-1]:
+            try:
+                return await super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                continue
+        return await super().connect_tcp(
+            pinned_ips[-1],
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+class _SsrfPinnedTransport(httpx.AsyncHTTPTransport):
+    """HTTPX async transport configured with `_SsrfPinnedNetworkBackend`."""
+
+    def __init__(
+        self,
+        *,
+        limits: httpx.Limits = DEFAULT_LIMITS,
+        trust_env: bool = False,
+    ) -> None:
+        super().__init__(limits=limits, trust_env=trust_env)
+        if isinstance(self._pool, httpcore.AsyncConnectionPool):
+            self._pool._network_backend = _SsrfPinnedNetworkBackend()
+
+
 def create_http_client(
     limits: httpx.Limits = DEFAULT_LIMITS,
     timeout: httpx.Timeout | float = DEFAULT_TIMEOUT,
     follow_redirects: bool = False,
     headers: Mapping[str, str] | None = None,
 ) -> httpx.AsyncClient:
-    """Factory creating an AsyncClient with connection pooling defaults."""
+    """Factory creating an AsyncClient with connection pooling defaults and SSRF DNS pinning."""
     return httpx.AsyncClient(
         limits=limits,
         timeout=timeout,
         follow_redirects=follow_redirects,
         headers=headers,
+        transport=_SsrfPinnedTransport(limits=limits),
     )
 
 

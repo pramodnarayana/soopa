@@ -68,8 +68,10 @@ from edi.domain.transaction.dashboard import (
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import MessageStatus
+from edi.domain.transaction.functional_ack_parser import outbound_message_matches_ack
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
 from edi.domain.transaction.summary import (
+    SUCCEEDED_OVERALL_STATUSES,
     TransactionListCriteria,
     TransactionOverallStatus,
     TransactionPage,
@@ -543,6 +545,15 @@ class InMemoryRepositoryAdapter:
         self.as2_connections: dict[str, dict[str, object]] = {}
         self.sftp_connections: dict[str, dict[str, object]] = {}
         self.outbox_repo: FakeDataPlaneOutboxRepository | None = None
+        self.trace_repo: InMemoryTraceRepository | None = None
+
+    async def _persist_trace_events(self, aggregate: EdiMessage | EdiJson) -> None:
+        if self.trace_repo is not None and aggregate.trace_events:
+            existing_ids = {ev.id for ev in self.trace_repo.events}
+            new_events = [ev for ev in aggregate.trace_events if ev.id not in existing_ids]
+            if new_events:
+                await self.trace_repo.save_all_trace_events(new_events)
+        aggregate.clear_trace_events()
 
     async def get_edi_json(self, trace_id: str, tenant_id: str | None = None) -> EdiJson | None:
         raw = self.edi_json.get(trace_id)
@@ -636,6 +647,7 @@ class InMemoryRepositoryAdapter:
                 )
                 if envelope:
                     envelopes.append(envelope)
+        await self._persist_trace_events(aggregate)
         aggregate.clear_domain_events()
         return envelopes
 
@@ -648,6 +660,7 @@ class InMemoryRepositoryAdapter:
             self.edi_messages[trace_id]["as2_connection_id"] = aggregate.as2_connection_id
             self.edi_messages[trace_id]["envelope_version"] = aggregate.envelope_version
             self.edi_messages[trace_id]["usage_indicator"] = aggregate.usage_indicator
+            self.edi_messages[trace_id]["interchange_control_no"] = aggregate.interchange_control_no
             self.edi_messages[trace_id]["error_code"] = aggregate.error_code
             self.edi_messages[trace_id]["status_message"] = aggregate.status_message
             self.edi_messages[trace_id]["error_details"] = aggregate.error_details
@@ -756,6 +769,9 @@ class InMemoryRepositoryAdapter:
         msg["storage_uri"] = aggregate.storage_uri
         msg["envelope_version"] = aggregate.envelope_version
         msg["usage_indicator"] = aggregate.usage_indicator
+        msg["status_message"] = aggregate.status_message
+        msg["error_code"] = aggregate.error_code
+        msg["error_details"] = aggregate.error_details
 
         for event in aggregate.domain_events:
             event_type = event.event_name
@@ -775,6 +791,7 @@ class InMemoryRepositoryAdapter:
                         "payload": payload,
                     }
                 )
+        await self._persist_trace_events(aggregate)
         aggregate.clear_domain_events()
         return []
 
@@ -814,6 +831,7 @@ class InMemoryRepositoryAdapter:
                         "payload": payload,
                     }
                 )
+        await self._persist_trace_events(aggregate)
         aggregate.clear_domain_events()
         return []
 
@@ -1245,6 +1263,31 @@ class FakeEdiMessageRepository:
     ) -> EdiMessage | None:
         return await self._backing.get_edi_message(trace_id, tenant_id=tenant_id)
 
+    async def find_outbound_for_ack_reconciliation(
+        self,
+        *,
+        tenant_id: str,
+        control_number: str,
+        trading_partner_id: str | None = None,
+        functional_group_id: str | None = None,
+    ) -> EdiMessage | None:
+        for trace_id in reversed(list(self._backing.edi_messages.keys())):
+            msg = await self._backing.get_edi_message(trace_id, tenant_id=tenant_id)
+            if msg is None or msg.direction != EdiDirection.OUTBOUND:
+                continue
+            if msg.status in (MessageStatus.FAILED, MessageStatus.ERROR):
+                continue
+            if trading_partner_id and msg.trading_partner_id != trading_partner_id:
+                continue
+            if outbound_message_matches_ack(
+                msg.edi_data,
+                msg.interchange_control_no,
+                control_number=control_number,
+                functional_group_id=functional_group_id,
+            ):
+                return msg
+        return None
+
     async def get_edi_messages_by_traces(
         self, tenant_id: str, trace_ids: Sequence[str]
     ) -> Sequence[EdiMessage]:
@@ -1557,9 +1600,7 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
             for item in self.items
             if criteria.created_after <= item.created_at.astimezone(UTC) <= criteria.created_before
         ]
-        delivered = sum(
-            1 for i in in_window if i.overall_status == TransactionOverallStatus.DELIVERED
-        )
+        delivered = sum(1 for i in in_window if i.overall_status in SUCCEEDED_OVERALL_STATUSES)
         failed = sum(1 for i in in_window if i.overall_status == TransactionOverallStatus.FAILED)
         in_progress = sum(
             1 for i in in_window if i.overall_status == TransactionOverallStatus.IN_PROGRESS
@@ -1615,7 +1656,7 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
                     1 for i in doc_items if i.direction.upper() == EdiDirection.OUTBOUND.value
                 ),
                 delivered_count=sum(
-                    1 for i in doc_items if i.overall_status == TransactionOverallStatus.DELIVERED
+                    1 for i in doc_items if i.overall_status in SUCCEEDED_OVERALL_STATUSES
                 ),
                 failed_count=sum(
                     1 for i in doc_items if i.overall_status == TransactionOverallStatus.FAILED
@@ -1657,9 +1698,7 @@ class FakeTransactionQueryRepository(TransactionQueryRepositoryPort):
                         if i.direction.upper() == EdiDirection.OUTBOUND.value
                     ),
                     delivered=sum(
-                        1
-                        for i in bucket_items
-                        if i.overall_status == TransactionOverallStatus.DELIVERED
+                        1 for i in bucket_items if i.overall_status in SUCCEEDED_OVERALL_STATUSES
                     ),
                     failed=sum(
                         1
@@ -1737,6 +1776,7 @@ class FakeDataPlaneUnitOfWork:
         self.webhooks = self.repository
         self.outbox = outbox or FakeDataPlaneOutboxRepository()
         self.repository.outbox_repo = self.outbox
+        self.repository.trace_repo = self.traces
         self.committed = False
         self.rolled_back = False
         self.processed_idempotency_keys: set[tuple[str, str]] = set()
@@ -1892,17 +1932,53 @@ class FakeAckReceiptRepository(AckReceiptRepositoryPort):
         self.receipts[receipt.id] = receipt
         return receipt
 
+    async def save_inbound_idempotent(self, receipt: AckReceipt) -> bool:
+        ctrl_key = receipt.control_number or ""
+        for existing in self.receipts.values():
+            if (
+                existing.tenant_id == receipt.tenant_id
+                and existing.trace_id == receipt.trace_id
+                and existing.ack_trace_id == receipt.ack_trace_id
+                and existing.direction == EdiDirection.INBOUND
+                and (existing.control_number or "") == ctrl_key
+            ):
+                return False
+        self.receipts[receipt.id] = receipt
+        return True
+
     async def get_by_trace_id(self, tenant_id: str, trace_id: str) -> Sequence[AckReceipt]:
         return [
             r for r in self.receipts.values() if r.tenant_id == tenant_id and r.trace_id == trace_id
         ]
 
+    async def get_all_by_ack_trace_id(
+        self, tenant_id: str, ack_trace_id: str
+    ) -> Sequence[AckReceipt]:
+        return [
+            r
+            for r in self.receipts.values()
+            if r.tenant_id == tenant_id and r.ack_trace_id == ack_trace_id
+        ]
+
     async def get_by_ack_trace_id(self, tenant_id: str, ack_trace_id: str) -> AckReceipt | None:
+        rows = await self.get_all_by_ack_trace_id(tenant_id, ack_trace_id)
+        return rows[0] if rows else None
+
+    async def get_by_trace_and_ack_trace(
+        self,
+        tenant_id: str,
+        trace_id: str,
+        ack_trace_id: str,
+        direction: EdiDirection,
+    ) -> AckReceipt | None:
         return next(
             (
                 r
                 for r in self.receipts.values()
-                if r.tenant_id == tenant_id and r.ack_trace_id == ack_trace_id
+                if r.tenant_id == tenant_id
+                and r.trace_id == trace_id
+                and r.ack_trace_id == ack_trace_id
+                and r.direction == direction
             ),
             None,
         )
@@ -1913,6 +1989,11 @@ class FakeAckReceiptRepository(AckReceiptRepositoryPort):
         ack_trace_id: str,
         status: AckReceiptStatus,
     ) -> None:
-        receipt = await self.get_by_ack_trace_id(tenant_id, ack_trace_id)
-        if receipt is not None:
-            receipt.status = status
+        for receipt in self.receipts.values():
+            if (
+                receipt.tenant_id == tenant_id
+                and receipt.ack_trace_id == ack_trace_id
+                and receipt.direction == EdiDirection.OUTBOUND
+            ):
+                receipt.status = status
+                break

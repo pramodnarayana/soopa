@@ -314,6 +314,12 @@ class EdiMessage(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, Times
 
     __table_args__ = (
         Index("ix_edi_msgs_sender_recv", "sender_id", "receiver_id", "created_at"),
+        Index(
+            "ix_edi_messages_tenant_dir_ctrl",
+            "tenant_id",
+            "direction",
+            "interchange_control_no",
+        ),
         CheckConstraint(
             "(edi_data IS NOT NULL OR storage_uri IS NOT NULL)",
             name="chk_edi_msg_data_or_uri",
@@ -477,5 +483,14 @@ class AckReceipt(TenantBase, TenantAwareMixin):
             "type",
             unique=True,
             postgresql_where=text("direction = 'OUTBOUND'"),
+        ),
+        Index(
+            "uq_ack_receipts_inbound_trace_ack_ctrl",
+            "tenant_id",
+            "trace_id",
+            "ack_trace_id",
+            text("COALESCE(control_number, '')"),
+            unique=True,
+            postgresql_where=text("direction = 'INBOUND'"),
         ),
     )

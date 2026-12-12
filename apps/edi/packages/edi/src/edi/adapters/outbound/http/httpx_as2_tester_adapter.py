@@ -11,6 +11,7 @@ import functools
 import httpx
 import structlog
 from shttp import (
+    HttpBackoffHandler,
     HttpClient,
     HttpError,
     HttpNetworkError,
@@ -24,6 +25,22 @@ from edi.domain.partner.as2.protocol import parse_mdn
 from edi.ports.outbound.crypto_service_port import CryptoServicePort
 
 logger = structlog.get_logger(__name__)
+
+_MAX_CUSTOM_TEST_PAYLOAD_BYTES = 1_048_576  # Matches DropzoneTextarea 1 MiB limit
+_MAX_MDN_RESPONSE_BYTES = 262_144
+
+
+def _detect_payload_content_type(payload: str) -> str:
+    stripped = payload.lstrip()
+    if stripped.startswith("ISA"):
+        return "application/edi-x12"
+    if stripped.startswith(("UNA", "UNB+", "UNB:")):
+        return "application/edifact"
+    if stripped.startswith(("{", "[")):
+        return "application/json"
+    if stripped.startswith("<"):
+        return "application/xml"
+    return "text/plain"
 
 
 def build_synthetic_ping(as2_from: str, as2_to: str) -> bytes:
@@ -49,7 +66,7 @@ class HttpxAS2TesterAdapter:
     Responsibility: transport only.
     - Returns (True, raw_mdn_disposition) when the remote partner responds with HTTP 200.
     - Returns (False, error_reason) on any transport or parse failure.
-    The caller (router) is responsible for interpreting whether the MDN disposition
+    The caller (`TestAs2ConnectionUseCase`) is responsible for interpreting whether the MDN disposition
     constitutes a business-level success.
     """
 
@@ -70,6 +87,7 @@ class HttpxAS2TesterAdapter:
             self._client = HttpClient(
                 self._raw_client,
                 allow_private_ips=allow_private_ips,
+                backoff_handler=HttpBackoffHandler(max_retries=0),
             )
         else:
             self._raw_client = None
@@ -87,21 +105,34 @@ class HttpxAS2TesterAdapter:
         signature_algorithm: str,
         custom_payload: str | None = None,
     ) -> tuple[bool, str | None, str | None, str | None]:
-        payload_bytes = (
-            custom_payload.encode("utf-8")
-            if custom_payload
-            else build_synthetic_ping(as2_from, as2_to)
-        )
+        if custom_payload is not None:
+            if not custom_payload.strip():
+                return False, "Custom payload cannot be empty or whitespace-only.", None, None
+            payload_bytes = custom_payload.encode("utf-8")
+            if len(payload_bytes) > _MAX_CUSTOM_TEST_PAYLOAD_BYTES:
+                return (
+                    False,
+                    f"Custom payload exceeds maximum size ({_MAX_CUSTOM_TEST_PAYLOAD_BYTES} bytes).",
+                    None,
+                    None,
+                )
+            inner_content_type = _detect_payload_content_type(custom_payload)
+        else:
+            payload_bytes = build_synthetic_ping(as2_from, as2_to)
+            inner_content_type = "application/edi-x12"
         payload_str = payload_bytes.decode("utf-8", errors="replace")
 
-        try:
-            needs_signing = bool(local_private_key_pem and local_cert_pem)
-            needs_encryption = bool(remote_cert_pem)
-            if (needs_signing or needs_encryption) and self._crypto_service is None:
-                raise ValueError(
-                    "CryptoServicePort is required when AS2 signing or encryption is configured."
-                )
+        needs_signing = bool(local_private_key_pem and local_cert_pem)
+        needs_encryption = bool(remote_cert_pem)
+        if (needs_signing or needs_encryption) and self._crypto_service is None:
+            return (
+                False,
+                "Failed to build AS2 message: CryptoServicePort is required when AS2 signing or encryption is configured.",
+                payload_str,
+                None,
+            )
 
+        try:
             sign_fn = (
                 functools.partial(
                     self._crypto_service.sign,
@@ -131,7 +162,7 @@ class HttpxAS2TesterAdapter:
                 payload=payload_bytes,
                 as2_from=as2_from,
                 as2_to=as2_to,
-                content_type="application/edi-x12",
+                content_type=inner_content_type,
                 sign_fn=sign_fn,
                 encrypt_fn=encrypt_fn,
             )
@@ -147,9 +178,12 @@ class HttpxAS2TesterAdapter:
                 timeout=30.0,
                 allow_private_ips=self.allow_private_ips,
             )
-        except (SsrfSecurityError, ValueError) as e:
+        except SsrfSecurityError as e:
             logger.error("as2_test_ssrf_blocked", url=remote_url, error=str(e))
             return False, f"SSRF validation failed for destination URL: {e}", payload_str, None
+        except ValueError as e:
+            logger.error("as2_test_invalid_url", url=remote_url, error=str(e))
+            return False, f"Invalid destination URL: {e}", payload_str, None
         except HttpTimeoutError as e:
             logger.error("as2_test_timeout", url=remote_url, error=str(e))
             return False, "Connection timed out after 30 seconds", payload_str, None
@@ -161,7 +195,8 @@ class HttpxAS2TesterAdapter:
             logger.error("as2_test_http_error", url=remote_url, error=str(e))
             return False, f"HTTP error: {e}", payload_str, None
 
-        raw_resp = response.content.decode("utf-8", errors="replace")
+        bounded_content = response.content[:_MAX_MDN_RESPONSE_BYTES]
+        raw_resp = bounded_content.decode("utf-8", errors="replace")
         headers_str = "\n".join(f"{k}: {v}" for k, v in response.headers.items())
         full_mdn = headers_str + "\n\n" + raw_resp
 

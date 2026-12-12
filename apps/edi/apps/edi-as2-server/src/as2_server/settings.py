@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import typing
 from functools import lru_cache
 
@@ -7,7 +9,7 @@ from edi.config.models import (
     EdiDataPlaneSqsSettings,
 )
 from identity import PlatformIdentitySettings
-from pydantic import Field
+from pydantic import Field, model_validator
 from secret_store import PlatformSecretStoreSettings
 from seedwork.infra.config import load_settings_safely
 from storage import PlatformStorageSettings
@@ -32,6 +34,19 @@ class As2ServerSettings(CommonSettings):
         validation_alias="AS2_BASE_DOMAIN",
         description="Wildcard base domain for Host-routed tenant AS2 ingress (e.g., as2.soopa.io)",
     )
+
+    @model_validator(mode="after")
+    def _enforce_non_dev_as2_base_domain(self) -> As2ServerSettings:
+        if self.env != "development":
+            normalized = self.as2_base_domain.strip().lower()
+            if "://" in normalized:
+                normalized = normalized.split("://", 1)[1]
+            normalized = normalized.split("/", 1)[0].split(":", 1)[0].rstrip(".")
+            if normalized == "localhost" or normalized.endswith(".localhost"):
+                raise ValueError(
+                    "AS2_BASE_DOMAIN cannot be a localhost domain outside development."
+                )
+        return self
 
 
 @lru_cache

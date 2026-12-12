@@ -11,6 +11,7 @@ from typing import Protocol
 from seedwork.domain.types import JsonDict, JsonValue
 
 from edi.domain.enums import EdiTraceEventType
+from edi.domain.exceptions import EdiErrorCode
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.enums import MessageStatus
 
@@ -24,6 +25,21 @@ TRANSFORMED_OR_LATER_STATUSES: frozenset[str] = frozenset(
         MessageStatus.PENDING_DELIVERY.value,
         MessageStatus.DELIVERED.value,
         MessageStatus.SUCCESS.value,
+    }
+)
+INGEST_FAILURE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        EdiErrorCode.ROUTE_NOT_FOUND.value,
+        EdiErrorCode.ROUTE_NOT_ACTIVE.value,
+        EdiErrorCode.INVALID_PAYLOAD.value,
+        EdiErrorCode.AS2_PARSE_FAILED.value,
+        EdiErrorCode.AS2_INVALID_HOST_HEADER.value,
+        EdiErrorCode.AS2_DECRYPTION_FAILED.value,
+        EdiErrorCode.AS2_AUTHENTICATION_FAILED.value,
+        EdiErrorCode.AS2_INTEGRITY_FAILED.value,
+        EdiErrorCode.AS2_INSUFFICIENT_SECURITY.value,
+        EdiErrorCode.AS2_TENANT_NOT_FOUND.value,
+        EdiErrorCode.AS2_AMBIGUOUS_ROUTE.value,
     }
 )
 
@@ -44,8 +60,14 @@ class TransactionOverallStatus(StrEnum):
     """Coarse-grained operational status of a unified EDI transaction."""
 
     DELIVERED = "DELIVERED"
+    COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     IN_PROGRESS = "IN_PROGRESS"
+
+
+SUCCEEDED_OVERALL_STATUSES: frozenset[TransactionOverallStatus] = frozenset(
+    {TransactionOverallStatus.DELIVERED, TransactionOverallStatus.COMPLETED}
+)
 
 
 class TransactionStageState(StrEnum):
@@ -132,17 +154,15 @@ def summarize_json_status(jsons: Sequence[StageDiagnosticRecord]) -> str | None:
     """Derive a rolled-up status string across a trace's EdiJson records."""
     if not jsons:
         return None
-    if any(
+    statuses = [
         (j.status.value if isinstance(j.status, StrEnum) else str(j.status or "")).upper()
-        in FAILED_STATUSES
         for j in jsons
-    ):
+    ]
+    if any(status in FAILED_STATUSES for status in statuses):
         return MessageStatus.FAILED.value
-    if all(
-        (j.status.value if isinstance(j.status, StrEnum) else str(j.status or "")).upper()
-        in DELIVERED_STATUSES
-        for j in jsons
-    ):
+    if all(status == MessageStatus.SUCCESS.value for status in statuses):
+        return MessageStatus.SUCCESS.value
+    if all(status in DELIVERED_STATUSES for status in statuses):
         return MessageStatus.DELIVERED.value
     first_status = jsons[0].status
     if first_status is None:
@@ -215,6 +235,7 @@ def derive_trace_diagnostics(
         msg_status=msg_status,
         json_status=json_status,
         gw_status=gw_status,
+        msg_error_code=effective_msg.error_code if effective_msg else None,
     )
     if pipeline.overall_status != TransactionOverallStatus.FAILED:
         return TransactionTraceDiagnostics(pipeline=pipeline)
@@ -300,8 +321,23 @@ def _derive_outbound_stages(
 
 
 def _derive_inbound_stages(
-    msg_norm: str | None, json_norm: str | None, gw_norm: str | None
+    msg_norm: str | None,
+    json_norm: str | None,
+    gw_norm: str | None,
+    msg_error_code_norm: str | None = None,
 ) -> tuple[TransactionStageState, TransactionStageState, TransactionStageState]:
+    is_ingest_failed = (
+        msg_norm in FAILED_STATUSES
+        and json_norm is None
+        and msg_error_code_norm in INGEST_FAILURE_ERROR_CODES
+    )
+    if is_ingest_failed:
+        return (
+            TransactionStageState.FAILED,
+            TransactionStageState.SKIPPED,
+            TransactionStageState.SKIPPED,
+        )
+
     ingest = (
         TransactionStageState.COMPLETED
         if (msg_norm is not None or json_norm is not None)
@@ -332,16 +368,20 @@ def derive_transaction_pipeline_state(
     msg_status: str | None,
     json_status: str | None,
     gw_status: str | None,
+    msg_error_code: str | None = None,
 ) -> TransactionPipelineState:
     """Derive 3-stage pipeline progress and overall status from stage ledger records."""
     msg_norm = msg_status.upper() if msg_status else None
     json_norm = json_status.upper() if json_status else None
     gw_norm = gw_status.upper() if gw_status else None
+    msg_error_code_norm = msg_error_code.upper() if msg_error_code else None
 
     if direction.upper() == EdiDirection.OUTBOUND.value:
         ingest, transform, delivery = _derive_outbound_stages(msg_norm, json_norm)
     else:
-        ingest, transform, delivery = _derive_inbound_stages(msg_norm, json_norm, gw_norm)
+        ingest, transform, delivery = _derive_inbound_stages(
+            msg_norm, json_norm, gw_norm, msg_error_code_norm
+        )
 
     stage_pairs = (
         (TransactionStageName.INGEST, ingest),
@@ -358,11 +398,20 @@ def derive_transaction_pipeline_state(
                 failed_stage=stage_name,
             )
 
-    overall = (
-        TransactionOverallStatus.DELIVERED
-        if delivery == TransactionStageState.COMPLETED
-        else TransactionOverallStatus.IN_PROGRESS
+    is_inbound = direction.upper() != EdiDirection.OUTBOUND.value
+    completed_without_delivery = (
+        is_inbound
+        and json_norm == MessageStatus.SUCCESS.value
+        and (gw_norm is None or gw_norm not in DELIVERED_STATUSES)
     )
+    if delivery == TransactionStageState.COMPLETED:
+        overall = (
+            TransactionOverallStatus.COMPLETED
+            if completed_without_delivery
+            else TransactionOverallStatus.DELIVERED
+        )
+    else:
+        overall = TransactionOverallStatus.IN_PROGRESS
     return TransactionPipelineState(
         ingest=ingest,
         transform=transform,
@@ -438,6 +487,8 @@ _TERMINAL_EVENT_TYPES: frozenset[str] = frozenset(
         EdiTraceEventType.DELIVERY_SUCCESSFUL.value,
         EdiTraceEventType.DELIVERY_FAILED.value,
         EdiTraceEventType.TRANSFORMATION_FAILED.value,
+        EdiTraceEventType.ACK_RECONCILED.value,
+        EdiTraceEventType.ACK_STORED_UNMATCHED.value,
     }
 )
 
@@ -517,7 +568,7 @@ def compute_trace_processing_metrics(
     total_duration_ms = _diff_ms(started_at, terminal_at)
 
     delivery_duration_ms: int | None = None
-    if pipeline.failed_stage != TransactionStageName.TRANSFORM:
+    if pipeline.failed_stage not in (TransactionStageName.INGEST, TransactionStageName.TRANSFORM):
         delivery_duration_ms = _diff_ms(transformed_at, terminal_at)
 
     return TraceProcessingMetrics(
@@ -575,6 +626,8 @@ class TransactionPage:
 __all__ = [
     "DELIVERED_STATUSES",
     "FAILED_STATUSES",
+    "INGEST_FAILURE_ERROR_CODES",
+    "SUCCEEDED_OVERALL_STATUSES",
     "EventTimestampRecord",
     "GatewayDiagnosticRecord",
     "SortOrder",

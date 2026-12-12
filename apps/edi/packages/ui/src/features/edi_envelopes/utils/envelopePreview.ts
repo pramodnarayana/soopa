@@ -25,7 +25,7 @@ export const EDIFACT_SYNTAX_IDENTIFIERS = [
 ] as const;
 
 export const EDI_VERSIONS_BY_STANDARD: Record<EdiEnvelopeStandard, readonly string[]> = {
-  X12: ['005010', '004010', '004030', '006020'],
+  X12: ['005010', '004010', '004030', '006020', '003070', '003060', '003050', '003040'],
   EDIFACT: ['D96A', 'D01B', 'D03A', 'D93A'],
 };
 

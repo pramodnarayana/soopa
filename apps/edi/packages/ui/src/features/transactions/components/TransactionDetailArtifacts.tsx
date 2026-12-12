@@ -604,10 +604,14 @@ function AckReceiptsCard({
 }) {
   if (acks.length === 0) return null;
 
+  const uniqueTypes = Array.from(new Set(acks.map((a) => a.type)));
+
   return (
     <Card>
       <CardHeader className="border-b border-border py-3">
-        <CardTitle className="text-sm font-medium">Functional Acknowledgments (X12 997)</CardTitle>
+        <CardTitle className="text-sm font-medium">
+          Functional Acknowledgments{uniqueTypes.length > 0 ? ` (${uniqueTypes.join(' / ')})` : ''}
+        </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4 p-4">
         {acks.map((ack) => {
@@ -621,8 +625,10 @@ function AckReceiptsCard({
                 : null;
           const targetTraceLabel =
             ack.ack_trace_id && ack.ack_trace_id !== currentTraceId
-              ? 'View 997 Trace'
-              : 'View Inbound Trace';
+              ? `View ${ack.type} Trace`
+              : ack.direction === 'INBOUND'
+                ? 'View Outbound Trace'
+                : 'View Inbound Trace';
 
           return (
             <div key={ack.id} className="space-y-3 rounded-md border border-border p-3.5">
@@ -779,21 +785,56 @@ export function DeliveryReceiptsArtifactTab({
   }
 
   // Inbound webhook delivery receipts + inbound AS2 transport metadata
+  const inboundAcks = acks.filter((ack) => ack.direction === 'INBOUND');
+  const isAckTx =
+    msg?.transaction_type === '997' ||
+    msg?.transaction_type === '999' ||
+    msg?.transaction_type === 'CONTRL';
+  const isInboundAckCompletedWithoutWebhook =
+    gateways.length === 0 &&
+    (inboundAcks.length > 0 || (isAckTx && detail.delivery_status === 'COMPLETED'));
+
   return (
     <div className="space-y-4">
       {gateways.length === 0 ? (
-        <Card>
-          <CardContent className="flex flex-col items-center justify-center gap-2 py-12 text-center">
-            <Send aria-hidden="true" className="h-8 w-8 text-muted-foreground/50" />
-            <p className="text-sm font-medium text-foreground">
-              No webhook deliveries recorded yet
-            </p>
-            <p className="max-w-md text-xs text-muted-foreground">
-              Once the inbound EDI document is transformed and matched to an active inbound route,
-              webhook delivery attempts and HTTP responses will appear here.
-            </p>
-          </CardContent>
-        </Card>
+        isInboundAckCompletedWithoutWebhook ? (
+          <Card>
+            <CardContent className="flex flex-col items-center justify-center gap-2 py-10 text-center">
+              {inboundAcks.some((ack) => ack.status === 'FAILED') ? (
+                <AlertCircle aria-hidden="true" className="h-8 w-8 text-destructive" />
+              ) : (
+                <CheckCircle2
+                  aria-hidden="true"
+                  className="h-8 w-8 text-[var(--status-healthy-fg)]"
+                />
+              )}
+              <p className="text-sm font-medium text-foreground">
+                {inboundAcks.length > 0
+                  ? 'Functional acknowledgment stored and reconciled'
+                  : 'Functional acknowledgment stored without matching outbound interchange'}
+              </p>
+              <p className="max-w-md text-xs text-muted-foreground">
+                No webhook delivery route is configured for {msg?.transaction_type ?? 'this ACK'}.
+                {inboundAcks.length > 0
+                  ? ' The acknowledgment has been linked to its original outbound interchange below.'
+                  : ' No outbound interchange matched the acknowledgment control number.'}
+              </p>
+            </CardContent>
+          </Card>
+        ) : (
+          <Card>
+            <CardContent className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+              <Send aria-hidden="true" className="h-8 w-8 text-muted-foreground/50" />
+              <p className="text-sm font-medium text-foreground">
+                No webhook deliveries recorded yet
+              </p>
+              <p className="max-w-md text-xs text-muted-foreground">
+                Once the inbound EDI document is transformed and matched to an active inbound route,
+                webhook delivery attempts and HTTP responses will appear here.
+              </p>
+            </CardContent>
+          </Card>
+        )
       ) : (
         gateways.map((gw, idx) => {
           const isPending = gw.status === 'PENDING' || gw.status === 'PENDING_DELIVERY';

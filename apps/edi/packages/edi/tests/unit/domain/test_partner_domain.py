@@ -57,6 +57,24 @@ def test_build_local_as2_endpoint_urls_test_environment() -> None:
     assert urls.http_url == "http://greatlakes.test.as2.flowwolf.io/inbox"
 
 
+def test_build_local_as2_endpoint_urls_localhost_uses_dev_http_port() -> None:
+    prod_urls = build_local_as2_endpoint_urls("greatlakes", "as2.localhost")
+    assert prod_urls.https_url == "https://greatlakes.as2.localhost/inbox"
+    assert prod_urls.http_url == "http://greatlakes.as2.localhost:8001/inbox"
+
+    test_urls = build_local_as2_endpoint_urls(
+        "chrobinson", "as2.localhost", environment=PartnerEnvironment.TEST
+    )
+    assert test_urls.https_url == "https://chrobinson.test.as2.localhost/inbox"
+    assert test_urls.http_url == "http://chrobinson.test.as2.localhost:8001/inbox"
+
+
+def test_build_local_as2_endpoint_urls_localhost_respects_custom_http_port() -> None:
+    urls = build_local_as2_endpoint_urls("greatlakes", "as2.localhost", local_http_port=9001)
+    assert urls.https_url == "https://greatlakes.as2.localhost/inbox"
+    assert urls.http_url == "http://greatlakes.as2.localhost:9001/inbox"
+
+
 def test_get_local_as2_capabilities_exposes_recommended_crypto_suite() -> None:
     caps = get_local_as2_capabilities()
     assert caps.protocol_version == "AS2 1.2 (RFC 4130)"

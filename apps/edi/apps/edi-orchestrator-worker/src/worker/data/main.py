@@ -22,6 +22,9 @@ from edi.application.use_cases.pipeline.issue_functional_ack_use_case import (
     functional_ack_command_from_transform_event,
 )
 from edi.application.use_cases.pipeline.pipeline_lifecycle_use_case import PipelineLifecycleUseCase
+from edi.application.use_cases.pipeline.reconcile_inbound_functional_ack_use_case import (
+    InboundFunctionalAckReconciler,
+)
 from edi.bootstrap.container import (
     create_edi_dp_filtered_outbox_drain_repo,
     create_edi_tenant_uow_provider,
@@ -82,8 +85,14 @@ def _build_orchestrator_route_registry(
     publisher: OutboxPublisherPort | None,
     ack_generator: FunctionalAckGeneratorPort | None = None,
 ) -> EdiDataPlaneRouteRegistry:
+    ack_reconciler = InboundFunctionalAckReconciler()
+
     def router_factory(uow_fact: UowFactory) -> DeliveryRouterUseCase:
-        return DeliveryRouterUseCase(uow_factory=uow_fact, publisher=publisher)
+        return DeliveryRouterUseCase(
+            uow_factory=uow_fact,
+            publisher=publisher,
+            ack_reconciler=ack_reconciler,
+        )
 
     registry = EdiDataPlaneRouteRegistry()
 

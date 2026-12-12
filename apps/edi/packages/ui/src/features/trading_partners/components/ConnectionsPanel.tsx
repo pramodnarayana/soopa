@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
 import { useToast } from '../../../hooks/use-toast';
+import { useLocalAs2ProfilesQuery } from '../../local_as2_profiles/api/localAs2ProfileHooks';
 import { evaluateCertificateExpiry } from '../../local_as2_profiles/types';
 import {
   useDeleteAs2ConnectionMutation,
@@ -52,6 +53,7 @@ import type {
   TestSftpConnectionResponse,
 } from '../types';
 import { buildUnifiedConnectionRows, type UnifiedConnectionRow } from '../utils/tableHelpers';
+import { TestAs2ConnectionSheet } from './TestAs2ConnectionSheet';
 
 export function ConnectionCertBadge({
   notAfter,
@@ -212,6 +214,7 @@ export function ConnectionsPanel({
 }: ConnectionsPanelProps) {
   const { toast } = useToast();
   const { data: partners = [], isLoading, error, refetch } = useTradingPartnersQuery();
+  const { data: localProfiles = [] } = useLocalAs2ProfilesQuery();
   const deleteAs2 = useDeleteAs2ConnectionMutation();
   const testAs2 = useTestAs2ConnectionMutation();
   const deleteSftp = useDeleteSftpConnectionMutation();
@@ -230,9 +233,18 @@ export function ConnectionsPanel({
   const [as2TestResults, setAs2TestResults] = useState<Record<string, TestAs2ConnectionResponse>>(
     {},
   );
+  const [as2TestTarget, setAs2TestTarget] = useState<As2Connection | null>(null);
   const [sftpTestResults, setSftpTestResults] = useState<
     Record<string, TestSftpConnectionResponse>
   >({});
+
+  const as2TestLocalId = useMemo(
+    () =>
+      as2TestTarget
+        ? localProfiles.find((profile) => profile.id === as2TestTarget.local_profile_id)?.as2_id
+        : undefined,
+    [as2TestTarget, localProfiles],
+  );
   const [deleteTarget, setDeleteTarget] = useState<{
     kind: 'AS2' | 'SFTP';
     id: string;
@@ -302,35 +314,25 @@ export function ConnectionsPanel({
     searchQuery.trim().length > 0;
 
   const handleTestAs2 = useCallback(
-    async (conn: As2Connection) => {
+    async (connectionId: string, customPayload?: string): Promise<TestAs2ConnectionResponse> => {
       setTestingIds((prev) => {
         const next = new Set(prev);
-        next.add(conn.id);
+        next.add(connectionId);
         return next;
       });
       try {
-        const res = await testAs2.mutateAsync(conn.id);
-        setAs2TestResults((prev) => ({ ...prev, [conn.id]: res }));
-        toast({
-          title: res.success ? 'AS2 ping succeeded' : 'AS2 ping failed',
-          description: res.success ? (res.mdn_disposition ?? undefined) : (res.reason ?? undefined),
-          variant: res.success ? 'success' : 'destructive',
-        });
-      } catch (err) {
-        toast({
-          title: 'AS2 test failed',
-          description: err instanceof Error ? err.message : String(err),
-          variant: 'destructive',
-        });
+        const res = await testAs2.mutateAsync({ connectionId, customPayload });
+        setAs2TestResults((prev) => ({ ...prev, [connectionId]: res }));
+        return res;
       } finally {
         setTestingIds((prev) => {
           const next = new Set(prev);
-          next.delete(conn.id);
+          next.delete(connectionId);
           return next;
         });
       }
     },
-    [testAs2, toast],
+    [testAs2],
   );
 
   const handleTestSftp = useCallback(
@@ -493,11 +495,13 @@ export function ConnectionsPanel({
                 size="sm"
                 className="h-7 px-2.5 text-xs"
                 disabled={isTesting}
-                onClick={() =>
-                  void (item.kind === 'AS2'
-                    ? handleTestAs2(item.connection)
-                    : handleTestSftp(item.connection))
-                }
+                onClick={() => {
+                  if (item.kind === 'AS2') {
+                    setAs2TestTarget(item.connection);
+                  } else {
+                    void handleTestSftp(item.connection);
+                  }
+                }}
               >
                 {isTesting ? (
                   <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />
@@ -552,7 +556,6 @@ export function ConnectionsPanel({
     [
       deleteAs2.isPending,
       deleteSftp.isPending,
-      handleTestAs2,
       handleTestSftp,
       onEditConnection,
       onRotateRemoteCert,
@@ -561,32 +564,18 @@ export function ConnectionsPanel({
   );
 
   const testBanners: { id: string; name: string; success: boolean; detail: string }[] = partner
-    ? [
-        ...partner.as2_connections.flatMap((c) => {
-          const r = as2TestResults[c.id];
-          if (!r) return [];
-          return [
-            {
-              id: c.id,
-              name: c.name,
-              success: r.success,
-              detail: r.success ? (r.mdn_disposition ?? 'MDN processed') : (r.reason ?? 'Failed'),
-            },
-          ];
-        }),
-        ...partner.sftp_connections.flatMap((c) => {
-          const r = sftpTestResults[c.id];
-          if (!r) return [];
-          return [
-            {
-              id: c.id,
-              name: c.name,
-              success: r.success,
-              detail: r.success ? (r.message ?? 'Connected') : (r.reason ?? 'Failed'),
-            },
-          ];
-        }),
-      ]
+    ? partner.sftp_connections.flatMap((c) => {
+        const r = sftpTestResults[c.id];
+        if (!r) return [];
+        return [
+          {
+            id: c.id,
+            name: c.name,
+            success: r.success,
+            detail: r.success ? (r.message ?? 'Connected') : (r.reason ?? 'Failed'),
+          },
+        ];
+      })
     : [];
 
   return (
@@ -708,6 +697,18 @@ export function ConnectionsPanel({
         noMatchesTitle="No matching connections"
         onRowClick={onEditConnection ? (r) => onEditConnection(r.id) : undefined}
         getRowClassName={(r) => (!r.active ? 'opacity-75' : undefined)}
+      />
+
+      <TestAs2ConnectionSheet
+        connection={as2TestTarget}
+        localAs2Id={as2TestLocalId}
+        open={as2TestTarget !== null}
+        isPending={as2TestTarget !== null && testingIds.has(as2TestTarget.id)}
+        initialResult={as2TestTarget ? (as2TestResults[as2TestTarget.id] ?? null) : null}
+        onOpenChange={(open) => {
+          if (!open) setAs2TestTarget(null);
+        }}
+        onSendTest={handleTestAs2}
       />
 
       <ConfirmActionDialog

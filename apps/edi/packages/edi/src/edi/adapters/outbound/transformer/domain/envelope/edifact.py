@@ -39,14 +39,14 @@ class EdifactEnvelopeBuilder(BaseEnvelopeBuilder):
         is_test = edi_headers.usage_indicator == "T"
 
         unb: JsonDict = {
-            "S001.01": syntax_id,
-            "S001.02": syntax_version,
-            "S002.01": unb_sender_id,
-            "S002.02": edi_headers.interchange_sender_qualifier or "14",
-            "S003.01": unb_receiver_id,
-            "S003.02": edi_headers.interchange_receiver_qualifier or "14",
-            "S004.01": now.strftime("%y%m%d"),
-            "S004.02": now.strftime("%H%M"),
+            "S001.0001": syntax_id,
+            "S001.0002": syntax_version,
+            "S002.0004": unb_sender_id,
+            "S002.0007": edi_headers.interchange_sender_qualifier or "14",
+            "S003.0010": unb_receiver_id,
+            "S003.0007": edi_headers.interchange_receiver_qualifier or "14",
+            "S004.0017": now.strftime("%y%m%d"),
+            "S004.0019": now.strftime("%H%M"),
             "0020": unb05,
         }
         if is_test:
@@ -64,13 +64,11 @@ class EdifactEnvelopeBuilder(BaseEnvelopeBuilder):
             new_txn: JsonDict = {}
             if "UNH" not in txn:
                 new_txn["UNH"] = {
-                    "UNH01": f"{i:04d}",
-                    "UNH02": {
-                        "UNH02.01": transaction_type,
-                        "UNH02.02": release_version,
-                        "UNH02.03": release_number,
-                        "UNH02.04": "UN",
-                    },
+                    "0062": f"{i:04d}",
+                    "S009.0065": transaction_type,
+                    "S009.0052": release_version,
+                    "S009.0054": release_number,
+                    "S009.0051": "UN",
                 }
 
             for k, v in txn.items():
@@ -80,10 +78,14 @@ class EdifactEnvelopeBuilder(BaseEnvelopeBuilder):
             if "UNT" not in new_txn:
                 segment_count = ASTUtils.count_segments(new_txn) + 1
                 unh = new_txn.get("UNH")
-                unt02 = unh.get("UNH01", f"{i:04d}") if isinstance(unh, dict) else f"{i:04d}"
+                unt02 = (
+                    (unh.get("0062") or unh.get("UNH01") or f"{i:04d}")
+                    if isinstance(unh, dict)
+                    else f"{i:04d}"
+                )
                 new_txn["UNT"] = {
-                    "UNT01": str(segment_count),
-                    "UNT02": unt02,
+                    "0074": str(segment_count),
+                    "0062": str(unt02),
                 }
 
             processed_transactions.append(new_txn)
@@ -103,8 +105,8 @@ class EdifactEnvelopeBuilder(BaseEnvelopeBuilder):
         )
 
         unz_segment: JsonDict = {
-            "UNZ01": str(len(processed_transactions)),
-            "UNZ02": unb05,
+            "0036": str(len(processed_transactions)),
+            "0020": unb05,
         }
 
         return {

@@ -13,6 +13,8 @@ import {
 export const STATUS_BADGE_CLASSES: Readonly<Record<TransactionOverallStatus, string>> = {
   DELIVERED:
     'border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] text-[var(--status-healthy-fg)]',
+  COMPLETED:
+    'border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] text-[var(--status-healthy-fg)]',
   FAILED:
     'border-[var(--status-critical-border)] bg-[var(--status-critical-bg)] text-[var(--status-critical-fg)]',
   IN_PROGRESS:
@@ -21,12 +23,14 @@ export const STATUS_BADGE_CLASSES: Readonly<Record<TransactionOverallStatus, str
 
 export const STATUS_DOT_CLASSES: Readonly<Record<TransactionOverallStatus, string>> = {
   DELIVERED: 'bg-[var(--status-healthy-fg)]',
+  COMPLETED: 'bg-[var(--status-healthy-fg)]',
   FAILED: 'bg-[var(--status-critical-fg)]',
   IN_PROGRESS: 'bg-[var(--status-warning-fg)]',
 };
 
 export const STATUS_ICON_CLASSES: Readonly<Record<TransactionOverallStatus, string>> = {
   DELIVERED: 'text-[var(--status-healthy-fg)]',
+  COMPLETED: 'text-[var(--status-healthy-fg)]',
   FAILED: 'text-[var(--status-critical-fg)]',
   IN_PROGRESS: 'text-[var(--status-warning-fg)]',
 };
@@ -40,10 +44,11 @@ export function OverallStatusIcon({
 }) {
   switch (status) {
     case 'DELIVERED':
+    case 'COMPLETED':
       return (
         <CheckCircle2
           aria-hidden="true"
-          className={`${className} ${STATUS_ICON_CLASSES.DELIVERED}`}
+          className={`${className} ${STATUS_ICON_CLASSES[status]}`}
         />
       );
     case 'FAILED':
@@ -63,6 +68,7 @@ export function OverallStatusIcon({
 export const TRANSACTION_STATUS_TONES: Readonly<Record<TransactionOverallStatus, StatusToneValue>> =
   {
     DELIVERED: StatusTone.HEALTHY,
+    COMPLETED: StatusTone.HEALTHY,
     FAILED: StatusTone.CRITICAL,
     IN_PROGRESS: StatusTone.WARNING,
   };

@@ -8,6 +8,7 @@ export const TRANSACTION_DIRECTION_OPTIONS: readonly FacetedFilterOption[] = [
 
 export const TRANSACTION_STATUS_OPTIONS: readonly FacetedFilterOption[] = [
   { value: 'DELIVERED', label: 'Delivered' },
+  { value: 'COMPLETED', label: 'Completed' },
   { value: 'FAILED', label: 'Failed' },
   { value: 'IN_PROGRESS', label: 'In Progress' },
 ];
@@ -24,9 +25,11 @@ export const EDI_DOC_TYPE_LABELS: Readonly<Record<string, string>> = {
   '945': 'Warehouse Shipping Advice',
   '990': 'Response to Load Tender',
   '997': 'Functional Acknowledgment',
+  '999': 'Implementation Acknowledgment',
   ORDERS: 'EDIFACT Orders',
   INVOIC: 'EDIFACT Invoice',
   DESADV: 'EDIFACT Despatch Advice',
+  CONTRL: 'EDIFACT Control Acknowledgment',
 };
 
 export const TRANSACTION_DOC_TYPE_OPTIONS: readonly FacetedFilterOption[] = Object.entries(
@@ -49,6 +52,7 @@ export const TIME_RANGE_PRESETS: readonly {
 
 export const OVERALL_STATUS_LABELS: Readonly<Record<TransactionOverallStatus, string>> = {
   DELIVERED: 'Delivered',
+  COMPLETED: 'Completed',
   FAILED: 'Failed',
   IN_PROGRESS: 'In Progress',
 };

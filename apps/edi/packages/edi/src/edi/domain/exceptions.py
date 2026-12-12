@@ -364,6 +364,30 @@ class RouteNotFoundEdiError(EdiRoutingError):
             details={"route_id": route_id, "direction": direction},
         )
 
+    @classmethod
+    def for_isa_pair(
+        cls,
+        *,
+        isa_sender: str,
+        isa_receiver: str,
+        as2_from: str | None = None,
+        as2_to: str | None = None,
+        message_id: str | None = None,
+    ) -> RouteNotFoundEdiError:
+        details: JsonDict = {"isa_sender": isa_sender, "isa_receiver": isa_receiver}
+        if as2_from is not None:
+            details["as2_from"] = as2_from
+        if as2_to is not None:
+            details["as2_to"] = as2_to
+        if message_id is not None:
+            details["message_id"] = message_id
+        return cls(
+            message=(
+                f"No active inbound route found for ISA pair '{isa_sender}' -> '{isa_receiver}'."
+            ),
+            details=details,
+        )
+
 
 @dataclass(frozen=True, kw_only=True)
 class EnvelopeNotFoundEdiError(EdiRoutingError):
