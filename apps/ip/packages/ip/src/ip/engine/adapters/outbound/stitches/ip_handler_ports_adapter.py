@@ -974,7 +974,8 @@ def _resolve_transport_override(
     conn_id: str | None,
     default_fn: Callable[[], _PortT],
 ) -> _PortT:
-    if override is not None and conn_id is None:
+    _ = conn_id
+    if override is not None:
         return override(scope)
     return default_fn()
 

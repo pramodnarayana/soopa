@@ -50,10 +50,20 @@ def test_domain_migration_modules_claim_every_tenant_table_uniquely() -> None:
 _SHARD_POLLED_NO_FORCE_TABLES: frozenset[str] = frozenset(
     {
         "ip_outbox",
+        "ip_processed_events",
+        "ip_trace_events",
         "workflow_runs",
-        "workflow_steps",
+        "workflow_step_runs",
+        "workflow_active_leases",
+        "workflow_step_attempts",
+        "workflow_payloads",
+        "workflow_idempotency_keys",
         "workflow_matches",
-        "workflow_queue",
+        "workflow_match_conditions",
+        "workflow_queue_items",
+        "workflow_paused_queue_items",
+        "workflow_concurrency_slots",
+        "workflow_rate_limit_buckets",
     }
 )
 

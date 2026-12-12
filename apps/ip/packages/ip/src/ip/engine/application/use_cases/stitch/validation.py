@@ -236,7 +236,7 @@ async def resolve_and_validate_trigger_in_uow(
         return Result.ok(
             ResolvedTriggerSpec(
                 source_connection_entity_id=matched.id,
-                source_canonical_type=source_canonical_type,
+                source_canonical_type=None,
                 canonical_event_type=event_type,
                 idempotency_key_field=route.idempotency_key_field,
                 concurrency_key_field=route.concurrency_key_field,

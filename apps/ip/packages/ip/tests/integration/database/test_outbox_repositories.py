@@ -572,7 +572,9 @@ async def test_ip_worker_modules_manage_background_task_lifecycles(
     )
     await dp_jobs_module.start()
     try:
-        assert len(dp_jobs_module.get_background_tasks()) == 2
+        tasks = dp_jobs_module.get_background_tasks()
+        assert len(tasks) == 3
+        assert any(t.get_name() == "ip-scheduled-sync-poller" for t in tasks)
     finally:
         await dp_jobs_module.stop()
 

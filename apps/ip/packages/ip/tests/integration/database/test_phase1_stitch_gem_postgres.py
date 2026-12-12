@@ -57,6 +57,7 @@ from ip.engine.application.use_cases.stitch.update_stitch_use_case import (
 )
 from ip.engine.bootstrap.container import (
     create_ip_control_plane_uow,
+    create_ip_handler_and_blueprint_registries,
     create_ip_workflow_uow,
 )
 from ip.engine.domain.connection.connection import Connection
@@ -633,7 +634,10 @@ async def test_postgres_update_stitch_rejects_cross_tenant_mutation(
     await uow.stitches.save(other_stitch)
     await global_session.flush()
 
-    uc = UpdateStitchUseCase(uow=uow)
+    _, blueprint_registry = create_ip_handler_and_blueprint_registries(
+        definition_registry=InMemoryWorkflowDefinitionRegistry(),
+    )
+    uc = UpdateStitchUseCase(uow=uow, blueprint_registry=blueprint_registry)
     res = await uc.execute(
         UpdateStitchCommand(
             tenant_id=tenant_b,

@@ -109,9 +109,9 @@ async def test_sync_run_repository_persists_lifecycle_events_in_data_plane_outbo
     fetched = await run_repo.get_by_id(run.id, tenant_id)
     assert fetched is not None
     assert fetched.status == SyncRunStatus.SUCCEEDED
-    assert fetched.pages_synced == 1
-    assert fetched.records_synced == 40
-    assert fetched.bytes_synced == 4096
+    assert fetched.pages_count == 1
+    assert fetched.records_count == 40
+    assert fetched.bytes_count == 4096
     assert fetched.end_checkpoint == "2026-10-23T12:00:00Z"
 
     latest_gen = await run_repo.get_latest_generation_id(

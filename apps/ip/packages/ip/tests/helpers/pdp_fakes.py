@@ -27,13 +27,14 @@ from identity.domain.dtos import (
     TenantNodeDTO,
     UserRoleAssignmentDTO,
 )
+from identity.domain.identity_context import IdentityContext
 from identity.ports.outbound.authorization_engine_port import (
     AuthorizationEnginePort,
     AuthzRuntimePort,
 )
 from identity.ports.outbound.tenant_entitlement_port import TenantEntitlementPort
 from identity.ports.outbound.tenant_hierarchy_port import AuthzDirectoryPort
-from ip.engine.domain.authorization import IP_APP_SLUG
+from ip.engine.domain.authorization import IP_APP_SLUG, IP_ROLE_CAPABILITIES
 
 
 @dataclass
@@ -172,3 +173,101 @@ def wire_test_pdp_runtime(
             return await call_next(request)
 
     return principal
+
+
+class _DynamicIdentityDirectory(AuthzDirectoryPort):
+    """Dynamic AuthzDirectoryPort resolving the active IdentityContext role & tenant grants."""
+
+    def __init__(self, active_identity: dict[str, IdentityContext]) -> None:
+        self._active_identity = active_identity
+        self._epoch = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+
+    async def get_principal_snapshot(self, *, user_id: str) -> PrincipalSnapshotDTO | None:
+        ctx = self._active_identity["current"]
+        effective_uid = ctx.subject or user_id
+        memberships = tuple(
+            MembershipDTO(user_id=effective_uid, tenant_id=tid)
+            for tid in sorted(ctx.authorized_tenants)
+        )
+        assignments = tuple(
+            UserRoleAssignmentDTO(
+                tenant_id=tid,
+                user_id=effective_uid,
+                role_id=f"role:{tid}:{role}",
+            )
+            for tid in sorted(ctx.authorized_tenants)
+            for role in ctx.roles
+        )
+        return PrincipalSnapshotDTO(
+            user_id=effective_uid,
+            status=UserStatus.ACTIVE,
+            tokens_valid_after=self._epoch,
+            memberships=memberships,
+            role_assignments=assignments,
+        )
+
+    async def get_tenant_ancestor_chain(self, *, tenant_id: str) -> tuple[TenantNodeDTO, ...]:
+        return (
+            TenantNodeDTO(
+                id=tenant_id,
+                parent_tenant_id=None,
+                hierarchy_path=tenant_id,
+                tier_type=TenantTierType.ORGANIZATION,
+                isolation_mode=TenantIsolationMode.POOLED_REALM,
+                status="active",
+                block_parent_inheritance=False,
+                tokens_valid_after=self._epoch,
+            ),
+        )
+
+    async def get_roles_by_ids(self, *, role_ids: Sequence[str]) -> dict[str, RoleDefinitionDTO]:
+        roles: dict[str, RoleDefinitionDTO] = {}
+        for rid in role_ids:
+            parts = rid.split(":", 2)
+            if len(parts) != 3:
+                continue
+            _, tid, role_name = parts
+            caps = IP_ROLE_CAPABILITIES.get(role_name, frozenset())
+            roles[rid] = RoleDefinitionDTO(
+                id=rid,
+                tenant_id=tid,
+                name=role_name,
+                capabilities=caps,
+            )
+        return roles
+
+
+class _AllTenantsIpEntitled(TenantEntitlementPort):
+    async def get_enabled_app_slugs(self, *, tenant_id: str) -> frozenset[str]:
+        _ = tenant_id
+        return frozenset({IP_APP_SLUG})
+
+
+def wire_dynamic_pdp_runtime(
+    app: FastAPI,
+    active_identity: dict[str, IdentityContext],
+) -> None:
+    """Attaches a real fail-closed Local PDP runtime following `active_identity['current']`."""
+    runtime = StubAuthzRuntime(
+        directory=_DynamicIdentityDirectory(active_identity),
+        entitlements=_AllTenantsIpEntitled(),
+        principal_cache=L1LruPrincipalCache(max_principals=100, ttl_seconds=60.0),
+    )
+    app.state.identity_authz = runtime
+    app.state.db_provider = StubDbProvider()
+
+    @app.middleware("http")
+    async def _attach_dynamic_principal(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        ctx = active_identity["current"]
+        now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+        request.state.principal = PrincipalContext(
+            user_id=ctx.subject,
+            idp_issuer="https://idp.example",
+            idp_subject=ctx.subject,
+            actor_type=ActorType.HUMAN,
+            token_issued_at=now,
+        )
+        return await call_next(request)

@@ -326,7 +326,7 @@ async def test_mapped_delivery_parks_on_wait_for_gem_then_resumes_after_confirm(
         canonical_event_type="CANONICAL_ASSET_READING",
         bindings={"destination": (dest_conn.id,)},
         source_connection_entity_id=source_entity.id,
-        source_canonical_type="CANONICAL_ASSET_READING",
+        source_canonical_type=None,
         mapping_spec_id=mapping_spec.id,
         config={"target_path": "equipment_readings", "write_operation": "UPSERT"},
         idempotency_key_field="reading_id",

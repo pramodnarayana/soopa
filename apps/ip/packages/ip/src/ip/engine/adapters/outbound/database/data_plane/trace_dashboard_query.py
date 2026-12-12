@@ -202,8 +202,8 @@ def _typed_stage_select(
         .distinct(trace_id_col)
         .order_by(
             trace_id_col.asc(),
-            is_failure_expr.desc(),
             event_ts_col.desc(),
+            is_failure_expr.desc(),
         )
         .subquery()
     )
@@ -630,8 +630,8 @@ class SqlAlchemyTraceDashboardQueryRepository(
             .order_by(
                 candidates_cte.c.trace_id.asc(),
                 candidates_cte.c.stage_rank.desc(),
-                candidates_cte.c.is_failure.desc(),
                 candidates_cte.c.event_ts.desc(),
+                candidates_cte.c.is_failure.desc(),
                 candidates_cte.c.status.asc(),
             )
             .cte("ip_dashboard_deduped_traces")

@@ -841,12 +841,15 @@ def deliver_gear2_batch_to_mdm(
             "Missing required non-empty 'correlation_id' or 'batch_id' on batch event."
         )
 
-    batch_dto = NormalizedIntervalBatchRefDTO(
-        correlation_id=correlation_id,
-        source_app=source_conn_id or str(data.get("source_app") or "hes"),
-        batch_uri=batch_uri,
-        topic=topic,
-        valid_count=valid_count,
+    batch_dto = NormalizedIntervalBatchRefDTO.from_dict(
+        {
+            **data,
+            "correlation_id": correlation_id,
+            "source_app": source_conn_id or str(data.get("source_app") or "hes"),
+            "batch_uri": batch_uri or "",
+            "topic": topic,
+            "valid_count": valid_count,
+        }
     )
     return publish_intervals_to_kafka(
         batch_dto,

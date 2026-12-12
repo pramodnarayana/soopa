@@ -45,13 +45,13 @@ from database.testing import TransactionalTestRouter
 from database.types import GlobalSession, TenantSession
 from dependency_injector import providers
 from fastapi import FastAPI, Request
+from helpers.pdp_fakes import wire_dynamic_pdp_runtime
 from httpx import ASGITransport, AsyncClient
 from identity.domain.authorization import StandardRole
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from ip.engine.adapters.inbound.api.dependencies import (
     get_cipher,
     get_ip_global_session,
-    require_flows_write,
     require_tenant_member,
 )
 from ip.engine.adapters.inbound.workers import (
@@ -226,8 +226,8 @@ def _build_test_app(
 
     app.dependency_overrides[get_ip_global_session] = _override_global_session
     app.dependency_overrides[require_tenant_member] = _override_identity
-    app.dependency_overrides[require_flows_write] = _override_identity
     app.dependency_overrides[get_cipher] = lambda: cipher
+    wire_dynamic_pdp_runtime(app, active_identity)
     return app
 
 

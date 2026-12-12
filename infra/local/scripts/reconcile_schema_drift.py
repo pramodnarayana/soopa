@@ -1807,7 +1807,6 @@ async def _reconcile_ip_shard(shard_url: str) -> None:
                 "normalization_ledger",
                 "normalization_rejections",
                 "pending_references",
-                "ip_trace_events",
                 "ip_batch_manifests",
                 "ip_replay_ledger",
                 "ip_stitch_routing_decisions",

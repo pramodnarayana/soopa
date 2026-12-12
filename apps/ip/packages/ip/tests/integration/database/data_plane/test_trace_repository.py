@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import pytest
 from database.types import TenantSession
+from ip.engine.application.use_cases.records.payload_hydrator import WirePayloadHydrator
 from ip.engine.application.use_cases.trace.get_ip_trace_use_case import (
     GetIpTraceUseCase,
 )
@@ -300,14 +301,14 @@ async def test_trace_repository_hydrates_upstream_waterfall_with_ordered_lineage
     )
     await uow.outbound_records.save(out_child)
 
-    # 3. Verify GetIpTraceUseCase.assemble_in_uow hydrates upstream L1, L2, L3 from root_trace_id + S3 payload
+    # 3. Verify GetIpTraceUseCase.assemble_in_uow + WirePayloadHydrator hydrate upstream L1, L2, L3 from root_trace_id + S3 payload
     child_waterfall = await GetIpTraceUseCase.assemble_in_uow(
         uow,
         tenant_id=tenant_id,
         trace_id=child_trace_id,
-        hydrate_payloads=True,
     )
     assert child_waterfall is not None
+    await WirePayloadHydrator(storage).hydrate_trace(child_waterfall)
     assert child_waterfall.trace_id == child_trace_id
     assert child_waterfall.parent_trace_id == root_trace_id
     assert child_waterfall.original_trace_id == root_trace_id
