@@ -1,0 +1,20 @@
+/** Pure EDI transaction & message type display labels (zero UI framework dependencies). */
+export const EDI_DOC_TYPE_LABELS: Readonly<Record<string, string>> = {
+  '204': 'Load Tender',
+  '210': 'Freight Invoice',
+  '214': 'Shipment Status',
+  '810': 'Invoice',
+  '850': 'Purchase Order',
+  '855': 'PO Acknowledgment',
+  '856': 'Advance Ship Notice',
+  '940': 'Warehouse Shipping Order',
+  '945': 'Warehouse Shipping Advice',
+  '990': 'Response to Load Tender',
+  '997': 'Functional Acknowledgment',
+  '999': 'Implementation Acknowledgment',
+  APERAK: 'EDIFACT Application Error and Acknowledgment',
+  ORDERS: 'EDIFACT Orders',
+  INVOIC: 'EDIFACT Invoice',
+  DESADV: 'EDIFACT Despatch Advice',
+  CONTRL: 'EDIFACT Control Acknowledgment',
+};
