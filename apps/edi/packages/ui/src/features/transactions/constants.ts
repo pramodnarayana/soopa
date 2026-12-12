@@ -1,5 +1,8 @@
 import type { FacetedFilterOption } from '@soopa/ui/components/ui/data-table-faceted-filter';
+import { EDI_DOC_TYPE_LABELS } from '../edi_document/constants';
 import type { TimeRangePreset, TransactionOverallStatus } from './types';
+
+export { EDI_DOC_TYPE_LABELS };
 
 export const TRANSACTION_DIRECTION_OPTIONS: readonly FacetedFilterOption[] = [
   { value: 'INBOUND', label: 'Inbound' },
@@ -12,25 +15,6 @@ export const TRANSACTION_STATUS_OPTIONS: readonly FacetedFilterOption[] = [
   { value: 'FAILED', label: 'Failed' },
   { value: 'IN_PROGRESS', label: 'In Progress' },
 ];
-
-export const EDI_DOC_TYPE_LABELS: Readonly<Record<string, string>> = {
-  '204': 'Load Tender',
-  '210': 'Freight Invoice',
-  '214': 'Shipment Status',
-  '810': 'Invoice',
-  '850': 'Purchase Order',
-  '855': 'PO Acknowledgment',
-  '856': 'Advance Ship Notice',
-  '940': 'Warehouse Shipping Order',
-  '945': 'Warehouse Shipping Advice',
-  '990': 'Response to Load Tender',
-  '997': 'Functional Acknowledgment',
-  '999': 'Implementation Acknowledgment',
-  ORDERS: 'EDIFACT Orders',
-  INVOIC: 'EDIFACT Invoice',
-  DESADV: 'EDIFACT Despatch Advice',
-  CONTRL: 'EDIFACT Control Acknowledgment',
-};
 
 export const TRANSACTION_DOC_TYPE_OPTIONS: readonly FacetedFilterOption[] = Object.entries(
   EDI_DOC_TYPE_LABELS,

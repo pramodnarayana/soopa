@@ -1,24 +1,31 @@
 import json
-import os
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import TypedDict
+
+
+class SegmentDefinition(TypedDict):
+    info: str
+    elements: list[str]
 
 
 def build_dictionary() -> None:
-    xml_path = "libs/edi_grammar/src/edi_grammar/x12/5011/X12.Segment"
+    """Builds the canonical X12 JSON dictionary from local XML grammar definitions."""
+    repo_root = Path(__file__).resolve().parents[3]
+    xml_path = repo_root / "apps/edi/packages/edi/src/edi/core/grammar/x12/5011/X12.Segment"
     # Note: 5011 is currently the base definition for X12, so we save it as x12.json
-    output_path = "apps/edi/packages/ui/public/edidescription/x12.json"
+    output_path = repo_root / "apps/edi/packages/ui/src/features/edi_document/dictionaries/x12.json"
 
-    if not os.path.exists(xml_path):
-        return
+    if not xml_path.is_file():
+        raise FileNotFoundError(f"X12 segment grammar file not found: {xml_path}")
 
-    # Safe: Build script parsing trusted static local files, no XML attacks possible
+    # Safe: build script parsing trusted static local files only
     tree = ET.parse(xml_path)  # noqa: S314
     root = tree.getroot()
 
-    elements_dict = {}
-    segments_dict = {}
+    elements_dict: dict[str, str] = {}
+    segments_dict: dict[str, SegmentDefinition] = {}
 
-    # Parse Elements
     elements_node = root.find("Elements")
     if elements_node is not None:
         for data_node in elements_node.findall("Data"):
@@ -27,12 +34,11 @@ def build_dictionary() -> None:
             if name and info:
                 elements_dict[name] = info
 
-    # Parse Segments using iter to find all Segment elements regardless of depth
     for segment_node in tree.iter("Segment"):
         name = segment_node.get("name")
         info = segment_node.get("info")
 
-        elements_list = []
+        elements_list: list[str] = []
         for data_node in segment_node.findall("Data"):
             ref = data_node.get("ref")
             if ref:
@@ -41,10 +47,10 @@ def build_dictionary() -> None:
         if name and info:
             segments_dict[name] = {"info": info, "elements": elements_list}
 
-    output = {"segments": segments_dict, "elements": elements_dict}
+    output: dict[str, object] = {"segments": segments_dict, "elements": elements_dict}
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    with open(output_path, "w") as f:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as f:
         json.dump(output, f, indent=2)
 
 

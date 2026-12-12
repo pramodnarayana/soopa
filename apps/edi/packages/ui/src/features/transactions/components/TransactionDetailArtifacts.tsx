@@ -23,11 +23,12 @@ import {
   Server,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { CodeViewer } from '../../../components/ui/code-viewer';
 import { EdiEditorPane } from '../../../components/ui/edi-editor-pane';
 import { useToast } from '../../../hooks/use-toast';
-import { EdiHumanReadableViewer } from '../../../routes/tenant/-components/EdiHumanReadableViewer';
+import { EdiDocumentViewer } from '../../edi_document/EdiDocumentViewer';
+import type { EdiDocumentMetadataHint } from '../../edi_document/types';
 import type { AckReceiptItem, EdiJsonDetail, TransactionDetailResponse } from '../types';
 import {
   downloadTextFile,
@@ -102,6 +103,18 @@ export function SummaryArtifactTab({
   const jsons = detail.edi_json;
   const activeDoc = jsons[selectedDocIndex] ?? jsons[0] ?? null;
   const metadataEntries = extractPublicBusinessMetadata(activeDoc?.business_metadata);
+  const viewerStandard = activeDoc?.standard ?? detail.edi_message?.format_standard ?? null;
+  const viewerVersion = detail.edi_message?.envelope_version ?? null;
+  const viewerTransactionType =
+    activeDoc?.transaction_type ?? detail.edi_message?.transaction_type ?? null;
+  const viewerMetadata = useMemo<EdiDocumentMetadataHint>(
+    () => ({
+      standard: viewerStandard,
+      version: viewerVersion,
+      transactionType: viewerTransactionType,
+    }),
+    [viewerStandard, viewerVersion, viewerTransactionType],
+  );
 
   if (!activeDoc) {
     return (
@@ -199,8 +212,12 @@ export function SummaryArtifactTab({
         </CardHeader>
         <CardContent className="p-0">
           {activeDoc.payload ? (
-            <div className="max-h-[600px] overflow-y-auto">
-              <EdiHumanReadableViewer data={activeDoc.payload} validationErrors={[]} />
+            <div className="max-h-[70vh] overflow-y-auto p-4">
+              <EdiDocumentViewer
+                data={activeDoc.payload}
+                validationErrors={[]}
+                metadata={viewerMetadata}
+              />
             </div>
           ) : (
             <div className="py-10 text-center text-xs text-muted-foreground">

@@ -10,13 +10,14 @@ import {
 import { useMutation } from '@tanstack/react-query';
 import { createRoute } from '@tanstack/react-router';
 import { AlertTriangle, CheckCircle, Copy, FileCode, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { CodeViewer } from '../../components/ui/code-viewer';
 import { EdiEditorPane } from '../../components/ui/edi-editor-pane';
 import { useUcpNetwork } from '../../contexts/UcpNetworkContext';
+import { EdiDocumentViewer } from '../../features/edi_document/EdiDocumentViewer';
+import type { EdiDocumentMetadataHint } from '../../features/edi_document/types';
 import { useToast } from '../../hooks/use-toast';
 import { Route as appRoute } from '../tenant';
-import { EdiHumanReadableViewer } from './-components/EdiHumanReadableViewer';
 import {
   type EdiToolInputFormat,
   type EdiToolOutputFormat,
@@ -90,8 +91,7 @@ function extractMetaValidationErrors(metaField: unknown, fallback: string[]): st
 
 function parseHumanReadableAst(
   inputFormat: EdiToolInputFormat,
-  inputPayload: string,
-  outputResult: string,
+  sourceData: string,
   validationErrors: string[],
 ):
   | { readonly kind: 'empty' }
@@ -101,7 +101,6 @@ function parseHumanReadableAst(
       readonly ast: HumanReadableAst;
       readonly errors: string[];
     } {
-  const sourceData = inputFormat === 'JSON' ? inputPayload : outputResult;
   if (!sourceData.trim()) {
     return { kind: 'empty' };
   }
@@ -154,13 +153,19 @@ function EdiHumanReadableContainer({
   inputPayload,
   outputResult,
   validationErrors,
+  metadata,
 }: {
   readonly inputFormat: EdiToolInputFormat;
   readonly inputPayload: string;
   readonly outputResult: string;
   readonly validationErrors: string[];
+  readonly metadata?: EdiDocumentMetadataHint;
 }) {
-  const resolved = parseHumanReadableAst(inputFormat, inputPayload, outputResult, validationErrors);
+  const activeJsonSource = inputFormat === 'JSON' ? inputPayload : outputResult;
+  const resolved = useMemo(
+    () => parseHumanReadableAst(inputFormat, activeJsonSource, validationErrors),
+    [inputFormat, activeJsonSource, validationErrors],
+  );
 
   if (resolved.kind === 'empty') {
     return <div className="p-4 text-sm text-muted-foreground">No data to display.</div>;
@@ -174,7 +179,15 @@ function EdiHumanReadableContainer({
     );
   }
 
-  return <EdiHumanReadableViewer data={resolved.ast} validationErrors={resolved.errors} />;
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <EdiDocumentViewer
+        data={resolved.ast}
+        validationErrors={resolved.errors}
+        metadata={metadata}
+      />
+    </div>
+  );
 }
 
 function EdiCodeViewer({
@@ -223,6 +236,7 @@ function EdiOutputViewer({
   outputResult,
   apiPayload,
   validationErrors,
+  metadata,
 }: {
   readonly outputFormat: EdiToolOutputFormat;
   readonly inputFormat: EdiToolInputFormat;
@@ -230,6 +244,7 @@ function EdiOutputViewer({
   readonly outputResult: string;
   readonly apiPayload: string;
   readonly validationErrors: string[];
+  readonly metadata?: EdiDocumentMetadataHint;
 }) {
   if (outputFormat === 'Human Readable') {
     return (
@@ -238,6 +253,7 @@ function EdiOutputViewer({
         inputPayload={inputPayload}
         outputResult={outputResult}
         validationErrors={validationErrors}
+        metadata={metadata}
       />
     );
   }
@@ -407,6 +423,14 @@ export function EdiToolPage() {
     detectedStandard,
     detectedVersion,
     detectedTransactionType,
+  );
+  const viewerMetadata = useMemo<EdiDocumentMetadataHint>(
+    () => ({
+      standard: detectedStandard,
+      version: detectedVersion,
+      transactionType: detectedTransactionType,
+    }),
+    [detectedStandard, detectedVersion, detectedTransactionType],
   );
   const copyTarget = resolveCopyableOutput(outputFormat, outputResult, apiPayload);
 
@@ -619,6 +643,7 @@ export function EdiToolPage() {
               outputResult={outputResult}
               apiPayload={apiPayload}
               validationErrors={validationErrors}
+              metadata={viewerMetadata}
             />
           </div>
         </div>
