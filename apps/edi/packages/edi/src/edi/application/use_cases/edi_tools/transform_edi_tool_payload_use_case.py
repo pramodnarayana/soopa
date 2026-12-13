@@ -10,9 +10,14 @@ from typing import cast
 
 import structlog
 from seedwork.domain.exceptions import Result
-from seedwork.domain.types import JsonValue
+from seedwork.domain.types import JsonDict, JsonValue
 
 from edi.core.pipeline.transaction_type_resolver import TransactionTypeResolver
+from edi.domain.canonical import (
+    CanonicalMappedDocument,
+    CanonicalMapperRegistry,
+    build_default_canonical_registry,
+)
 from edi.domain.exceptions import (
     EdiError,
     EdiTransformationError,
@@ -22,7 +27,10 @@ from edi.domain.exceptions import (
 )
 from edi.domain.transaction.edi_tool_payload import (
     NormalizedAstInput,
+    NormalizedBusinessJsonInput,
+    NormalizedTransactionsInput,
     apply_version_to_ast,
+    build_business_api_payload,
     detect_edi_standard_from_raw,
     extract_edi_tool_metadata,
     normalize_json_to_edi_input,
@@ -57,6 +65,9 @@ class TransformEdiToolResult:
     detected_version: str | None = None
     detected_transaction_type: str | None = None
     api_payload: str | None = None
+    business_json: str | None = None
+    business_api_payload: str | None = None
+    normalized_edi_json: str | None = None
 
 
 def _build_structured_error(
@@ -70,11 +81,31 @@ def _build_structured_error(
     return json.dumps(payload, indent=2)
 
 
+def _missing_transaction_type_result(
+    standard: EdiStandard, detail: str
+) -> Result[tuple[JsonDict, str, str | None], TransformEdiToolResult]:
+    logger.error("edi_tool.missing_transaction_type", standard=standard.value)
+    return Result.fail(
+        TransformEdiToolResult(
+            result=None,
+            valid=False,
+            error=_build_structured_error("fatal_validation_failed", errors=[detail]),
+            detected_standard=standard.value.upper(),
+        )
+    )
+
+
 class TransformEdiToolPayloadUseCase:
     """Executes EDI<->JSON validation and Postman API Payload generation via EdiAstCodecPort."""
 
-    def __init__(self, codec: EdiAstCodecPort) -> None:
+    def __init__(
+        self,
+        codec: EdiAstCodecPort,
+        *,
+        canonical_registry: CanonicalMapperRegistry | None = None,
+    ) -> None:
         self._codec = codec
+        self._canonical_registry = canonical_registry or build_default_canonical_registry()
 
     async def execute(
         self, command: TransformEdiToolCommand
@@ -169,6 +200,51 @@ class TransformEdiToolPayloadUseCase:
                 result_length=len(result_str),
             )
 
+        business_json_str: str | None = None
+        business_api_payload_str: str | None = None
+        if extracted.transaction_type and extracted.transactions:
+            mapped_docs: list[JsonDict] = []
+            for tx_node in extracted.transactions:
+                map_res = self._canonical_registry.map_to_business_json(
+                    effective_standard,
+                    extracted.transaction_type,
+                    tx_node,
+                    standard_version=extracted.version,
+                )
+                if map_res.is_err:
+                    map_err = map_res.unwrap_err()
+                    logger.error(
+                        "edi_tool.business_json_projection_failed",
+                        standard=effective_standard.value,
+                        transaction_type=extracted.transaction_type,
+                        error_code=map_err.code.value,
+                        reason=map_err.message,
+                    )
+                    mapped_docs = []
+                    break
+                outcome = map_res.unwrap()
+                if not isinstance(outcome, CanonicalMappedDocument):
+                    logger.info(
+                        "edi_tool.business_json_projection_unsupported",
+                        standard=effective_standard.value,
+                        transaction_type=extracted.transaction_type,
+                    )
+                    mapped_docs = []
+                    break
+                mapped_docs.append(outcome.payload)
+            if mapped_docs:
+                business_val = cast(
+                    "JsonValue", mapped_docs[0] if len(mapped_docs) == 1 else mapped_docs
+                )
+                business_json_str = json.dumps(business_val, indent=2)
+                business_api_payload_str = json.dumps(
+                    build_business_api_payload(
+                        mapped_docs,
+                        transaction_type=extracted.transaction_type,
+                    ),
+                    indent=2,
+                )
+
         return Result.ok(
             TransformEdiToolResult(
                 result=result_str,
@@ -178,8 +254,102 @@ class TransformEdiToolPayloadUseCase:
                 detected_version=extracted.version,
                 detected_transaction_type=extracted.transaction_type,
                 api_payload=api_payload_str,
+                business_json=business_json_str,
+                business_api_payload=business_api_payload_str,
             )
         )
+
+    def _prepare_ast_for_json_input(
+        self,
+        normalized: NormalizedAstInput | NormalizedTransactionsInput | NormalizedBusinessJsonInput,
+        command: TransformEdiToolCommand,
+    ) -> Result[tuple[JsonDict, str, str | None], TransformEdiToolResult]:
+        if isinstance(normalized, NormalizedAstInput):
+            ast_dict = normalized.ast_dict
+            if command.version and command.version.strip():
+                ast_dict = apply_version_to_ast(
+                    ast_dict,
+                    standard=normalized.standard,
+                    version=command.version,
+                )
+            target_version = extract_edi_tool_metadata(ast_dict).version or resolve_default_version(
+                normalized.standard, command.version
+            )
+            return Result.ok((ast_dict, target_version, normalized.transaction_type))
+
+        if isinstance(normalized, NormalizedBusinessJsonInput):
+            return self._prepare_ast_from_business_json(normalized, command)
+
+        tx_type = normalized.transaction_type or TransactionTypeResolver.resolve(
+            explicit_type=command.transaction_type,
+            payload=cast("JsonValue", normalized.transactions),
+        )
+        if not tx_type:
+            return _missing_transaction_type_result(
+                normalized.standard,
+                "Missing transaction_type for inner transaction payload (e.g., '204', '850', 'ORDERS').",
+            )
+        target_version = resolve_default_version(normalized.standard, command.version)
+        ast_dict = self._codec.build_envelope_ast(
+            normalized.transactions,
+            standard=normalized.standard,
+            transaction_type=tx_type,
+            version=target_version,
+        )
+        return Result.ok((ast_dict, target_version, tx_type))
+
+    def _prepare_ast_from_business_json(
+        self,
+        normalized: NormalizedBusinessJsonInput,
+        command: TransformEdiToolCommand,
+    ) -> Result[tuple[JsonDict, str, str | None], TransformEdiToolResult]:
+        bots_txns: list[JsonDict] = []
+        resolved_biz_tx: str | None = normalized.transaction_type
+        for biz_doc in normalized.documents:
+            bots_res = self._canonical_registry.to_bots_ast(biz_doc)
+            if bots_res.is_err:
+                err = bots_res.unwrap_err()
+                logger.error(
+                    "edi_tool.canonical_validation_failed",
+                    standard=normalized.standard.value,
+                    error_code=err.code.value,
+                    reason=err.message,
+                )
+                return Result.fail(
+                    TransformEdiToolResult(
+                        result=None,
+                        valid=False,
+                        error=_build_structured_error(
+                            "fatal_validation_failed",
+                            errors=[err.message],
+                        ),
+                        detected_standard=normalized.standard.value.upper(),
+                        detected_transaction_type=resolved_biz_tx,
+                    )
+                )
+            bots_txns.append(bots_res.unwrap())
+            if not resolved_biz_tx:
+                resolved_biz_tx = self._canonical_registry.resolve_transaction_type(biz_doc)
+
+        tx_type = resolved_biz_tx or TransactionTypeResolver.resolve(
+            explicit_type=command.transaction_type,
+            payload=normalized.documents[0],
+            canonical_registry=self._canonical_registry,
+        )
+        if not tx_type:
+            return _missing_transaction_type_result(
+                normalized.standard,
+                "Missing transaction_type for canonical Business JSON payload.",
+            )
+        target_version = resolve_default_version(normalized.standard, command.version)
+        ast_payload: JsonDict | list[JsonDict] = bots_txns[0] if len(bots_txns) == 1 else bots_txns
+        ast_dict = self._codec.build_envelope_ast(
+            ast_payload,
+            standard=normalized.standard,
+            transaction_type=tx_type,
+            version=target_version,
+        )
+        return Result.ok((ast_dict, target_version, tx_type))
 
     async def _json_to_edi(
         self, command: TransformEdiToolCommand
@@ -201,54 +371,29 @@ class TransformEdiToolPayloadUseCase:
                 )
             )
 
-        if isinstance(normalized, NormalizedAstInput):
-            ast_dict = normalized.ast_dict
-            if command.version and command.version.strip():
-                ast_dict = apply_version_to_ast(
-                    ast_dict,
-                    standard=normalized.standard,
-                    version=command.version,
-                )
-            target_version = extract_edi_tool_metadata(ast_dict).version or resolve_default_version(
-                normalized.standard, command.version
-            )
-            tx_type = normalized.transaction_type
-        else:
-            tx_type = normalized.transaction_type or TransactionTypeResolver.resolve(
-                explicit_type=command.transaction_type,
-                payload=cast("JsonValue", normalized.transactions),
-            )
-            if not tx_type:
-                logger.error(
-                    "edi_tool.missing_transaction_type",
-                    standard=normalized.standard.value,
-                )
-                return Result.ok(
-                    TransformEdiToolResult(
-                        result=None,
-                        valid=False,
-                        error=_build_structured_error(
-                            "fatal_validation_failed",
-                            errors=[
-                                "Missing transaction_type for inner transaction payload (e.g., '204', '850', 'ORDERS')."
-                            ],
-                        ),
-                        detected_standard=normalized.standard.value.upper(),
-                    )
-                )
-            target_version = resolve_default_version(normalized.standard, command.version)
-            ast_dict = self._codec.build_envelope_ast(
-                normalized.transactions,
-                standard=normalized.standard,
-                transaction_type=tx_type,
-                version=target_version,
-            )
+        prep_res = self._prepare_ast_for_json_input(normalized, command)
+        if prep_res.is_err:
+            return Result.ok(prep_res.unwrap_err())
+        ast_dict, target_version, tx_type = prep_res.unwrap()
 
         edi_str, errors = await asyncio.to_thread(
             self._codec.serialize_to_edi, ast_dict, standard=normalized.standard
         )
         fatal_errors = [e for e in errors if not e.startswith("[W")]
         detected_std_label = normalized.standard.value.upper()
+        normalized_edi_json_str = json.dumps(
+            {
+                "meta": {
+                    "valid": not fatal_errors,
+                    "validation_errors": fatal_errors,
+                    "standard": detected_std_label,
+                    "version": target_version,
+                    "transaction_type": tx_type,
+                },
+                "data": ast_dict,
+            },
+            indent=2,
+        )
 
         if fatal_errors:
             return Result.ok(
@@ -259,6 +404,7 @@ class TransformEdiToolPayloadUseCase:
                     detected_standard=detected_std_label,
                     detected_version=target_version,
                     detected_transaction_type=tx_type,
+                    normalized_edi_json=normalized_edi_json_str,
                 )
             )
 
@@ -269,5 +415,6 @@ class TransformEdiToolPayloadUseCase:
                 detected_standard=detected_std_label,
                 detected_version=target_version,
                 detected_transaction_type=tx_type,
+                normalized_edi_json=normalized_edi_json_str,
             )
         )

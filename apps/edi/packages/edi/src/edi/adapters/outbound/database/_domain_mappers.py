@@ -11,7 +11,7 @@ from edi.adapters.outbound.database._content_rule_hydration import hydrate_conte
 from edi.domain.enums import FunctionalAckMode
 from edi.domain.partner.enums import TradingPartnerStatus
 from edi.domain.partner.trading_partner import TradingPartner
-from edi.domain.routing.enums import EdiConnectionType, ProcessingMode
+from edi.domain.routing.enums import EdiConnectionType, ProcessingMode, WebhookPayloadFormat
 from edi.domain.routing.inbound_route import InboundRoute
 
 
@@ -81,6 +81,8 @@ class InboundRouteRecordProtocol(Protocol):
     def connection_type(self) -> str | None: ...
     @property
     def functional_ack_mode(self) -> str | None: ...
+    @property
+    def webhook_payload_format(self) -> str | None: ...
 
 
 def map_trading_partner_record(
@@ -137,6 +139,11 @@ def map_inbound_route_record(record: InboundRouteRecordProtocol) -> InboundRoute
         else None,
         functional_ack_mode=(
             FunctionalAckMode(record.functional_ack_mode) if record.functional_ack_mode else None
+        ),
+        webhook_payload_format=(
+            WebhookPayloadFormat(record.webhook_payload_format)
+            if record.webhook_payload_format
+            else WebhookPayloadFormat.EDI_JSON
         ),
     )
 

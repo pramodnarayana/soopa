@@ -33,8 +33,10 @@ from edi.bootstrap.publisher_factory import (
 from edi.core.pipeline.delivery.as2 import As2DeliveryStrategy
 from edi.core.pipeline.delivery.sftp import SftpDeliveryStrategy
 from edi.core.pipeline.delivery.webhook import WebhookDeliveryStrategy
+from edi.core.pipeline.delivery.webhook_payload_selector import WebhookPayloadSelector
 from edi.domain.enums import EDI_CONFIG_APP_ID, EdiTraceEventType
 from edi.domain.exceptions import InvalidMessageError
+from edi.domain.routing.enums import WebhookPayloadFormat
 from edi.domain.transaction.enums import PipelineEventType
 from edi.ports.outbound.as2_delivery_port import AS2DeliveryPort
 from edi.ports.outbound.crypto_service_port import CryptoServicePort
@@ -98,10 +100,13 @@ def _build_delivery_route_registry(
 ) -> EdiDataPlaneRouteRegistry:
     registry = EdiDataPlaneRouteRegistry()
     resolved_crypto = crypto_service or SmimeCryptoService()
+    payload_selector = WebhookPayloadSelector()
 
     def use_case_factory(uow_fact: UowFactory) -> ExecuteDeliveryUseCase:
         strategies = {
-            "webhook_id": WebhookDeliveryStrategy(uow_fact, http_delivery, vault),
+            "webhook_id": WebhookDeliveryStrategy(
+                uow_fact, http_delivery, vault, payload_selector=payload_selector
+            ),
             "sftp_connection_id": SftpDeliveryStrategy(
                 uow_fact, sftp_delivery, vault, field_encryption
             ),
@@ -120,6 +125,17 @@ def _build_delivery_route_registry(
                 f"Tenant ID mismatch: event tenant_id {e.tenant_id} != payload tenant_id {payload_tenant_id}"
             )
 
+        raw_payload_format = e.payload.get("webhook_payload_format")
+        if raw_payload_format is None or not str(raw_payload_format).strip():
+            payload_format = WebhookPayloadFormat.EDI_JSON
+        else:
+            try:
+                payload_format = WebhookPayloadFormat(str(raw_payload_format).strip().upper())
+            except ValueError as exc:
+                raise InvalidMessageError(
+                    f"Invalid webhook_payload_format '{raw_payload_format}' in EXECUTE_DELIVERY_COMMAND"
+                ) from exc
+
         command = ExecuteDeliveryCommand(
             trace_id=_require_str_field(e.payload, "trace_id", "EXECUTE_DELIVERY_COMMAND"),
             tenant_id=e.tenant_id,
@@ -130,6 +146,7 @@ def _build_delivery_route_registry(
             connection_type=_require_str_field(
                 e.payload, "connection_type", "EXECUTE_DELIVERY_COMMAND"
             ),
+            webhook_payload_format=payload_format,
         )
 
         outcome = await use_case_factory(uow_fact).execute(
@@ -417,6 +434,6 @@ async def main(stop_event: asyncio.Event | None = None) -> None:
 
 
 if __name__ == "__main__":
-    service_name, _ = _create_delivery_worker_from_argv(sys.argv[1:])
+    service_name, module = _create_delivery_worker_from_argv(sys.argv[1:])
     ObservabilityProvider.auto_configure_from_env(service_name)
-    run_worker_app(lambda: _create_delivery_worker_from_argv(sys.argv[1:])[1])
+    run_worker_app(lambda: module)

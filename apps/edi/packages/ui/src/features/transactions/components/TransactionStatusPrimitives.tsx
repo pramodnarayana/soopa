@@ -1,6 +1,21 @@
-import { ReplayBadge, StatusBadge, StatusTone, type StatusToneValue } from '@soopa/ui';
+import {
+  ReplayBadge,
+  StatusBadge,
+  StatusTone,
+  type StatusToneValue,
+  useClipboardCopy,
+} from '@soopa/ui';
 import { Badge } from '@soopa/ui/components/ui/badge';
-import { AlertCircle, ArrowDownLeft, ArrowUpRight, CheckCircle2, Clock } from 'lucide-react';
+import { Button } from '@soopa/ui/components/ui/button';
+import {
+  AlertCircle,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+} from 'lucide-react';
 import { OVERALL_STATUS_LABELS } from '../constants';
 import type { TransactionOverallStatus, TransactionStageState, TransactionSummary } from '../types';
 import {
@@ -190,12 +205,41 @@ export function MiniPipelineProgress({
   );
 }
 
+export function CopyTraceIdButton({ traceId }: { readonly traceId: string }) {
+  const { copied, copyText } = useClipboardCopy(1_500);
+
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      title={copied ? `Copied ${traceId}` : `Copy trace ID (${traceId})`}
+      aria-label={copied ? `Copied trace ID ${traceId}` : `Copy trace ID ${traceId}`}
+      className="h-6 w-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+      onClick={(e) => {
+        e.stopPropagation();
+        void copyText(traceId);
+      }}
+    >
+      {copied ? (
+        <Check aria-hidden="true" className="h-3.5 w-3.5 text-[var(--status-healthy-fg)]" />
+      ) : (
+        <Copy aria-hidden="true" className="h-3.5 w-3.5" />
+      )}
+    </Button>
+  );
+}
+
 export function TransactionDocumentCell({ tx }: { readonly tx: TransactionSummary }) {
   const docLabel = getTransactionDocLabel(tx.transaction_type);
-  const primaryRef =
-    tx.business_reference ??
-    (tx.interchange_control_no ? `#${tx.interchange_control_no}` : null) ??
-    tx.trace_id.slice(0, 14);
+  const standardLabel = tx.format_standard ? tx.format_standard.toUpperCase() : null;
+  const fileLabel = tx.file_name?.trim() || null;
+  const primaryTitle = tx.business_reference ?? fileLabel ?? docLabel ?? 'EDI Transmission';
+  const subtitleParts = [
+    docLabel && primaryTitle !== docLabel ? docLabel : null,
+    standardLabel,
+  ].filter((part): part is string => Boolean(part));
+  const subtitle = subtitleParts.join(' · ');
 
   return (
     <div className="flex min-w-0 items-center gap-2.5">
@@ -207,8 +251,8 @@ export function TransactionDocumentCell({ tx }: { readonly tx: TransactionSummar
       </span>
       <div className="min-w-0">
         <div className="flex items-center gap-1.5">
-          <p className="truncate font-medium text-foreground" title={primaryRef}>
-            {primaryRef}
+          <p className="truncate font-medium text-foreground" title={primaryTitle}>
+            {primaryTitle}
           </p>
           {tx.document_count > 1 ? (
             <Badge
@@ -219,28 +263,19 @@ export function TransactionDocumentCell({ tx }: { readonly tx: TransactionSummar
             </Badge>
           ) : null}
         </div>
-        <p className="truncate font-mono text-[11px] text-muted-foreground" title={tx.trace_id}>
-          {tx.trace_id}
-        </p>
+        {subtitle ? (
+          <p className="truncate text-[11px] text-muted-foreground" title={subtitle}>
+            {subtitle}
+          </p>
+        ) : null}
       </div>
     </div>
   );
 }
 
 export function TransactionPartnerCell({ tx }: { readonly tx: TransactionSummary }) {
-  const partnerDisplay =
-    tx.trading_partner_name ??
-    (tx.sender_id && tx.receiver_id ? `${tx.sender_id} → ${tx.receiver_id}` : null) ??
-    tx.sender_id ??
-    'Unassigned Partner';
-  const accountSub = tx.account_name
-    ? tx.account_id
-      ? `${tx.account_name} · ${tx.account_id}`
-      : tx.account_name
-    : (tx.account_id ??
-      (tx.trading_partner_name && tx.sender_id && tx.receiver_id
-        ? `${tx.sender_id} → ${tx.receiver_id}`
-        : null));
+  const partnerDisplay = tx.trading_partner_name ?? 'Unassigned Partner';
+  const accountSub = tx.account_name ?? tx.account_id ?? null;
 
   return (
     <div className="min-w-0">

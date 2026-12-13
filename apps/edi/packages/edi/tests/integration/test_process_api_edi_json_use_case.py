@@ -19,6 +19,8 @@ from edi.application.use_cases.process_api_edi_json_use_case import (
 )
 from edi.bootstrap.container import create_edi_data_plane_uow
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
+from edi.domain.exceptions import EdiErrorCode
+from edi.domain.transaction.enums import OutboundPayloadFormat
 from edi.testing.fakes.pipeline_fakes import FakeOutboxPublisher, InMemoryStorageAdapter
 
 pytestmark = pytest.mark.integration
@@ -175,7 +177,7 @@ async def test_process_api_edi_json_st_segment(tenant_session):
 
 
 @pytest.mark.asyncio
-async def test_process_api_edi_json_list_extraction(tenant_session):
+async def test_process_api_edi_json_list_fans_out_rows(tenant_session):
     uow = create_edi_data_plane_uow(tenant_session, InMemoryStorageAdapter())
     svc = ProcessApiEdiJsonUseCase(uow, publisher=FakeOutboxPublisher())
 
@@ -197,18 +199,118 @@ async def test_process_api_edi_json_list_extraction(tenant_session):
     assert trace_id is not None
 
     result = await tenant_session.execute(
-        text("SELECT business_metadata FROM edi_json WHERE trace_id = :trace_id"),
+        text(
+            "SELECT doc_index, business_metadata FROM edi_json WHERE trace_id = :trace_id ORDER BY doc_index"
+        ),
         {"trace_id": trace_id},
     )
-    row = result.fetchone()
-    assert row is not None
-
-    business_metadata = row[0]
-    if isinstance(business_metadata, str):
-        business_metadata = json.loads(business_metadata)
-
-    assert business_metadata == {
-        "po_number": ["123", "456"],
-        "business_reference": ["123", "456"],
+    rows = result.fetchall()
+    assert len(rows) == 2
+    assert rows[0][0] == 0
+    assert rows[1][0] == 1
+    meta_0 = json.loads(rows[0][1]) if isinstance(rows[0][1], str) else rows[0][1]
+    meta_1 = json.loads(rows[1][1]) if isinstance(rows[1][1], str) else rows[1][1]
+    assert meta_0 == {
+        "po_number": "123",
+        "business_reference": "123",
         "_routing": {"trading_partner_id": p_id},
     }
+    assert meta_1 == {
+        "po_number": "456",
+        "business_reference": "456",
+        "_routing": {"trading_partner_id": p_id},
+    }
+
+
+@pytest.mark.asyncio
+async def test_process_api_business_json_rejects_invalid_schema(tenant_session) -> None:
+    uow = create_edi_data_plane_uow(tenant_session, InMemoryStorageAdapter())
+    svc = ProcessApiEdiJsonUseCase(uow, publisher=FakeOutboxPublisher())
+
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    await _seed_account(tenant_session, tenant_id=tenant_id, account_id="saia")
+
+    invalid_res = await svc.process_api_edi_json(
+        ProcessApiEdiJsonCommand(
+            tenant_id=tenant_id,
+            account_id="saia",
+            payload={"schema_version": "1.0", "document_type": "load_tender"},
+        )
+    )
+    assert invalid_res.is_err
+    assert invalid_res.unwrap_err().code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
+
+
+@pytest.mark.asyncio
+async def test_process_api_business_json_persists_batch(tenant_session) -> None:
+    uow = create_edi_data_plane_uow(tenant_session, InMemoryStorageAdapter())
+    svc = ProcessApiEdiJsonUseCase(uow, publisher=FakeOutboxPublisher())
+
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    await _seed_account(tenant_session, tenant_id=tenant_id, account_id="saia")
+
+    valid_doc_0 = {
+        "schema_version": "1.0",
+        "document_type": "load_tender",
+        "standard": "x12",
+        "transaction_type": "204",
+        "shipment_id": "SHIP-PG-0",
+        "stops": [{"sequence": 1, "stop_type": "Load"}],
+    }
+    valid_doc_1 = {**valid_doc_0, "shipment_id": "SHIP-PG-1"}
+    ok_res = await svc.process_api_edi_json(
+        ProcessApiEdiJsonCommand(
+            tenant_id=tenant_id,
+            account_id="saia",
+            payload=[valid_doc_0, valid_doc_1],
+            idempotency_key="idem-biz-pg-1",
+        )
+    )
+    assert ok_res.is_ok
+    trace_id = ok_res.unwrap()
+
+    biz_rows = (
+        await tenant_session.execute(
+            text(
+                "SELECT doc_index, document_type, transaction_type FROM business_json "
+                "WHERE trace_id = :trace_id ORDER BY doc_index"
+            ),
+            {"trace_id": trace_id},
+        )
+    ).fetchall()
+    assert [(r[0], r[1], r[2]) for r in biz_rows] == [
+        (0, "load_tender", "204"),
+        (1, "load_tender", "204"),
+    ]
+
+    edi_rows = (
+        await tenant_session.execute(
+            text("SELECT id FROM edi_json WHERE trace_id = :trace_id"),
+            {"trace_id": trace_id},
+        )
+    ).fetchall()
+    assert edi_rows == []
+
+    replay_res = await svc.process_api_edi_json(
+        ProcessApiEdiJsonCommand(
+            tenant_id=tenant_id,
+            account_id="saia",
+            payload=[valid_doc_0, valid_doc_1],
+            idempotency_key="idem-biz-pg-1",
+        )
+    )
+    assert replay_res.is_ok
+    assert replay_res.unwrap() == trace_id
+
+    outbox_row = (
+        await tenant_session.execute(
+            text(
+                "SELECT payload FROM outbox WHERE event_type = 'TRANSFORMATION_REQUESTED' "
+                "AND payload->>'trace_id' = :trace_id"
+            ),
+            {"trace_id": trace_id},
+        )
+    ).fetchone()
+    assert outbox_row is not None
+    ob_payload = json.loads(outbox_row[0]) if isinstance(outbox_row[0], str) else outbox_row[0]
+    assert ob_payload["source_format"] == OutboundPayloadFormat.BUSINESS_JSON.value

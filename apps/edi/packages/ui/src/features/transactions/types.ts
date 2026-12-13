@@ -102,6 +102,7 @@ export const TransactionSummarySchema = z.object({
   sender_id: z.string().nullable().default(null),
   receiver_id: z.string().nullable().default(null),
   interchange_control_no: z.string().nullable().default(null),
+  file_name: z.string().nullable().default(null),
   http_status_code: z.number().int().nullable().default(null),
   error_code: z.string().nullable().default(null),
   status_message: z.string().nullable().default(null),
@@ -183,10 +184,14 @@ export const EdiMessageDetailSchema = z.object({
 
 export type EdiMessageDetail = z.infer<typeof EdiMessageDetailSchema>;
 
+export const ModifyPayloadFormatSchema = z.enum(['RAW_EDI', 'EDI_JSON', 'BUSINESS_JSON']);
+export type ModifyPayloadFormat = z.infer<typeof ModifyPayloadFormatSchema>;
+
 export const EdiJsonDetailSchema = z.object({
   id: z.string(),
   trace_id: z.string(),
   direction: z.string().nullable().default(null),
+  doc_index: z.number().int().optional(),
   status: z.string().nullable().default(null),
   status_message: z.string().nullable().optional(),
   error_code: z.string().nullable().optional(),
@@ -210,6 +215,37 @@ export const EdiJsonDetailSchema = z.object({
 });
 
 export type EdiJsonDetail = z.infer<typeof EdiJsonDetailSchema>;
+
+export const BusinessJsonDetailSchema = z.object({
+  id: z.string(),
+  trace_id: z.string(),
+  direction: z.string().nullable().default(null),
+  doc_index: z.number().int().default(0),
+  document_type: z.string().nullable().default(null),
+  schema_version: z.string().nullable().default(null),
+  status: z.string().nullable().default(null),
+  status_message: z.string().nullable().optional(),
+  error_code: z.string().nullable().optional(),
+  error_details: JsonRecordSchema.nullable().optional(),
+  trading_partner_id: z.string().nullable().optional(),
+  partner_account_id: z.string().nullable().optional(),
+  account_id: z.string().nullable().optional(),
+  account_name: z.string().nullable().optional(),
+  business_metadata: JsonRecordSchema.nullable().default(null),
+  transaction_type: z.string().nullable().default(null),
+  standard: z.string().nullable().optional(),
+  payload: z
+    .union([JsonRecordSchema, z.array(z.unknown())])
+    .nullable()
+    .default(null),
+  created_at: z.string(),
+  updated_at: z.string(),
+  replay_count: z.number().int().default(0),
+  parent_trace_id: z.string().nullable().default(null),
+  original_trace_id: z.string().nullable().default(null),
+});
+
+export type BusinessJsonDetail = z.infer<typeof BusinessJsonDetailSchema>;
 
 export const ApiGatewayDetailSchema = z.object({
   id: z.string(),
@@ -271,6 +307,7 @@ export type AckReceiptItem = z.infer<typeof AckReceiptItemSchema>;
 export const TransactionDetailResponseSchema = z.object({
   edi_message: EdiMessageDetailSchema.nullable().default(null),
   edi_json: z.array(EdiJsonDetailSchema).default([]),
+  business_json: z.array(BusinessJsonDetailSchema).default([]),
   api_gateway: z.array(ApiGatewayDetailSchema).default([]),
   trace_events: z.array(TraceEventItemSchema).optional().default([]),
   ack_receipts: z.array(AckReceiptItemSchema).optional(),

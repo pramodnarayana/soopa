@@ -166,6 +166,10 @@ class InboundRoute(TenantBase, TenantAwareMixin, InboundRouteMixin, TimestampMix
             "functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
             name="chk_inbound_routes_ack_mode",
         ),
+        CheckConstraint(
+            "webhook_payload_format IN ('EDI_JSON', 'BUSINESS_JSON')",
+            name="chk_inbound_routes_webhook_payload_format",
+        ),
     )
 
 
@@ -276,6 +280,9 @@ class EdiMessage(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, Times
         String(128), primary_key=True, default=lambda: generate_id("edi_msg")
     )
     direction: Mapped[str] = mapped_column(String(50), nullable=False)  # INBOUND, OUTBOUND
+    doc_index: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     connection_type: Mapped[str | None] = mapped_column(String(50), nullable=True)  # AS2, SFTP, FTP
 
     sender_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -334,6 +341,9 @@ class EdiJson(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, Timestam
         String(128), primary_key=True, default=lambda: generate_id(DomainIdPrefix.EDI_JSON.value)
     )
     direction: Mapped[str] = mapped_column(String(50), nullable=False)  # INBOUND, OUTBOUND
+    doc_index: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
 
     trading_partner_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     partner_account_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
@@ -355,9 +365,75 @@ class EdiJson(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, Timestam
 
     __table_args__ = (
         Index("ix_edi_json_business_metadata", "business_metadata", postgresql_using="gin"),
+        Index("ix_edi_json_trace_doc", "trace_id", "doc_index"),
+        Index("ix_edi_json_created_at", "created_at"),
+        Index(
+            "uq_edi_json_tenant_trace_dir_doc",
+            "tenant_id",
+            "trace_id",
+            "direction",
+            "doc_index",
+            unique=True,
+        ),
         CheckConstraint(
             "(payload IS NOT NULL OR storage_uri IS NOT NULL)",
             name="chk_edi_json_data_or_uri",
+        ),
+    )
+
+
+class BusinessJson(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, TimestampMixin):
+    """Canonical Business JSON Data Plane table (`1 row = 1 business document`)."""
+
+    __tablename__ = "business_json"
+
+    id: Mapped[str] = mapped_column(
+        String(128),
+        primary_key=True,
+        default=lambda: generate_id(DomainIdPrefix.BUSINESS_JSON.value),
+    )
+    direction: Mapped[str] = mapped_column(String(50), nullable=False)  # INBOUND, OUTBOUND
+    doc_index: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+
+    trading_partner_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    partner_account_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    account_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    account_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    transaction_type: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    standard: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    document_type: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    schema_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="1.0", server_default="1.0"
+    )
+
+    business_metadata: Mapped[dict[str, JsonValue] | None] = mapped_column(JSONB, nullable=True)
+    payload: Mapped[dict[str, JsonValue] | None] = mapped_column(JSONB, nullable=True)
+    storage_uri: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+
+    status: Mapped[str] = mapped_column(
+        String(50), nullable=False, default=MessageStatus.TRANSFORMED
+    )
+    status_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    error_details: Mapped[dict[str, JsonValue] | None] = mapped_column(JSONB, nullable=True)
+
+    __table_args__ = (
+        Index("ix_business_json_business_metadata", "business_metadata", postgresql_using="gin"),
+        Index("ix_business_json_trace_doc", "trace_id", "doc_index"),
+        Index("ix_business_json_created_at", "created_at"),
+        Index(
+            "uq_business_json_tenant_trace_dir_doc",
+            "tenant_id",
+            "trace_id",
+            "direction",
+            "doc_index",
+            unique=True,
+        ),
+        CheckConstraint(
+            "(payload IS NOT NULL OR storage_uri IS NOT NULL)",
+            name="chk_business_json_data_or_uri",
         ),
     )
 
@@ -377,6 +453,9 @@ class ApiGateway(TenantBase, TenantAwareMixin, TenantTraceLineageOrmModel, Times
         String(128), primary_key=True, default=lambda: generate_id("edi_api_gw")
     )
     direction: Mapped[str] = mapped_column(String(50), nullable=False)  # INBOUND, OUTBOUND
+    doc_index: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     transaction_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     webhook_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)

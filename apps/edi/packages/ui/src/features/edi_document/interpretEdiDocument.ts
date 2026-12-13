@@ -8,6 +8,7 @@ import {
 import { EDI_DOC_TYPE_LABELS } from './constants';
 import { groupValidationErrors, type ParsedEdiError } from './ediErrors';
 import { buildSegmentNode } from './fieldPairing';
+import { interpretBusinessJsonToModel, isBusinessJsonDocument } from './interpretBusinessJson';
 import { asRecords, asTrimmed, type JsonRecord, unwrapAstRecord } from './jsonHelpers';
 import {
   buildInterchangeOverview,
@@ -380,6 +381,9 @@ export function interpretEdiDocument(
   hint?: EdiDocumentMetadataHint,
 ): InterpretedDocumentModel {
   const astRoot = unwrapAstRecord(data);
+  if (isBusinessJsonDocument(astRoot)) {
+    return interpretBusinessJsonToModel(astRoot, validationErrors, hint);
+  }
   const standard = detectDocumentStandard(astRoot, hint);
   const version = detectDocumentVersion(astRoot, standard, hint);
   const { parsedErrors, errorMap } = groupValidationErrors(validationErrors);
@@ -460,6 +464,7 @@ export function interpretEdiDocument(
   return {
     standard,
     version,
+    hasEdiCodes: true,
     parsedErrors,
     summaries,
     interchanges,

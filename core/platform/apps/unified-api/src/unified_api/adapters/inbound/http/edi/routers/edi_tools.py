@@ -56,4 +56,7 @@ async def transform_payload(
         detected_version=out.detected_version,
         detected_transaction_type=out.detected_transaction_type,
         api_payload=out.api_payload,
+        business_json=out.business_json,
+        business_api_payload=out.business_api_payload,
+        normalized_edi_json=out.normalized_edi_json,
     )

@@ -20,6 +20,7 @@ from edi.application.use_cases.trace._lineage_index import (
 )
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
+from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
@@ -48,6 +49,7 @@ class TraceStageLayer(StrEnum):
 
     EDI_MESSAGE = "EDI_MESSAGE"
     EDI_JSON = "EDI_JSON"
+    BUSINESS_JSON = "BUSINESS_JSON"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -108,24 +110,18 @@ def _resolve_latest_updated_at(
     fallback: datetime | str | None,
     own_msg: EdiMessage | None,
     own_jsons: Sequence[EdiJson],
+    own_business_jsons: Sequence[BusinessJson] = (),
     gateways: Sequence[ApiGatewayReceipt],
     events: Sequence[TraceEventDTO],
 ) -> datetime | str | None:
-    candidates: list[datetime] = []
-    if own_msg and own_msg.updated_at:
-        candidates.append(own_msg.updated_at)
-    for j in own_jsons:
-        if j.updated_at:
-            candidates.append(j.updated_at)
-    for gw in gateways:
-        if gw.updated_at:
-            candidates.append(gw.updated_at)
-    for ev in events:
-        if ev.created_at:
-            candidates.append(ev.created_at)
-    if candidates:
-        return max(candidates)
-    return fallback
+    candidates: list[datetime] = [
+        *([own_msg.updated_at] if own_msg is not None and own_msg.updated_at is not None else []),
+        *(j.updated_at for j in own_jsons if j.updated_at is not None),
+        *(b.updated_at for b in own_business_jsons if b.updated_at is not None),
+        *(gw.updated_at for gw in gateways if gw.updated_at is not None),
+        *(ev.created_at for ev in events if ev.created_at is not None),
+    ]
+    return max(candidates) if candidates else fallback
 
 
 class GetEdiTraceLineageUseCase:
@@ -143,13 +139,23 @@ class GetEdiTraceLineageUseCase:
         json_trace = await self._uow.edi_jsons.get_edi_json(
             query.trace_id, tenant_id=query.tenant_id
         )
+        business_rows = await self._uow.business_jsons.get_by_trace_id(
+            query.trace_id, tenant_id=query.tenant_id
+        )
+        business_trace = business_rows[0] if business_rows else None
 
-        if not msg_trace and not json_trace:
+        if not msg_trace and not json_trace and not business_trace:
             log.info("get_edi_trace_lineage.not_found")
             return []
 
         raw_direction = (
-            msg_trace.direction if msg_trace else (json_trace.direction if json_trace else None)
+            msg_trace.direction
+            if msg_trace
+            else (
+                json_trace.direction
+                if json_trace
+                else (business_trace.direction if business_trace else None)
+            )
         )
         if not raw_direction:
             return []
@@ -162,7 +168,11 @@ class GetEdiTraceLineageUseCase:
             else (
                 json_trace.original_trace_id or json_trace.trace_id
                 if json_trace
-                else query.trace_id
+                else (
+                    business_trace.original_trace_id or business_trace.trace_id
+                    if business_trace
+                    else query.trace_id
+                )
             )
         )
 
@@ -208,8 +218,24 @@ class GetEdiTraceLineageUseCase:
             for j in j_list
         ]
 
+        business_stage_rows: list[TraceStageAttemptRow] = [
+            TraceStageAttemptRow(
+                trace_id=b.trace_id,
+                status=b.status.value if b.status else TraceStatus.UNKNOWN.value,
+                primary_layer=TraceStageLayer.BUSINESS_JSON.value,
+                created_at=b.created_at.isoformat() if b.created_at else None,
+                replay_count=b.replay_count,
+                parent_trace_id=b.parent_trace_id,
+                original_trace_id=b.original_trace_id,
+            )
+            for b_list in lineage_index.business_jsons_by_trace.values()
+            for b in b_list
+        ]
+
         stage_batches = (
-            (msg_rows, json_rows) if direction == EdiDirection.INBOUND else (json_rows, msg_rows)
+            (msg_rows, json_rows, business_stage_rows)
+            if direction == EdiDirection.INBOUND
+            else (business_stage_rows, json_rows, msg_rows)
         )
         raw_items: list[TraceLineageItemDTO] = aggregate_trace_lineage_attempts(
             stage_batches_in_pipeline_order=stage_batches,
@@ -229,9 +255,11 @@ class GetEdiTraceLineageUseCase:
         for item in raw_items:
             own_msg = lineage_index.message_for(item.trace_id)
             own_jsons = lineage_index.jsons_for(item.trace_id)
+            own_business_jsons = lineage_index.business_jsons_for(item.trace_id)
             effective_msg = lineage_index.resolve_upstream_message(
                 own_msg=own_msg,
                 own_jsons=own_jsons,
+                own_business_jsons=own_business_jsons,
                 orig_trace_id=orig_trace_id,
             )
             effective_jsons = (
@@ -240,6 +268,15 @@ class GetEdiTraceLineageUseCase:
                 else lineage_index.resolve_upstream_jsons(
                     own_msg=own_msg,
                     own_jsons=own_jsons,
+                    orig_trace_id=orig_trace_id,
+                )
+            )
+            effective_business_jsons = (
+                own_business_jsons
+                if direction == EdiDirection.INBOUND
+                else lineage_index.resolve_upstream_business_jsons(
+                    own_msg=own_msg,
+                    own_business_jsons=own_business_jsons,
                     orig_trace_id=orig_trace_id,
                 )
             )
@@ -255,12 +292,17 @@ class GetEdiTraceLineageUseCase:
                 gateways=gateways,
                 fallback_msg=effective_msg,
                 fallback_jsons=effective_jsons,
+                business_jsons=own_business_jsons,
+                fallback_business_jsons=effective_business_jsons,
             )
             metrics = compute_trace_processing_metrics(
                 direction=direction.value,
                 pipeline=diagnostics.pipeline,
                 msg=own_msg or effective_msg,
-                jsons=own_jsons or effective_jsons,
+                jsons=own_jsons
+                or effective_jsons
+                or own_business_jsons
+                or effective_business_jsons,
                 gateways=gateways,
                 events=raw_events,
             )
@@ -276,6 +318,7 @@ class GetEdiTraceLineageUseCase:
                         fallback=item.created_at,
                         own_msg=own_msg,
                         own_jsons=own_jsons,
+                        own_business_jsons=own_business_jsons,
                         gateways=gateways,
                         events=event_dtos,
                     ),
@@ -301,7 +344,7 @@ class GetEdiTraceLineageUseCase:
                         replay_count=item.replay_count,
                         direction=direction,
                         has_own_msg=own_msg is not None,
-                        has_own_jsons=bool(own_jsons),
+                        has_own_jsons=bool(own_jsons or own_business_jsons),
                         events=event_dtos,
                     ),
                     events=event_dtos,

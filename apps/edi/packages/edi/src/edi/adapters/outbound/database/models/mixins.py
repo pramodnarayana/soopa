@@ -364,6 +364,12 @@ class InboundRouteMixin(TimestampMixin):
     def functional_ack_mode(cls) -> Mapped[str | None]:
         return mapped_column(String(24), nullable=True, default=None)
 
+    @declared_attr
+    def webhook_payload_format(cls) -> Mapped[str]:
+        return mapped_column(
+            String(32), nullable=False, default="EDI_JSON", server_default="EDI_JSON"
+        )
+
 
 class EdiEnvelopeMixin(TimestampMixin):
     """Shared columns for multi-standard EDI Envelopes (ANSI X12 & EDIFACT)."""

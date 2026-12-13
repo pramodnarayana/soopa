@@ -63,6 +63,7 @@ def event_loop():
     loop.close()
 
 
+_PLATFORM_SHARED_TABLES = frozenset({"outbox", "jobs", "webhooks", "events_processed"})
 _IP_TENANT_TABLES_SYNCED = False
 
 
@@ -77,6 +78,12 @@ async def db_engine():
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS ip;"))
         if not _IP_TENANT_TABLES_SYNCED:
             await conn.run_sync(IpTenantBase.metadata.drop_all)
+            edi_only_tables = [
+                tbl
+                for name, tbl in TenantBase.metadata.tables.items()
+                if name not in _PLATFORM_SHARED_TABLES
+            ]
+            await conn.run_sync(TenantBase.metadata.drop_all, tables=edi_only_tables)
             _IP_TENANT_TABLES_SYNCED = True
         await conn.run_sync(TenantBase.metadata.create_all)
         await conn.run_sync(IpGlobalBase.metadata.create_all)

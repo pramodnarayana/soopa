@@ -12,6 +12,30 @@ export const ProcessingMode = {
 
 export type ProcessingMode = (typeof ProcessingMode)[keyof typeof ProcessingMode];
 
+export const WebhookPayloadFormat = {
+  EDI_JSON: 'EDI_JSON',
+  BUSINESS_JSON: 'BUSINESS_JSON',
+} as const;
+
+export type WebhookPayloadFormat = (typeof WebhookPayloadFormat)[keyof typeof WebhookPayloadFormat];
+
+export const WEBHOOK_PAYLOAD_FORMAT_OPTIONS: readonly {
+  readonly value: WebhookPayloadFormat;
+  readonly shortLabel: string;
+  readonly label: string;
+}[] = [
+  {
+    value: WebhookPayloadFormat.EDI_JSON,
+    shortLabel: 'EDI JSON',
+    label: 'EDI JSON — Standard segment-level Bots JSON',
+  },
+  {
+    value: WebhookPayloadFormat.BUSINESS_JSON,
+    shortLabel: 'Business JSON',
+    label: 'Business JSON — Canonical normalized domain payload',
+  },
+];
+
 export const DestinationType = {
   WEBHOOK: 'WEBHOOK',
   AS2: 'AS2',
@@ -158,6 +182,7 @@ export interface InboundRouteItem extends BaseRouteItem {
   transaction_type?: string | null;
   content_match_rule?: ContentMatchRulePayload | null;
   processing_mode: ProcessingMode;
+  webhook_payload_format?: WebhookPayloadFormat;
   functional_ack_mode?: FunctionalAckMode | null;
 }
 
@@ -177,6 +202,7 @@ export interface CreateInboundRoutePayload {
   transaction_type: string;
   content_match_rule?: ContentMatchRulePayload | null;
   processing_mode: ProcessingMode;
+  webhook_payload_format?: WebhookPayloadFormat;
   webhook_id?: string;
   as2_connection_id?: string;
   sftp_connection_id?: string;
@@ -203,6 +229,7 @@ export interface UpdateInboundRoutePayload {
   transaction_type?: string | null;
   content_match_rule?: ContentMatchRulePayload | null;
   processing_mode?: ProcessingMode;
+  webhook_payload_format?: WebhookPayloadFormat;
   webhook_id?: string | null;
   as2_connection_id?: string | null;
   sftp_connection_id?: string | null;

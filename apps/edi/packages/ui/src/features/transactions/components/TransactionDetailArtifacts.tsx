@@ -28,49 +28,99 @@ import { CodeViewer } from '../../../components/ui/code-viewer';
 import { EdiEditorPane } from '../../../components/ui/edi-editor-pane';
 import { useToast } from '../../../hooks/use-toast';
 import { EdiDocumentViewer } from '../../edi_document/EdiDocumentViewer';
+import { isBusinessJsonDocument } from '../../edi_document/interpretBusinessJson';
 import type { EdiDocumentMetadataHint } from '../../edi_document/types';
-import type { AckReceiptItem, EdiJsonDetail, TransactionDetailResponse } from '../types';
+import type {
+  AckReceiptItem,
+  BusinessJsonDetail,
+  EdiJsonDetail,
+  ModifyPayloadFormat,
+  TransactionDetailResponse,
+} from '../types';
+import { assembleTransactionEnvelopeAst } from '../utils/transactionEnvelopeAst';
 import {
+  type DocumentSlot,
   downloadTextFile,
   extractBusinessReferenceFromMetadata,
   extractPublicBusinessMetadata,
   formatByteSize,
   formatUtcTimestamp,
   getDetailDirection,
-  getTransactionDocLabel,
   type TransactionDetailTab,
 } from '../utils/transactionFormatters';
 
+function buildDocumentSlots(
+  ediJsons: readonly EdiJsonDetail[],
+  businessJsons: readonly BusinessJsonDetail[],
+): readonly DocumentSlot[] {
+  const byIndex = new Map<
+    number,
+    { ediJson: EdiJsonDetail | null; businessJson: BusinessJsonDetail | null }
+  >();
+  ediJsons.forEach((doc, idx) => {
+    const docIdx = doc.doc_index ?? idx;
+    const entry = byIndex.get(docIdx) ?? { ediJson: null, businessJson: null };
+    if (!entry.ediJson) entry.ediJson = doc;
+    byIndex.set(docIdx, entry);
+  });
+  businessJsons.forEach((doc, idx) => {
+    const docIdx = doc.doc_index ?? idx;
+    const entry = byIndex.get(docIdx) ?? { ediJson: null, businessJson: null };
+    if (!entry.businessJson) entry.businessJson = doc;
+    byIndex.set(docIdx, entry);
+  });
+
+  return Array.from(byIndex.entries())
+    .sort(([a], [b]) => a - b)
+    .flatMap(([docIndex, pair]) => {
+      const labelDoc = pair.businessJson ?? pair.ediJson;
+      if (!labelDoc) return [];
+      return [{ docIndex, ediJson: pair.ediJson, businessJson: pair.businessJson, labelDoc }];
+    });
+}
+
 function DocumentSelectorBar({
-  jsons,
-  selectedIndex,
-  onSelectIndex,
+  slots,
+  selectedDocIndex,
+  disabled = false,
+  onSelectDocIndex,
 }: {
-  readonly jsons: readonly EdiJsonDetail[];
-  readonly selectedIndex: number;
-  readonly onSelectIndex: (index: number) => void;
+  readonly slots: readonly DocumentSlot[];
+  readonly selectedDocIndex: number;
+  readonly disabled?: boolean;
+  readonly onSelectDocIndex: (docIndex: number) => void;
 }) {
-  if (jsons.length <= 1) return null;
+  if (slots.length <= 1) return null;
+  const activePos = slots.findIndex((s) => s.docIndex === selectedDocIndex);
+  const displayPos = activePos >= 0 ? activePos : 0;
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <Badge variant="secondary" className="font-mono text-[11px]">
-          {jsons.length} documents in interchange
+          {slots.length} documents in interchange
         </Badge>
         <span>
-          Inspecting document {selectedIndex + 1} of {jsons.length}
+          Inspecting document {displayPos + 1} of {slots.length}
         </span>
       </div>
-      <Select value={String(selectedIndex)} onValueChange={(val) => onSelectIndex(Number(val))}>
-        <SelectTrigger className="h-8 w-[260px] bg-background text-xs">
+      <Select
+        value={String(slots[displayPos]?.docIndex ?? selectedDocIndex)}
+        disabled={disabled}
+        onValueChange={(val) => onSelectDocIndex(Number(val))}
+      >
+        <SelectTrigger
+          aria-label="Select document in interchange"
+          className="h-8 w-[260px] bg-background text-xs"
+        >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          {jsons.map((doc, idx) => {
+          {slots.map((slot, pos) => {
+            const doc = slot.labelDoc;
             const ref = extractBusinessReferenceFromMetadata(doc.business_metadata);
             const label = [
-              `#${idx + 1}`,
+              `#${pos + 1}`,
               doc.transaction_type ?? 'EDI',
               ref ? `· ${ref}` : null,
               doc.account_name ? `(${doc.account_name})` : null,
@@ -78,7 +128,7 @@ function DocumentSelectorBar({
               .filter(Boolean)
               .join(' ');
             return (
-              <SelectItem key={doc.id} value={String(idx)} className="text-xs">
+              <SelectItem key={slot.docIndex} value={String(slot.docIndex)} className="text-xs">
                 {label}
               </SelectItem>
             );
@@ -89,24 +139,35 @@ function DocumentSelectorBar({
   );
 }
 
-export function SummaryArtifactTab({
+function InspectRawEdiButton({
+  hasRawEdi,
+  onSwitchTab,
+}: {
+  readonly hasRawEdi: boolean;
+  readonly onSwitchTab: (tab: TransactionDetailTab) => void;
+}) {
+  if (!hasRawEdi) return null;
+  return (
+    <Button type="button" variant="outline" size="sm" onClick={() => onSwitchTab('raw_edi')}>
+      Inspect Raw EDI
+    </Button>
+  );
+}
+
+export function DocumentArtifactTab({
   detail,
-  selectedDocIndex,
-  onSelectDocIndex,
   onSwitchTab,
 }: {
   readonly detail: TransactionDetailResponse;
-  readonly selectedDocIndex: number;
-  readonly onSelectDocIndex: (index: number) => void;
   readonly onSwitchTab: (tab: TransactionDetailTab) => void;
 }) {
   const jsons = detail.edi_json;
-  const activeDoc = jsons[selectedDocIndex] ?? jsons[0] ?? null;
-  const metadataEntries = extractPublicBusinessMetadata(activeDoc?.business_metadata);
-  const viewerStandard = activeDoc?.standard ?? detail.edi_message?.format_standard ?? null;
+  const businessJsons = detail.business_json;
+  const firstDoc = jsons[0] ?? null;
+  const viewerStandard = firstDoc?.standard ?? detail.edi_message?.format_standard ?? null;
   const viewerVersion = detail.edi_message?.envelope_version ?? null;
   const viewerTransactionType =
-    activeDoc?.transaction_type ?? detail.edi_message?.transaction_type ?? null;
+    firstDoc?.transaction_type ?? detail.edi_message?.transaction_type ?? null;
   const viewerMetadata = useMemo<EdiDocumentMetadataHint>(
     () => ({
       standard: viewerStandard,
@@ -115,72 +176,168 @@ export function SummaryArtifactTab({
     }),
     [viewerStandard, viewerVersion, viewerTransactionType],
   );
+  const assembledAst = useMemo(() => assembleTransactionEnvelopeAst(detail), [detail]);
+  const fallbackMetadataEntries = useMemo(() => {
+    if (assembledAst) return [];
+    const metaSource = jsons.length > 0 ? jsons : businessJsons;
+    if (metaSource.length === 0) return [];
+    const metaDoc = metaSource.find((doc) => doc.business_metadata != null);
+    return extractPublicBusinessMetadata(metaDoc?.business_metadata);
+  }, [assembledAst, jsons, businessJsons]);
 
-  if (!activeDoc) {
+  if (!firstDoc) {
+    if (businessJsons.length > 0) {
+      const bizPayloads = businessJsons
+        .map((doc) => doc.payload)
+        .filter((p): p is Record<string, unknown> => p !== null && p !== undefined);
+      const bizViewerData: Record<string, unknown> | readonly Record<string, unknown>[] | null =
+        bizPayloads.length > 0 && isBusinessJsonDocument(bizPayloads)
+          ? bizPayloads.length === 1
+            ? (bizPayloads[0] ?? null)
+            : bizPayloads
+          : null;
+
+      if (bizViewerData) {
+        const firstBiz = businessJsons[0];
+        const bizMetadata: EdiDocumentMetadataHint = {
+          standard: firstBiz?.standard ?? viewerStandard,
+          version: viewerVersion,
+          transactionType: firstBiz?.transaction_type ?? viewerTransactionType,
+        };
+        return (
+          <div className="space-y-4">
+            {detail.overall_status === 'FAILED' ? (
+              <Card>
+                <CardContent className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+                  <div className="space-y-0.5">
+                    <p className="font-medium text-foreground">
+                      Structured EDI unavailable — transformation failed
+                    </p>
+                    <p className="text-muted-foreground">
+                      Showing the submitted Canonical Business JSON document. Inspect or edit the
+                      Business JSON payload to replay.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => onSwitchTab('business_json')}
+                    >
+                      Inspect Business JSON
+                    </Button>
+                    <InspectRawEdiButton
+                      hasRawEdi={Boolean(detail.edi_message?.edi_data)}
+                      onSwitchTab={onSwitchTab}
+                    />
+                  </div>
+                </CardContent>
+              </Card>
+            ) : null}
+            <Card>
+              <CardContent className="p-5">
+                <EdiDocumentViewer
+                  data={bizViewerData}
+                  validationErrors={[]}
+                  metadata={bizMetadata}
+                />
+              </CardContent>
+            </Card>
+          </div>
+        );
+      }
+
+      return (
+        <div className="space-y-4">
+          {fallbackMetadataEntries.length > 0 ? (
+            <Card>
+              <CardContent className="grid grid-cols-2 gap-3 p-5 sm:grid-cols-3 lg:grid-cols-4">
+                {fallbackMetadataEntries.map((entry) => (
+                  <div key={entry.key} className="min-w-0">
+                    <p className="text-[11px] font-medium text-muted-foreground">{entry.label}</p>
+                    <p
+                      className="mt-0.5 truncate font-mono text-xs font-medium text-foreground"
+                      title={entry.value}
+                    >
+                      {entry.value}
+                    </p>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          ) : null}
+          <Card>
+            <CardContent className="flex flex-col items-center justify-center gap-3 py-10 text-center">
+              <FileJson aria-hidden="true" className="h-8 w-8 text-muted-foreground/50" />
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-foreground">
+                  {detail.overall_status === 'FAILED'
+                    ? 'Structured EDI unavailable — transformation failed'
+                    : 'Structured EDI view pending transformation'}
+                </p>
+                <p className="max-w-md text-xs text-muted-foreground">
+                  {detail.overall_status === 'FAILED'
+                    ? 'Canonical Business JSON was received, but transformation into EDI failed. Inspect or edit the Business JSON payload to replay.'
+                    : 'Canonical Business JSON was received for this transaction. Inspect the Business JSON payload or Raw EDI once transformation completes.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onSwitchTab('business_json')}
+                >
+                  Inspect Business JSON
+                </Button>
+                <InspectRawEdiButton
+                  hasRawEdi={Boolean(detail.edi_message?.edi_data)}
+                  onSwitchTab={onSwitchTab}
+                />
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      );
+    }
     return (
       <Card>
         <CardContent className="flex flex-col items-center justify-center gap-3 py-12 text-center">
           <FileCode2 aria-hidden="true" className="h-8 w-8 text-muted-foreground/50" />
           <div className="space-y-1">
-            <p className="text-sm font-medium text-foreground">
-              Structured document summary unavailable
-            </p>
+            <p className="text-sm font-medium text-foreground">Structured document unavailable</p>
             <p className="max-w-md text-xs text-muted-foreground">
               This transaction has not been parsed into JSON yet or failed during raw EDI
               transformation. Inspect the Raw EDI payload to diagnose or correct it.
             </p>
           </div>
-          {detail.edi_message?.edi_data ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => onSwitchTab('raw_edi')}
-            >
-              Inspect Raw EDI
-            </Button>
-          ) : null}
+          <InspectRawEdiButton
+            hasRawEdi={Boolean(detail.edi_message?.edi_data)}
+            onSwitchTab={onSwitchTab}
+          />
         </CardContent>
       </Card>
     );
   }
 
-  const docLabel = getTransactionDocLabel(activeDoc.transaction_type);
-
   return (
     <div className="space-y-4">
-      <DocumentSelectorBar
-        jsons={jsons}
-        selectedIndex={selectedDocIndex}
-        onSelectIndex={onSelectDocIndex}
-      />
-
-      {metadataEntries.length > 0 ? (
+      {assembledAst ? (
         <Card>
-          <CardHeader className="border-b border-border py-3">
-            <div className="flex items-center justify-between gap-2">
-              <CardTitle className="text-sm font-medium">Extracted Business Identifiers</CardTitle>
-              <div className="flex items-center gap-2">
-                {activeDoc.transaction_type ? (
-                  <Badge variant="outline" className="font-mono text-xs">
-                    {activeDoc.transaction_type}
-                    {docLabel ? ` · ${docLabel}` : ''}
-                  </Badge>
-                ) : null}
-                {activeDoc.account_name || activeDoc.account_id ? (
-                  <Badge variant="secondary" className="text-xs">
-                    {activeDoc.account_name ?? activeDoc.account_id}
-                  </Badge>
-                ) : null}
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
-            {metadataEntries.map((entry) => (
-              <div
-                key={entry.key}
-                className="rounded-md border border-border bg-muted/30 px-3 py-2"
-              >
+          <CardContent className="p-5">
+            <EdiDocumentViewer
+              data={assembledAst}
+              validationErrors={[]}
+              metadata={viewerMetadata}
+            />
+          </CardContent>
+        </Card>
+      ) : fallbackMetadataEntries.length > 0 ? (
+        <Card>
+          <CardContent className="grid grid-cols-2 gap-3 p-5 sm:grid-cols-3 lg:grid-cols-4">
+            {fallbackMetadataEntries.map((entry) => (
+              <div key={entry.key} className="min-w-0">
                 <p className="text-[11px] font-medium text-muted-foreground">{entry.label}</p>
                 <p
                   className="mt-0.5 truncate font-mono text-xs font-medium text-foreground"
@@ -192,40 +349,17 @@ export function SummaryArtifactTab({
             ))}
           </CardContent>
         </Card>
-      ) : null}
-
-      <Card className="overflow-hidden">
-        <CardHeader className="border-b border-border py-3">
-          <div className="flex items-center justify-between gap-2">
-            <CardTitle className="text-sm font-medium">Human-Readable Document Breakdown</CardTitle>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-7 gap-1.5 text-xs text-muted-foreground"
-              onClick={() => onSwitchTab('json')}
-            >
-              <FileJson aria-hidden="true" className="h-3.5 w-3.5" />
-              View Raw JSON
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="p-0">
-          {activeDoc.payload ? (
-            <div className="max-h-[70vh] overflow-y-auto p-4">
-              <EdiDocumentViewer
-                data={activeDoc.payload}
-                validationErrors={[]}
-                metadata={viewerMetadata}
-              />
-            </div>
-          ) : (
-            <div className="py-10 text-center text-xs text-muted-foreground">
-              No parsed JSON payload available for this document.
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      ) : (
+        <Card>
+          <CardContent className="flex flex-col items-center justify-center gap-3 py-10 text-center text-xs text-muted-foreground">
+            <p>No parsed JSON payload available for this document.</p>
+            <InspectRawEdiButton
+              hasRawEdi={Boolean(detail.edi_message?.edi_data)}
+              onSwitchTab={onSwitchTab}
+            />
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }
@@ -406,11 +540,31 @@ export function RawEdiArtifactTab({
   );
 }
 
+function resolveDeliveredWebhookFormat(
+  detail: TransactionDetailResponse,
+): ModifyPayloadFormat | null {
+  if (detail.api_gateway.length === 0) return null;
+  const latestPayload = detail.api_gateway[detail.api_gateway.length - 1]?.payload;
+  if (
+    latestPayload &&
+    !Array.isArray(latestPayload) &&
+    typeof latestPayload.metadata === 'object' &&
+    latestPayload.metadata !== null
+  ) {
+    const meta = latestPayload.metadata as Record<string, unknown>;
+    if (meta.payload_format === 'BUSINESS_JSON') return 'BUSINESS_JSON';
+    if (meta.payload_format === 'EDI_JSON') return 'EDI_JSON';
+  }
+  return 'EDI_JSON';
+}
+
 export function JsonArtifactTab({
   detail,
   traceId,
+  format,
   selectedDocIndex,
   onSelectDocIndex,
+  editSession = 0,
   isEditing,
   onStartEdit,
   onCancelEdit,
@@ -419,23 +573,49 @@ export function JsonArtifactTab({
 }: {
   readonly detail: TransactionDetailResponse;
   readonly traceId: string;
+  readonly format: ModifyPayloadFormat;
   readonly selectedDocIndex: number;
   readonly onSelectDocIndex: (index: number) => void;
+  readonly editSession?: number;
   readonly isEditing: boolean;
   readonly onStartEdit: () => void;
   readonly onCancelEdit: () => void;
-  readonly onSubmitModified: (payload: string) => void;
+  readonly onSubmitModified: (
+    payload: string,
+    payloadFormat: ModifyPayloadFormat,
+    docIndex: number,
+  ) => void;
   readonly isSubmitting: boolean;
 }) {
   const { toast } = useToast();
-  const jsons = detail.edi_json;
-  const activeDoc = jsons[selectedDocIndex] ?? jsons[0] ?? null;
+  const ediJsons = detail.edi_json;
+  const businessJsons = detail.business_json;
+  const direction = getDetailDirection(detail);
+  const slots = useMemo(
+    () => buildDocumentSlots(ediJsons, businessJsons),
+    [ediJsons, businessJsons],
+  );
+  const resolvedDocIndex = slots.some((s) => s.docIndex === selectedDocIndex)
+    ? selectedDocIndex
+    : (slots[0]?.docIndex ?? selectedDocIndex);
+  const activeSlot = slots.find((s) => s.docIndex === resolvedDocIndex) ?? null;
+
+  const activeDoc =
+    format === 'BUSINESS_JSON' ? (activeSlot?.businessJson ?? null) : (activeSlot?.ediJson ?? null);
+  const activeDocIndex = activeDoc?.doc_index ?? resolvedDocIndex;
   const formattedPayload = activeDoc?.payload ? JSON.stringify(activeDoc.payload, null, 2) : '';
+  const draftSyncKey = `${activeDoc?.id ?? 'none'}:${format}:${String(isEditing)}:${editSession}`;
+  const [prevSyncKey, setPrevSyncKey] = useState(draftSyncKey);
   const [draftJson, setDraftJson] = useState(formattedPayload);
+  if (draftSyncKey !== prevSyncKey) {
+    setPrevSyncKey(draftSyncKey);
+    setDraftJson(formattedPayload);
+  }
   const { copied, copyText } = useClipboardCopy(1_800);
 
-  // ModifyAndReplayUseCase edits EdiJson when no EdiMessage exists for the trace
-  const canEditJsonDirectly = detail.edi_message === null && Boolean(activeDoc?.payload);
+  const canEditJson = direction === 'OUTBOUND' && Boolean(activeDoc?.payload);
+  const deliveredWebhookFormat =
+    direction === 'INBOUND' ? resolveDeliveredWebhookFormat(detail) : null;
 
   const handleEnterEdit = () => {
     setDraftJson(formattedPayload);
@@ -458,17 +638,35 @@ export function JsonArtifactTab({
 
   const handleDownload = () => {
     if (!formattedPayload) return;
-    downloadTextFile(`${traceId}.json`, formattedPayload, 'application/json;charset=utf-8');
+    downloadTextFile(
+      `${traceId}-doc-${activeDocIndex}-${format.toLowerCase()}.json`,
+      formattedPayload,
+      'application/json;charset=utf-8',
+    );
   };
 
-  if (!activeDoc) {
+  if (format === 'BUSINESS_JSON' && businessJsons.length === 0) {
     return (
       <Card>
         <CardContent className="flex flex-col items-center justify-center gap-2 py-12 text-center">
           <FileJson aria-hidden="true" className="h-8 w-8 text-muted-foreground/50" />
-          <p className="text-sm font-medium text-foreground">No JSON documents recorded</p>
+          <p className="text-sm font-medium text-foreground">Canonical Business JSON unavailable</p>
           <p className="max-w-md text-xs text-muted-foreground">
-            JSON documents appear here once inbound EDI is transformed or outbound JSON is ingested.
+            This transaction does not have a Canonical Business JSON mapping recorded.
+          </p>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (format === 'EDI_JSON' && ediJsons.length === 0) {
+    return (
+      <Card>
+        <CardContent className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+          <FileJson aria-hidden="true" className="h-8 w-8 text-muted-foreground/50" />
+          <p className="text-sm font-medium text-foreground">EDI JSON unavailable</p>
+          <p className="max-w-md text-xs text-muted-foreground">
+            No EDI JSON document has been generated for this transaction yet.
           </p>
         </CardContent>
       </Card>
@@ -478,22 +676,25 @@ export function JsonArtifactTab({
   return (
     <div className="space-y-4">
       <DocumentSelectorBar
-        jsons={jsons}
-        selectedIndex={selectedDocIndex}
-        onSelectIndex={onSelectDocIndex}
+        slots={slots}
+        selectedDocIndex={resolvedDocIndex}
+        disabled={isEditing}
+        onSelectDocIndex={onSelectDocIndex}
       />
 
       <Card className="overflow-hidden">
         <CardHeader className="border-b border-border py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <CardTitle className="text-sm font-medium">EDI JSON Payload</CardTitle>
-              {activeDoc.transaction_type ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle className="text-sm font-medium">
+                {format === 'BUSINESS_JSON' ? 'Business JSON Payload' : 'EDI JSON Payload'}
+              </CardTitle>
+              {activeDoc?.transaction_type ? (
                 <Badge variant="outline" className="font-mono text-[11px]">
                   {activeDoc.transaction_type}
                 </Badge>
               ) : null}
-              {activeDoc.status ? (
+              {activeDoc?.status ? (
                 <Badge variant="secondary" className="font-mono text-[11px]">
                   {activeDoc.status}
                 </Badge>
@@ -518,7 +719,7 @@ export function JsonArtifactTab({
                     size="sm"
                     className="h-7 gap-1.5 text-xs"
                     disabled={isSubmitting || draftJson.trim().length === 0}
-                    onClick={() => onSubmitModified(draftJson)}
+                    onClick={() => onSubmitModified(draftJson, format, activeDocIndex)}
                   >
                     <Send aria-hidden="true" className="h-3.5 w-3.5" />
                     {isSubmitting ? 'Submitting…' : 'Submit & Replay'}
@@ -552,7 +753,7 @@ export function JsonArtifactTab({
                     <Download aria-hidden="true" className="h-3.5 w-3.5" />
                     <span>Download</span>
                   </Button>
-                  {canEditJsonDirectly ? (
+                  {canEditJson ? (
                     <Button
                       type="button"
                       variant="outline"
@@ -568,8 +769,40 @@ export function JsonArtifactTab({
               )}
             </div>
           </div>
+          {format === 'BUSINESS_JSON' && deliveredWebhookFormat === 'EDI_JSON' ? (
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              Webhook delivery format: EDI JSON
+            </p>
+          ) : null}
         </CardHeader>
         <CardContent className="p-0">
+          {activeDoc?.status === 'FAILED' &&
+          (activeDoc.status_message || activeDoc.error_code || activeDoc.error_details) ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 border-b border-[var(--status-critical-border)] bg-[var(--status-critical-bg)] px-4 py-3 text-xs text-[var(--status-critical-fg)]"
+            >
+              <AlertCircle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 font-semibold">
+                  <span>Document transformation failed</span>
+                  {activeDoc.error_code ? (
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {activeDoc.error_code}
+                    </Badge>
+                  ) : null}
+                </div>
+                {activeDoc.status_message ? (
+                  <p className="text-xs opacity-95">{activeDoc.status_message}</p>
+                ) : null}
+                {activeDoc.error_details && Object.keys(activeDoc.error_details).length > 0 ? (
+                  <pre className="mt-1 overflow-x-auto rounded bg-background/60 p-2 font-mono text-[11px]">
+                    {JSON.stringify(activeDoc.error_details, null, 2)}
+                  </pre>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
           {isEditing ? (
             <div className="flex h-[500px] flex-col">
               <div className="border-b border-border bg-muted/40 px-4 py-2 text-xs text-muted-foreground">
@@ -582,6 +815,19 @@ export function JsonArtifactTab({
                 className="flex-1"
               />
             </div>
+          ) : !activeDoc ? (
+            <div className="flex flex-col items-center justify-center gap-1.5 py-12 text-center">
+              <p className="text-sm font-medium text-foreground">
+                {format === 'BUSINESS_JSON'
+                  ? 'Canonical Business JSON unavailable'
+                  : 'EDI JSON unavailable'}
+              </p>
+              <p className="max-w-md text-xs text-muted-foreground">
+                {format === 'BUSINESS_JSON'
+                  ? 'This document slot does not have a Canonical Business JSON mapping recorded.'
+                  : 'No EDI JSON document has been generated for this document slot yet.'}
+              </p>
+            </div>
           ) : (
             <CodeViewer
               language="json"
@@ -591,21 +837,6 @@ export function JsonArtifactTab({
           )}
         </CardContent>
       </Card>
-
-      {activeDoc.business_metadata && Object.keys(activeDoc.business_metadata).length > 0 ? (
-        <Card className="overflow-hidden">
-          <CardHeader className="border-b border-border py-3">
-            <CardTitle className="text-sm font-medium">Business Metadata</CardTitle>
-          </CardHeader>
-          <CardContent className="p-0">
-            <CodeViewer
-              language="json"
-              height={220}
-              value={JSON.stringify(activeDoc.business_metadata, null, 2)}
-            />
-          </CardContent>
-        </Card>
-      ) : null}
     </div>
   );
 }

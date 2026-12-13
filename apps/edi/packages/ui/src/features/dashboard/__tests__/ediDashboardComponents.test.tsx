@@ -31,6 +31,7 @@ function makeTransaction(overrides: Partial<TransactionSummary>): TransactionSum
     sender_id: 'ACMESND',
     receiver_id: 'SOOPARCV',
     interchange_control_no: '000000101',
+    file_name: null,
     http_status_code: 200,
     error_code: null,
     status_message: null,

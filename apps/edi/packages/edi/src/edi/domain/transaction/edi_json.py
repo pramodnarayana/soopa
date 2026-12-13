@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.transaction.enums import MessageStatus
+from edi.domain.transaction.enums import MessageStatus, OutboundPayloadFormat
 from edi.domain.transaction.record_base import EdiRecordBase
 from edi.domain.types import JsonDict, JsonValue
 
@@ -15,6 +16,7 @@ __all__ = ["EdiJson"]
 
 @dataclass(kw_only=True)
 class EdiJson(EdiRecordBase):
+    doc_index: int = 0
     trading_partner_id: str | None = None
     partner_account_id: str | None = None
     account_id: str | None = None
@@ -25,48 +27,83 @@ class EdiJson(EdiRecordBase):
     payload: JsonValue | None = None
     storage_uri: str | None = None
 
-    def _sanitized_metadata_copy(self) -> JsonDict | None:
-        if self.business_metadata is None:
-            return None
-        metadata = dict(self.business_metadata)
-        metadata.pop("_idempotency_key", None)
-        return metadata
-
-    def clone_for_transform_retry(self, new_id: str, new_trace_id: str) -> EdiJson:
+    def _clone_for_retry(
+        self,
+        new_id: str,
+        new_trace_id: str,
+        *,
+        status: MessageStatus,
+        parent_trace_id: str | None = None,
+        replay_count: int | None = None,
+    ) -> EdiJson:
+        now = datetime.now(UTC)
         cloned = replace(
             self,
             id=new_id,
             trace_id=new_trace_id,
-            parent_trace_id=self.trace_id,
+            parent_trace_id=parent_trace_id or self.trace_id,
             original_trace_id=self.original_trace_id or self.trace_id,
-            replay_count=self.replay_count + 1,
+            replay_count=replay_count if replay_count is not None else self.replay_count + 1,
+            status=status,
+            created_at=now,
+            updated_at=now,
+            error_code=None,
+            error_details=None,
+            status_message=None,
+            business_metadata=self.sanitize_metadata_copy(self.business_metadata),
+        )
+        cloned.clear_domain_events()
+        cloned.clear_trace_events()
+        return cloned
+
+    def clone_for_transform_retry(
+        self,
+        new_id: str,
+        new_trace_id: str,
+        *,
+        parent_trace_id: str | None = None,
+        replay_count: int | None = None,
+    ) -> EdiJson:
+        return self._clone_for_retry(
+            new_id,
+            new_trace_id,
             status=MessageStatus.RECEIVED,
-            error_code=None,
-            error_details=None,
-            status_message=None,
-            business_metadata=self._sanitized_metadata_copy(),
+            parent_trace_id=parent_trace_id,
+            replay_count=replay_count,
         )
-        cloned.clear_domain_events()
-        cloned.clear_trace_events()
-        return cloned
 
-    def clone_for_delivery_retry(self, new_id: str, new_trace_id: str) -> EdiJson:
-        cloned = replace(
-            self,
-            id=new_id,
-            trace_id=new_trace_id,
-            parent_trace_id=self.trace_id,
-            original_trace_id=self.original_trace_id or self.trace_id,
-            replay_count=self.replay_count + 1,
+    def clone_for_delivery_retry(
+        self,
+        new_id: str,
+        new_trace_id: str,
+        *,
+        parent_trace_id: str | None = None,
+        replay_count: int | None = None,
+    ) -> EdiJson:
+        return self._clone_for_retry(
+            new_id,
+            new_trace_id,
             status=MessageStatus.PENDING_DELIVERY,
-            error_code=None,
-            error_details=None,
-            status_message=None,
-            business_metadata=self._sanitized_metadata_copy(),
+            parent_trace_id=parent_trace_id,
+            replay_count=replay_count,
         )
-        cloned.clear_domain_events()
-        cloned.clear_trace_events()
-        return cloned
+
+    def apply_modified_content(
+        self,
+        *,
+        transaction_type: str | None,
+        business_metadata: JsonDict | None,
+        payload: JsonValue,
+    ) -> None:
+        """Apply operator-edited Bots AST payload onto a fresh retry clone."""
+        self.status = MessageStatus.RECEIVED
+        self.transaction_type = transaction_type
+        self.business_metadata = self.sanitize_metadata_copy(business_metadata)
+        self.payload = payload
+        self.error_code = None
+        self.error_details = None
+        self.status_message = None
+        self.updated_at = datetime.now(UTC)
 
     def clone_with_modified_payload(
         self,
@@ -87,6 +124,7 @@ class EdiJson(EdiRecordBase):
             original_trace_id=root_trace_id,
             replay_count=self.replay_count + 1,
             direction=self.direction,
+            doc_index=self.doc_index,
             status=MessageStatus.RECEIVED if is_outbound else MessageStatus.TRANSFORMED,
             trading_partner_id=self.trading_partner_id,
             partner_account_id=self.partner_account_id,
@@ -94,13 +132,14 @@ class EdiJson(EdiRecordBase):
             account_name=self.account_name,
             transaction_type=self.transaction_type,
             standard=self.standard,
-            business_metadata=self._sanitized_metadata_copy(),
+            business_metadata=self.sanitize_metadata_copy(self.business_metadata),
             payload=parsed_payload,
         )
 
         if is_outbound:
             new_json.request_transformation(
                 trading_partner_id=new_json.trading_partner_id,
+                source_format=OutboundPayloadFormat.EDI_JSON.value,
             )
             audit_type = EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM
         else:

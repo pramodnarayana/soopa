@@ -146,6 +146,7 @@ export interface InterchangeOverview {
 export interface InterpretedDocumentModel {
   readonly standard: EdiDocumentStandard;
   readonly version: string | null;
+  readonly hasEdiCodes?: boolean;
   readonly parsedErrors: readonly ParsedEdiError[];
   readonly summaries: readonly TransactionDocumentSummary[];
   readonly interchanges: readonly InterchangeOverview[];

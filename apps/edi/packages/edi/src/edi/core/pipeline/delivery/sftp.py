@@ -11,6 +11,7 @@ from edi.core.pipeline.delivery.base import (
     TerminalDeliveryError,
     TransientDeliveryError,
 )
+from edi.domain.routing.enums import WebhookPayloadFormat
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.ports.outbound.exceptions import (
     PortAuthenticationError,
@@ -41,7 +42,9 @@ class SftpDeliveryStrategy(BaseDeliveryStrategy):
         partner_id: str,
         edi_msg: EdiMessage,
         idempotency_key: str | None = None,
+        webhook_payload_format: WebhookPayloadFormat = WebhookPayloadFormat.EDI_JSON,
     ) -> None:
+        _ = webhook_payload_format
         async with self.uow_factory() as uow, uow:
             partner = await uow.sftp_connections.get_by_id(edi_msg.tenant_id, partner_id)
             if not partner:

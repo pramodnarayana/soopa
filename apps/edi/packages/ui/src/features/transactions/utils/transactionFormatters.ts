@@ -4,7 +4,9 @@ export { formatRelativeTime, formatUtcTimestamp } from '@soopa/ui/lib/date-time'
 export { formatLocalTimeRangeChip as formatTimeWindowChip } from '@soopa/ui/lib/time-series';
 
 import type {
+  BusinessJsonDetail,
   EdiDirection,
+  EdiJsonDetail,
   ReplayCheckpoint,
   ReplayTrigger,
   TimeRangePreset,
@@ -15,7 +17,20 @@ import type {
   TransactionStageState,
 } from '../types';
 
-export type TransactionDetailTab = 'summary' | 'raw_edi' | 'json' | 'delivery' | 'timeline';
+export type TransactionDetailTab =
+  | 'document'
+  | 'business_json'
+  | 'edi_json'
+  | 'raw_edi'
+  | 'delivery'
+  | 'timeline';
+
+export interface DocumentSlot {
+  readonly docIndex: number;
+  readonly ediJson: EdiJsonDetail | null;
+  readonly businessJson: BusinessJsonDetail | null;
+  readonly labelDoc: EdiJsonDetail | BusinessJsonDetail;
+}
 
 export interface DetailPipelineStage {
   readonly id: 'ingest' | 'transform' | 'route' | 'deliver';
@@ -124,6 +139,7 @@ export function getDetailDirection(detail: TransactionDetailResponse): EdiDirect
   const raw = (
     detail.edi_message?.direction ??
     detail.edi_json[0]?.direction ??
+    detail.business_json[0]?.direction ??
     'INBOUND'
   ).toUpperCase();
   return raw === 'OUTBOUND' ? 'OUTBOUND' : 'INBOUND';
@@ -141,6 +157,9 @@ export function deriveDetailPipelineStages(
   const direction = getDetailDirection(detail);
   const msg = detail.edi_message;
   const jsons = detail.edi_json;
+  const bJsons = detail.business_json;
+  const primaryJson = jsons[0] ?? bJsons[0];
+  const jsonCount = Math.max(jsons.length, bJsons.length);
   const gateways = detail.api_gateway;
   const latestGw = gateways[gateways.length - 1] ?? null;
 
@@ -152,7 +171,7 @@ export function deriveDetailPipelineStages(
     const routeState: TransactionStageState =
       transformState === 'FAILED'
         ? 'SKIPPED'
-        : detail.trading_partner_name || msg?.trading_partner_id || jsons[0]?.trading_partner_id
+        : detail.trading_partner_name || msg?.trading_partner_id || primaryJson?.trading_partner_id
           ? 'COMPLETED'
           : transformState === 'COMPLETED'
             ? 'COMPLETED'
@@ -162,10 +181,11 @@ export function deriveDetailPipelineStages(
       {
         id: 'ingest',
         label: 'Ingested',
-        subtitle: 'Outbound API JSON',
+        subtitle:
+          bJsons.length > 0 && jsons.length === 0 ? 'Outbound Business JSON' : 'Outbound API JSON',
         state: ingestState,
-        timestamp: jsons[0]?.created_at ?? msg?.created_at ?? null,
-        targetTab: 'json',
+        timestamp: primaryJson?.created_at ?? msg?.created_at ?? null,
+        targetTab: bJsons.length > 0 ? 'business_json' : 'edi_json',
       },
       {
         id: 'transform',
@@ -183,8 +203,8 @@ export function deriveDetailPipelineStages(
         label: 'Routed',
         subtitle: detail.trading_partner_name ?? 'Partner Dispatch',
         state: routeState,
-        timestamp: msg?.created_at ?? jsons[0]?.updated_at ?? null,
-        targetTab: 'summary',
+        timestamp: msg?.created_at ?? primaryJson?.updated_at ?? null,
+        targetTab: 'document',
       },
       {
         id: 'deliver',
@@ -207,7 +227,7 @@ export function deriveDetailPipelineStages(
   const routeState: TransactionStageState =
     transformState === 'FAILED'
       ? 'SKIPPED'
-      : detail.trading_partner_name || jsons[0]?.account_name || jsons[0]?.account_id
+      : detail.trading_partner_name || primaryJson?.account_name || primaryJson?.account_id
         ? 'COMPLETED'
         : transformState === 'COMPLETED'
           ? 'COMPLETED'
@@ -247,27 +267,27 @@ export function deriveDetailPipelineStages(
       id: 'transform',
       label: 'Transformed',
       subtitle:
-        jsons.length > 1
-          ? `${jsons.length} JSON documents`
-          : jsons.length === 1
+        jsonCount > 1
+          ? `${jsonCount} JSON documents`
+          : jsonCount === 1
             ? 'Parsed to JSON'
             : 'Awaiting parse',
       state: transformState,
-      timestamp: jsons[0]?.created_at ?? null,
+      timestamp: primaryJson?.created_at ?? null,
       durationMs: detail.stage_timings?.transform_duration_ms ?? null,
-      targetTab: 'json',
+      targetTab: bJsons.length > 0 ? 'business_json' : 'edi_json',
     },
     {
       id: 'route',
       label: 'Routed',
       subtitle:
-        jsons[0]?.account_name ??
-        jsons[0]?.account_id ??
+        primaryJson?.account_name ??
+        primaryJson?.account_id ??
         detail.trading_partner_name ??
         'Account Classification',
       state: routeState,
-      timestamp: jsons[0]?.updated_at ?? null,
-      targetTab: 'summary',
+      timestamp: primaryJson?.updated_at ?? null,
+      targetTab: 'document',
     },
     {
       id: 'deliver',
@@ -276,7 +296,7 @@ export function deriveDetailPipelineStages(
       state: deliverState,
       timestamp:
         latestGw?.created_at ??
-        (deliverState === 'COMPLETED' ? (jsons[0]?.updated_at ?? null) : null),
+        (deliverState === 'COMPLETED' ? (primaryJson?.updated_at ?? null) : null),
       durationMs: detail.stage_timings?.delivery_duration_ms ?? null,
       targetTab: 'delivery',
     },
@@ -306,18 +326,21 @@ export function getDetailFailureInfo(
 }
 
 export function getDetailHeaderTitle(detail: TransactionDetailResponse, traceId: string): string {
-  const docType = detail.edi_json[0]?.transaction_type ?? detail.edi_message?.transaction_type;
+  const primaryJson = detail.edi_json[0] ?? detail.business_json[0];
+  const docType = primaryJson?.transaction_type ?? detail.edi_message?.transaction_type;
+  const docLabel = docType ? getTransactionDocLabel(docType) : null;
+  const fileName = detail.edi_message?.file_name?.trim() || null;
   const businessRef =
-    extractBusinessReferenceFromMetadata(detail.edi_json[0]?.business_metadata) ??
+    extractBusinessReferenceFromMetadata(primaryJson?.business_metadata) ??
+    fileName ??
     detail.edi_message?.interchange_control_no ??
     null;
 
   if (docType && businessRef) {
-    return `${docType} · ${businessRef}`;
+    return docLabel ? `${docType} · ${docLabel} · ${businessRef}` : `${docType} · ${businessRef}`;
   }
   if (docType) {
-    const label = getTransactionDocLabel(docType);
-    return label ? `${docType} · ${label}` : `EDI ${docType}`;
+    return docLabel ? `${docType} · ${docLabel}` : `EDI ${docType}`;
   }
   if (businessRef) {
     return businessRef;
@@ -335,6 +358,16 @@ export function getEditableArtifact(
       initialContent: detail.edi_message.edi_data,
     };
   }
+  if (getDetailDirection(detail) !== 'OUTBOUND') {
+    return null;
+  }
+  if (detail.business_json[0]?.payload) {
+    return {
+      language: 'json',
+      label: 'Business JSON Payload',
+      initialContent: JSON.stringify(detail.business_json[0].payload, null, 2),
+    };
+  }
   if (detail.edi_json[0]?.payload) {
     return {
       language: 'json',
@@ -343,6 +376,34 @@ export function getEditableArtifact(
     };
   }
   return null;
+}
+
+export function resolveSlotEditTargetTab(
+  detail: TransactionDetailResponse,
+  selectedDocIndex: number,
+  activeTab: TransactionDetailTab,
+): TransactionDetailTab | null {
+  if (detail.edi_message?.edi_data) {
+    return 'raw_edi';
+  }
+  if (getDetailDirection(detail) !== 'OUTBOUND') {
+    return null;
+  }
+  const matchedBiz = detail.business_json.find(
+    (doc, idx) => (doc.doc_index ?? idx) === selectedDocIndex,
+  );
+  const matchedEdi = detail.edi_json.find(
+    (doc, idx) => (doc.doc_index ?? idx) === selectedDocIndex,
+  );
+  if (activeTab === 'business_json' && matchedBiz?.payload) return 'business_json';
+  if (activeTab === 'edi_json' && matchedEdi?.payload) return 'edi_json';
+  if (matchedBiz?.payload) return 'business_json';
+  if (matchedEdi?.payload) return 'edi_json';
+  return detail.business_json[0]?.payload
+    ? 'business_json'
+    : detail.edi_json[0]?.payload
+      ? 'edi_json'
+      : null;
 }
 
 export function computeTimeRangeAfter(

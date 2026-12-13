@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
@@ -47,9 +48,16 @@ from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.exceptions import EdiErrorCode
 from edi.domain.routing.enums import Direction, EdiDirection
+from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import MessageStatus, RecordStatus, ReplayCheckpoint
+from edi.domain.transaction.enums import (
+    EditReplayPayloadFormat,
+    MessageStatus,
+    OutboundPayloadFormat,
+    RecordStatus,
+    ReplayCheckpoint,
+)
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
 from edi.domain.transaction.summary import (
     TransactionOverallStatus,
@@ -64,7 +72,7 @@ from edi.testing.fakes.pipeline_fakes import (
 
 
 async def _drain_events(
-    model: EdiMessage | EdiJson,
+    model: EdiMessage | EdiJson | BusinessJson,
     outbox_events: list[dict[str, object]],
     trace_repo: InMemoryTraceRepository,
 ) -> list[EventEnvelope]:
@@ -238,6 +246,75 @@ class FakeEdiJsonRepository:
                 model.replay_count += 1
 
 
+class FakeBusinessJsonRepository:
+    def __init__(
+        self,
+        outbox_events: list[dict[str, object]],
+        trace_repo: InMemoryTraceRepository,
+    ) -> None:
+        self._models: dict[str, BusinessJson] = {}
+        self._storage_blobs: dict[str, JsonValue] = {}
+        self.outbox_events = outbox_events
+        self._trace_repo = trace_repo
+
+    def seed(self, model: BusinessJson) -> None:
+        self._models[model.id] = model
+
+    def seed_storage_blob(self, storage_uri: str, payload: JsonValue) -> None:
+        self._storage_blobs[storage_uri] = payload
+
+    def _hydrate(self, model: BusinessJson) -> BusinessJson:
+        if model.storage_uri and model.storage_uri in self._storage_blobs:
+            raw = self._storage_blobs[model.storage_uri]
+            if isinstance(raw, dict):
+                return replace(model, payload=raw)
+        return model
+
+    async def get_by_id(self, tenant_id: str, business_json_id: str) -> BusinessJson | None:
+        model = self._models.get(business_json_id)
+        if model is not None and model.tenant_id == tenant_id:
+            return self._hydrate(model)
+        return None
+
+    async def get_by_trace_id(
+        self, trace_id: str, tenant_id: str | None = None
+    ) -> list[BusinessJson]:
+        items = [
+            self._hydrate(model)
+            for model in self._models.values()
+            if model.trace_id == trace_id and (tenant_id is None or model.tenant_id == tenant_id)
+        ]
+        return sorted(items, key=lambda b: (b.doc_index, b.created_at))
+
+    async def list_by_original_trace_id(
+        self,
+        tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
+        limit: int = 50,
+    ) -> Sequence[BusinessJson]:
+        results = [
+            b
+            for b in self._models.values()
+            if b.tenant_id == tenant_id
+            and (b.original_trace_id == original_trace_id or b.trace_id == original_trace_id)
+            and b.direction == direction
+        ]
+        return results[:limit]
+
+    async def save(self, aggregate: BusinessJson) -> Sequence[EventEnvelope]:
+        self._models[aggregate.id] = aggregate
+        return await _drain_events(aggregate, self.outbox_events, self._trace_repo)
+
+    async def flush_events(self, aggregate: BusinessJson) -> Sequence[EventEnvelope]:
+        return await _drain_events(aggregate, self.outbox_events, self._trace_repo)
+
+    async def increment_replay_count(self, tenant_id: str, trace_ids: Sequence[str]) -> None:
+        for model in self._models.values():
+            if model.tenant_id == tenant_id and model.trace_id in trace_ids:
+                model.replay_count += 1
+
+
 class FakeApiGatewayRepository:
     def __init__(self) -> None:
         self._receipts: dict[str, list[ApiGatewayReceipt]] = {}
@@ -268,6 +345,7 @@ class FakeDataPlaneUnitOfWork:
         self.traces = trace_repo
         self.edi_messages = FakeEdiMessageRepository(self.outbox_events, trace_repo)
         self.edi_jsons = FakeEdiJsonRepository(self.outbox_events, trace_repo)
+        self.business_jsons = FakeBusinessJsonRepository(self.outbox_events, trace_repo)
         self.api_gateway_receipts = FakeApiGatewayRepository()
         self.ack_receipts = FakeAckReceiptRepository()
         self.transactions = FakeTransactionQueryRepository()
@@ -697,6 +775,49 @@ class TestGetEdiTraceUseCase:
         assert result.failed_stage is None
         assert result.error_code is None
         assert result.status_message is None
+
+    @pytest.mark.asyncio
+    async def test_outbound_child_trace_does_not_inherit_parent_edi_message(self) -> None:
+        now = datetime.now(UTC)
+        self.uow.edi_messages.seed(
+            EdiMessage(
+                id="msg-out-parent",
+                tenant_id=self.tenant_id,
+                trace_id="trace-out-parent",
+                original_trace_id="trace-out-parent",
+                direction=EdiDirection.OUTBOUND,
+                status=MessageStatus.DELIVERED,
+                edi_data="ISA*PARENT~",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        self.uow.business_jsons.seed(
+            BusinessJson(
+                id="biz-out-child",
+                tenant_id=self.tenant_id,
+                trace_id="trace-out-child",
+                parent_trace_id="trace-out-parent",
+                original_trace_id="trace-out-parent",
+                direction=Direction.OUTBOUND,
+                doc_index=0,
+                document_type="load_tender",
+                schema_version="1.0",
+                status=MessageStatus.RECEIVED,
+                payload={"document_type": "load_tender", "shipment_id": "SHP-CHILD"},
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+        res = await self.use_case.execute(
+            GetEdiTraceQuery(tenant_id=self.tenant_id, trace_id="trace-out-child")
+        )
+        assert res.is_ok
+        result = res.unwrap()
+        assert result.edi_message is None
+        assert len(result.business_jsons) == 1
+        assert result.overall_status == "IN_PROGRESS"
 
 
 class TestReplayStageUseCase:
@@ -1405,7 +1526,7 @@ class TestModifyAndReplayUseCase:
         assert self.uow.outbox_events[-1]["event_type"] == "DELIVERY_REQUESTED"
 
     @pytest.mark.asyncio
-    async def test_modify_outbound_and_inbound_edi_json_and_invalid_json_validation(
+    async def test_modify_outbound_edi_json_and_rejects_invalid_or_inbound_json(
         self,
     ) -> None:
         out_json = EdiJson(
@@ -1433,6 +1554,7 @@ class TestModifyAndReplayUseCase:
                 original_trace_id="trc-json-out",
                 modified_payload="{invalid-json",
                 actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.EDI_JSON,
             )
         )
         assert bad_json_res.is_err
@@ -1444,6 +1566,7 @@ class TestModifyAndReplayUseCase:
                 original_trace_id="trc-json-out",
                 modified_payload='{"BEG03": "NEW"}',
                 actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.EDI_JSON,
             )
         )
         assert out_res.is_ok
@@ -1460,13 +1583,371 @@ class TestModifyAndReplayUseCase:
                 original_trace_id="trc-json-in",
                 modified_payload='{"BEG03": "NEW-IN"}',
                 actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.EDI_JSON,
             )
         )
-        assert in_res.is_ok
-        new_in_trace = in_res.unwrap().new_trace_id
-        created_in = await self.uow.edi_jsons.get_edi_json(new_in_trace)
-        assert created_in is not None
-        assert created_in.status == RecordStatus.TRANSFORMED
+        assert in_res.is_err
+        assert in_res.unwrap_err().code == EdiErrorCode.INVALID_PAYLOAD
+
+    @pytest.mark.asyncio
+    async def test_modify_completed_outbound_business_json_target_doc_index_with_edi_message_present(
+        self,
+    ) -> None:
+        trace_id = "trc-completed-biz"
+        self.uow.edi_messages.seed(
+            EdiMessage(
+                id="msg-done-1",
+                tenant_id=self.tenant_id,
+                trace_id=trace_id,
+                direction=Direction.OUTBOUND,
+                status=RecordStatus.DELIVERED,
+                edi_data="ISA*00*DONE~",
+            )
+        )
+        valid_doc_0 = {
+            "schema_version": "1.0",
+            "document_type": "load_tender",
+            "transaction_type": "204",
+            "standard": "x12",
+            "shipment_id": "SHIP-0",
+            "carrier_scac": "TYLV",
+            "purpose": "Original",
+            "application_type": "Load Tender",
+            "payment_method": "Prepaid (by Seller)",
+            "stops": [{"sequence": 1, "stop_type": "Load"}],
+        }
+        valid_doc_1 = {**valid_doc_0, "shipment_id": "SHIP-1"}
+        self.uow.business_jsons.seed(
+            BusinessJson(
+                id="biz-out-0",
+                tenant_id=self.tenant_id,
+                trace_id=trace_id,
+                direction=Direction.OUTBOUND,
+                doc_index=0,
+                document_type="load_tender",
+                schema_version="1.0",
+                transaction_type="204",
+                standard="x12",
+                trading_partner_id="tp_1",
+                status=RecordStatus.DELIVERED,
+                payload=valid_doc_0,
+            )
+        )
+        self.uow.business_jsons.seed(
+            BusinessJson(
+                id="biz-out-1",
+                tenant_id=self.tenant_id,
+                trace_id=trace_id,
+                direction=Direction.OUTBOUND,
+                doc_index=1,
+                document_type="load_tender",
+                schema_version="1.0",
+                transaction_type="204",
+                standard="x12",
+                trading_partner_id="tp_1",
+                status=RecordStatus.DELIVERED,
+                payload=valid_doc_1,
+            )
+        )
+
+        edited_doc_1 = {**valid_doc_1, "shipment_id": "SHIP-1-FIXED"}
+
+        res = await self.use_case.execute(
+            ModifyAndReplayCommand(
+                tenant_id=self.tenant_id,
+                original_trace_id=trace_id,
+                modified_payload=json.dumps(edited_doc_1),
+                actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.BUSINESS_JSON,
+                doc_index=1,
+            )
+        )
+        assert res.is_ok
+        new_trace_id = res.unwrap().new_trace_id
+        cloned = await self.uow.business_jsons.get_by_trace_id(new_trace_id, self.tenant_id)
+        assert len(cloned) == 2
+        assert cloned[0].payload is not None and cloned[0].payload["shipment_id"] == "SHIP-0"
+        assert cloned[1].payload is not None and cloned[1].payload["shipment_id"] == "SHIP-1-FIXED"
+        assert all(c.status == RecordStatus.RECEIVED for c in cloned)
+        transform_events = [
+            e for e in self.uow.outbox_events if e["event_type"] == "TRANSFORMATION_REQUESTED"
+        ]
+        assert len(transform_events) == 1
+        assert (
+            transform_events[0]["payload"]["source_format"]
+            == OutboundPayloadFormat.BUSINESS_JSON.value
+        )
+
+    @pytest.mark.asyncio
+    async def test_modify_outbound_business_json_rejects_invalid_canonical_schema(
+        self,
+    ) -> None:
+        self.uow.business_jsons.seed(
+            BusinessJson(
+                id="biz-invalid-target",
+                tenant_id=self.tenant_id,
+                trace_id="trc-biz-invalid",
+                direction=Direction.OUTBOUND,
+                doc_index=0,
+                document_type="load_tender",
+                schema_version="1.0",
+                status=RecordStatus.FAILED,
+                payload={"schema_version": "1.0", "document_type": "load_tender"},
+            )
+        )
+        res = await self.use_case.execute(
+            ModifyAndReplayCommand(
+                tenant_id=self.tenant_id,
+                original_trace_id="trc-biz-invalid",
+                modified_payload='{"schema_version": "1.0", "document_type": "load_tender"}',
+                actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.BUSINESS_JSON,
+            )
+        )
+        assert res.is_err
+        assert res.unwrap_err().code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
+
+    @pytest.mark.asyncio
+    async def test_modify_business_json_resolves_multi_hop_and_anchors_lineage_on_clicked_trace(
+        self,
+    ) -> None:
+        valid_doc = {
+            "schema_version": "1.0",
+            "document_type": "load_tender",
+            "transaction_type": "204",
+            "standard": "x12",
+            "shipment_id": "SHIP-HOP-1",
+            "stops": [{"sequence": 1, "stop_type": "Load"}],
+        }
+        self.uow.business_jsons.seed(
+            BusinessJson(
+                id="biz-hop-1",
+                tenant_id=self.tenant_id,
+                trace_id="trc-hop-1",
+                original_trace_id="trc-hop-1",
+                direction=Direction.OUTBOUND,
+                doc_index=0,
+                document_type="load_tender",
+                schema_version="1.0",
+                transaction_type="204",
+                standard="x12",
+                status=RecordStatus.DELIVERED,
+                payload=valid_doc,
+            )
+        )
+        self.uow.edi_messages.seed(
+            EdiMessage(
+                id="msg-hop-2",
+                tenant_id=self.tenant_id,
+                trace_id="trc-hop-2",
+                parent_trace_id="trc-hop-1",
+                original_trace_id="trc-hop-1",
+                direction=EdiDirection.OUTBOUND,
+                status=RecordStatus.FAILED,
+                edi_data="ISA*HOP2~",
+                replay_count=1,
+            )
+        )
+        self.uow.edi_messages.seed(
+            EdiMessage(
+                id="msg-hop-3",
+                tenant_id=self.tenant_id,
+                trace_id="trc-hop-3",
+                parent_trace_id="trc-hop-2",
+                original_trace_id="trc-hop-1",
+                direction=EdiDirection.OUTBOUND,
+                status=RecordStatus.FAILED,
+                edi_data="ISA*HOP3~",
+                replay_count=2,
+            )
+        )
+
+        edited = {**valid_doc, "shipment_id": "SHIP-HOP-FIXED"}
+        res = await self.use_case.execute(
+            ModifyAndReplayCommand(
+                tenant_id=self.tenant_id,
+                original_trace_id="trc-hop-3",
+                modified_payload=json.dumps(edited),
+                actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.BUSINESS_JSON,
+                doc_index=0,
+            )
+        )
+        assert res.is_ok
+        outcome = res.unwrap()
+        assert outcome.parent_trace_id == "trc-hop-3"
+        assert outcome.original_trace_id == "trc-hop-1"
+        assert outcome.replay_count == 3
+
+        cloned = await self.uow.business_jsons.get_by_trace_id(outcome.new_trace_id, self.tenant_id)
+        assert len(cloned) == 1
+        assert cloned[0].parent_trace_id == "trc-hop-3"
+        assert cloned[0].original_trace_id == "trc-hop-1"
+        assert cloned[0].replay_count == 3
+
+        anchor_events = await self.trace_repo.list_trace_events(self.tenant_id, "trc-hop-3")
+        assert any(
+            ev.event_type == EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM.value
+            for ev in anchor_events
+        )
+
+
+@pytest.mark.asyncio
+async def test_transform_stage_replay_retries_business_json_outbound_trace() -> None:
+    trace_repo = InMemoryTraceRepository()
+    uow = FakeDataPlaneUnitOfWork(trace_repo)
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    use_case = ReplayStageUseCase(
+        cast(DataPlaneUnitOfWorkPort, uow),
+        stage_processors=build_default_edi_stage_replay_processors(),
+    )
+
+    uow.business_jsons.seed(
+        BusinessJson(
+            id="biz-out-fail",
+            tenant_id=tenant_id,
+            trace_id="trc-biz-fail",
+            original_trace_id="trc-biz-fail",
+            direction=Direction.OUTBOUND,
+            doc_index=0,
+            document_type="load_tender",
+            schema_version="1.0",
+            status=RecordStatus.FAILED,
+            payload={"schema_version": "1.0", "document_type": "load_tender"},
+        )
+    )
+    tx_replay = await use_case.execute(
+        ReplayStageCommand(
+            tenant_id=tenant_id,
+            trace_id="trc-biz-fail",
+            checkpoint=ReplayCheckpoint.TRANSFORM,
+            actor="USER",
+        )
+    )
+    assert tx_replay.is_ok
+    tx_child = tx_replay.unwrap().new_trace_id
+    cloned_biz = await uow.business_jsons.get_by_trace_id(tx_child, tenant_id)
+    assert len(cloned_biz) == 1
+    assert cloned_biz[0].status == MessageStatus.RECEIVED
+    payload = uow.outbox_events[-1]["payload"]
+    assert isinstance(payload, dict)
+    assert payload["source_format"] == OutboundPayloadFormat.BUSINESS_JSON.value
+
+
+@pytest.mark.asyncio
+async def test_delivery_stage_replay_inbound_clones_dual_json_tables() -> None:
+    trace_repo = InMemoryTraceRepository()
+    uow = FakeDataPlaneUnitOfWork(trace_repo)
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    use_case = ReplayStageUseCase(
+        cast(DataPlaneUnitOfWorkPort, uow),
+        stage_processors=build_default_edi_stage_replay_processors(),
+    )
+
+    uow.edi_jsons.seed(
+        EdiJson(
+            id="ej-in-del",
+            tenant_id=tenant_id,
+            trace_id="trc-in-del",
+            original_trace_id="trc-in-del",
+            direction=Direction.INBOUND,
+            doc_index=0,
+            status=RecordStatus.FAILED,
+            payload={"B2": {"B204": "1"}},
+        )
+    )
+    uow.business_jsons.seed(
+        BusinessJson(
+            id="biz-in-del",
+            tenant_id=tenant_id,
+            trace_id="trc-in-del",
+            original_trace_id="trc-in-del",
+            direction=Direction.INBOUND,
+            doc_index=0,
+            document_type="load_tender",
+            schema_version="1.0",
+            status=RecordStatus.FAILED,
+            payload={"schema_version": "1.0", "document_type": "load_tender"},
+        )
+    )
+    del_replay = await use_case.execute(
+        ReplayStageCommand(
+            tenant_id=tenant_id,
+            trace_id="trc-in-del",
+            checkpoint=ReplayCheckpoint.DELIVERY,
+            actor="USER",
+        )
+    )
+    assert del_replay.is_ok
+    del_child = del_replay.unwrap().new_trace_id
+    assert len(await uow.edi_jsons.get_edi_jsons_by_trace_id(del_child, tenant_id)) == 1
+    assert len(await uow.business_jsons.get_by_trace_id(del_child, tenant_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_edi_trace_supports_business_json_root() -> None:
+    trace_repo = InMemoryTraceRepository()
+    uow = FakeDataPlaneUnitOfWork(trace_repo)
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    uow.business_jsons.seed(
+        BusinessJson(
+            id="biz-root-1",
+            tenant_id=tenant_id,
+            trace_id="trc-biz-root",
+            original_trace_id="trc-biz-root",
+            direction=Direction.OUTBOUND,
+            doc_index=0,
+            document_type="load_tender",
+            schema_version="1.0",
+            transaction_type="204",
+            standard="x12",
+            status=RecordStatus.FAILED,
+            error_code="CANONICAL_SCHEMA_INVALID",
+            status_message="Missing shipment_id",
+            payload={"schema_version": "1.0", "document_type": "load_tender"},
+        )
+    )
+
+    trace_res = await GetEdiTraceUseCase(cast(DataPlaneUnitOfWorkPort, uow)).execute(
+        GetEdiTraceQuery(tenant_id=tenant_id, trace_id="trc-biz-root")
+    )
+    assert trace_res.is_ok
+    trace_dto = trace_res.unwrap()
+    assert len(trace_dto.business_jsons) == 1
+    assert trace_dto.overall_status == TransactionOverallStatus.FAILED.value
+    assert trace_dto.error_code == "CANONICAL_SCHEMA_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_get_edi_trace_lineage_supports_business_json_root() -> None:
+    trace_repo = InMemoryTraceRepository()
+    uow = FakeDataPlaneUnitOfWork(trace_repo)
+    tenant_id = generate_id(DomainIdPrefix.TENANT)
+    uow.business_jsons.seed(
+        BusinessJson(
+            id="biz-root-2",
+            tenant_id=tenant_id,
+            trace_id="trc-biz-root-2",
+            original_trace_id="trc-biz-root-2",
+            direction=Direction.OUTBOUND,
+            doc_index=0,
+            document_type="load_tender",
+            schema_version="1.0",
+            transaction_type="204",
+            standard="x12",
+            status=RecordStatus.FAILED,
+            error_code="CANONICAL_SCHEMA_INVALID",
+            status_message="Missing shipment_id",
+            payload={"schema_version": "1.0", "document_type": "load_tender"},
+        )
+    )
+
+    lineage = await GetEdiTraceLineageUseCase(cast(DataPlaneUnitOfWorkPort, uow)).execute(
+        GetEdiTraceLineageQuery(tenant_id=tenant_id, trace_id="trc-biz-root-2")
+    )
+    assert len(lineage) == 1
+    assert lineage[0].primary_layer == "BUSINESS_JSON"
+    assert lineage[0].overall_status == TransactionOverallStatus.FAILED.value
 
 
 @pytest.mark.asyncio

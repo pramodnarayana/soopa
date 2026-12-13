@@ -340,34 +340,12 @@ export function buildInterchangeOverview(
   };
 }
 
-/** Determines the default landing view level cleanly based on interchange/group/transaction cardinality. */
+/** Determines the default landing view level: starts at Interchange when an envelope exists. */
 export function resolveInitialDocumentSelection(
   model: InterpretedDocumentModel,
 ): DocumentSelection {
   if (model.interchanges.length === 0) {
     return { level: 'transaction', interchangeIndex: 0, groupIndex: 0, transactionIndex: 0 };
   }
-  if (model.interchanges.length > 1) {
-    return { level: 'interchange', interchangeIndex: 0, groupIndex: 0, transactionIndex: 0 };
-  }
-  const interchange = model.interchanges[0];
-  if (!interchange || interchange.groups.length !== 1) {
-    return { level: 'interchange', interchangeIndex: 0, groupIndex: 0, transactionIndex: 0 };
-  }
-  const group = interchange.groups[0];
-  if (!group) {
-    return { level: 'interchange', interchangeIndex: 0, groupIndex: 0, transactionIndex: 0 };
-  }
-  if (!group.hasGroupEnvelope) {
-    return {
-      level: group.transactions.length > 1 ? 'interchange' : 'transaction',
-      interchangeIndex: 0,
-      groupIndex: 0,
-      transactionIndex: 0,
-    };
-  }
-  if (group.transactions.length > 1) {
-    return { level: 'group', interchangeIndex: 0, groupIndex: 0, transactionIndex: 0 };
-  }
-  return { level: 'transaction', interchangeIndex: 0, groupIndex: 0, transactionIndex: 0 };
+  return { level: 'interchange', interchangeIndex: 0, groupIndex: 0, transactionIndex: 0 };
 }

@@ -102,9 +102,11 @@ def _build_orchestrator_route_registry(
         ).execute(e.trace_id, idempotency_key=e.idempotency_key)
 
     async def run_outbound(e: EdiDataPlaneEventMessage, uow_fact: UowFactory) -> None:
+        raw_fmt = e.payload.get("source_format")
+        source_format = str(raw_fmt) if isinstance(raw_fmt, str) and raw_fmt.strip() else None
         await DispatchOutboundTransformUseCase(
             uow_fact, transformer, settings, publisher=publisher
-        ).execute(e.trace_id, idempotency_key=e.idempotency_key)
+        ).execute(e.trace_id, idempotency_key=e.idempotency_key, source_format=source_format)
 
     async def run_transform_successful(e: EdiDataPlaneEventMessage, uow_fact: UowFactory) -> None:
         await PipelineLifecycleUseCase(uow_fact, publisher=publisher).handle_transform_successful(

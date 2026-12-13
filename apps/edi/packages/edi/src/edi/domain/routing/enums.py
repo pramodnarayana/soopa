@@ -50,6 +50,13 @@ class OutboundRouteType(StrEnum):
     WEBHOOK = "WEBHOOK"
 
 
+class WebhookPayloadFormat(StrEnum):
+    """Outbound webhook/ERP payload format configured per InboundRoute."""
+
+    EDI_JSON = "EDI_JSON"
+    BUSINESS_JSON = "BUSINESS_JSON"
+
+
 class EdiEnvelopeStandard(StrEnum):
     """Supported EDI interchange envelope standards."""
 
@@ -110,5 +117,6 @@ __all__ = [
     "ProcessingMode",
     "RouteStatus",
     "WebhookEventType",
+    "WebhookPayloadFormat",
     "X12SegmentTerminator",
 ]

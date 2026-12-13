@@ -32,6 +32,7 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
             trace_id=str(record.trace_id),
             tenant_id=str(record.tenant_id),
             direction=Direction(record.direction) if record.direction else Direction.OUTBOUND,
+            doc_index=record.doc_index,
             status=MessageStatus(record.status) if record.status else MessageStatus.PENDING,
             created_at=record.created_at,
             updated_at=record.updated_at,
@@ -61,6 +62,7 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
             trace_id=aggregate.trace_id,
             tenant_id=aggregate.tenant_id,
             direction=aggregate.direction.value if aggregate.direction else None,
+            doc_index=aggregate.doc_index,
             status=aggregate.status.value if aggregate.status else None,
             status_message=aggregate.status_message,
             error_code=aggregate.error_code,
@@ -84,6 +86,7 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
         """Explicit Domain -> ORM mutation mapper for EdiJson."""
         if aggregate.direction:
             record.direction = aggregate.direction.value
+        record.doc_index = aggregate.doc_index
         if aggregate.status:
             record.status = aggregate.status.value
         record.status_message = aggregate.status_message
@@ -111,6 +114,7 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
         account_id: str | None = None,
         account_name: str | None = None,
         standard: str | None = None,
+        doc_index: int | None = None,
         record_id: str | None = None,
     ) -> None:
         if (
@@ -123,6 +127,8 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
             return
 
         stmt = update(OrmEdiJson).where(OrmEdiJson.trace_id == str(trace_id))
+        if doc_index is not None:
+            stmt = stmt.where(OrmEdiJson.doc_index == doc_index)
         if record_id is not None:
             stmt = stmt.where(OrmEdiJson.id == str(record_id))
         if trading_partner_id is not None:
@@ -147,18 +153,14 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
         await self.session.execute(stmt)
 
     async def save(self, aggregate: EdiJson) -> Sequence[EventEnvelope]:
-        if (
-            aggregate.direction == Direction.INBOUND
-            and aggregate.trace_id
-            and aggregate.transaction_type
-        ):
+        if aggregate.trace_id and aggregate.direction:
             stmt = (
                 select(OrmEdiJson)
                 .where(
                     OrmEdiJson.tenant_id == aggregate.tenant_id,
                     OrmEdiJson.trace_id == aggregate.trace_id,
                     OrmEdiJson.direction == aggregate.direction.value,
-                    OrmEdiJson.transaction_type == aggregate.transaction_type,
+                    OrmEdiJson.doc_index == aggregate.doc_index,
                 )
                 .limit(1)
             )
@@ -207,7 +209,7 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
         stmt = (
             select(OrmEdiJson)
             .where(OrmEdiJson.trace_id == str(trace_id))
-            .order_by(OrmEdiJson.created_at.asc())
+            .order_by(OrmEdiJson.doc_index.asc(), OrmEdiJson.created_at.asc())
         )
         if tenant_id:
             stmt = stmt.where(OrmEdiJson.tenant_id == tenant_id)
@@ -260,7 +262,7 @@ class SqlAlchemyEdiJsonRepository(DataPlaneStageSqlAlchemyRepository, EdiJsonRep
                 ),
                 OrmEdiJson.direction == direction.value,
             )
-            .order_by(OrmEdiJson.created_at.asc())
+            .order_by(OrmEdiJson.created_at.asc(), OrmEdiJson.doc_index.asc())
             .limit(min(max(1, limit), 200))
         )
         result = await self.session.execute(stmt)

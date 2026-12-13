@@ -36,6 +36,9 @@ from edi.adapters.outbound.database.models.data_plane import (
     ApiGateway as OrmApiGateway,
 )
 from edi.adapters.outbound.database.models.data_plane import (
+    BusinessJson as OrmBusinessJson,
+)
+from edi.adapters.outbound.database.models.data_plane import (
     EdiJson as OrmEdiJson,
 )
 from edi.adapters.outbound.database.models.data_plane import (
@@ -273,6 +276,28 @@ def _derive_sql_pipeline_columns(
     )
 
 
+def _effective_stage_json_status(
+    agg_cte: CTE,
+    first_cte: CTE,
+) -> ColumnElement[str | None]:
+    return case(
+        (agg_cte.c.trace_id.is_(None), literal(None)),
+        (
+            sa_cast(agg_cte.c.any_failed, Boolean).is_(True),
+            literal(MessageStatus.FAILED.value),
+        ),
+        (
+            sa_cast(agg_cte.c.all_success, Boolean).is_(True),
+            literal(MessageStatus.SUCCESS.value),
+        ),
+        (
+            sa_cast(agg_cte.c.all_delivered, Boolean).is_(True),
+            literal(MessageStatus.DELIVERED.value),
+        ),
+        else_=first_cte.c.status,
+    )
+
+
 class SqlAlchemyTransactionQueryRepository(
     TenantSqlAlchemyRepository, TransactionQueryRepositoryPort
 ):
@@ -325,8 +350,43 @@ class SqlAlchemyTransactionQueryRepository(
             )
             .distinct(OrmEdiJson.trace_id)
             .where(OrmEdiJson.tenant_id == tenant_id)
-            .order_by(OrmEdiJson.trace_id, OrmEdiJson.created_at.asc())
+            .order_by(OrmEdiJson.trace_id, OrmEdiJson.doc_index.asc(), OrmEdiJson.created_at.asc())
             .cte("metrics_json_first")
+        )
+
+        business_agg_cte = (
+            select(
+                OrmBusinessJson.trace_id.label("trace_id"),
+                func.bool_or(OrmBusinessJson.status.in_(FAILED_STATUSES)).label("any_failed"),
+                func.bool_and(OrmBusinessJson.status.in_(DELIVERED_STATUSES)).label(
+                    "all_delivered"
+                ),
+                func.bool_and(
+                    func.upper(OrmBusinessJson.status) == MessageStatus.SUCCESS.value
+                ).label("all_success"),
+                func.max(OrmBusinessJson.replay_count).label("max_replay_count"),
+                func.min(OrmBusinessJson.created_at).label("first_created_at"),
+            )
+            .where(OrmBusinessJson.tenant_id == tenant_id)
+            .group_by(OrmBusinessJson.trace_id)
+            .cte("metrics_business_agg")
+        )
+
+        business_first_cte = (
+            select(
+                OrmBusinessJson.trace_id.label("trace_id"),
+                OrmBusinessJson.direction.label("direction"),
+                OrmBusinessJson.status.label("status"),
+                OrmBusinessJson.transaction_type.label("transaction_type"),
+            )
+            .distinct(OrmBusinessJson.trace_id)
+            .where(OrmBusinessJson.tenant_id == tenant_id)
+            .order_by(
+                OrmBusinessJson.trace_id,
+                OrmBusinessJson.doc_index.asc(),
+                OrmBusinessJson.created_at.asc(),
+            )
+            .cte("metrics_business_first")
         )
 
         gw_agg_cte = (
@@ -356,6 +416,7 @@ class SqlAlchemyTransactionQueryRepository(
         trace_keys_cte = union(
             select(msg_cte.c.trace_id.label("trace_id")),
             select(json_agg_cte.c.trace_id.label("trace_id")),
+            select(business_agg_cte.c.trace_id.label("trace_id")),
             select(gw_agg_cte.c.trace_id.label("trace_id")),
         ).cte("metrics_trace_keys")
 
@@ -363,25 +424,19 @@ class SqlAlchemyTransactionQueryRepository(
             func.coalesce(
                 msg_cte.c.direction,
                 json_first_cte.c.direction,
+                business_first_cte.c.direction,
                 gw_latest_cte.c.direction,
                 literal(EdiDirection.INBOUND.value),
             )
         )
+        effective_edi_json_status = _effective_stage_json_status(json_agg_cte, json_first_cte)
+        effective_business_json_status = _effective_stage_json_status(
+            business_agg_cte, business_first_cte
+        )
         effective_json_status = case(
-            (json_agg_cte.c.trace_id.is_(None), literal(None)),
-            (
-                sa_cast(json_agg_cte.c.any_failed, Boolean).is_(True),
-                literal(MessageStatus.FAILED.value),
-            ),
-            (
-                sa_cast(json_agg_cte.c.all_success, Boolean).is_(True),
-                literal(MessageStatus.SUCCESS.value),
-            ),
-            (
-                sa_cast(json_agg_cte.c.all_delivered, Boolean).is_(True),
-                literal(MessageStatus.DELIVERED.value),
-            ),
-            else_=json_first_cte.c.status,
+            (json_agg_cte.c.trace_id.is_not(None), effective_edi_json_status),
+            (resolved_direction == EdiDirection.OUTBOUND.value, effective_business_json_status),
+            else_=effective_edi_json_status,
         )
         pipeline = _derive_sql_pipeline_columns(
             resolved_direction=resolved_direction,
@@ -392,6 +447,7 @@ class SqlAlchemyTransactionQueryRepository(
         )
         resolved_txn_type = func.coalesce(
             json_first_cte.c.transaction_type,
+            business_first_cte.c.transaction_type,
             msg_cte.c.transaction_type,
             gw_latest_cte.c.transaction_type,
         )
@@ -399,15 +455,18 @@ class SqlAlchemyTransactionQueryRepository(
             func.least(
                 msg_cte.c.created_at,
                 json_agg_cte.c.first_created_at,
+                business_agg_cte.c.first_created_at,
                 gw_agg_cte.c.first_created_at,
             ),
             msg_cte.c.created_at,
             json_agg_cte.c.first_created_at,
+            business_agg_cte.c.first_created_at,
             gw_agg_cte.c.first_created_at,
         )
         resolved_replay_count = func.greatest(
             func.coalesce(msg_cte.c.replay_count, 0),
             func.coalesce(json_agg_cte.c.max_replay_count, 0),
+            func.coalesce(business_agg_cte.c.max_replay_count, 0),
             func.coalesce(gw_latest_cte.c.replay_count, 0),
         )
 
@@ -425,6 +484,13 @@ class SqlAlchemyTransactionQueryRepository(
                 trace_keys_cte.outerjoin(msg_cte, trace_keys_cte.c.trace_id == msg_cte.c.trace_id)
                 .outerjoin(json_agg_cte, trace_keys_cte.c.trace_id == json_agg_cte.c.trace_id)
                 .outerjoin(json_first_cte, trace_keys_cte.c.trace_id == json_first_cte.c.trace_id)
+                .outerjoin(
+                    business_agg_cte, trace_keys_cte.c.trace_id == business_agg_cte.c.trace_id
+                )
+                .outerjoin(
+                    business_first_cte,
+                    trace_keys_cte.c.trace_id == business_first_cte.c.trace_id,
+                )
                 .outerjoin(gw_agg_cte, trace_keys_cte.c.trace_id == gw_agg_cte.c.trace_id)
                 .outerjoin(gw_latest_cte, trace_keys_cte.c.trace_id == gw_latest_cte.c.trace_id)
             )
@@ -446,6 +512,7 @@ class SqlAlchemyTransactionQueryRepository(
                 OrmEdiMessage.sender_id.label("sender_id"),
                 OrmEdiMessage.receiver_id.label("receiver_id"),
                 OrmEdiMessage.interchange_control_no.label("interchange_control_no"),
+                OrmEdiMessage.file_name.label("file_name"),
                 OrmEdiMessage.error_code.label("error_code"),
                 OrmEdiMessage.status_message.label("status_message"),
                 OrmEdiMessage.replay_count.label("replay_count"),
@@ -497,7 +564,7 @@ class SqlAlchemyTransactionQueryRepository(
             )
             .distinct(OrmEdiJson.trace_id)
             .where(OrmEdiJson.tenant_id == tenant_id)
-            .order_by(OrmEdiJson.trace_id, OrmEdiJson.created_at.asc())
+            .order_by(OrmEdiJson.trace_id, OrmEdiJson.doc_index.asc(), OrmEdiJson.created_at.asc())
             .cte("edi_json_first")
         )
 
@@ -514,6 +581,68 @@ class SqlAlchemyTransactionQueryRepository(
             )
             .order_by(OrmEdiJson.trace_id, OrmEdiJson.updated_at.desc())
             .cte("edi_json_err")
+        )
+
+        business_agg_cte = (
+            select(
+                OrmBusinessJson.trace_id.label("trace_id"),
+                func.count(OrmBusinessJson.id).label("document_count"),
+                func.bool_or(OrmBusinessJson.status.in_(FAILED_STATUSES)).label("any_failed"),
+                func.bool_and(OrmBusinessJson.status.in_(DELIVERED_STATUSES)).label(
+                    "all_delivered"
+                ),
+                func.bool_and(
+                    func.upper(OrmBusinessJson.status) == MessageStatus.SUCCESS.value
+                ).label("all_success"),
+                func.max(OrmBusinessJson.replay_count).label("max_replay_count"),
+                func.min(OrmBusinessJson.created_at).label("first_created_at"),
+                func.max(OrmBusinessJson.updated_at).label("last_updated_at"),
+            )
+            .where(OrmBusinessJson.tenant_id == tenant_id)
+            .group_by(OrmBusinessJson.trace_id)
+            .cte("business_json_agg")
+        )
+
+        business_first_cte = (
+            select(
+                OrmBusinessJson.trace_id.label("trace_id"),
+                OrmBusinessJson.direction.label("direction"),
+                OrmBusinessJson.status.label("status"),
+                OrmBusinessJson.transaction_type.label("transaction_type"),
+                OrmBusinessJson.standard.label("standard"),
+                OrmBusinessJson.trading_partner_id.label("trading_partner_id"),
+                OrmBusinessJson.partner_account_id.label("partner_account_id"),
+                OrmBusinessJson.account_id.label("account_id"),
+                OrmBusinessJson.account_name.label("account_name"),
+                OrmBusinessJson.business_metadata.label("business_metadata"),
+                OrmBusinessJson.error_code.label("error_code"),
+                OrmBusinessJson.status_message.label("status_message"),
+                OrmBusinessJson.parent_trace_id.label("parent_trace_id"),
+                OrmBusinessJson.original_trace_id.label("original_trace_id"),
+            )
+            .distinct(OrmBusinessJson.trace_id)
+            .where(OrmBusinessJson.tenant_id == tenant_id)
+            .order_by(
+                OrmBusinessJson.trace_id,
+                OrmBusinessJson.doc_index.asc(),
+                OrmBusinessJson.created_at.asc(),
+            )
+            .cte("business_json_first")
+        )
+
+        business_err_cte = (
+            select(
+                OrmBusinessJson.trace_id.label("trace_id"),
+                OrmBusinessJson.error_code.label("error_code"),
+                OrmBusinessJson.status_message.label("status_message"),
+            )
+            .distinct(OrmBusinessJson.trace_id)
+            .where(
+                OrmBusinessJson.tenant_id == tenant_id,
+                OrmBusinessJson.status.in_(FAILED_STATUSES),
+            )
+            .order_by(OrmBusinessJson.trace_id, OrmBusinessJson.updated_at.desc())
+            .cte("business_json_err")
         )
 
         gw_agg_cte = (
@@ -581,6 +710,7 @@ class SqlAlchemyTransactionQueryRepository(
         trace_keys_cte = union(
             select(msg_cte.c.trace_id.label("trace_id")),
             select(json_agg_cte.c.trace_id.label("trace_id")),
+            select(business_agg_cte.c.trace_id.label("trace_id")),
             select(gw_agg_cte.c.trace_id.label("trace_id")),
         ).cte("trace_keys")
 
@@ -588,26 +718,20 @@ class SqlAlchemyTransactionQueryRepository(
             func.coalesce(
                 msg_cte.c.direction,
                 json_first_cte.c.direction,
+                business_first_cte.c.direction,
                 gw_latest_cte.c.direction,
                 literal(EdiDirection.INBOUND.value),
             )
         )
 
+        effective_edi_json_status = _effective_stage_json_status(json_agg_cte, json_first_cte)
+        effective_business_json_status = _effective_stage_json_status(
+            business_agg_cte, business_first_cte
+        )
         effective_json_status = case(
-            (json_agg_cte.c.trace_id.is_(None), literal(None)),
-            (
-                sa_cast(json_agg_cte.c.any_failed, Boolean).is_(True),
-                literal(MessageStatus.FAILED.value),
-            ),
-            (
-                sa_cast(json_agg_cte.c.all_success, Boolean).is_(True),
-                literal(MessageStatus.SUCCESS.value),
-            ),
-            (
-                sa_cast(json_agg_cte.c.all_delivered, Boolean).is_(True),
-                literal(MessageStatus.DELIVERED.value),
-            ),
-            else_=json_first_cte.c.status,
+            (json_agg_cte.c.trace_id.is_not(None), effective_edi_json_status),
+            (resolved_direction == EdiDirection.OUTBOUND.value, effective_business_json_status),
+            else_=effective_edi_json_status,
         )
 
         # Latest ApiGateway receipt status determines delivery outcome so retried webhooks that
@@ -624,43 +748,57 @@ class SqlAlchemyTransactionQueryRepository(
         resolved_partner_id = func.coalesce(
             msg_cte.c.trading_partner_id,
             json_first_cte.c.trading_partner_id,
+            business_first_cte.c.trading_partner_id,
             json_first_cte.c.business_metadata["_routing"]["trading_partner_id"].astext,
+            business_first_cte.c.business_metadata["_routing"]["trading_partner_id"].astext,
         )
         resolved_txn_type = func.coalesce(
             json_first_cte.c.transaction_type,
+            business_first_cte.c.transaction_type,
             msg_cte.c.transaction_type,
             gw_latest_cte.c.transaction_type,
         )
         resolved_standard = func.coalesce(
             msg_cte.c.format_standard,
             json_first_cte.c.standard,
+            business_first_cte.c.standard,
+        )
+        resolved_partner_account_id = func.coalesce(
+            json_first_cte.c.partner_account_id,
+            business_first_cte.c.partner_account_id,
         )
         resolved_account_name = func.coalesce(
             json_first_cte.c.account_name,
+            business_first_cte.c.account_name,
             OrmPartnerAccount.name,
         )
         resolved_account_code = func.coalesce(
             json_first_cte.c.account_id,
+            business_first_cte.c.account_id,
             OrmPartnerAccount.account_id,
         )
         resolved_created_at = func.coalesce(
             func.least(
                 msg_cte.c.created_at,
                 json_agg_cte.c.first_created_at,
+                business_agg_cte.c.first_created_at,
                 gw_agg_cte.c.first_created_at,
             ),
             msg_cte.c.created_at,
             json_agg_cte.c.first_created_at,
+            business_agg_cte.c.first_created_at,
             gw_agg_cte.c.first_created_at,
         )
         resolved_updated_at = func.coalesce(
             func.greatest(
                 msg_cte.c.updated_at,
                 json_agg_cte.c.last_updated_at,
+                business_agg_cte.c.last_updated_at,
                 gw_agg_cte.c.last_updated_at,
             ),
             msg_cte.c.updated_at,
             json_agg_cte.c.last_updated_at,
+            business_agg_cte.c.last_updated_at,
             gw_agg_cte.c.last_updated_at,
         )
         resolved_started_at = func.coalesce(
@@ -696,18 +834,55 @@ class SqlAlchemyTransactionQueryRepository(
         resolved_replay_count = func.greatest(
             func.coalesce(msg_cte.c.replay_count, 0),
             func.coalesce(json_agg_cte.c.max_replay_count, 0),
+            func.coalesce(business_agg_cte.c.max_replay_count, 0),
             func.coalesce(gw_latest_cte.c.replay_count, 0),
         )
-        resolved_error_code = func.coalesce(
-            gw_latest_cte.c.error_code,
-            json_err_cte.c.error_code,
-            msg_cte.c.error_code,
-            json_first_cte.c.error_code,
+        outbound_business_error_code = case(
+            (
+                and_(
+                    resolved_direction == EdiDirection.OUTBOUND.value,
+                    json_agg_cte.c.trace_id.is_(None),
+                ),
+                func.coalesce(business_err_cte.c.error_code, business_first_cte.c.error_code),
+            ),
+            else_=literal(None),
         )
-        resolved_status_message = func.coalesce(
-            json_err_cte.c.status_message,
-            msg_cte.c.status_message,
-            json_first_cte.c.status_message,
+        outbound_business_status_message = case(
+            (
+                and_(
+                    resolved_direction == EdiDirection.OUTBOUND.value,
+                    json_agg_cte.c.trace_id.is_(None),
+                ),
+                func.coalesce(
+                    business_err_cte.c.status_message, business_first_cte.c.status_message
+                ),
+            ),
+            else_=literal(None),
+        )
+        resolved_error_code = case(
+            (
+                pipeline.overall_status == TransactionOverallStatus.FAILED.value,
+                func.coalesce(
+                    gw_latest_cte.c.error_code,
+                    json_err_cte.c.error_code,
+                    msg_cte.c.error_code,
+                    json_first_cte.c.error_code,
+                    outbound_business_error_code,
+                ),
+            ),
+            else_=literal(None),
+        )
+        resolved_status_message = case(
+            (
+                pipeline.overall_status == TransactionOverallStatus.FAILED.value,
+                func.coalesce(
+                    json_err_cte.c.status_message,
+                    msg_cte.c.status_message,
+                    json_first_cte.c.status_message,
+                    outbound_business_status_message,
+                ),
+            ),
+            else_=literal(None),
         )
 
         return (
@@ -725,17 +900,25 @@ class SqlAlchemyTransactionQueryRepository(
                 effective_gw_status.label("gw_status"),
                 resolved_txn_type.label("transaction_type"),
                 resolved_standard.label("format_standard"),
-                func.coalesce(json_agg_cte.c.document_count, 1).label("document_count"),
-                json_first_cte.c.business_metadata.label("business_metadata"),
+                func.coalesce(
+                    json_agg_cte.c.document_count,
+                    business_agg_cte.c.document_count,
+                    1,
+                ).label("document_count"),
+                func.coalesce(
+                    json_first_cte.c.business_metadata,
+                    business_first_cte.c.business_metadata,
+                ).label("business_metadata"),
                 resolved_partner_id.label("trading_partner_id"),
                 OrmTradingPartner.name.label("trading_partner_name"),
-                json_first_cte.c.partner_account_id.label("partner_account_id"),
+                resolved_partner_account_id.label("partner_account_id"),
                 resolved_account_code.label("account_id"),
                 resolved_account_name.label("account_name"),
                 msg_cte.c.connection_type.label("connection_type"),
                 msg_cte.c.sender_id.label("sender_id"),
                 msg_cte.c.receiver_id.label("receiver_id"),
                 msg_cte.c.interchange_control_no.label("interchange_control_no"),
+                msg_cte.c.file_name.label("file_name"),
                 gw_latest_cte.c.http_status_code.label("http_status_code"),
                 resolved_error_code.label("error_code"),
                 resolved_status_message.label("status_message"),
@@ -743,11 +926,13 @@ class SqlAlchemyTransactionQueryRepository(
                 func.coalesce(
                     msg_cte.c.parent_trace_id,
                     json_first_cte.c.parent_trace_id,
+                    business_first_cte.c.parent_trace_id,
                     gw_latest_cte.c.parent_trace_id,
                 ).label("parent_trace_id"),
                 func.coalesce(
                     msg_cte.c.original_trace_id,
                     json_first_cte.c.original_trace_id,
+                    business_first_cte.c.original_trace_id,
                     gw_latest_cte.c.original_trace_id,
                 ).label("original_trace_id"),
                 resolved_processing_time_ms.label("processing_time_ms"),
@@ -759,6 +944,16 @@ class SqlAlchemyTransactionQueryRepository(
                 .outerjoin(json_agg_cte, trace_keys_cte.c.trace_id == json_agg_cte.c.trace_id)
                 .outerjoin(json_first_cte, trace_keys_cte.c.trace_id == json_first_cte.c.trace_id)
                 .outerjoin(json_err_cte, trace_keys_cte.c.trace_id == json_err_cte.c.trace_id)
+                .outerjoin(
+                    business_agg_cte, trace_keys_cte.c.trace_id == business_agg_cte.c.trace_id
+                )
+                .outerjoin(
+                    business_first_cte,
+                    trace_keys_cte.c.trace_id == business_first_cte.c.trace_id,
+                )
+                .outerjoin(
+                    business_err_cte, trace_keys_cte.c.trace_id == business_err_cte.c.trace_id
+                )
                 .outerjoin(gw_agg_cte, trace_keys_cte.c.trace_id == gw_agg_cte.c.trace_id)
                 .outerjoin(gw_latest_cte, trace_keys_cte.c.trace_id == gw_latest_cte.c.trace_id)
                 .outerjoin(
@@ -774,7 +969,7 @@ class SqlAlchemyTransactionQueryRepository(
                 .outerjoin(
                     OrmPartnerAccount,
                     and_(
-                        OrmPartnerAccount.id == json_first_cte.c.partner_account_id,
+                        OrmPartnerAccount.id == resolved_partner_account_id,
                         OrmPartnerAccount.tenant_id == tenant_id,
                     ),
                 )
@@ -801,15 +996,29 @@ class SqlAlchemyTransactionQueryRepository(
             filters.append(base_select.c.trading_partner_id.in_(criteria.trading_partner_ids))
         if criteria.partner_account_ids:
             filters.append(
-                exists(
-                    select(literal(1)).where(
-                        OrmEdiJson.tenant_id == tenant_id,
-                        OrmEdiJson.trace_id == base_select.c.trace_id,
-                        or_(
-                            OrmEdiJson.partner_account_id.in_(criteria.partner_account_ids),
-                            OrmEdiJson.account_id.in_(criteria.partner_account_ids),
-                        ),
-                    )
+                or_(
+                    exists(
+                        select(literal(1)).where(
+                            OrmEdiJson.tenant_id == tenant_id,
+                            OrmEdiJson.trace_id == base_select.c.trace_id,
+                            or_(
+                                OrmEdiJson.partner_account_id.in_(criteria.partner_account_ids),
+                                OrmEdiJson.account_id.in_(criteria.partner_account_ids),
+                            ),
+                        )
+                    ),
+                    exists(
+                        select(literal(1)).where(
+                            OrmBusinessJson.tenant_id == tenant_id,
+                            OrmBusinessJson.trace_id == base_select.c.trace_id,
+                            or_(
+                                OrmBusinessJson.partner_account_id.in_(
+                                    criteria.partner_account_ids
+                                ),
+                                OrmBusinessJson.account_id.in_(criteria.partner_account_ids),
+                            ),
+                        )
+                    ),
                 )
             )
         if criteria.transaction_types:
@@ -821,6 +1030,13 @@ class SqlAlchemyTransactionQueryRepository(
                             OrmEdiJson.tenant_id == tenant_id,
                             OrmEdiJson.trace_id == base_select.c.trace_id,
                             OrmEdiJson.transaction_type.in_(criteria.transaction_types),
+                        )
+                    ),
+                    exists(
+                        select(literal(1)).where(
+                            OrmBusinessJson.tenant_id == tenant_id,
+                            OrmBusinessJson.trace_id == base_select.c.trace_id,
+                            OrmBusinessJson.transaction_type.in_(criteria.transaction_types),
                         )
                     ),
                 )
@@ -842,6 +1058,7 @@ class SqlAlchemyTransactionQueryRepository(
                     base_select.c.sender_id.ilike(pattern, escape="\\"),
                     base_select.c.receiver_id.ilike(pattern, escape="\\"),
                     base_select.c.interchange_control_no.ilike(pattern, escape="\\"),
+                    base_select.c.file_name.ilike(pattern, escape="\\"),
                     base_select.c.error_code.ilike(pattern, escape="\\"),
                     base_select.c.status_message.ilike(pattern, escape="\\"),
                     exists(
@@ -855,6 +1072,22 @@ class SqlAlchemyTransactionQueryRepository(
                                 OrmEdiJson.error_code.ilike(pattern, escape="\\"),
                                 OrmEdiJson.status_message.ilike(pattern, escape="\\"),
                                 sa_cast(OrmEdiJson.business_metadata, String).ilike(
+                                    pattern, escape="\\"
+                                ),
+                            ),
+                        )
+                    ),
+                    exists(
+                        select(literal(1)).where(
+                            OrmBusinessJson.tenant_id == tenant_id,
+                            OrmBusinessJson.trace_id == base_select.c.trace_id,
+                            or_(
+                                OrmBusinessJson.account_id.ilike(pattern, escape="\\"),
+                                OrmBusinessJson.account_name.ilike(pattern, escape="\\"),
+                                OrmBusinessJson.transaction_type.ilike(pattern, escape="\\"),
+                                OrmBusinessJson.error_code.ilike(pattern, escape="\\"),
+                                OrmBusinessJson.status_message.ilike(pattern, escape="\\"),
+                                sa_cast(OrmBusinessJson.business_metadata, String).ilike(
                                     pattern, escape="\\"
                                 ),
                             ),
@@ -1265,6 +1498,7 @@ class SqlAlchemyTransactionQueryRepository(
                 if row["interchange_control_no"] is not None
                 else None
             ),
+            file_name=str(row["file_name"]) if row["file_name"] is not None else None,
             http_status_code=(
                 int(row["http_status_code"]) if row["http_status_code"] is not None else None
             ),

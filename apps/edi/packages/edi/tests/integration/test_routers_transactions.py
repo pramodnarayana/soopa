@@ -2,6 +2,7 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -9,6 +10,9 @@ from httpx import AsyncClient
 from seedwork.utils import generate_id
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from edi.adapters.outbound.database.models.data_plane import (
+    BusinessJson as OrmBusinessJson,
+)
 from edi.adapters.outbound.database.models.data_plane import EdiJson
 from edi.adapters.outbound.database.models.data_plane import EdiMessage as OrmEdiMessage
 from edi.domain.routing.enums import Direction
@@ -239,7 +243,7 @@ async def test_get_transaction_trace_lineage_and_modify_and_replay(
     )
     assert not_found_mod.status_code == 404
 
-    # Test 400 Bad Request on invalid JSON when modifying an EdiJson trace
+    # Test 400 Bad Request on invalid JSON when modifying an outbound EdiJson trace
     json_trace_id = generate_id("trace")
     tenant_db_session.add(
         EdiJson(
@@ -247,7 +251,7 @@ async def test_get_transaction_trace_lineage_and_modify_and_replay(
             tenant_id=tenant_id,
             trace_id=json_trace_id,
             original_trace_id=json_trace_id,
-            direction=Direction.INBOUND.value,
+            direction=Direction.OUTBOUND.value,
             status=RecordStatus.FAILED.value,
             payload={"po": "123"},
             created_at=datetime.now(UTC),
@@ -258,16 +262,16 @@ async def test_get_transaction_trace_lineage_and_modify_and_replay(
 
     bad_json_resp = await client.post(
         f"/api/v1/tenants/1/edi/transactions/{json_trace_id}/modify-and-replay",
-        json={"modified_payload": "{invalid-json"},
+        json={"modified_payload": "{invalid-json", "payload_format": "EDI_JSON"},
     )
     assert bad_json_resp.status_code == 400
 
-    # Test DELIVERY checkpoint replay + 404 Not Found on replay and bulk-replay
-    deliver_replay_resp = await client.post(
+    # Test TRANSFORM checkpoint replay + 404 Not Found on replay and bulk-replay
+    transform_replay_resp = await client.post(
         f"/api/v1/tenants/1/edi/transactions/{json_trace_id}/replay",
-        json={"checkpoint": ReplayCheckpoint.DELIVERY.value},
+        json={"checkpoint": ReplayCheckpoint.TRANSFORM.value},
     )
-    assert deliver_replay_resp.status_code == 202
+    assert transform_replay_resp.status_code == 202
 
     replay_404 = await client.post(
         "/api/v1/tenants/1/edi/transactions/nonexistent-trace/replay",
@@ -292,3 +296,102 @@ async def test_get_transaction_trace_lineage_and_modify_and_replay(
         },
     )
     assert bulk_404.status_code == 404
+
+
+_VALID_BUSINESS_204_DOC: dict[str, object] = {
+    "schema_version": "1.0",
+    "document_type": "load_tender",
+    "standard": "x12",
+    "transaction_type": "204",
+    "shipment_id": "SHIP-INT-204",
+    "stops": [{"sequence": 1, "stop_type": "Load"}],
+}
+
+
+async def _seed_outbound_business_json(
+    tenant_db_session: AsyncSession,
+    *,
+    tenant_id: str = "1",
+) -> str:
+    trace_id = generate_id("trace")
+    tenant_db_session.add(
+        OrmBusinessJson(
+            id=generate_id("edi_biz_json"),
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            original_trace_id=trace_id,
+            direction=Direction.OUTBOUND.value,
+            doc_index=0,
+            document_type="load_tender",
+            schema_version="1.0",
+            transaction_type="204",
+            standard="x12",
+            status=RecordStatus.DELIVERED.value,
+            business_metadata={"load_number": "SHIP-INT-204", "business_reference": "SHIP-INT-204"},
+            payload=dict(_VALID_BUSINESS_204_DOC),
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+    )
+    await tenant_db_session.flush()
+    return trace_id
+
+
+@pytest.mark.asyncio
+async def test_list_transactions_finds_business_json_by_search(
+    client: AsyncClient, tenant_db_session: AsyncSession
+) -> None:
+    trace_id = await _seed_outbound_business_json(tenant_db_session)
+
+    list_resp = await client.get("/api/v1/tenants/1/edi/transactions?search=SHIP-INT-204")
+    assert list_resp.status_code == 200
+    assert any(item["trace_id"] == trace_id for item in list_resp.json()["items"])
+
+
+@pytest.mark.asyncio
+async def test_get_transaction_detail_returns_business_json_documents(
+    client: AsyncClient, tenant_db_session: AsyncSession
+) -> None:
+    trace_id = await _seed_outbound_business_json(tenant_db_session)
+
+    detail_resp = await client.get(f"/api/v1/tenants/1/edi/transactions/{trace_id}")
+    assert detail_resp.status_code == 200
+    detail = detail_resp.json()
+    assert len(detail["business_json"]) == 1
+    assert detail["business_json"][0]["payload"]["shipment_id"] == "SHIP-INT-204"
+
+
+@pytest.mark.asyncio
+async def test_modify_and_replay_rejects_invalid_business_json_with_422(
+    client: AsyncClient, tenant_db_session: AsyncSession
+) -> None:
+    trace_id = await _seed_outbound_business_json(tenant_db_session)
+
+    bad_mod = await client.post(
+        f"/api/v1/tenants/1/edi/transactions/{trace_id}/modify-and-replay",
+        json={
+            "modified_payload": '{"schema_version":"1.0","document_type":"load_tender"}',
+            "payload_format": "BUSINESS_JSON",
+            "doc_index": 0,
+        },
+    )
+    assert bad_mod.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_modify_and_replay_accepts_valid_business_json_edit(
+    client: AsyncClient, tenant_db_session: AsyncSession
+) -> None:
+    trace_id = await _seed_outbound_business_json(tenant_db_session)
+    edited_doc = {**_VALID_BUSINESS_204_DOC, "shipment_id": "SHIP-INT-FIXED"}
+
+    ok_mod = await client.post(
+        f"/api/v1/tenants/1/edi/transactions/{trace_id}/modify-and-replay",
+        json={
+            "modified_payload": json.dumps(edited_doc),
+            "payload_format": "BUSINESS_JSON",
+            "doc_index": 0,
+        },
+    )
+    assert ok_mod.status_code == 202
+    assert ok_mod.json()["original_trace_id"] == trace_id

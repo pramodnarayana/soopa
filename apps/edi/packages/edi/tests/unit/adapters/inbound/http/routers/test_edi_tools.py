@@ -315,3 +315,109 @@ def test_transform_json_to_edi_rejects_non_object_structure_with_400(
         json={"action": "JSON_TO_EDI", "payload": json.dumps([123])},
     )
     assert bad_list_res.status_code == 400
+
+
+_SAMPLE_CANONICAL_204 = {
+    "schema_version": "1.0",
+    "document_type": "load_tender",
+    "transaction_type": "204",
+    "standard": "x12",
+    "shipment_id": "20415391",
+    "carrier_scac": "TYLV",
+    "purpose": "Original",
+    "application_type": "Load Tender",
+    "payment_method": "Prepaid (by Seller)",
+    "references": [{"type": "Customer Number", "value": "MORG01"}],
+    "parties": [
+        {
+            "role": "Bill-To Party",
+            "name": "MORGAN FOODS",
+            "address": {
+                "lines": ["PO BOX 23000"],
+                "city": "HICKORY",
+                "state": "NC",
+                "postal_code": "28603",
+            },
+        }
+    ],
+    "stops": [
+        {
+            "sequence": 1,
+            "stop_type": "Load",
+            "location": {
+                "role": "Ship From",
+                "name": "BUSKE WAREHOUSE",
+                "address": {
+                    "lines": ["300 HILTON DRIVE"],
+                    "city": "JEFFERSONVILLE",
+                    "state": "IN",
+                    "postal_code": "47130",
+                },
+            },
+            "commodities": [
+                {
+                    "line_number": "1",
+                    "description": "CASE ITEM",
+                    "packaging": "Cases",
+                    "weight": {"value": 19801.6, "unit": "Pounds", "type": "Gross Weight"},
+                }
+            ],
+        }
+    ],
+    "totals": {"weight": 41405.0, "weight_type": "Gross Weight", "lading_quantity": 2221},
+}
+
+
+def test_transform_business_json_204_round_trips_via_edi(client: TestClient) -> None:
+    to_edi = client.post(
+        "/api/v1/edi-tools/transform",
+        json={
+            "action": "JSON_TO_EDI",
+            "payload": json.dumps(_SAMPLE_CANONICAL_204),
+            "version": "004010",
+        },
+    )
+    assert to_edi.status_code == 200
+    edi_data = to_edi.json()
+    assert edi_data["valid"] is True, edi_data["error"]
+    assert edi_data["detected_standard"] == "X12"
+    assert edi_data["detected_transaction_type"] == "204"
+    assert "ST*204*" in edi_data["result"]
+    assert edi_data["normalized_edi_json"] is not None
+    norm_ast = json.loads(edi_data["normalized_edi_json"])
+    assert "interchange_ISA" in norm_ast["data"]
+
+    to_json = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "EDI_TO_JSON", "payload": edi_data["result"]},
+    )
+    assert to_json.status_code == 200
+    json_data = to_json.json()
+    assert json_data["valid"] is True, json_data["error"]
+    assert json_data["business_json"] is not None
+    biz_out = json.loads(json_data["business_json"])
+    assert biz_out["document_type"] == "load_tender"
+    assert biz_out["shipment_id"] == "20415391"
+    biz_api = json.loads(json_data["business_api_payload"])
+    assert biz_api["transaction_type"] == "204"
+    assert biz_api["payload"]["document_type"] == "load_tender"
+
+
+def test_transform_invalid_business_json_returns_structured_validation_error(
+    client: TestClient,
+) -> None:
+    invalid_biz = {
+        "schema_version": "1.0",
+        "document_type": "load_tender",
+        "standard": "x12",
+    }
+    response = client.post(
+        "/api/v1/edi-tools/transform",
+        json={"action": "JSON_TO_EDI", "payload": json.dumps(invalid_biz)},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["valid"] is False
+    parsed_err = json.loads(data["error"])
+    assert parsed_err["status"] == "fatal_validation_failed"
+    assert parsed_err["errors"]

@@ -6,6 +6,7 @@ from seedwork.domain.types import JsonValue
 
 from edi.domain.transaction.edi_tool_payload import (
     DEFAULT_TOOL_ACCOUNT_PLACEHOLDER,
+    NormalizedBusinessJsonInput,
     NormalizedTransactionsInput,
     apply_version_to_ast,
     detect_edi_standard_from_raw,
@@ -244,3 +245,48 @@ def test_normalize_json_to_edi_input_keeps_x12_with_dtm_segment() -> None:
     normalized = normalize_json_to_edi_input(x12_with_dtm)
     assert normalized is not None
     assert normalized.standard == EdiStandard.X12
+
+
+def test_normalize_json_to_edi_input_detects_bare_business_json() -> None:
+    biz: JsonValue = {
+        "schema_version": "1.0",
+        "document_type": "load_tender",
+        "transaction_type": "204",
+        "standard": "x12",
+        "shipment_id": "30773883",
+    }
+    normalized = normalize_json_to_edi_input(biz)
+    assert isinstance(normalized, NormalizedBusinessJsonInput)
+    assert normalized.standard == EdiStandard.X12
+    assert normalized.transaction_type == "204"
+    assert len(normalized.documents) == 1
+
+
+def test_normalize_json_to_edi_input_detects_wrapped_business_json_api_payload() -> None:
+    wrapped: JsonValue = {
+        "account_id": "<PARTNER_ACCOUNT_ID>",
+        "transaction_type": "204",
+        "payload": {
+            "schema_version": "1.0",
+            "document_type": "load_tender",
+            "shipment_id": "30773883",
+        },
+    }
+    normalized = normalize_json_to_edi_input(wrapped)
+    assert isinstance(normalized, NormalizedBusinessJsonInput)
+    assert normalized.standard == EdiStandard.X12
+    assert normalized.transaction_type == "204"
+    assert normalized.documents[0]["shipment_id"] == "30773883"
+
+
+def test_normalize_json_to_edi_input_infers_edifact_standard_from_business_json() -> None:
+    edifact_biz: JsonValue = {
+        "schema_version": "1.0",
+        "document_type": "purchase_order",
+        "standard": "edifact",
+        "transaction_type": "ORDERS",
+    }
+    normalized = normalize_json_to_edi_input(edifact_biz, explicit_standard=EdiStandard.X12)
+    assert isinstance(normalized, NormalizedBusinessJsonInput)
+    assert normalized.standard == EdiStandard.EDIFACT
+    assert normalized.transaction_type == "ORDERS"

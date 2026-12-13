@@ -4,6 +4,7 @@ from strace.orm import TraceEventSpec, TraceStageSpec, TraceStageSpecPort
 
 from edi.adapters.outbound.database.models.data_plane import (
     ApiGateway,
+    BusinessJson,
     EdiJson,
     EdiMessage,
     TraceEvent,
@@ -78,6 +79,25 @@ EDI_TRACE_STAGE_SPECS: tuple[TraceStageSpecPort, ...] = (
             replay_count=j.replay_count,
             parent_trace_id=j.parent_trace_id,
             original_trace_id=j.original_trace_id,
+        ),
+    ),
+    TraceStageSpec(
+        model_cls=BusinessJson,
+        tenant_id_col=BusinessJson.tenant_id,
+        trace_id_col=BusinessJson.trace_id,
+        original_trace_id_col=BusinessJson.original_trace_id,
+        replay_count_col=BusinessJson.replay_count,
+        timestamp_col=BusinessJson.created_at,
+        status_col=BusinessJson.status,
+        to_attempt_row=lambda b: TraceStageAttemptRow(
+            trace_id=b.trace_id,
+            correlation_id=None,
+            status=b.status,
+            primary_layer="STAGE_2_TRANSFORM",
+            created_at=b.created_at,
+            replay_count=b.replay_count,
+            parent_trace_id=b.parent_trace_id,
+            original_trace_id=b.original_trace_id,
         ),
     ),
     TraceStageSpec(

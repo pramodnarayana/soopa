@@ -1,6 +1,10 @@
 import { ApiErrorCode, ApiProblemError } from '@soopa/ui';
 import { Badge } from '@soopa/ui/components/ui/badge';
 import {
+  SegmentedControl,
+  type SegmentedControlOption,
+} from '@soopa/ui/components/ui/segmented-control';
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -19,6 +23,7 @@ import type { EdiDocumentMetadataHint } from '../../features/edi_document/types'
 import { useToast } from '../../hooks/use-toast';
 import { Route as appRoute } from '../tenant';
 import {
+  type EdiToolApiPayloadFormat,
   type EdiToolInputFormat,
   type EdiToolOutputFormat,
   type EdiToolTransformResponse,
@@ -50,46 +55,43 @@ export const Route = createRoute({
   component: EdiToolPage,
 });
 
-function FormatToggleButton({
-  active,
-  onClick,
-  children,
-}: {
-  readonly active: boolean;
-  readonly onClick: () => void;
-  readonly children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={onClick}
-      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${
-        active
-          ? 'border border-border/60 bg-background text-foreground shadow-sm'
-          : 'text-muted-foreground hover:text-foreground'
-      }`}
-    >
-      {children}
-    </button>
-  );
-}
+const INPUT_FORMAT_OPTIONS: readonly SegmentedControlOption<EdiToolInputFormat>[] = [
+  { value: 'EDI', label: 'EDI Input' },
+  { value: 'JSON', label: 'JSON Input' },
+];
 
-type HumanReadableAst = Record<string, unknown> | unknown[];
+const EDI_OUTPUT_FORMAT_OPTIONS: readonly SegmentedControlOption<EdiToolOutputFormat>[] = [
+  { value: 'Document', label: 'Document' },
+  { value: 'Business JSON', label: 'Business JSON' },
+  { value: 'JSON', label: 'EDI JSON' },
+  { value: 'API Payload', label: 'API Payload' },
+];
 
-function isHumanReadableAst(value: unknown): value is HumanReadableAst {
+const JSON_OUTPUT_FORMAT_OPTIONS: readonly SegmentedControlOption<EdiToolOutputFormat>[] = [
+  { value: 'Document', label: 'Document' },
+  { value: 'EDI', label: 'EDI Output' },
+];
+
+const API_PAYLOAD_FORMAT_OPTIONS: readonly SegmentedControlOption<EdiToolApiPayloadFormat>[] = [
+  { value: 'EDI_JSON', label: 'EDI JSON' },
+  { value: 'BUSINESS_JSON', label: 'Business JSON' },
+];
+
+type DocumentAst = Record<string, unknown> | unknown[];
+
+function isDocumentAst(value: unknown): value is DocumentAst {
   return typeof value === 'object' && value !== null;
 }
 
 function extractMetaValidationErrors(metaField: unknown, fallback: string[]): string[] {
-  if (!isHumanReadableAst(metaField) || Array.isArray(metaField)) {
+  if (!isDocumentAst(metaField) || Array.isArray(metaField)) {
     return fallback;
   }
   const raw = metaField.validation_errors;
   return Array.isArray(raw) ? raw.map(String) : fallback;
 }
 
-function parseHumanReadableAst(
+function parseDocumentAst(
   inputFormat: EdiToolInputFormat,
   sourceData: string,
   validationErrors: string[],
@@ -98,7 +100,7 @@ function parseHumanReadableAst(
   | { readonly kind: 'error' }
   | {
       readonly kind: 'ready';
-      readonly ast: HumanReadableAst;
+      readonly ast: DocumentAst;
       readonly errors: string[];
     } {
   if (!sourceData.trim()) {
@@ -107,7 +109,7 @@ function parseHumanReadableAst(
 
   try {
     const parsedData = JSON.parse(sourceData) as unknown;
-    if (!isHumanReadableAst(parsedData)) {
+    if (!isDocumentAst(parsedData)) {
       return { kind: 'error' };
     }
     if (
@@ -125,7 +127,7 @@ function parseHumanReadableAst(
       const payloadField = parsedData.payload;
       const metaErrors = extractMetaValidationErrors(parsedData.meta, validationErrors);
 
-      if (inputFormat === 'JSON' && isHumanReadableAst(dataField)) {
+      if (inputFormat === 'JSON' && isDocumentAst(dataField)) {
         return {
           kind: 'ready',
           ast: dataField,
@@ -133,7 +135,7 @@ function parseHumanReadableAst(
         };
       }
 
-      if (inputFormat === 'JSON' && isHumanReadableAst(payloadField)) {
+      if (inputFormat === 'JSON' && isDocumentAst(payloadField)) {
         return {
           kind: 'ready',
           ast: payloadField,
@@ -148,33 +150,51 @@ function parseHumanReadableAst(
   }
 }
 
-function EdiHumanReadableContainer({
+function EdiDocumentContainer({
   inputFormat,
   inputPayload,
   outputResult,
+  normalizedEdiJson,
   validationErrors,
+  isTransformPending,
   metadata,
 }: {
   readonly inputFormat: EdiToolInputFormat;
   readonly inputPayload: string;
   readonly outputResult: string;
+  readonly normalizedEdiJson: string;
   readonly validationErrors: string[];
+  readonly isTransformPending?: boolean;
   readonly metadata?: EdiDocumentMetadataHint;
 }) {
-  const activeJsonSource = inputFormat === 'JSON' ? inputPayload : outputResult;
+  const activeJsonSource =
+    inputFormat === 'JSON' ? normalizedEdiJson || inputPayload : outputResult;
   const resolved = useMemo(
-    () => parseHumanReadableAst(inputFormat, activeJsonSource, validationErrors),
+    () => parseDocumentAst(inputFormat, activeJsonSource, validationErrors),
     [inputFormat, activeJsonSource, validationErrors],
   );
 
-  if (resolved.kind === 'empty') {
+  if (
+    resolved.kind === 'empty' ||
+    (inputFormat === 'JSON' && isTransformPending && resolved.kind === 'error')
+  ) {
+    if (inputFormat === 'JSON' && inputPayload.trim() && isTransformPending) {
+      return <div className="p-4 text-sm text-muted-foreground">Preparing EDI document…</div>;
+    }
+    if (inputFormat === 'JSON' && validationErrors.length > 0) {
+      return (
+        <div className="p-4 text-sm font-medium text-[var(--status-critical-fg)]">
+          Resolve JSON validation errors to view the EDI document.
+        </div>
+      );
+    }
     return <div className="p-4 text-sm text-muted-foreground">No data to display.</div>;
   }
 
   if (resolved.kind === 'error') {
     return (
       <div className="p-4 text-sm font-medium text-[var(--status-critical-fg)]">
-        Could not parse JSON for human-readable viewing.
+        Could not parse JSON for document viewing.
       </div>
     );
   }
@@ -235,7 +255,13 @@ function EdiOutputViewer({
   inputPayload,
   outputResult,
   apiPayload,
+  businessJson,
+  businessApiPayload,
+  normalizedEdiJson,
+  apiPayloadFormat,
+  onApiPayloadFormatChange,
   validationErrors,
+  isTransformPending,
   metadata,
 }: {
   readonly outputFormat: EdiToolOutputFormat;
@@ -243,32 +269,78 @@ function EdiOutputViewer({
   readonly inputPayload: string;
   readonly outputResult: string;
   readonly apiPayload: string;
+  readonly businessJson: string;
+  readonly businessApiPayload: string;
+  readonly normalizedEdiJson: string;
+  readonly apiPayloadFormat: EdiToolApiPayloadFormat;
+  readonly onApiPayloadFormatChange: (format: EdiToolApiPayloadFormat) => void;
   readonly validationErrors: string[];
+  readonly isTransformPending?: boolean;
   readonly metadata?: EdiDocumentMetadataHint;
 }) {
-  if (outputFormat === 'Human Readable') {
+  if (outputFormat === 'Document') {
     return (
-      <EdiHumanReadableContainer
+      <EdiDocumentContainer
         inputFormat={inputFormat}
         inputPayload={inputPayload}
         outputResult={outputResult}
+        normalizedEdiJson={normalizedEdiJson}
         validationErrors={validationErrors}
+        isTransformPending={isTransformPending}
         metadata={metadata}
       />
     );
   }
 
-  if (outputFormat === 'API Payload') {
-    if (!apiPayload && validationErrors.length === 0) {
+  if (outputFormat === 'Business JSON') {
+    if (!businessJson && validationErrors.length === 0) {
       return (
         <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
           {outputResult
-            ? 'API Payload is only generated for homogeneous single-type interchanges.'
-            : 'Paste an EDI payload to generate an outbound API payload.'}
+            ? 'Canonical Business JSON is not yet supported for this transaction type.'
+            : 'Paste an EDI payload to generate Canonical Business JSON.'}
         </div>
       );
     }
-    return <EdiCodeViewer language="json" value={apiPayload} validationErrors={validationErrors} />;
+    return (
+      <EdiCodeViewer language="json" value={businessJson} validationErrors={validationErrors} />
+    );
+  }
+
+  if (outputFormat === 'API Payload') {
+    const activeApiPayload = apiPayloadFormat === 'BUSINESS_JSON' ? businessApiPayload : apiPayload;
+    return (
+      <div className="flex h-full w-full flex-col">
+        <div className="flex shrink-0 items-center justify-between border-b border-border bg-muted/30 px-4 py-1.5">
+          <span className="text-xs font-medium text-muted-foreground">Payload Format</span>
+          <SegmentedControl
+            value={apiPayloadFormat}
+            onChange={onApiPayloadFormatChange}
+            ariaLabel="API payload format"
+            options={API_PAYLOAD_FORMAT_OPTIONS}
+          />
+        </div>
+        <div className="min-h-0 flex-1">
+          {!activeApiPayload && validationErrors.length === 0 ? (
+            <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
+              {apiPayloadFormat === 'BUSINESS_JSON'
+                ? outputResult
+                  ? 'Business JSON API Payload is only generated for supported homogeneous single-type interchanges.'
+                  : 'Paste an EDI payload to generate a Business JSON outbound API payload.'
+                : outputResult
+                  ? 'API Payload is only generated for homogeneous single-type interchanges.'
+                  : 'Paste an EDI payload to generate an outbound API payload.'}
+            </div>
+          ) : (
+            <EdiCodeViewer
+              language="json"
+              value={activeApiPayload}
+              validationErrors={validationErrors}
+            />
+          )}
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -290,6 +362,10 @@ export function EdiToolPage() {
 
   const [outputResult, setOutputResult] = useState('');
   const [apiPayload, setApiPayload] = useState('');
+  const [businessJson, setBusinessJson] = useState('');
+  const [businessApiPayload, setBusinessApiPayload] = useState('');
+  const [normalizedEdiJson, setNormalizedEdiJson] = useState('');
+  const [apiPayloadFormat, setApiPayloadFormat] = useState<EdiToolApiPayloadFormat>('EDI_JSON');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [isValid, setIsValid] = useState<boolean | null>(null);
   const [detectedStandard, setDetectedStandard] = useState<string | null>(null);
@@ -305,10 +381,14 @@ export function EdiToolPage() {
   const resolvedTargetVersion = versionOptions.includes(targetVersion)
     ? targetVersion
     : (versionOptions[0] ?? '005010');
+  const isDebouncePending = inputPayload.trim().length > 0 && inputPayload !== debouncedPayload;
 
   const resetOutputState = () => {
     setOutputResult('');
     setApiPayload('');
+    setBusinessJson('');
+    setBusinessApiPayload('');
+    setNormalizedEdiJson('');
     setValidationErrors([]);
     setIsValid(null);
     setDetectedStandard(null);
@@ -342,6 +422,9 @@ export function EdiToolPage() {
       setValidationErrors(parsed.validationErrors);
       setOutputResult(parsed.outputResult);
       setApiPayload(parsed.apiPayload);
+      setBusinessJson(parsed.businessJson);
+      setBusinessApiPayload(parsed.businessApiPayload);
+      setNormalizedEdiJson(parsed.normalizedEdiJson);
       setDetectedStandard(parsed.detectedStandard);
       setDetectedVersion(parsed.detectedVersion);
       setDetectedTransactionType(parsed.detectedTransactionType);
@@ -366,6 +449,9 @@ export function EdiToolPage() {
       setValidationErrors(isClientValidationError ? [errorDetail] : []);
       setIsValid(false);
       setApiPayload('');
+      setBusinessJson('');
+      setBusinessApiPayload('');
+      setNormalizedEdiJson('');
       setDetectedStandard(null);
       setDetectedVersion(null);
       setDetectedTransactionType(null);
@@ -432,7 +518,14 @@ export function EdiToolPage() {
     }),
     [detectedStandard, detectedVersion, detectedTransactionType],
   );
-  const copyTarget = resolveCopyableOutput(outputFormat, outputResult, apiPayload);
+  const copyTarget = resolveCopyableOutput(
+    outputFormat,
+    outputResult,
+    apiPayload,
+    businessJson,
+    businessApiPayload,
+    apiPayloadFormat,
+  );
 
   return (
     <div className="flex flex-col space-y-4 lg:h-[calc(100vh-8rem)]">
@@ -448,30 +541,27 @@ export function EdiToolPage() {
         <div className="flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-2.5">
             <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1 rounded-lg border border-border/40 bg-muted p-1">
-                <FormatToggleButton
-                  active={inputFormat === 'EDI'}
-                  onClick={() => {
-                    setInputFormat('EDI');
+              <SegmentedControl
+                value={inputFormat}
+                ariaLabel="EDI tool input format"
+                options={INPUT_FORMAT_OPTIONS}
+                onChange={(nextFormat) => {
+                  if (nextFormat === inputFormat) return;
+                  resetOutputState();
+                  setInputFormat(nextFormat);
+                  if (nextFormat === 'EDI') {
                     setOutputFormat((prev) =>
-                      prev === 'Human Readable' ? 'Human Readable' : 'JSON',
+                      prev === 'Document' || prev === 'Business JSON' ? prev : 'JSON',
                     );
-                  }}
-                >
-                  EDI Input
-                </FormatToggleButton>
-                <FormatToggleButton
-                  active={inputFormat === 'JSON'}
-                  onClick={() => {
-                    setInputFormat('JSON');
-                    setOutputFormat((prev) =>
-                      prev === 'Human Readable' ? 'Human Readable' : 'EDI',
-                    );
-                  }}
-                >
-                  JSON Input
-                </FormatToggleButton>
-              </div>
+                  } else {
+                    const inferredVer = inferJsonInputVersion(inputPayload);
+                    if (inferredVer) {
+                      setTargetVersion(inferredVer);
+                    }
+                    setOutputFormat((prev) => (prev === 'Document' ? 'Document' : 'EDI'));
+                  }
+                }}
+              />
 
               {inputFormat === 'JSON' ? (
                 <Select value={resolvedTargetVersion} onValueChange={setTargetVersion}>
@@ -533,10 +623,9 @@ export function EdiToolPage() {
                 try {
                   JSON.parse(value);
                   if (inputFormat === 'EDI') {
+                    resetOutputState();
                     setInputFormat('JSON');
-                    setOutputFormat((prev) =>
-                      prev === 'Human Readable' ? 'Human Readable' : 'EDI',
-                    );
+                    setOutputFormat((prev) => (prev === 'Document' ? 'Document' : 'EDI'));
                   }
                   const inferredVer = inferJsonInputVersion(value);
                   if (inferredVer) {
@@ -555,38 +644,14 @@ export function EdiToolPage() {
         {/* Right Pane (Output) */}
         <div className="flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/50 px-4 py-2.5">
-            <div className="flex items-center gap-1 rounded-lg border border-border/40 bg-muted p-1">
-              <FormatToggleButton
-                active={outputFormat === 'Human Readable'}
-                onClick={() => setOutputFormat('Human Readable')}
-              >
-                Human Readable
-              </FormatToggleButton>
-
-              {inputFormat === 'EDI' ? (
-                <>
-                  <FormatToggleButton
-                    active={outputFormat === 'JSON'}
-                    onClick={() => setOutputFormat('JSON')}
-                  >
-                    JSON Output
-                  </FormatToggleButton>
-                  <FormatToggleButton
-                    active={outputFormat === 'API Payload'}
-                    onClick={() => setOutputFormat('API Payload')}
-                  >
-                    API Payload
-                  </FormatToggleButton>
-                </>
-              ) : (
-                <FormatToggleButton
-                  active={outputFormat === 'EDI'}
-                  onClick={() => setOutputFormat('EDI')}
-                >
-                  EDI Output
-                </FormatToggleButton>
-              )}
-            </div>
+            <SegmentedControl
+              value={outputFormat}
+              onChange={setOutputFormat}
+              ariaLabel="EDI tool output format"
+              options={
+                inputFormat === 'EDI' ? EDI_OUTPUT_FORMAT_OPTIONS : JSON_OUTPUT_FORMAT_OPTIONS
+              }
+            />
 
             <div className="flex items-center gap-2">
               {detectedSpecLabel ? (
@@ -612,7 +677,15 @@ export function EdiToolPage() {
                 <button
                   type="button"
                   aria-label="Clear All"
-                  disabled={!inputPayload && !outputResult && !apiPayload}
+                  disabled={
+                    !inputPayload &&
+                    !outputResult &&
+                    !apiPayload &&
+                    !businessJson &&
+                    !businessApiPayload &&
+                    !normalizedEdiJson &&
+                    validationErrors.length === 0
+                  }
                   onClick={() => {
                     setInputPayload('');
                     resetOutputState();
@@ -642,7 +715,15 @@ export function EdiToolPage() {
               inputPayload={inputPayload}
               outputResult={outputResult}
               apiPayload={apiPayload}
+              businessJson={businessJson}
+              businessApiPayload={businessApiPayload}
+              normalizedEdiJson={normalizedEdiJson}
+              apiPayloadFormat={apiPayloadFormat}
+              onApiPayloadFormatChange={setApiPayloadFormat}
               validationErrors={validationErrors}
+              isTransformPending={
+                inputFormat === 'JSON' && (isDebouncePending || transformMutation.isPending)
+              }
               metadata={viewerMetadata}
             />
           </div>

@@ -11,6 +11,8 @@ from seedwork.utils import generate_id
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.mark.asyncio
 async def test_e2e_unified_api_ingress_to_outbox(

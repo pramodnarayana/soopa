@@ -88,6 +88,7 @@ class SqlAlchemyEdiDataRetentionCleanupRepository(EdiDataRetentionCleanupReposit
                     cutoff_date = datetime.datetime.now(datetime.UTC) - datetime.timedelta(
                         days=retention_days
                     )
+                    deleted_total = 0
                     async for session in self.db_router.get_shard_session(shard_name, shard_dsn):
                         deleted_total = await self._delete_in_batches(
                             session, stmt_factory, cutoff_date

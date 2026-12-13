@@ -6,13 +6,14 @@ import structlog
 from outbox.ports.outbox_publisher_port import OutboxPublisherPort
 from seedwork.events import EventEnvelope
 
+from edi.application.use_cases.trace._stage_resolution import resolve_stage_edi_message
 from edi.core.pipeline.delivery.base import (
     BaseDeliveryStrategy,
     TerminalDeliveryError,
     TransientDeliveryError,
 )
 from edi.domain.enums import EdiTraceEventType
-from edi.domain.routing.enums import EdiDirection
+from edi.domain.routing.enums import EdiDirection, WebhookPayloadFormat
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
@@ -26,6 +27,7 @@ class ExecuteDeliveryCommand:
     partner_id: str
     strategy_type: str
     connection_type: str
+    webhook_payload_format: WebhookPayloadFormat = WebhookPayloadFormat.EDI_JSON
 
 
 class ExecuteDeliveryUseCase:
@@ -78,7 +80,13 @@ class ExecuteDeliveryUseCase:
         # 2. Execute delivery outside the UOW to prevent holding DB connections during network I/O
         failure_error: TerminalDeliveryError | None = None
         try:
-            await strategy.deliver(command.trace_id, command.partner_id, edi_msg, idempotency_key)
+            await strategy.deliver(
+                command.trace_id,
+                command.partner_id,
+                edi_msg,
+                idempotency_key,
+                webhook_payload_format=command.webhook_payload_format,
+            )
             logger.info("delivery_worker.delivery_successful", trace_id=command.trace_id)
         except TerminalDeliveryError as e:
             failure_error = e
@@ -122,17 +130,14 @@ class ExecuteDeliveryUseCase:
             await self._flush_delivery_events(uow, command, edi_msg, failure_error)
             if edi_msg.direction == EdiDirection.OUTBOUND:
                 edi_msg.connection_type = command.connection_type
+            if edi_msg.trace_id == command.trace_id:
                 await uow.edi_messages.update_outbound_delivery_metadata(edi_msg)
             await uow.commit()
 
     async def _resolve_edi_message(
         self, uow: DataPlaneUnitOfWorkPort, trace_id: str
     ) -> EdiMessage | None:
-        edi_msg = await uow.edi_messages.get_edi_message(trace_id)
-        if not edi_msg:
-            edi_json = await uow.edi_jsons.get_edi_json(trace_id)
-            if edi_json and edi_json.parent_trace_id:
-                edi_msg = await uow.edi_messages.get_edi_message(edi_json.parent_trace_id)
+        edi_msg, _ = await resolve_stage_edi_message(uow, trace_id)
         return edi_msg
 
     async def _record_transient_failure_attempt(

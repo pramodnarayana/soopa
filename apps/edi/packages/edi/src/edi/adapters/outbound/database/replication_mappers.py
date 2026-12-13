@@ -179,6 +179,7 @@ def map_inbound_route(entity: InboundRoute) -> Mapping[str, object]:
         "as2_connection_id": entity.as2_connection_id,
         "sftp_connection_id": entity.sftp_connection_id,
         "functional_ack_mode": entity.functional_ack_mode,
+        "webhook_payload_format": entity.webhook_payload_format,
         "created_at": entity.created_at,
         "updated_at": entity.updated_at,
     }

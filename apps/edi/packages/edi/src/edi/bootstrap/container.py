@@ -60,6 +60,9 @@ from edi.adapters.outbound.database.data_plane.api_gateway_repository import (
 from edi.adapters.outbound.database.data_plane.as2_connection_repository import (
     SqlAlchemyDataPlaneAs2ConnectionRepository,
 )
+from edi.adapters.outbound.database.data_plane.business_json_repository import (
+    SqlAlchemyBusinessJsonRepository,
+)
 from edi.adapters.outbound.database.data_plane.edi_envelope_repository import (
     SqlAlchemyDataPlaneEdiEnvelopeRepository,
 )
@@ -152,6 +155,7 @@ def create_edi_data_plane_uow(
         tenant_session,
         edi_messages=SqlAlchemyEdiMessageRepository(typed_tenant_session, storage),
         edi_jsons=SqlAlchemyEdiJsonRepository(typed_tenant_session, storage),
+        business_jsons=SqlAlchemyBusinessJsonRepository(typed_tenant_session, storage),
         api_gateway_receipts=SqlAlchemyApiGatewayRepository(typed_tenant_session),
         ack_receipts=SqlAlchemyAckReceiptRepository(typed_tenant_session),
         transactions=SqlAlchemyTransactionQueryRepository(typed_tenant_session),

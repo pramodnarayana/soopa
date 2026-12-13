@@ -1,15 +1,23 @@
+"""Use Case for dispatching Outbound EDI JSON or Business JSON transforms to Compute Worker."""
+
+from __future__ import annotations
+
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 import structlog
 from outbox.ports.outbox_publisher_port import OutboxPublisherPort
-from seedwork.domain.types import JsonValue
+from seedwork.domain.types import JsonDict, JsonValue
 from seedwork.events import EventEnvelope
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_deterministic_id
 
+from edi.application.use_cases.pipeline.canonical_projection_service import (
+    load_outbound_source_batch,
+)
 from edi.core.pipeline.transaction_type_resolver import TransactionTypeResolver
+from edi.domain.canonical import CanonicalMapperRegistry, build_default_canonical_registry
 from edi.domain.exceptions import (
     OutboundRouteNotFoundError,
     TraceNotFoundError,
@@ -21,8 +29,7 @@ from edi.domain.routing.constants import WILDCARD_TRANSACTION_TYPE
 from edi.domain.routing.edi_envelope import EdiEnvelope
 from edi.domain.routing.enums import EdiDirection, EdiEnvelopeStandard
 from edi.domain.routing.outbound_route import OutboundRoute
-from edi.domain.transaction.edi_json import EdiJson
-from edi.domain.transaction.enums import EdiStandard, PipelineEventType
+from edi.domain.transaction.enums import EdiStandard, OutboundPayloadFormat, PipelineEventType
 from edi.ports.outbound.transformer_port import TransformerPort
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
@@ -34,10 +41,23 @@ class OutboundTransformSettingsPort(Protocol):
     def edi_environment(self) -> str: ...
 
 
+class _OutboundRecordProtocol(Protocol):
+    @property
+    def tenant_id(self) -> str: ...
+    @property
+    def trace_id(self) -> str: ...
+    @property
+    def trading_partner_id(self) -> str | None: ...
+    @property
+    def partner_account_id(self) -> str | None: ...
+    @property
+    def transaction_type(self) -> str | None: ...
+    @property
+    def business_metadata(self) -> JsonDict | None: ...
+
+
 class DispatchOutboundTransformUseCase:
-    """
-    Application Use Case for orchestrating outbound JSON to EDI transformation.
-    """
+    """Orchestrates outbound JSON (EDI JSON or Business JSON) to EDI transformation."""
 
     def __init__(
         self,
@@ -45,11 +65,13 @@ class DispatchOutboundTransformUseCase:
         transformer: TransformerPort,
         settings: OutboundTransformSettingsPort,
         publisher: OutboxPublisherPort | None = None,
+        canonical_registry: CanonicalMapperRegistry | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.transformer = transformer
         self._settings = settings
         self.publisher = publisher
+        self._canonical_registry = canonical_registry or build_default_canonical_registry()
 
     async def _resolve_envelope_for_outbound(
         self,
@@ -61,7 +83,6 @@ class DispatchOutboundTransformUseCase:
         outbound_route: OutboundRoute,
         uow: DataPlaneUnitOfWorkPort,
     ) -> EdiEnvelope | None:
-        # Tier 1: Outbound route's explicitly attached reusable Outbound Envelope
         if outbound_route.edi_envelope_id:
             env = await uow.edi_envelopes.get_by_id(
                 tenant_id=tenant_id, envelope_id=outbound_route.edi_envelope_id
@@ -69,7 +90,6 @@ class DispatchOutboundTransformUseCase:
             if env is not None:
                 return env
 
-        # Tier 2: Single partner envelope fallback when route did not explicitly specify one
         partner_envelopes = await uow.edi_envelopes.list_by_partner(
             tenant_id=tenant_id, trading_partner_id=trading_partner_id
         )
@@ -89,21 +109,21 @@ class DispatchOutboundTransformUseCase:
 
     async def _resolve_route_config(
         self,
-        edi_json: EdiJson,
+        record: _OutboundRecordProtocol,
         trace_id: str,
         transaction_type: str | None,
         uow: DataPlaneUnitOfWorkPort,
     ) -> tuple[str, EdiEnvelope, OutboundRoute]:
-        trading_partner_id = edi_json.trading_partner_id
-        tenant_id = edi_json.tenant_id
+        trading_partner_id = record.trading_partner_id
+        tenant_id = record.tenant_id
 
-        business_metadata = edi_json.business_metadata or {}
+        business_metadata = record.business_metadata or {}
         routing_meta = business_metadata.get("_routing")
         if isinstance(routing_meta, dict) and not trading_partner_id:
             tp_id = routing_meta.get("trading_partner_id")
             trading_partner_id = str(tp_id) if tp_id else None
 
-        if not trading_partner_id or tenant_id is None:
+        if not trading_partner_id or not tenant_id:
             raise TraceNotFoundError(trace_id)
 
         partner = await uow.trading_partners.get_by_id(tenant_id, trading_partner_id)
@@ -126,7 +146,7 @@ class DispatchOutboundTransformUseCase:
             trading_partner_id=trading_partner_id,
             tenant_id=tenant_id,
             transaction_type=transaction_type,
-            partner_account_id=edi_json.partner_account_id,
+            partner_account_id=record.partner_account_id,
         )
         if not outbound_route:
             raise OutboundRouteNotFoundError(
@@ -138,7 +158,7 @@ class DispatchOutboundTransformUseCase:
             tenant_id=tenant_id,
             trace_id=trace_id,
             trading_partner_id=trading_partner_id,
-            partner_account_id=edi_json.partner_account_id,
+            partner_account_id=record.partner_account_id,
             outbound_route=outbound_route,
             uow=uow,
         )
@@ -160,11 +180,13 @@ class DispatchOutboundTransformUseCase:
         uow: DataPlaneUnitOfWorkPort,
         trading_partner_id: str,
         idempotency_key: str | None = None,
+        source_format: str = OutboundPayloadFormat.EDI_JSON.value,
     ) -> EventEnvelope:
         logger.info(
             "outbound_transform.offloaded_to_compute_queue",
             trace_id=trace_id,
             standard=standard,
+            source_format=source_format,
         )
         if not idempotency_key:
             raise ValueError("idempotency_key is required for strict event chaining")
@@ -204,6 +226,7 @@ class DispatchOutboundTransformUseCase:
                 "tenant_id": tenant_id,
                 "direction": EdiDirection.OUTBOUND.value,
                 "standard": standard,
+                "source_format": source_format,
                 "version": envelope.version,
                 "transaction_type": transaction_type,
                 "interchange_sender_qualifier": envelope.interchange_sender_qualifier,
@@ -223,7 +246,8 @@ class DispatchOutboundTransformUseCase:
     def _resolve_transaction_type(
         self,
         outbound_route: OutboundRoute | None,
-        edi_json: EdiJson,
+        record: _OutboundRecordProtocol,
+        payload: JsonValue | None,
         trace_id: str,
         trading_partner_id: str | None,
     ) -> str:
@@ -232,17 +256,18 @@ class DispatchOutboundTransformUseCase:
             if outbound_route and outbound_route.transaction_type != WILDCARD_TRANSACTION_TYPE
             else None
         )
-        explicit_txn_type = edi_json.transaction_type or route_txn_type
+        explicit_txn_type = record.transaction_type or route_txn_type
 
         transaction_type = TransactionTypeResolver.resolve(
             explicit_type=explicit_txn_type,
-            payload=edi_json.payload,
+            payload=payload,
+            canonical_registry=self._canonical_registry,
         )
 
         if not transaction_type:
             raise UnresolvableTransactionTypeError(trace_id)
 
-        if not route_txn_type and not edi_json.transaction_type:
+        if not route_txn_type and not record.transaction_type:
             logger.info(
                 "outbound_transform.transaction_type_inferred_from_payload",
                 trace_id=trace_id,
@@ -252,40 +277,53 @@ class DispatchOutboundTransformUseCase:
         return transaction_type
 
     def _validate_payload_exists(self, json_payload: JsonValue | None, trace_id: str) -> None:
-        if not json_payload or not (
-            isinstance(json_payload, dict)
-            or (
-                isinstance(json_payload, list)
-                and all(isinstance(node, dict) for node in json_payload)
-            )
-        ):
-            raise TraceNotFoundError(trace_id)
+        if isinstance(json_payload, dict):
+            if not json_payload:
+                raise TraceNotFoundError(trace_id)
+            return
+        if isinstance(json_payload, list):
+            if not json_payload or not all(
+                isinstance(item, dict) and item for item in json_payload
+            ):
+                raise TraceNotFoundError(trace_id)
+            return
+        raise TraceNotFoundError(trace_id)
 
-    async def execute(self, trace_id: str, idempotency_key: str | None = None) -> None:
-        """Orchestrates outbound JSON to EDI transformation using linked route + envelope."""
-        logger.info("outbound_transform.started", trace_id=trace_id)
+    async def execute(
+        self,
+        trace_id: str,
+        idempotency_key: str | None = None,
+        *,
+        source_format: str | None = None,
+    ) -> None:
+        """Orchestrates outbound JSON (EDI JSON or Business JSON) to EDI transformation."""
+        logger.info("outbound_transform.started", trace_id=trace_id, source_format=source_format)
 
         async with self.uow_factory() as uow, uow:
-            edi_json = await uow.edi_jsons.get_edi_json(trace_id)
-            if not edi_json:
-                raise TraceNotFoundError(trace_id)
+            biz_rows, edi_rows, resolved_format = await load_outbound_source_batch(
+                uow, trace_id, source_format=source_format
+            )
+            primary_record: _OutboundRecordProtocol = biz_rows[0] if biz_rows else edi_rows[0]
+            json_payload: JsonValue | None = (
+                biz_rows[0].payload if biz_rows else edi_rows[0].payload
+            )
 
             if idempotency_key:
-                is_new = await uow.record_idempotency(edi_json.tenant_id, idempotency_key)
+                is_new = await uow.record_idempotency(primary_record.tenant_id, idempotency_key)
                 if not is_new:
                     logger.info("outbound_transform.duplicate_skipped", trace_id=trace_id)
                     return
 
-            json_payload = edi_json.payload
             self._validate_payload_exists(json_payload, trace_id)
 
             inferred_txn = TransactionTypeResolver.resolve(
-                explicit_type=edi_json.transaction_type,
+                explicit_type=primary_record.transaction_type,
                 payload=json_payload,
+                canonical_registry=self._canonical_registry,
             )
 
             trading_partner_id, envelope, outbound_route = await self._resolve_route_config(
-                edi_json, trace_id, inferred_txn, uow=uow
+                primary_record, trace_id, inferred_txn, uow=uow
             )
 
             standard = (
@@ -295,20 +333,22 @@ class DispatchOutboundTransformUseCase:
             )
             transaction_type = self._resolve_transaction_type(
                 outbound_route=outbound_route,
-                edi_json=edi_json,
+                record=primary_record,
+                payload=json_payload,
                 trace_id=trace_id,
                 trading_partner_id=trading_partner_id,
             )
 
             await self._offload_to_compute_queue(
                 trace_id,
-                edi_json.tenant_id or "",
+                primary_record.tenant_id or "",
                 standard,
                 transaction_type,
                 envelope,
                 uow,
                 trading_partner_id,
                 idempotency_key,
+                source_format=resolved_format,
             )
             await uow.commit()
 

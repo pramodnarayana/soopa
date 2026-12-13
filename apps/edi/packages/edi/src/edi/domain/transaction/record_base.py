@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID
 
 from seedwork.domain.types import JsonDict
+from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_id
 from strace.domain import TracedAggregateRoot, TraceEvent
 
@@ -14,7 +16,7 @@ from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.exceptions import EdiError
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.transaction.enums import MessageStatus
+from edi.domain.transaction.enums import MessageStatus, OutboundPayloadFormat
 from edi.domain.transaction.events import (
     DeliverRequestedEvent,
     DeliveryFailed,
@@ -45,6 +47,15 @@ class EdiRecordBase(TracedAggregateRoot):
             self.tenant_id = str(self.tenant_id)
         if isinstance(self.trace_id, UUID):
             self.trace_id = str(self.trace_id)
+
+    @staticmethod
+    def sanitize_metadata_copy(metadata: JsonDict | None) -> JsonDict | None:
+        """Return a deep copy of business_metadata without internal ingestion idempotency keys."""
+        if metadata is None:
+            return None
+        copied: JsonDict = copy.deepcopy(metadata)
+        copied.pop("_idempotency_key", None)
+        return copied
 
     def _append_trace(
         self, event_type: str, *, actor: str = "SYSTEM", **metadata: str | None
@@ -203,43 +214,34 @@ class EdiRecordBase(TracedAggregateRoot):
         sender_id: str | None = None,
         receiver_id: str | None = None,
         edi_message_id: str | None = None,
+        source_format: OutboundPayloadFormat | str | None = None,
         idempotency_key: str | None = None,
     ) -> None:
         """Enqueue a TransformRequestedEvent domain event on this aggregate."""
-        event_kwargs: dict[str, str | None] = {
-            "trace_id": str(self.trace_id),
-            "tenant_id": str(self.tenant_id),
-            "trading_partner_id": trading_partner_id,
-            "sender_id": sender_id,
-            "receiver_id": receiver_id,
-            "direction": str(self.direction.value) if self.direction else None,
-            "edi_message_id": edi_message_id,
-        }
-        if idempotency_key is not None:
-            self.add_domain_event(
-                TransformRequestedEvent(
-                    trace_id=str(self.trace_id),
-                    tenant_id=str(self.tenant_id),
-                    trading_partner_id=trading_partner_id,
-                    sender_id=sender_id,
-                    receiver_id=receiver_id,
-                    direction=event_kwargs["direction"],
-                    edi_message_id=edi_message_id,
-                    idempotency_key=idempotency_key,
-                )
+        direction_val = str(self.direction.value) if self.direction else None
+        source_format_val = (
+            source_format.value
+            if isinstance(source_format, OutboundPayloadFormat)
+            else source_format
+        )
+        effective_key = (
+            idempotency_key
+            if idempotency_key is not None
+            else generate_id(SystemIdPrefix.IDEMPOTENCY)
+        )
+        self.add_domain_event(
+            TransformRequestedEvent(
+                trace_id=str(self.trace_id),
+                tenant_id=str(self.tenant_id),
+                trading_partner_id=trading_partner_id,
+                sender_id=sender_id,
+                receiver_id=receiver_id,
+                direction=direction_val,
+                edi_message_id=edi_message_id,
+                source_format=source_format_val,
+                idempotency_key=effective_key,
             )
-        else:
-            self.add_domain_event(
-                TransformRequestedEvent(
-                    trace_id=str(self.trace_id),
-                    tenant_id=str(self.tenant_id),
-                    trading_partner_id=trading_partner_id,
-                    sender_id=sender_id,
-                    receiver_id=receiver_id,
-                    direction=event_kwargs["direction"],
-                    edi_message_id=edi_message_id,
-                )
-            )
+        )
 
     def request_delivery(
         self,
@@ -250,27 +252,21 @@ class EdiRecordBase(TracedAggregateRoot):
     ) -> None:
         """Enqueue a DeliverRequestedEvent domain event on this aggregate."""
         direction_val = str(self.direction.value) if self.direction else None
-        if idempotency_key is not None:
-            self.add_domain_event(
-                DeliverRequestedEvent(
-                    trace_id=str(self.trace_id),
-                    tenant_id=str(self.tenant_id),
-                    trading_partner_id=trading_partner_id,
-                    transaction_type=transaction_type,
-                    direction=direction_val,
-                    idempotency_key=idempotency_key,
-                )
+        effective_key = (
+            idempotency_key
+            if idempotency_key is not None
+            else generate_id(SystemIdPrefix.IDEMPOTENCY)
+        )
+        self.add_domain_event(
+            DeliverRequestedEvent(
+                trace_id=str(self.trace_id),
+                tenant_id=str(self.tenant_id),
+                trading_partner_id=trading_partner_id,
+                transaction_type=transaction_type,
+                direction=direction_val,
+                idempotency_key=effective_key,
             )
-        else:
-            self.add_domain_event(
-                DeliverRequestedEvent(
-                    trace_id=str(self.trace_id),
-                    tenant_id=str(self.tenant_id),
-                    trading_partner_id=trading_partner_id,
-                    transaction_type=transaction_type,
-                    direction=direction_val,
-                )
-            )
+        )
 
     def complete_transformation(
         self,
@@ -281,9 +277,23 @@ class EdiRecordBase(TracedAggregateRoot):
         gs_sender_id: str | None = None,
         gs_receiver_id: str | None = None,
         transaction_type: str | None = None,
+        trading_partner_id: str | None = None,
+        standard: str | None = None,
+        source_format: OutboundPayloadFormat | str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         """Mark transformation complete, record audit trace, and emit TransformSuccessful."""
         self.mark_transformed()
+        source_format_val = (
+            source_format.value
+            if isinstance(source_format, OutboundPayloadFormat)
+            else source_format
+        )
+        effective_key = (
+            idempotency_key
+            if idempotency_key is not None
+            else generate_id(SystemIdPrefix.IDEMPOTENCY)
+        )
         self.add_domain_event(
             TransformSuccessful(
                 trace_id=str(self.trace_id),
@@ -294,6 +304,10 @@ class EdiRecordBase(TracedAggregateRoot):
                 gs_sender_id=gs_sender_id,
                 gs_receiver_id=gs_receiver_id,
                 transaction_type=transaction_type,
+                trading_partner_id=trading_partner_id,
+                standard=standard,
+                source_format=source_format_val,
+                idempotency_key=effective_key,
             )
         )
 
@@ -306,6 +320,7 @@ class EdiRecordBase(TracedAggregateRoot):
         direction: str | None = None,
         tenant_id: str | None = None,
         stack_trace: str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         """Mark transformation failed, record audit trace, and emit TransformFailed."""
         self.mark_transform_failed(
@@ -313,6 +328,11 @@ class EdiRecordBase(TracedAggregateRoot):
             error_code=error_code,
             error_details=error_details,
             stack_trace=stack_trace,
+        )
+        effective_key = (
+            idempotency_key
+            if idempotency_key is not None
+            else generate_id(SystemIdPrefix.IDEMPOTENCY)
         )
         self.add_domain_event(
             TransformFailed(
@@ -322,6 +342,7 @@ class EdiRecordBase(TracedAggregateRoot):
                 failure_reason=reason,
                 error_code=error_code,
                 error_details=error_details,
+                idempotency_key=effective_key,
             )
         )
 

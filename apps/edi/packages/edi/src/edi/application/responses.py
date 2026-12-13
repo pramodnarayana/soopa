@@ -9,6 +9,7 @@ from seedwork.domain.types import JsonDict, JsonValue
 from strace.domain import TraceEvent
 
 from edi.domain.transaction.ack_receipt import AckReceipt
+from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
@@ -121,6 +122,7 @@ class EdiJsonDTO:
     trace_id: str
     tenant_id: str | None = None
     direction: str | None = None
+    doc_index: int = 0
     status: str | None = None
     status_message: str | None = None
     error_code: str | None = None
@@ -146,6 +148,64 @@ class EdiJsonDTO:
             trace_id=str(record.trace_id),
             tenant_id=record.tenant_id,
             direction=record.direction.value if record.direction else None,
+            doc_index=record.doc_index,
+            status=record.status.value if record.status else None,
+            status_message=record.status_message,
+            error_code=record.error_code,
+            error_details=record.error_details,
+            trading_partner_id=record.trading_partner_id,
+            partner_account_id=record.partner_account_id,
+            account_id=record.account_id,
+            account_name=record.account_name,
+            business_metadata=record.business_metadata,
+            transaction_type=record.transaction_type,
+            standard=record.standard,
+            payload=record.payload,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            replay_count=record.replay_count,
+            parent_trace_id=record.parent_trace_id,
+            original_trace_id=record.original_trace_id,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class BusinessJsonDTO:
+    id: str
+    trace_id: str
+    tenant_id: str | None = None
+    direction: str | None = None
+    doc_index: int = 0
+    document_type: str
+    schema_version: str = "1.0"
+    status: str | None = None
+    status_message: str | None = None
+    error_code: str | None = None
+    error_details: JsonDict | None = None
+    trading_partner_id: str | None = None
+    partner_account_id: str | None = None
+    account_id: str | None = None
+    account_name: str | None = None
+    business_metadata: JsonDict | None = None
+    transaction_type: str | None = None
+    standard: str | None = None
+    payload: JsonDict | None = None
+    created_at: datetime
+    updated_at: datetime
+    replay_count: int = 0
+    parent_trace_id: str | None = None
+    original_trace_id: str | None = None
+
+    @classmethod
+    def from_domain(cls, record: BusinessJson) -> BusinessJsonDTO:
+        return cls(
+            id=str(record.id),
+            trace_id=str(record.trace_id),
+            tenant_id=record.tenant_id,
+            direction=record.direction.value if record.direction else None,
+            doc_index=record.doc_index,
+            document_type=record.document_type,
+            schema_version=record.schema_version,
             status=record.status.value if record.status else None,
             status_message=record.status_message,
             error_code=record.error_code,
@@ -280,6 +340,7 @@ class EdiTraceDTO:
 
     edi_message: EdiMessageDTO | None = None
     edi_jsons: tuple[EdiJsonDTO, ...] = ()
+    business_jsons: tuple[BusinessJsonDTO, ...] = ()
     api_gateways: tuple[ApiGatewayDTO, ...] = ()
     trace_events: tuple[TraceEventDTO, ...] = ()
     ack_receipts: tuple[AckReceiptDTO, ...] = ()
@@ -299,6 +360,7 @@ class EdiTraceDTO:
 __all__ = [
     "AckReceiptDTO",
     "ApiGatewayDTO",
+    "BusinessJsonDTO",
     "EdiJsonDTO",
     "EdiMessageDTO",
     "EdiTraceDTO",

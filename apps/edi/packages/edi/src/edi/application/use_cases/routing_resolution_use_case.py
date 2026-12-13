@@ -8,7 +8,7 @@ from typing import Protocol
 
 import structlog
 
-from edi.application.responses import EdiJsonDTO, EdiMessageDTO
+from edi.application.responses import BusinessJsonDTO, EdiJsonDTO, EdiMessageDTO
 from edi.domain.routing.enums import ConnectionType, EdiDirection
 from edi.domain.routing.inbound_route import InboundRoute
 from edi.ports.outbound.as2_connection_repository import As2ConnectionRepositoryPort
@@ -37,6 +37,7 @@ class ResolveRoutingContextQuery:
     tenant_id: str
     edi_message: EdiMessageDTO | None = None
     edi_jsons: Sequence[EdiJsonDTO] = ()
+    business_jsons: Sequence[BusinessJsonDTO] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -58,10 +59,16 @@ class ResolvedRoutingContextDTO:
         return edi_message
 
 
-def _routing_partner_ids(edi_jsons: Sequence[EdiJsonDTO]) -> list[str]:
+def _routing_partner_ids(
+    edi_jsons: Sequence[EdiJsonDTO],
+    business_jsons: Sequence[BusinessJsonDTO] = (),
+) -> list[str]:
     partner_ids: list[str] = []
-    for edi_json in edi_jsons:
-        metadata = edi_json.business_metadata or {}
+    records: list[EdiJsonDTO | BusinessJsonDTO] = [*edi_jsons, *business_jsons]
+    for record in records:
+        if record.trading_partner_id and record.trading_partner_id not in partner_ids:
+            partner_ids.append(record.trading_partner_id)
+        metadata = record.business_metadata or {}
         routing_metadata = metadata.get("_routing")
         if isinstance(routing_metadata, dict):
             partner_id = routing_metadata.get("trading_partner_id")
@@ -79,16 +86,27 @@ class RoutingResolutionUseCase:
     async def execute(self, query: ResolveRoutingContextQuery) -> ResolvedRoutingContextDTO:
         msg = query.edi_message
         edi_jsons = query.edi_jsons
+        business_jsons = query.business_jsons
 
         if msg is None:
-            direction = edi_jsons[0].direction if edi_jsons else None
+            direction = (
+                edi_jsons[0].direction
+                if edi_jsons
+                else (business_jsons[0].direction if business_jsons else None)
+            )
             if direction == EdiDirection.OUTBOUND:
-                return await self._resolve_outbound_routing(query.tenant_id, msg, edi_jsons)
-            return await self._resolve_inbound_routing(query.tenant_id, msg, edi_jsons)
+                return await self._resolve_outbound_routing(
+                    query.tenant_id, msg, edi_jsons, business_jsons
+                )
+            return await self._resolve_inbound_routing(
+                query.tenant_id, msg, edi_jsons, business_jsons
+            )
 
         if msg.direction == EdiDirection.OUTBOUND:
-            return await self._resolve_outbound_routing(query.tenant_id, msg, edi_jsons)
-        return await self._resolve_inbound_routing(query.tenant_id, msg, edi_jsons)
+            return await self._resolve_outbound_routing(
+                query.tenant_id, msg, edi_jsons, business_jsons
+            )
+        return await self._resolve_inbound_routing(query.tenant_id, msg, edi_jsons, business_jsons)
 
     async def _resolve_partner_name(self, tenant_id: str, trading_partner_id: str) -> str | None:
         partner = await self._uow.trading_partners.get_by_id(tenant_id, trading_partner_id)
@@ -131,14 +149,16 @@ class RoutingResolutionUseCase:
         tenant_id: str,
         msg: EdiMessageDTO | None,
         edi_jsons: Sequence[EdiJsonDTO],
+        business_jsons: Sequence[BusinessJsonDTO] = (),
     ) -> ResolvedRoutingContextDTO:
-        metadata_partner_ids = _routing_partner_ids(edi_jsons)
+        metadata_partner_ids = _routing_partner_ids(edi_jsons, business_jsons)
 
         if msg and msg.trading_partner_id:
             resolved = await self._resolve_outbound_partner(tenant_id, msg.trading_partner_id)
             if resolved is not None:
                 return resolved
             return ResolvedRoutingContextDTO(
+                trading_partner_id=msg.trading_partner_id,
                 trading_partner_name=None,
                 connection_type=msg.connection_type,
             )
@@ -196,6 +216,7 @@ class RoutingResolutionUseCase:
         tenant_id: str,
         msg: EdiMessageDTO | None,
         edi_jsons: Sequence[EdiJsonDTO],
+        business_jsons: Sequence[BusinessJsonDTO] = (),
     ) -> ResolvedRoutingContextDTO:
         if msg is not None:
             if msg.trading_partner_id:
@@ -207,7 +228,11 @@ class RoutingResolutionUseCase:
                         connection_type=msg.connection_type,
                     )
 
-            t_type = (edi_jsons[0].transaction_type if edi_jsons else None) or msg.transaction_type
+            t_type = (
+                (edi_jsons[0].transaction_type if edi_jsons else None)
+                or (business_jsons[0].transaction_type if business_jsons else None)
+                or msg.transaction_type
+            )
             inbound_route = await self._uow.inbound_routes.get_inbound_route(
                 msg.sender_id,
                 msg.receiver_id,
@@ -220,7 +245,18 @@ class RoutingResolutionUseCase:
                 if resolved is not None:
                     return resolved
 
+        metadata_partner_ids = _routing_partner_ids(edi_jsons, business_jsons)
+        fallback_tp_id = (
+            (msg.trading_partner_id if msg else None)
+            or (edi_jsons[0].trading_partner_id if edi_jsons else None)
+            or (business_jsons[0].trading_partner_id if business_jsons else None)
+            or (metadata_partner_ids[0] if metadata_partner_ids else None)
+        )
+        fallback_tp_name = (
+            await self._resolve_partner_name(tenant_id, fallback_tp_id) if fallback_tp_id else None
+        )
         return ResolvedRoutingContextDTO(
-            trading_partner_name=None,
+            trading_partner_id=fallback_tp_id,
+            trading_partner_name=fallback_tp_name,
             connection_type=msg.connection_type if msg else None,
         )

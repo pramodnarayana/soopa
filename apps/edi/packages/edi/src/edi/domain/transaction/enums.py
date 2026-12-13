@@ -52,7 +52,7 @@ class EdiTransactionType(StrEnum):
 
 
 class PipelineEventType(StrEnum):
-    """Internal pipeline orchestration event types (SQS message type discriminators)."""
+    """Internal pipeline orchestration event types."""
 
     TRANSFORMATION_REQUESTED = "TRANSFORMATION_REQUESTED"
     COMPUTE_TRANSFORMATION_COMMAND = "COMPUTE_TRANSFORMATION_COMMAND"
@@ -63,6 +63,21 @@ class PipelineEventType(StrEnum):
     DELIVERY_COMPLETED = "DELIVERY_COMPLETED"
     DELIVERY_SUCCESSFUL = "DELIVERY_SUCCESSFUL"
     DELIVERY_FAILED = "DELIVERY_FAILED"
+
+
+class OutboundPayloadFormat(StrEnum):
+    """Wire payload format accepted at outbound JSON ingestion."""
+
+    EDI_JSON = "EDI_JSON"
+    BUSINESS_JSON = "BUSINESS_JSON"
+
+
+class EditReplayPayloadFormat(StrEnum):
+    """Payload format discriminator for ModifyAndReplay commands."""
+
+    RAW_EDI = "RAW_EDI"
+    EDI_JSON = "EDI_JSON"
+    BUSINESS_JSON = "BUSINESS_JSON"
 
 
 class NotificationEventType(StrEnum):

@@ -13,7 +13,7 @@ import { Skeleton } from '@soopa/ui/components/ui/skeleton';
 import { Switch } from '@soopa/ui/components/ui/switch';
 import { AlertTriangle, ArrowDown, ArrowRight, Loader2 } from 'lucide-react';
 import type React from 'react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { SubpageBreadcrumb } from '../../../components/ui/subpage-breadcrumb';
 import { useToast } from '../../../hooks/use-toast';
 import { usePartnerAccountsQuery } from '../../partner_accounts/api/partnerAccountsApi';
@@ -32,6 +32,8 @@ import {
   FunctionalAckMode,
   type InboundRouteItem,
   ProcessingMode,
+  WEBHOOK_PAYLOAD_FORMAT_OPTIONS,
+  WebhookPayloadFormat,
 } from '../types';
 import { EDI_DOCUMENT_TYPES, findConflictsForDraft } from '../utils/routeRules';
 import {
@@ -49,6 +51,86 @@ import { PartnerAccountSelectField } from './PartnerAccountSelectField';
 
 const CUSTOM_DOC_VALUE = '__custom__';
 const NO_ACCOUNT_VALUE = '__ALL_ACCOUNTS__';
+
+const PROCESSING_MODE_OPTIONS: readonly { value: ProcessingMode; label: string }[] = [
+  { value: ProcessingMode.TRANSFORM, label: 'Transform to JSON' },
+  { value: ProcessingMode.PASSTHROUGH, label: 'Raw Passthrough' },
+];
+
+function SegmentedRadioGroup<T extends string>({
+  ariaLabel,
+  ariaLabelledBy,
+  options,
+  value,
+  disabled,
+  onChange,
+}: {
+  readonly ariaLabel?: string;
+  readonly ariaLabelledBy?: string;
+  readonly options: readonly { readonly value: T; readonly label: string }[];
+  readonly value: T;
+  readonly disabled?: boolean;
+  readonly onChange: (next: T) => void;
+}) {
+  const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const hasSelectedMatch = options.some((opt) => opt.value === value);
+
+  const handleKeyDown = (idx: number, event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled || options.length === 0) return;
+    let nextIdx: number | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIdx = (idx + 1) % options.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIdx = (idx - 1 + options.length) % options.length;
+    } else if (event.key === 'Home') {
+      nextIdx = 0;
+    } else if (event.key === 'End') {
+      nextIdx = options.length - 1;
+    }
+    if (nextIdx === null) return;
+    event.preventDefault();
+    const target = options[nextIdx];
+    if (!target) return;
+    onChange(target.value);
+    btnRefs.current[nextIdx]?.focus();
+  };
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
+      className="inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5"
+    >
+      {options.map((opt, idx) => {
+        const selected = value === opt.value;
+        const isFocusable = selected || (!hasSelectedMatch && idx === 0);
+        return (
+          <button
+            key={opt.value}
+            ref={(el) => {
+              btnRefs.current[idx] = el;
+            }}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            tabIndex={isFocusable ? 0 : -1}
+            disabled={disabled}
+            onClick={() => onChange(opt.value)}
+            onKeyDown={(e) => handleKeyDown(idx, e)}
+            className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 ${
+              selected
+                ? 'bg-background text-foreground shadow-2xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export interface InboundRouteFormPageProps {
   readonly partnerId: string;
@@ -222,6 +304,9 @@ function InboundRouteFormContent({
 
   const [processingMode, setProcessingMode] = useState<ProcessingMode>(
     existingRoute?.processing_mode ?? ProcessingMode.TRANSFORM,
+  );
+  const [webhookPayloadFormat, setWebhookPayloadFormat] = useState<WebhookPayloadFormat>(
+    existingRoute?.webhook_payload_format ?? WebhookPayloadFormat.EDI_JSON,
   );
   const [name, setName] = useState(existingRoute?.name ?? '');
   const [nameTouched, setNameTouched] = useState(isEdit);
@@ -429,6 +514,10 @@ function InboundRouteFormContent({
             transaction_type: effectiveDocType,
             content_match_rule: effectiveRuleResult.payload,
             processing_mode: processingMode,
+            webhook_payload_format:
+              processingMode === ProcessingMode.TRANSFORM
+                ? webhookPayloadFormat
+                : WebhookPayloadFormat.EDI_JSON,
             webhook_id: dest.type === DestinationType.WEBHOOK ? dest.id : null,
             as2_connection_id: dest.type === DestinationType.AS2 ? dest.id : null,
             sftp_connection_id: dest.type === DestinationType.SFTP ? dest.id : null,
@@ -449,6 +538,10 @@ function InboundRouteFormContent({
           transaction_type: effectiveDocType,
           content_match_rule: effectiveRuleResult.payload,
           processing_mode: processingMode,
+          webhook_payload_format:
+            processingMode === ProcessingMode.TRANSFORM
+              ? webhookPayloadFormat
+              : WebhookPayloadFormat.EDI_JSON,
           webhook_id: dest.type === DestinationType.WEBHOOK ? dest.id : undefined,
           as2_connection_id: dest.type === DestinationType.AS2 ? dest.id : undefined,
           sftp_connection_id: dest.type === DestinationType.SFTP ? dest.id : undefined,
@@ -731,42 +824,21 @@ function InboundRouteFormContent({
           <div className="grid grid-cols-1 gap-5 md:grid-cols-2 md:items-start">
             <div className="flex flex-col items-start gap-2">
               <Label>Action</Label>
-              <div
-                role="radiogroup"
-                aria-label="Processing mode"
-                className="inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5"
-              >
-                {(
-                  [
-                    { value: ProcessingMode.TRANSFORM, label: 'Transform to JSON' },
-                    { value: ProcessingMode.PASSTHROUGH, label: 'Raw Passthrough' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={processingMode === opt.value}
-                    disabled={isPending}
-                    onClick={() => {
-                      setProcessingMode(opt.value);
-                      setTargetId('');
-                      if (opt.value === ProcessingMode.PASSTHROUGH) {
-                        setRuleForm((prev) => ({ ...prev, enabled: false }));
-                      } else if (partnerAccountId === NO_ACCOUNT_VALUE) {
-                        setPartnerAccountId(partnerAccounts[0]?.id ?? '');
-                      }
-                    }}
-                    className={`rounded px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                      processingMode === opt.value
-                        ? 'bg-background text-foreground shadow-2xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedRadioGroup
+                ariaLabel="Processing mode"
+                options={PROCESSING_MODE_OPTIONS}
+                value={processingMode}
+                disabled={isPending}
+                onChange={(nextMode) => {
+                  setProcessingMode(nextMode);
+                  setTargetId('');
+                  if (nextMode === ProcessingMode.PASSTHROUGH) {
+                    setRuleForm((prev) => ({ ...prev, enabled: false }));
+                  } else if (partnerAccountId === NO_ACCOUNT_VALUE) {
+                    setPartnerAccountId(partnerAccounts[0]?.id ?? '');
+                  }
+                }}
+              />
             </div>
 
             <div className="space-y-1.5">
@@ -800,6 +872,26 @@ function InboundRouteFormContent({
                 </SelectContent>
               </Select>
             </div>
+
+            {processingMode === ProcessingMode.TRANSFORM ? (
+              <div className="flex flex-col items-start gap-2 md:col-span-2">
+                <Label id="inb_webhook_format_label">Webhook Payload Format</Label>
+                <SegmentedRadioGroup
+                  ariaLabelledBy="inb_webhook_format_label"
+                  options={WEBHOOK_PAYLOAD_FORMAT_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.shortLabel,
+                  }))}
+                  value={webhookPayloadFormat}
+                  disabled={isPending}
+                  onChange={setWebhookPayloadFormat}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Choose whether transformed webhooks deliver segment-level EDI JSON or normalized
+                  Canonical Business JSON.
+                </p>
+              </div>
+            ) : null}
           </div>
         </FormSection>
 

@@ -8,6 +8,7 @@ import type { ColumnDef } from '@tanstack/react-table';
 import { ArrowRight, CheckCircle2, ChevronRight } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
 import {
+  CopyTraceIdButton,
   DirectionFlowCell,
   MiniPipelineProgress,
   TransactionDocumentCell,
@@ -153,9 +154,10 @@ export function DashboardActivityTable({
       {
         id: 'inspect',
         header: '',
-        size: 36,
-        cell: () => (
-          <div className="flex justify-end">
+        size: 64,
+        cell: ({ row }) => (
+          <div className="flex items-center justify-end gap-1">
+            <CopyTraceIdButton traceId={row.original.trace_id} />
             <ChevronRight aria-hidden="true" className="h-4 w-4 text-muted-foreground/60" />
           </div>
         ),

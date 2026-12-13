@@ -220,10 +220,21 @@ def derive_trace_diagnostics(
     gateways: Sequence[GatewayDiagnosticRecord],
     fallback_msg: StageDiagnosticRecord | None = None,
     fallback_jsons: Sequence[StageDiagnosticRecord] = (),
+    business_jsons: Sequence[StageDiagnosticRecord] = (),
+    fallback_business_jsons: Sequence[StageDiagnosticRecord] = (),
 ) -> TransactionTraceDiagnostics:
     """Single source of truth for trace 3-stage state and surfaceable failure diagnostics."""
     effective_msg = msg if msg is not None else fallback_msg
-    effective_jsons = jsons if jsons else fallback_jsons
+    is_outbound = direction.upper() == EdiDirection.OUTBOUND.value
+    own_or_fallback_jsons = jsons if jsons else fallback_jsons
+    own_or_fallback_business = business_jsons if business_jsons else fallback_business_jsons
+    # Inbound canonical mapping failures live on business_json without failing EDI_JSON routes;
+    # Outbound API submissions start in business_json before edi_json exists.
+    effective_jsons = (
+        own_or_fallback_jsons
+        if own_or_fallback_jsons
+        else (own_or_fallback_business if is_outbound else ())
+    )
     latest_gw = gateways[-1] if gateways else None
 
     msg_status = _normalized_status(effective_msg.status) or None if effective_msg else None
@@ -242,13 +253,13 @@ def derive_trace_diagnostics(
 
     error_code, status_message = extract_trace_failure_details(
         msg=msg,
-        jsons=jsons,
+        jsons=jsons or (business_jsons if is_outbound else ()),
         gateways=gateways,
     )
     if error_code is None and status_message is None:
         error_code, status_message = extract_trace_failure_details(
             msg=effective_msg,
-            jsons=effective_jsons,
+            jsons=effective_jsons or own_or_fallback_business,
             gateways=gateways,
         )
     return TransactionTraceDiagnostics(
@@ -602,6 +613,7 @@ class TransactionSummary:
     sender_id: str | None = None
     receiver_id: str | None = None
     interchange_control_no: str | None = None
+    file_name: str | None = None
     http_status_code: int | None = None
     error_code: str | None = None
     status_message: str | None = None

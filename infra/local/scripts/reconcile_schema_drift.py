@@ -1888,6 +1888,25 @@ _EDI_ACK_MODE_DDL: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                     END IF;
                 END $$;
                 """,
+                "ALTER TABLE edi.inbound_routes ADD COLUMN IF NOT EXISTS webhook_payload_format VARCHAR(32) NOT NULL DEFAULT 'EDI_JSON';",
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class rel ON rel.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = c.connamespace
+                        WHERE n.nspname = 'edi'
+                          AND rel.relname = 'inbound_routes'
+                          AND c.conname = 'chk_inbound_routes_webhook_payload_format'
+                    ) THEN
+                        ALTER TABLE edi.inbound_routes
+                        ADD CONSTRAINT chk_inbound_routes_webhook_payload_format
+                        CHECK (webhook_payload_format IN ('EDI_JSON', 'BUSINESS_JSON'));
+                    END IF;
+                END $$;
+                """,
             ),
         ),
     ),
@@ -1935,6 +1954,25 @@ _EDI_ACK_MODE_DDL: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                         ALTER TABLE public.inbound_routes
                         ADD CONSTRAINT chk_inbound_routes_ack_mode
                         CHECK (functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS'));
+                    END IF;
+                END $$;
+                """,
+                "ALTER TABLE public.inbound_routes ADD COLUMN IF NOT EXISTS webhook_payload_format VARCHAR(32) NOT NULL DEFAULT 'EDI_JSON';",
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM pg_constraint c
+                        JOIN pg_class rel ON rel.oid = c.conrelid
+                        JOIN pg_namespace n ON n.oid = c.connamespace
+                        WHERE n.nspname = 'public'
+                          AND rel.relname = 'inbound_routes'
+                          AND c.conname = 'chk_inbound_routes_webhook_payload_format'
+                    ) THEN
+                        ALTER TABLE public.inbound_routes
+                        ADD CONSTRAINT chk_inbound_routes_webhook_payload_format
+                        CHECK (webhook_payload_format IN ('EDI_JSON', 'BUSINESS_JSON'));
                     END IF;
                 END $$;
                 """,
@@ -2057,13 +2095,113 @@ async def _reconcile_edi_ack_receipts_table(shard_session: AsyncSession) -> None
 
 
 async def _reconcile_edi_messages_table(shard_session: AsyncSession) -> None:
-    """Idempotently reconciles public.edi_messages lookup indexes on edi_shard."""
+    """Idempotently reconciles public.edi_messages columns and lookup indexes on edi_shard."""
     if not await _table_exists(shard_session, "public.edi_messages"):
         return
     await shard_session.execute(
         text(
+            "ALTER TABLE public.edi_messages ADD COLUMN IF NOT EXISTS doc_index INTEGER NOT NULL DEFAULT 0;"
+        )
+    )
+    await shard_session.execute(
+        text(
             "CREATE INDEX IF NOT EXISTS ix_edi_messages_tenant_dir_ctrl "
             "ON public.edi_messages (tenant_id, direction, interchange_control_no);"
+        )
+    )
+
+
+async def _reconcile_edi_json_and_business_json_tables(shard_session: AsyncSession) -> None:
+    """Idempotently reconciles public.api_gateway, public.edi_json (doc_index), and public.business_json."""
+    if await _table_exists(shard_session, "public.api_gateway"):
+        await shard_session.execute(
+            text(
+                "ALTER TABLE public.api_gateway ADD COLUMN IF NOT EXISTS doc_index INTEGER NOT NULL DEFAULT 0;"
+            )
+        )
+    if await _table_exists(shard_session, "public.edi_json"):
+        for stmt in (
+            "ALTER TABLE public.edi_json ADD COLUMN IF NOT EXISTS doc_index INTEGER NOT NULL DEFAULT 0;",
+            "CREATE INDEX IF NOT EXISTS ix_edi_json_trace_doc ON public.edi_json (trace_id, doc_index);",
+            "CREATE INDEX IF NOT EXISTS ix_edi_json_created_at ON public.edi_json (created_at);",
+            """
+            DELETE FROM public.edi_json
+            WHERE id IN (
+                SELECT id FROM (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY tenant_id, trace_id, direction, doc_index
+                               ORDER BY created_at DESC, id DESC
+                           ) AS rn
+                    FROM public.edi_json
+                ) ranked
+                WHERE ranked.rn > 1
+            );
+            """,
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_edi_json_tenant_trace_dir_doc ON public.edi_json (tenant_id, trace_id, direction, doc_index);",
+        ):
+            await shard_session.execute(text(stmt))
+
+    await shard_session.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS public.business_json (
+                id VARCHAR(128) NOT NULL PRIMARY KEY,
+                trace_id VARCHAR(128) NOT NULL,
+                direction VARCHAR(50) NOT NULL,
+                doc_index INTEGER NOT NULL DEFAULT 0,
+                trading_partner_id VARCHAR(255),
+                partner_account_id VARCHAR(128),
+                account_id VARCHAR(128),
+                account_name VARCHAR(255),
+                transaction_type VARCHAR(50),
+                standard VARCHAR(50),
+                document_type VARCHAR(128) NOT NULL,
+                schema_version VARCHAR(32) NOT NULL DEFAULT '1.0',
+                business_metadata JSONB,
+                payload JSONB,
+                storage_uri VARCHAR(1024),
+                status VARCHAR(50) NOT NULL,
+                status_message TEXT,
+                error_code VARCHAR(50),
+                error_details JSONB,
+                replay_count INTEGER NOT NULL DEFAULT 0,
+                parent_trace_id VARCHAR(128),
+                original_trace_id VARCHAR(128),
+                tenant_id VARCHAR(128) NOT NULL DEFAULT current_setting('platform.current_tenant_id')::varchar,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT chk_business_json_data_or_uri CHECK (payload IS NOT NULL OR storage_uri IS NOT NULL)
+            );
+            """
+        )
+    )
+    for stmt in (
+        "CREATE INDEX IF NOT EXISTS ix_business_json_business_metadata ON public.business_json USING gin (business_metadata);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_trace_doc ON public.business_json (trace_id, doc_index);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_created_at ON public.business_json (created_at);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_business_json_tenant_trace_dir_doc ON public.business_json (tenant_id, trace_id, direction, doc_index);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_tenant_id ON public.business_json (tenant_id);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_trace_id ON public.business_json (trace_id);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_trading_partner_id ON public.business_json (trading_partner_id);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_partner_account_id ON public.business_json (partner_account_id);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_account_id ON public.business_json (account_id);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_transaction_type ON public.business_json (transaction_type);",
+        "CREATE INDEX IF NOT EXISTS ix_business_json_document_type ON public.business_json (document_type);",
+    ):
+        await shard_session.execute(text(stmt))
+
+    await shard_session.execute(text("ALTER TABLE public.business_json ENABLE ROW LEVEL SECURITY;"))
+    await shard_session.execute(
+        text("DROP POLICY IF EXISTS tenant_isolation_business_json ON public.business_json;")
+    )
+    await shard_session.execute(
+        text(
+            """
+            CREATE POLICY tenant_isolation_business_json ON public.business_json
+                USING (tenant_id = current_setting('platform.current_tenant_id', true))
+                WITH CHECK (tenant_id = current_setting('platform.current_tenant_id', true));
+            """
         )
     )
 
@@ -2076,6 +2214,7 @@ async def _reconcile_edi_shard(shard_url: str) -> None:
             await _reconcile_edi_ack_mode_columns(shard_session, schema_name="public")
             await _reconcile_edi_ack_receipts_table(shard_session)
             await _reconcile_edi_messages_table(shard_session)
+            await _reconcile_edi_json_and_business_json_tables(shard_session)
             await shard_session.commit()
     finally:
         await shard_provider.close()

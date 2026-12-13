@@ -11,11 +11,13 @@ import {
   formatRelativeTime,
   formatReplayTriggerLabel,
   formatTraceEventLabel,
+  getDetailDirection,
   getDetailFailureInfo,
   getDetailHeaderTitle,
   getDetailOverallStatus,
   getEditableArtifact,
   getLineageAttemptOverallStatus,
+  resolveSlotEditTargetTab,
   summarizeLineageAttempts,
 } from '../features/transactions/utils/transactionFormatters';
 
@@ -66,6 +68,7 @@ function makeInboundDeliveredDetail(): TransactionDetailResponse {
         original_trace_id: 'trc_1',
       },
     ],
+    business_json: [],
     api_gateway: [
       {
         id: 'gw_1',
@@ -138,7 +141,7 @@ describe('deriveDetailPipelineStages', () => {
     ]);
     expect(getDetailOverallStatus(detail)).toBe('DELIVERED');
     expect(getDetailFailureInfo(detail)).toBeNull();
-    expect(getDetailHeaderTitle(detail, 'trc_1')).toBe('204 · LOAD-88412');
+    expect(getDetailHeaderTitle(detail, 'trc_1')).toBe('204 · Load Tender · LOAD-88412');
   });
 
   it('uses backend-derived overall DELIVERED status when an earlier delivery attempt failed', () => {
@@ -193,6 +196,7 @@ describe('deriveDetailPipelineStages', () => {
           original_trace_id: 'trc_out_1',
         },
       ],
+      business_json: [],
       api_gateway: [],
       trace_events: [],
       overall_status: 'FAILED',
@@ -241,6 +245,128 @@ describe('deriveDetailPipelineStages', () => {
     expect(getDetailOverallStatus(detail)).toBe('FAILED');
     expect(getDetailFailureInfo(detail)?.recommendedCheckpoint).toBe('DELIVERY');
     expect(getEditableArtifact(detail)?.language).toBe('edi');
+  });
+
+  it('derives OUTBOUND direction when only business_json is present', () => {
+    const base = makeInboundDeliveredDetail();
+    const detail: TransactionDetailResponse = {
+      ...base,
+      edi_message: null,
+      edi_json: [],
+      business_json: [
+        {
+          id: 'bjson_out_1',
+          trace_id: 'trc_b_1',
+          direction: 'OUTBOUND',
+          doc_index: 0,
+          document_type: 'motor_carrier_load_tender',
+          schema_version: '1.0',
+          status: 'PENDING',
+          transaction_type: '204',
+          standard: 'X12',
+          account_id: 'gamma-main',
+          account_name: 'Gamma Main',
+          business_metadata: { shipment_id: 'SHIP-77' },
+          payload: { standard: 'x12', transaction_type: '204', shipment_id: 'SHIP-77' },
+          created_at: BASE_TS,
+          updated_at: BASE_TS,
+          replay_count: 0,
+          parent_trace_id: null,
+          original_trace_id: 'trc_b_1',
+        },
+      ],
+      api_gateway: [],
+      overall_status: 'IN_PROGRESS',
+      ingest_status: 'COMPLETED',
+      transform_status: 'PENDING',
+      delivery_status: 'PENDING',
+    };
+
+    expect(getDetailDirection(detail)).toBe('OUTBOUND');
+  });
+
+  it('derives header title, ingest subtitle, and editable artifact from business_json when edi_json is empty', () => {
+    const detail: TransactionDetailResponse = {
+      trading_partner_id: 'tp_3',
+      trading_partner_name: 'Gamma Freight',
+      edi_message: null,
+      edi_json: [],
+      business_json: [
+        {
+          id: 'bjson_out_1',
+          trace_id: 'trc_b_1',
+          direction: 'OUTBOUND',
+          doc_index: 0,
+          document_type: 'motor_carrier_load_tender',
+          schema_version: '1.0',
+          status: 'PENDING',
+          transaction_type: '204',
+          standard: 'X12',
+          account_id: 'gamma-main',
+          account_name: 'Gamma Main',
+          business_metadata: { shipment_id: 'SHIP-77' },
+          payload: { standard: 'x12', transaction_type: '204', shipment_id: 'SHIP-77' },
+          created_at: BASE_TS,
+          updated_at: BASE_TS,
+          replay_count: 0,
+          parent_trace_id: null,
+          original_trace_id: 'trc_b_1',
+        },
+      ],
+      api_gateway: [],
+      trace_events: [],
+      overall_status: 'IN_PROGRESS',
+      ingest_status: 'COMPLETED',
+      transform_status: 'PENDING',
+      delivery_status: 'PENDING',
+      failed_stage: null,
+      error_code: null,
+      status_message: null,
+      processing_time_ms: null,
+      stage_timings: null,
+    };
+
+    expect(getDetailHeaderTitle(detail, 'trc_b_1')).toBe('204 · Load Tender · SHIP-77');
+    expect(deriveDetailPipelineStages(detail)[0]?.subtitle).toBe('Outbound Business JSON');
+    expect(getEditableArtifact(detail)).toEqual({
+      language: 'json',
+      label: 'Business JSON Payload',
+      initialContent: JSON.stringify(detail.business_json[0]?.payload, null, 2),
+    });
+  });
+
+  it('routes ingest pipeline stage to business_json when only business_json exists', () => {
+    const base = makeInboundDeliveredDetail();
+    const outboundBizOnly: TransactionDetailResponse = {
+      ...base,
+      edi_message: null,
+      edi_json: [],
+      business_json: [
+        {
+          id: 'bjson_out_stage',
+          trace_id: 'trc_b_stage',
+          direction: 'OUTBOUND',
+          doc_index: 0,
+          document_type: 'load_tender',
+          schema_version: '1.0',
+          status: 'PENDING',
+          transaction_type: '204',
+          standard: 'x12',
+          business_metadata: null,
+          payload: { shipment_id: 'SHIP-88' },
+          created_at: BASE_TS,
+          updated_at: BASE_TS,
+          replay_count: 0,
+          parent_trace_id: null,
+          original_trace_id: 'trc_b_stage',
+        },
+      ],
+    };
+
+    const stages = deriveDetailPipelineStages(outboundBizOnly);
+    expect(stages[0]?.targetTab).toBe('business_json');
+    expect(resolveSlotEditTargetTab(outboundBizOnly, 0, 'edi_json')).toBe('business_json');
+    expect(resolveSlotEditTargetTab(outboundBizOnly, 0, 'document')).toBe('business_json');
   });
 });
 
@@ -401,5 +527,35 @@ describe('lineage normalization and summary helpers', () => {
     expect(formatDurationMs(65_000)).toBe('1m 5s');
     expect(formatDurationMs(null, { isInProgress: true })).toBe('In progress');
     expect(formatDurationMs(null)).toBeNull();
+  });
+
+  it('disallows JSON edit-and-replay fallback for INBOUND traces missing raw EDI', () => {
+    const base = makeInboundDeliveredDetail();
+    const inboundWithoutRawEdi: TransactionDetailResponse = {
+      ...base,
+      edi_message: null,
+      business_json: [
+        {
+          id: 'biz_in_1',
+          trace_id: 'trc_in_no_edi',
+          direction: 'INBOUND',
+          doc_index: 0,
+          document_type: 'load_tender',
+          schema_version: '1.0',
+          status: 'PARSED',
+          transaction_type: '204',
+          standard: 'x12',
+          payload: { shipment_id: 'SHIP-INBOUND' },
+          business_metadata: null,
+          created_at: BASE_TS,
+          updated_at: BASE_TS,
+          replay_count: 0,
+          parent_trace_id: null,
+          original_trace_id: 'trc_in_no_edi',
+        },
+      ],
+    };
+
+    expect(getEditableArtifact(inboundWithoutRawEdi)).toBeNull();
   });
 });

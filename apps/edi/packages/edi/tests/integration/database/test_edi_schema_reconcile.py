@@ -40,6 +40,7 @@ class _ReconcileModule(Protocol):
     reconcile: Callable[..., Awaitable[None]]
     _reconcile_edi_ack_mode_columns: Callable[..., Awaitable[None]]
     _reconcile_edi_ack_receipts_table: Callable[[AsyncSession], Awaitable[None]]
+    _reconcile_edi_json_and_business_json_tables: Callable[[AsyncSession], Awaitable[None]]
 
 
 def _load_reconcile_module() -> _ReconcileModule:
@@ -174,6 +175,30 @@ async def test_reconcile_edi_global_restores_ack_mode_constraints(
         "chk_inbound_routes_ack_mode",
         "chk_trading_partners_ack_mode",
     ]
+
+
+async def test_reconcile_edi_global_restores_webhook_payload_format(
+    db_session: AsyncSession,
+) -> None:
+    module = _load_reconcile_module()
+    await db_session.execute(
+        text("ALTER TABLE edi.inbound_routes DROP COLUMN IF EXISTS webhook_payload_format;")
+    )
+
+    await module._reconcile_edi_ack_mode_columns(db_session, schema_name="edi")
+
+    res = await db_session.execute(
+        text(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'edi'
+              AND table_name = 'inbound_routes'
+              AND column_name = 'webhook_payload_format';
+            """
+        )
+    )
+    assert res.scalar_one() == "webhook_payload_format"
 
 
 async def test_reconcile_edi_tenant_restores_ack_mode_columns(
@@ -332,6 +357,76 @@ async def test_reconcile_edi_shard_restores_ack_receipts_rls_policy(
 async def test_reconcile_domain_edi_executes_idempotently() -> None:
     module = _load_reconcile_module()
     await module.reconcile(domain="edi", skip_dotenv=True)
+
+
+async def test_reconcile_edi_tenant_restores_webhook_payload_format(
+    tenant_db_session: AsyncSession,
+) -> None:
+    module = _load_reconcile_module()
+    await tenant_db_session.execute(
+        text("ALTER TABLE public.inbound_routes DROP COLUMN IF EXISTS webhook_payload_format;")
+    )
+
+    await module._reconcile_edi_ack_mode_columns(tenant_db_session, schema_name="public")
+
+    res = await tenant_db_session.execute(
+        text(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = 'inbound_routes'
+              AND column_name = 'webhook_payload_format';
+            """
+        )
+    )
+    assert res.scalar_one() == "webhook_payload_format"
+
+
+async def test_reconcile_edi_shard_restores_business_json_table(
+    tenant_db_session: AsyncSession,
+) -> None:
+    module = _load_reconcile_module()
+    await tenant_db_session.execute(text("DROP TABLE IF EXISTS public.business_json;"))
+
+    await module._reconcile_edi_json_and_business_json_tables(tenant_db_session)
+
+    policy_res = await tenant_db_session.execute(
+        text(
+            """
+            SELECT policyname
+            FROM pg_policies
+            WHERE schemaname = 'public'
+              AND tablename = 'business_json'
+              AND policyname = 'tenant_isolation_business_json';
+            """
+        )
+    )
+    assert policy_res.scalar_one() == "tenant_isolation_business_json"
+
+
+async def test_reconcile_edi_shard_restores_edi_json_doc_index(
+    tenant_db_session: AsyncSession,
+) -> None:
+    module = _load_reconcile_module()
+    await tenant_db_session.execute(
+        text("ALTER TABLE public.edi_json DROP COLUMN IF EXISTS doc_index;")
+    )
+
+    await module._reconcile_edi_json_and_business_json_tables(tenant_db_session)
+
+    col_res = await tenant_db_session.execute(
+        text(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = 'edi_json'
+              AND column_name = 'doc_index';
+            """
+        )
+    )
+    assert col_res.scalar_one() == "doc_index"
 
 
 async def test_edi_global_orm_matches_migrated_schema(db_session: AsyncSession) -> None:

@@ -41,6 +41,7 @@ from edi.domain.routing.enums import (
     EdiUsageIndicator,
     FunctionalAckMode,
     ProcessingMode,
+    WebhookPayloadFormat,
 )
 from edi.domain.routing.inbound_resolution import (
     InboundRouteCandidate,
@@ -52,6 +53,7 @@ from edi.domain.routing.inbound_route import InboundRoute
 from edi.domain.routing.outbound_route import OutboundRoute, select_outbound_route
 from edi.domain.routing.webhook import Webhook
 from edi.domain.transaction.ack_receipt import AckReceipt, AckReceiptStatus
+from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.dashboard import (
     UNKNOWN_TRANSACTION_TYPE,
     DashboardKpis,
@@ -414,6 +416,11 @@ def _inbound_route_from_dict(data: dict[str, object] | None) -> InboundRoute | N
             if _opt_str(data.get("functional_ack_mode"))
             else None
         ),
+        webhook_payload_format=(
+            WebhookPayloadFormat(str(data["webhook_payload_format"]))
+            if _opt_str(data.get("webhook_payload_format"))
+            else WebhookPayloadFormat.EDI_JSON
+        ),
     )
 
 
@@ -534,6 +541,7 @@ class InMemoryRepositoryAdapter:
     def __init__(self) -> None:
         self.edi_messages: dict[str, dict[str, object]] = {}
         self.edi_json: dict[str, dict[str, object]] = {}
+        self.business_json: dict[str, BusinessJson] = {}
         self.outbound_routes: dict[str, dict[str, object]] = {}
         self.edi_envelopes: dict[str, dict[str, object]] = {}
         self.outbox: list[dict[str, object]] = []
@@ -547,7 +555,7 @@ class InMemoryRepositoryAdapter:
         self.outbox_repo: FakeDataPlaneOutboxRepository | None = None
         self.trace_repo: InMemoryTraceRepository | None = None
 
-    async def _persist_trace_events(self, aggregate: EdiMessage | EdiJson) -> None:
+    async def _persist_trace_events(self, aggregate: EdiMessage | EdiJson | BusinessJson) -> None:
         if self.trace_repo is not None and aggregate.trace_events:
             existing_ids = {ev.id for ev in self.trace_repo.events}
             new_events = [ev for ev in aggregate.trace_events if ev.id not in existing_ids]
@@ -602,9 +610,10 @@ class InMemoryRepositoryAdapter:
         account_id: str | None = None,
         account_name: str | None = None,
         standard: str | None = None,
+        doc_index: int | None = None,
         record_id: str | None = None,
     ) -> None:
-        _ = record_id
+        _ = (doc_index, record_id)
         if trace_id in self.edi_json:
             target = self.edi_json[trace_id]
             if trading_partner_id is not None:
@@ -634,7 +643,9 @@ class InMemoryRepositoryAdapter:
             self.edi_messages[trace_id]["gs_receiver_id"] = gs_receiver_id
             self.edi_messages[trace_id]["transaction_type"] = transaction_type
 
-    async def flush_events(self, aggregate: EdiMessage | EdiJson) -> list[EventEnvelope]:
+    async def flush_events(
+        self, aggregate: EdiMessage | EdiJson | BusinessJson
+    ) -> list[EventEnvelope]:
         envelopes = []
         for event in aggregate.domain_events:
             payload_json = serialize_domain_event(event)
@@ -712,6 +723,7 @@ class InMemoryRepositoryAdapter:
                     if aggregate.functional_ack_mode is not None
                     else None
                 ),
+                "webhook_payload_format": aggregate.webhook_payload_format.value,
                 "active": aggregate.active,
                 "created_at": aggregate.created_at,
                 "updated_at": aggregate.updated_at,
@@ -794,6 +806,28 @@ class InMemoryRepositoryAdapter:
         await self._persist_trace_events(aggregate)
         aggregate.clear_domain_events()
         return []
+
+    async def save_events_for(self, aggregate: EdiMessage | EdiJson | BusinessJson) -> None:
+        for event in aggregate.domain_events:
+            event_type = event.event_name
+            payload = serialize_domain_event(event)
+            if self.outbox_repo:
+                await self.outbox_repo.append_event(
+                    event_type=event_type,
+                    payload=payload,
+                    idempotency_key=event.idempotency_key,
+                    tenant_id=aggregate.tenant_id,
+                )
+            else:
+                self.outbox.append(
+                    {
+                        "idempotency_key": event.idempotency_key,
+                        "event_type": event_type,
+                        "payload": payload,
+                    }
+                )
+        await self._persist_trace_events(aggregate)
+        aggregate.clear_domain_events()
 
     async def save_json(self, aggregate: EdiJson) -> list[EventEnvelope]:
         trace_id = aggregate.trace_id or str(uuid.uuid4())
@@ -1413,6 +1447,7 @@ class FakeEdiJsonRepository:
         account_id: str | None = None,
         account_name: str | None = None,
         standard: str | None = None,
+        doc_index: int | None = None,
         record_id: str | None = None,
     ) -> None:
         await self._backing.update_edi_json_routing_metadata(
@@ -1422,6 +1457,7 @@ class FakeEdiJsonRepository:
             account_id=account_id,
             account_name=account_name,
             standard=standard,
+            doc_index=doc_index,
             record_id=record_id,
         )
 
@@ -1436,6 +1472,130 @@ class FakeEdiJsonRepository:
                 self._backing.edi_json[trace_id]["replay_count"] = (
                     curr if isinstance(curr, int) else 0
                 ) + 1
+
+
+class FakeBusinessJsonRepository:
+    def __init__(self, backing: InMemoryRepositoryAdapter) -> None:
+        self._backing = backing
+
+    async def get_by_id(self, tenant_id: str, business_json_id: str) -> BusinessJson | None:
+        item = self._backing.business_json.get(business_json_id)
+        if item is not None and (not item.tenant_id or item.tenant_id == tenant_id):
+            return item
+        return None
+
+    async def get_by_trace_id(
+        self, trace_id: str, tenant_id: str | None = None
+    ) -> list[BusinessJson]:
+        items = [
+            b
+            for b in self._backing.business_json.values()
+            if b.trace_id == trace_id and (tenant_id is None or b.tenant_id == tenant_id)
+        ]
+        return sorted(items, key=lambda b: (b.doc_index, b.created_at))
+
+    async def get_by_idempotency_key(
+        self, tenant_id: str, idempotency_key: str
+    ) -> BusinessJson | None:
+        for b in self._backing.business_json.values():
+            if (
+                b.tenant_id == tenant_id
+                and b.business_metadata
+                and b.business_metadata.get("_idempotency_key") == idempotency_key
+            ):
+                return b
+        return None
+
+    async def list_by_original_trace_id(
+        self,
+        tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
+        limit: int = 50,
+    ) -> Sequence[BusinessJson]:
+        results = [
+            b
+            for b in self._backing.business_json.values()
+            if b.tenant_id == tenant_id
+            and (b.original_trace_id == original_trace_id or b.trace_id == original_trace_id)
+            and b.direction == direction
+        ]
+        return results[:limit]
+
+    async def save(self, aggregate: BusinessJson) -> Sequence[EventEnvelope]:
+        self._backing.business_json[aggregate.id] = aggregate
+        await self._backing.save_events_for(aggregate)
+        return []
+
+    async def flush_events(self, aggregate: BusinessJson) -> Sequence[EventEnvelope]:
+        return await self._backing.flush_events(aggregate)
+
+    async def update_routing_metadata(
+        self,
+        trace_id: str,
+        *,
+        trading_partner_id: str | None = None,
+        partner_account_id: str | None = None,
+        account_id: str | None = None,
+        account_name: str | None = None,
+        standard: str | None = None,
+        doc_index: int | None = None,
+        record_id: str | None = None,
+    ) -> None:
+        for b in self._backing.business_json.values():
+            if b.trace_id != trace_id:
+                continue
+            if doc_index is not None and b.doc_index != doc_index:
+                continue
+            if record_id is not None and b.id != record_id:
+                continue
+            if trading_partner_id is not None:
+                b.trading_partner_id = trading_partner_id
+            if partner_account_id is not None:
+                b.partner_account_id = partner_account_id
+            if account_id is not None:
+                b.account_id = account_id
+            if account_name is not None:
+                b.account_name = account_name
+            if standard is not None:
+                b.standard = standard
+
+    async def update_status(
+        self,
+        trace_id: str,
+        status: MessageStatus,
+        *,
+        status_message: str | None = None,
+        error_code: str | None = None,
+        error_details: JsonDict | None = None,
+    ) -> None:
+        for b in self._backing.business_json.values():
+            if b.trace_id == trace_id:
+                b.status = status
+                if status not in (MessageStatus.FAILED, MessageStatus.ERROR):
+                    b.status_message = status_message
+                    b.error_code = error_code
+                    b.error_details = error_details
+                else:
+                    if status_message is not None:
+                        b.status_message = status_message
+                    if error_code is not None:
+                        b.error_code = error_code
+                    if error_details is not None:
+                        b.error_details = error_details
+
+    async def update_non_failed_status(self, trace_id: str, status: MessageStatus) -> None:
+        for b in self._backing.business_json.values():
+            if b.trace_id == trace_id and b.status not in (
+                MessageStatus.FAILED,
+                MessageStatus.ERROR,
+            ):
+                b.status = status
+
+    async def increment_replay_count(self, tenant_id: str, trace_ids: Sequence[str]) -> None:
+        for b in self._backing.business_json.values():
+            if b.tenant_id == tenant_id and b.trace_id in trace_ids:
+                b.replay_count += 1
 
 
 class FakeDataPlaneEdiEnvelopeRepository:
@@ -1761,6 +1921,7 @@ class FakeDataPlaneUnitOfWork:
         self.repository = repository or InMemoryRepositoryAdapter()
         self.edi_messages = FakeEdiMessageRepository(self.repository)
         self.edi_jsons = FakeEdiJsonRepository(self.repository)
+        self.business_jsons = FakeBusinessJsonRepository(self.repository)
         self.api_gateway_receipts = FakeApiGatewayRepository()
         self.ack_receipts = FakeAckReceiptRepository()
         self.transactions = FakeTransactionQueryRepository()

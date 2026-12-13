@@ -52,3 +52,6 @@ class TransformResponse(BaseModel):
     detected_version: str | None = None
     detected_transaction_type: str | None = None
     api_payload: str | None = None
+    business_json: str | None = None
+    business_api_payload: str | None = None
+    normalized_edi_json: str | None = None

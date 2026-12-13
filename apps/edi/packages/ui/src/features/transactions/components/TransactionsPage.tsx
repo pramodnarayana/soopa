@@ -36,6 +36,7 @@ import type {
 } from '../types';
 import { computeTimeRangeAfter, formatTimeWindowChip } from '../utils/transactionFormatters';
 import {
+  CopyTraceIdButton,
   DirectionFlowCell,
   MiniPipelineProgress,
   TransactionDocumentCell,
@@ -430,15 +431,18 @@ export function TransactionsPage({
         id: 'chevron',
         enableSorting: false,
         header: '',
-        cell: () => (
-          <ChevronRight
-            aria-hidden="true"
-            className="h-4 w-4 text-muted-foreground/50 transition-colors group-hover:text-foreground"
-          />
+        cell: ({ row }) => (
+          <div className="flex items-center justify-end gap-1">
+            <CopyTraceIdButton traceId={row.original.trace_id} />
+            <ChevronRight
+              aria-hidden="true"
+              className="h-4 w-4 text-muted-foreground/50 transition-colors group-hover:text-foreground"
+            />
+          </div>
         ),
         meta: {
-          headerClassName: 'w-8 px-2',
-          cellClassName: 'w-8 px-2',
+          headerClassName: 'w-14 px-2',
+          cellClassName: 'w-14 px-2',
         },
       },
     ],

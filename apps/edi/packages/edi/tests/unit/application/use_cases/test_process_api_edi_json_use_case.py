@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import cast
 
 import pytest
+from database.outbox_serializer import serialize_domain_event
 from seedwork.events import EventEnvelope
 from seedwork.utils import generate_id
 
@@ -27,6 +28,7 @@ from edi.domain.partner.enums import PartnerAccountStatus, TradingPartnerStatus
 from edi.domain.partner.partner_account import PartnerAccount
 from edi.domain.partner.trading_partner import TradingPartner
 from edi.domain.routing.enums import Direction
+from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.enums import RecordStatus
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
@@ -157,6 +159,50 @@ class FakeEdiJsonRepository:
         return []
 
 
+class FakeBusinessJsonRepository:
+    """Minimal BusinessJsonRepositoryPort fake for ProcessApiEdiJsonUseCase tests."""
+
+    def __init__(self) -> None:
+        self.created_business_jsons: list[BusinessJson] = []
+        self.outbox_events: list[dict[str, object]] = []
+
+    async def get_by_idempotency_key(
+        self, tenant_id: str, idempotency_key: str
+    ) -> BusinessJson | None:
+        for item in self.created_business_jsons:
+            if (
+                item.tenant_id == tenant_id
+                and item.business_metadata
+                and item.business_metadata.get("_idempotency_key") == idempotency_key
+            ):
+                return item
+        return None
+
+    async def get_by_trace_id(
+        self, trace_id: str, tenant_id: str | None = None
+    ) -> list[BusinessJson]:
+        items = [
+            b
+            for b in self.created_business_jsons
+            if b.trace_id == trace_id and (tenant_id is None or b.tenant_id == tenant_id)
+        ]
+        return sorted(items, key=lambda b: b.doc_index)
+
+    async def save(self, aggregate: BusinessJson) -> list[EventEnvelope]:
+        self.created_business_jsons.append(aggregate)
+        for event in aggregate.domain_events:
+            self.outbox_events.append(
+                {
+                    "tenant_id": aggregate.tenant_id,
+                    "event_type": event.event_name,
+                    "payload": serialize_domain_event(event),
+                    "idempotency_key": event.idempotency_key,
+                }
+            )
+        aggregate.clear_domain_events()
+        return []
+
+
 class FakeTraceRepository:
     """Minimal TraceRepositoryPort-conforming in-memory store."""
 
@@ -179,6 +225,7 @@ class FakeOutboxRepo:
 class FakeDataPlaneUnitOfWork:
     def __init__(self, repo: FakeEdiJsonRepository) -> None:
         self.edi_jsons = repo
+        self.business_jsons = FakeBusinessJsonRepository()
         self.partner_accounts = FakePartnerAccountRepo()
         self.trading_partners = FakeTradingPartnerRepo()
         self.traces = FakeTraceRepository()
@@ -480,3 +527,57 @@ class TestProcessApiEdiJsonUseCaseListPayload:
         await self.use_case.process_api_edi_json(cmd)
         bm = self.repo.created_edi_jsons[0]["payload"]["business_metadata"]
         assert bm.get("po_number") == "SAME-PO"
+
+
+class TestProcessApiBusinessJsonUseCase:
+    def setup_method(self) -> None:
+        self.repo = FakeEdiJsonRepository()
+        self.uow = FakeDataPlaneUnitOfWork(self.repo)
+        self.use_case = ProcessApiEdiJsonUseCase(
+            uow=cast(DataPlaneUnitOfWorkPort, self.uow),
+            publisher=FakeOutboxPublisher(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_ingests_canonical_business_json_and_emits_source_format(self) -> None:
+        cmd = ProcessApiEdiJsonCommand(
+            tenant_id="ten_001",
+            account_id="saia",
+            payload={
+                "schema_version": "1.0",
+                "document_type": "load_tender",
+                "standard": "x12",
+                "transaction_type": "204",
+                "shipment_id": "SHIP-BIZ-01",
+                "stops": [{"sequence": 1, "stop_type": "LOAD"}],
+            },
+        )
+        trace_id = (await self.use_case.process_api_edi_json(cmd)).unwrap()
+
+        assert len(self.uow.business_jsons.created_business_jsons) == 1
+        saved = self.uow.business_jsons.created_business_jsons[0]
+        assert saved.trace_id == trace_id
+        assert saved.document_type == "load_tender"
+        assert saved.transaction_type == "204"
+        assert len(self.uow.business_jsons.outbox_events) == 1
+        outbox_payload = self.uow.business_jsons.outbox_events[0]["payload"]
+        assert isinstance(outbox_payload, dict)
+        assert outbox_payload["source_format"] == "BUSINESS_JSON"
+
+    @pytest.mark.asyncio
+    async def test_rejects_invalid_canonical_business_json_before_commit(self) -> None:
+        cmd = ProcessApiEdiJsonCommand(
+            tenant_id="ten_001",
+            account_id="saia",
+            payload={
+                "schema_version": "1.0",
+                "document_type": "load_tender",
+                "stops": [],
+            },
+        )
+        result = await self.use_case.process_api_edi_json(cmd)
+
+        assert result.is_err
+        assert result.unwrap_err().code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
+        assert self.uow.business_jsons.created_business_jsons == []
+        assert self.uow.committed is False
