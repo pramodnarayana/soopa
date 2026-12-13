@@ -158,6 +158,10 @@ class InboundRoute(EdiGlobalBase, InboundRouteMixin, TimestampMixin, SoftDeleteM
             "functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
             name="chk_inbound_routes_ack_mode",
         ),
+        CheckConstraint(
+            "webhook_payload_format IN ('EDI_JSON', 'BUSINESS_JSON')",
+            name="chk_inbound_routes_webhook_payload_format",
+        ),
         {"schema": "edi"},
     )
 

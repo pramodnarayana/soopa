@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
+from edi.domain.canonical.format_detector import is_business_json_dict
 from edi.domain.routing.edi_envelope import DEFAULT_EDIFACT_VERSION, DEFAULT_X12_VERSION
 from edi.domain.transaction.enums import EdiStandard
 from edi.domain.types import JsonDict, JsonValue
@@ -21,6 +23,7 @@ class ExtractedEdiToolMetadata:
     version: str | None
     transaction_type: str | None
     api_payload: JsonDict | None
+    transactions: tuple[JsonDict, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,7 +44,32 @@ class NormalizedTransactionsInput:
     transaction_type: str | None
 
 
-NormalizedJsonToEdiInput = NormalizedAstInput | NormalizedTransactionsInput
+@dataclass(frozen=True, kw_only=True)
+class NormalizedBusinessJsonInput:
+    """Normalized Canonical Business JSON document(s) requiring canonical-to-Bots AST mapping."""
+
+    documents: list[JsonDict]
+    standard: EdiStandard
+    transaction_type: str | None
+
+
+NormalizedJsonToEdiInput = (
+    NormalizedAstInput | NormalizedTransactionsInput | NormalizedBusinessJsonInput
+)
+
+
+def build_business_api_payload(
+    documents: Sequence[JsonDict],
+    *,
+    transaction_type: str | None = None,
+) -> JsonDict:
+    """Wrap one or more Canonical Business JSON documents into an outbound API request envelope."""
+    payload_val: JsonValue = documents[0] if len(documents) == 1 else list(documents)
+    return {
+        "account_id": DEFAULT_TOOL_ACCOUNT_PLACEHOLDER,
+        **({"transaction_type": transaction_type} if transaction_type else {}),
+        "payload": payload_val,
+    }
 
 
 def detect_edi_standard_from_raw(
@@ -88,7 +116,7 @@ def _extract_x12_metadata(ast_dict: JsonDict) -> ExtractedEdiToolMetadata:
     detected_version: str | None = None
     detected_tx_types: list[str] = []
     detected_gs_versions: list[str] = []
-    extracted_txns: list[JsonValue] = []
+    extracted_txns: list[JsonDict] = []
 
     for isa_node in interchanges:
         isa_header = isa_node.get("ISA")
@@ -117,11 +145,12 @@ def _extract_x12_metadata(ast_dict: JsonDict) -> ExtractedEdiToolMetadata:
 
     primary_tx_type = detected_tx_types[0] if detected_tx_types else None
     is_homogeneous = len(detected_tx_types) <= 1 and len(detected_gs_versions) <= 1
+    api_payload_txns: list[JsonValue] = list(extracted_txns)
     api_payload: JsonDict | None = (
         {
             "account_id": DEFAULT_TOOL_ACCOUNT_PLACEHOLDER,
             **({"transaction_type": primary_tx_type} if primary_tx_type else {}),
-            "payload": extracted_txns,
+            "payload": api_payload_txns,
         }
         if extracted_txns and is_homogeneous
         else None
@@ -132,6 +161,7 @@ def _extract_x12_metadata(ast_dict: JsonDict) -> ExtractedEdiToolMetadata:
         version=detected_version,
         transaction_type=primary_tx_type,
         api_payload=api_payload,
+        transactions=tuple(extracted_txns) if is_homogeneous else (),
     )
 
 
@@ -182,7 +212,7 @@ def _extract_edifact_metadata(ast_dict: JsonDict) -> ExtractedEdiToolMetadata:
     detected_version: str | None = None
     detected_tx_types: list[str] = []
     detected_versions: list[str] = []
-    extracted_msgs: list[JsonValue] = []
+    extracted_msgs: list[JsonDict] = []
 
     for unb_node in interchanges:
         containers: list[JsonDict] = [unb_node]
@@ -207,11 +237,12 @@ def _extract_edifact_metadata(ast_dict: JsonDict) -> ExtractedEdiToolMetadata:
 
     primary_tx_type = detected_tx_types[0] if detected_tx_types else None
     is_homogeneous = len(detected_tx_types) <= 1 and len(detected_versions) <= 1
+    api_payload_msgs: list[JsonValue] = list(extracted_msgs)
     api_payload: JsonDict | None = (
         {
             "account_id": DEFAULT_TOOL_ACCOUNT_PLACEHOLDER,
             **({"transaction_type": primary_tx_type} if primary_tx_type else {}),
-            "payload": extracted_msgs,
+            "payload": api_payload_msgs,
         }
         if extracted_msgs and is_homogeneous
         else None
@@ -222,6 +253,7 @@ def _extract_edifact_metadata(ast_dict: JsonDict) -> ExtractedEdiToolMetadata:
         version=detected_version,
         transaction_type=primary_tx_type,
         api_payload=api_payload,
+        transactions=tuple(extracted_msgs) if is_homogeneous else (),
     )
 
 
@@ -381,13 +413,90 @@ def resolve_default_version(standard: EdiStandard, version: str | None) -> str:
     return DEFAULT_X12_VERSION
 
 
+def _infer_business_json_standard(
+    documents: Sequence[JsonDict], explicit: EdiStandard | None
+) -> EdiStandard:
+    if documents:
+        raw_std = _as_clean_str(documents[0].get("standard"))
+        if raw_std:
+            lowered = raw_std.lower()
+            if lowered == EdiStandard.EDIFACT.value:
+                return EdiStandard.EDIFACT
+            if lowered == EdiStandard.X12.value:
+                return EdiStandard.X12
+    return explicit or EdiStandard.X12
+
+
+def _as_homogeneous_business_docs(value: JsonDict | list[JsonDict]) -> list[JsonDict] | None:
+    items = [value] if isinstance(value, dict) else value
+    flags = [is_business_json_dict(item) for item in items]
+    if all(flags):
+        return list(items)
+    return None
+
+
+def _normalize_payload_envelope(
+    unwrapped: JsonDict,
+    *,
+    explicit_standard: EdiStandard | None,
+    explicit_transaction_type: str | None,
+) -> NormalizedJsonToEdiInput | None:
+    inner = unwrapped.get("payload")
+    if not isinstance(inner, (dict, list)):
+        return None
+    if isinstance(inner, dict) and not inner:
+        return None
+    if isinstance(inner, list) and (
+        not inner or not all(isinstance(item, dict) and bool(item) for item in inner)
+    ):
+        return None
+    payload_tx_type = _as_clean_str(unwrapped.get("transaction_type"))
+    tx_nodes: JsonDict | list[JsonDict] = (
+        [item for item in inner if isinstance(item, dict)] if isinstance(inner, list) else inner
+    )
+    return _normalize_transaction_or_business_nodes(
+        tx_nodes,
+        explicit_standard=explicit_standard,
+        explicit_transaction_type=explicit_transaction_type or payload_tx_type,
+    )
+
+
+def _normalize_transaction_or_business_nodes(
+    tx_nodes: JsonDict | list[JsonDict],
+    *,
+    explicit_standard: EdiStandard | None,
+    explicit_transaction_type: str | None,
+) -> NormalizedJsonToEdiInput | None:
+    biz_docs = _as_homogeneous_business_docs(tx_nodes)
+    if biz_docs is not None:
+        resolved_tx = _as_clean_str(explicit_transaction_type) or _as_clean_str(
+            biz_docs[0].get("transaction_type")
+        )
+        return NormalizedBusinessJsonInput(
+            documents=biz_docs,
+            standard=_infer_business_json_standard(biz_docs, explicit_standard),
+            transaction_type=resolved_tx,
+        )
+    if isinstance(tx_nodes, list) and any(is_business_json_dict(item) for item in tx_nodes):
+        return None
+    resolved_std = _infer_standard(tx_nodes, explicit_standard)
+    resolved_tx = _as_clean_str(explicit_transaction_type) or _extract_tx_type_from_transactions(
+        tx_nodes
+    )
+    return NormalizedTransactionsInput(
+        transactions=tx_nodes,
+        standard=resolved_std,
+        transaction_type=resolved_tx,
+    )
+
+
 def normalize_json_to_edi_input(
     raw_value: JsonValue,
     *,
     explicit_standard: EdiStandard | None = None,
     explicit_transaction_type: str | None = None,
 ) -> NormalizedJsonToEdiInput | None:
-    """Normalizes raw JSON-to-EDI input from either full AST or Postman API Payload shape."""
+    """Normalizes raw JSON-to-EDI input from AST, Business JSON, or Postman API Payload shape."""
     unwrapped = (
         raw_value["data"]
         if isinstance(raw_value, dict) and "data" in raw_value and "meta" in raw_value
@@ -414,30 +523,15 @@ def normalize_json_to_edi_input(
             transaction_type=_as_clean_str(explicit_transaction_type) or extracted.transaction_type,
         )
 
-    if isinstance(unwrapped, dict) and "payload" in unwrapped:
-        inner = unwrapped.get("payload")
-        if not isinstance(inner, (dict, list)):
-            return None
-        if isinstance(inner, dict) and not inner:
-            return None
-        if isinstance(inner, list) and (
-            not inner or not all(isinstance(item, dict) and bool(item) for item in inner)
-        ):
-            return None
-        payload_tx_type = _as_clean_str(unwrapped.get("transaction_type"))
-        tx_nodes: JsonDict | list[JsonDict] = (
-            [item for item in inner if isinstance(item, dict)] if isinstance(inner, list) else inner
-        )
-        resolved_std = _infer_standard(tx_nodes, explicit_standard)
-        resolved_tx = (
-            _as_clean_str(explicit_transaction_type)
-            or payload_tx_type
-            or _extract_tx_type_from_transactions(tx_nodes)
-        )
-        return NormalizedTransactionsInput(
-            transactions=tx_nodes,
-            standard=resolved_std,
-            transaction_type=resolved_tx,
+    if (
+        isinstance(unwrapped, dict)
+        and "payload" in unwrapped
+        and not is_business_json_dict(unwrapped)
+    ):
+        return _normalize_payload_envelope(
+            unwrapped,
+            explicit_standard=explicit_standard,
+            explicit_transaction_type=explicit_transaction_type,
         )
 
     tx_nodes_bare: JsonDict | list[JsonDict] = (
@@ -445,12 +539,8 @@ def normalize_json_to_edi_input(
         if isinstance(unwrapped, list)
         else unwrapped
     )
-    resolved_std = _infer_standard(tx_nodes_bare, explicit_standard)
-    resolved_tx = _as_clean_str(explicit_transaction_type) or _extract_tx_type_from_transactions(
-        tx_nodes_bare
-    )
-    return NormalizedTransactionsInput(
-        transactions=tx_nodes_bare,
-        standard=resolved_std,
-        transaction_type=resolved_tx,
+    return _normalize_transaction_or_business_nodes(
+        tx_nodes_bare,
+        explicit_standard=explicit_standard,
+        explicit_transaction_type=explicit_transaction_type,
     )

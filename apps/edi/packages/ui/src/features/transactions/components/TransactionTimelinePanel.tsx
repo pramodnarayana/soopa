@@ -153,12 +153,16 @@ export function TransactionTimelinePanel({
   readonly fallbackEvents: readonly TraceEventItem[];
   readonly processingTimeMs?: number | null;
 }) {
-  const [selectedAttemptId, setSelectedAttemptId] = useState(traceId);
+  const [attemptSelection, setAttemptSelection] = useState<{
+    readonly traceId: string;
+    readonly attemptId: string;
+  } | null>(null);
+  const effectiveAttemptId =
+    attemptSelection && attemptSelection.traceId === traceId ? attemptSelection.attemptId : traceId;
 
   const selectedAttempt =
-    summary.attempts.find((attempt) => attempt.item.trace_id === selectedAttemptId) ??
+    summary.attempts.find((attempt) => attempt.item.trace_id === effectiveAttemptId) ??
     summary.attempts.find((attempt) => attempt.item.trace_id === traceId) ??
-    summary.latestAttempt ??
     null;
 
   const activeOverallStatus: TransactionOverallStatus =
@@ -182,7 +186,7 @@ export function TransactionTimelinePanel({
 
   const selectedElapsedLabel = formatDurationMs(
     selectedAttempt?.item.processing_time_ms ??
-      (selectedAttempt?.item.trace_id === traceId &&
+      ((!selectedAttempt || selectedAttempt.item.trace_id === traceId) &&
       processingTimeMs !== undefined &&
       processingTimeMs !== null
         ? processingTimeMs
@@ -199,7 +203,7 @@ export function TransactionTimelinePanel({
       <AttemptTabStrip
         attempts={attemptTabs}
         activeAttemptId={selectedAttempt?.item.trace_id ?? ''}
-        onSelectAttempt={setSelectedAttemptId}
+        onSelectAttempt={(attemptId) => setAttemptSelection({ traceId, attemptId })}
       />
 
       <Card>
@@ -208,9 +212,9 @@ export function TransactionTimelinePanel({
             <CardTitle className="flex items-center gap-2 text-sm font-medium">
               <History aria-hidden="true" className="h-4 w-4 text-muted-foreground" />
               <span>
-                {selectedAttempt
+                {selectedAttempt && summary.attempts.length > 1
                   ? `Attempt ${selectedAttempt.attemptNumber} · ${selectedAttempt.triggerLabel}`
-                  : 'Execution Timeline'}
+                  : 'Audit Log'}
               </span>
             </CardTitle>
             <div className="flex items-center gap-3 text-xs text-muted-foreground">
@@ -235,7 +239,9 @@ export function TransactionTimelinePanel({
         </CardHeader>
 
         <CardContent className="space-y-5 p-5">
-          {selectedAttempt ? <AttemptOutcomeBanner attempt={selectedAttempt} /> : null}
+          {selectedAttempt && summary.attempts.length > 1 ? (
+            <AttemptOutcomeBanner attempt={selectedAttempt} />
+          ) : null}
           <TraceEventTimeline
             events={toTimelineItems(activeEvents, activeOverallStatus)}
             emptyMessage="No audit events recorded yet for this attempt."

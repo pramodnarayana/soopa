@@ -1,5 +1,6 @@
 from pydantic import BaseModel
 
+from edi.domain.routing.enums import WebhookPayloadFormat
 from edi.domain.types import JsonDict
 
 
@@ -23,6 +24,7 @@ class EdiWebhookMetadata(BaseModel):
     account_id: str | None = None
     account_name: str | None = None
     format_standard: str | None = None
+    payload_format: str = WebhookPayloadFormat.EDI_JSON.value
     envelope: EdiWebhookEnvelopeMetadata | None = None
 
 
@@ -43,6 +45,7 @@ class EdiWebhookPayload(BaseModel):
         *,
         account_id: str | None = None,
         account_name: str | None = None,
+        payload_format: str = WebhookPayloadFormat.EDI_JSON.value,
         envelope: EdiWebhookEnvelopeMetadata | None = None,
     ) -> "EdiWebhookPayload":
         """
@@ -58,6 +61,7 @@ class EdiWebhookPayload(BaseModel):
             account_id=account_id,
             account_name=account_name,
             format_standard=format_standard,
+            payload_format=payload_format,
             envelope=envelope,
         )
         return cls(metadata=metadata, transactions=transactions)

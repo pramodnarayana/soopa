@@ -38,6 +38,7 @@ class UpdateInboundRouteCmd:
     gs_receiver_id: str | UnsetType | None = UNSET
     processing_mode: str | UnsetType | None = UNSET
     functional_ack_mode: str | UnsetType | None = UNSET
+    webhook_payload_format: str | UnsetType | None = UNSET
 
 
 class UpdateInboundRouteUseCase:
@@ -117,6 +118,7 @@ class UpdateInboundRouteUseCase:
             sftp_connection_id=sftp,
             connection_type=cmd.connection_type,
             functional_ack_mode=cmd.functional_ack_mode,
+            webhook_payload_format=cmd.webhook_payload_format,
             active=cmd.active,
             idempotency_key=idempotency_key,
         )

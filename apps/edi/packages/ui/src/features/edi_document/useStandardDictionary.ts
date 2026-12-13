@@ -1,6 +1,7 @@
 import { StructuredJsonLoggerAdapter } from '@soopa/ui';
 import { useEffect, useMemo, useState } from 'react';
 import { detectDocumentStandard, detectDocumentVersion } from './astDetection';
+import { isBusinessJsonDocument } from './interpretBusinessJson';
 import { isRecord, unwrapAstRecord } from './jsonHelpers';
 import type { EdiDictionary, EdiDocumentMetadataHint, EdiDocumentStandard } from './types';
 
@@ -74,6 +75,7 @@ export function useStandardDictionary(
   const hintStandard = hint?.standard ?? null;
   const hintVersion = hint?.version ?? null;
   const astRoot = useMemo(() => unwrapAstRecord(data), [data]);
+  const isBusinessJson = useMemo(() => isBusinessJsonDocument(astRoot), [astRoot]);
   const standard = useMemo(
     () => detectDocumentStandard(astRoot, { standard: hintStandard }),
     [astRoot, hintStandard],
@@ -88,7 +90,7 @@ export function useStandardDictionary(
   const [asyncState, setAsyncState] = useState<AsyncDictionaryState | null>(null);
 
   useEffect(() => {
-    if (dictionaryCache.has(standard)) {
+    if (isBusinessJson || dictionaryCache.has(standard)) {
       return;
     }
 
@@ -112,7 +114,17 @@ export function useStandardDictionary(
     return () => {
       active = false;
     };
-  }, [standard]);
+  }, [isBusinessJson, standard]);
+
+  if (isBusinessJson) {
+    return {
+      dictionary: EMPTY_DICTIONARY,
+      loading: false,
+      dictionaryError: false,
+      standard,
+      version,
+    };
+  }
 
   const dictionary =
     cachedDictionary ?? (asyncState?.standard === standard ? asyncState.dictionary : null);

@@ -166,6 +166,47 @@ describe('InboundRouteFormPage', () => {
 
     expect(html).toContain('Partner-level (raw passthrough — no account)');
     expect(html).not.toContain('Account *');
+    expect(html).not.toContain('Webhook Payload Format');
+  });
+
+  it('defaults Webhook Payload Format selector to EDI JSON in Transform mode', () => {
+    const newRouteClient = makeQueryClient([makeAccount()]);
+    const createHtml = renderToStaticMarkup(
+      <QueryClientProvider client={newRouteClient}>
+        <TenantProvider tenantId="ten_test_01">
+          <UcpNetworkProvider baseUrl="http://localhost/api/v1">
+            <EdiNetworkProvider baseUrl="http://localhost/api/v1/tenants/ten_test_01/edi">
+              <InboundRouteFormPage partnerId="tp_1" onBack={() => undefined} />
+            </EdiNetworkProvider>
+          </UcpNetworkProvider>
+        </TenantProvider>
+      </QueryClientProvider>,
+    );
+    expect(createHtml).toContain('Webhook Payload Format');
+    expect(createHtml).toMatch(/role="radio" aria-checked="true"[^>]*>EDI JSON/);
+    expect(createHtml).toMatch(/role="radio" aria-checked="false"[^>]*>Business JSON/);
+  });
+
+  it('selects BUSINESS_JSON on Webhook Payload Format when editing an existing Business JSON route', () => {
+    const bizRoute = makeInboundRoute({
+      route_id: 'route_biz',
+      webhook_payload_format: 'BUSINESS_JSON',
+    });
+    const editClient = makeQueryClient([makeAccount()], [bizRoute]);
+    const editHtml = renderToStaticMarkup(
+      <QueryClientProvider client={editClient}>
+        <TenantProvider tenantId="ten_test_01">
+          <UcpNetworkProvider baseUrl="http://localhost/api/v1">
+            <EdiNetworkProvider baseUrl="http://localhost/api/v1/tenants/ten_test_01/edi">
+              <InboundRouteFormPage partnerId="tp_1" routeId="route_biz" onBack={() => undefined} />
+            </EdiNetworkProvider>
+          </UcpNetworkProvider>
+        </TenantProvider>
+      </QueryClientProvider>,
+    );
+    expect(editHtml).toContain('Webhook Payload Format');
+    expect(editHtml).toMatch(/role="radio" aria-checked="false"[^>]*>EDI JSON/);
+    expect(editHtml).toMatch(/role="radio" aria-checked="true"[^>]*>Business JSON/);
   });
 });
 

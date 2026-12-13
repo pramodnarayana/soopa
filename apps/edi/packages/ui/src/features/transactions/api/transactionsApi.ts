@@ -7,6 +7,7 @@ import {
   BulkReplayResponseSchema,
   type ModifyAndReplayResponse,
   ModifyAndReplayResponseSchema,
+  type ModifyPayloadFormat,
   type ReplayCheckpoint,
   type ReplayResponse,
   ReplayResponseSchema,
@@ -174,12 +175,18 @@ export function useModifyAndReplayMutation() {
     mutationFn: async ({
       traceId,
       modifiedPayload,
+      payloadFormat = 'RAW_EDI',
+      docIndex = 0,
     }: {
       readonly traceId: string;
       readonly modifiedPayload: string;
+      readonly payloadFormat?: ModifyPayloadFormat;
+      readonly docIndex?: number;
     }): Promise<ModifyAndReplayResponse> => {
       const response = await api.post(`transactions/${traceId}/modify-and-replay`, {
         modified_payload: modifiedPayload,
+        payload_format: payloadFormat,
+        doc_index: docIndex,
       });
       return ModifyAndReplayResponseSchema.parse(response.data);
     },

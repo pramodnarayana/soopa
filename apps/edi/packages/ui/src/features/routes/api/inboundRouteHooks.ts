@@ -66,6 +66,9 @@ export function useUpdateInboundRouteMutation() {
                   ...r,
                   ...(payload.active !== undefined ? { active: payload.active } : {}),
                   ...(payload.name !== undefined ? { name: payload.name } : {}),
+                  ...(payload.webhook_payload_format !== undefined
+                    ? { webhook_payload_format: payload.webhook_payload_format }
+                    : {}),
                 }
               : r,
           ),

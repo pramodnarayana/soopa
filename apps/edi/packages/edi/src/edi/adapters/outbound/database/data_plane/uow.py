@@ -12,6 +12,7 @@ from edi.adapters.outbound.database.models.data_plane import ProcessedEvent
 from edi.ports.outbound.ack_receipt_repository import AckReceiptRepositoryPort
 from edi.ports.outbound.api_gateway_repository import ApiGatewayRepositoryPort
 from edi.ports.outbound.as2_connection_repository import As2ConnectionRepositoryPort
+from edi.ports.outbound.business_json_repository import BusinessJsonRepositoryPort
 from edi.ports.outbound.data_plane_outbox_repository_port import DataPlaneOutboxRepositoryPort
 from edi.ports.outbound.edi_envelope_repository import EdiEnvelopeRepositoryPort
 from edi.ports.outbound.edi_json_repository import EdiJsonRepositoryPort
@@ -34,6 +35,7 @@ class SqlAlchemyDataPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork):
 
     edi_messages: EdiMessageRepositoryPort
     edi_jsons: EdiJsonRepositoryPort
+    business_jsons: BusinessJsonRepositoryPort
     api_gateway_receipts: ApiGatewayRepositoryPort
     ack_receipts: AckReceiptRepositoryPort
     transactions: TransactionQueryRepositoryPort
@@ -55,6 +57,7 @@ class SqlAlchemyDataPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork):
         *,
         edi_messages: EdiMessageRepositoryPort,
         edi_jsons: EdiJsonRepositoryPort,
+        business_jsons: BusinessJsonRepositoryPort,
         api_gateway_receipts: ApiGatewayRepositoryPort,
         ack_receipts: AckReceiptRepositoryPort,
         transactions: TransactionQueryRepositoryPort,
@@ -73,6 +76,7 @@ class SqlAlchemyDataPlaneUnitOfWork(BaseSqlAlchemyUnitOfWork):
         super().__init__(tenant_session)
         self.edi_messages = edi_messages
         self.edi_jsons = edi_jsons
+        self.business_jsons = business_jsons
         self.api_gateway_receipts = api_gateway_receipts
         self.ack_receipts = ack_receipts
         self.transactions = transactions

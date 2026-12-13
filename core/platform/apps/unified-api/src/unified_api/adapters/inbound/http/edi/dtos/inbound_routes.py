@@ -79,6 +79,10 @@ class CreateInboundRouteRequest(BaseModel):
         None,
         description="Optional route override for X12 997 policy (omit or null to inherit Trading Partner default)",
     )
+    webhook_payload_format: Literal["EDI_JSON", "BUSINESS_JSON"] = Field(
+        "EDI_JSON",
+        description="Webhook delivery payload format (default EDI_JSON; BUSINESS_JSON for canonical schema)",
+    )
 
 
 class UpdateInboundRouteRequest(BaseModel):
@@ -101,6 +105,7 @@ class UpdateInboundRouteRequest(BaseModel):
     as2_connection_id: ConstrainedId | None = None
     sftp_connection_id: ConstrainedId | None = None
     functional_ack_mode: Literal["NONE", "ON_ACCEPT", "ALWAYS"] | None = None
+    webhook_payload_format: Literal["EDI_JSON", "BUSINESS_JSON"] | None = None
 
 
 class InboundRouteItem(BaseRouteItem):
@@ -113,3 +118,4 @@ class InboundRouteItem(BaseRouteItem):
     content_match_rule: ContentMatchRulePayload | None = None
     processing_mode: str = "TRANSFORM"
     functional_ack_mode: str | None = None
+    webhook_payload_format: str = "EDI_JSON"

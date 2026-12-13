@@ -14,7 +14,7 @@ from edi.core.pipeline.delivery.base import (
     TransientDeliveryError,
 )
 from edi.domain.enums import EdiTraceEventType
-from edi.domain.routing.enums import EdiDirection
+from edi.domain.routing.enums import EdiDirection, WebhookPayloadFormat
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import MessageStatus
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
@@ -37,7 +37,10 @@ class FakeDeliveryStrategySpy(BaseDeliveryStrategy):
         partner_id: str,
         edi_message: EdiMessage,
         idempotency_key: str | None = None,
+        *,
+        webhook_payload_format: WebhookPayloadFormat | str | None = None,
     ) -> None:
+        _ = webhook_payload_format
         self.call_count += 1
         if self.should_fail_terminal:
             raise TerminalDeliveryError("Invalid partner configuration", code="CONFIG_ERROR")

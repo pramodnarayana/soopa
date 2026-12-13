@@ -1,3 +1,5 @@
+import asyncio
+
 import structlog
 
 from edi_dp_jobs_worker.ports.outbound.edi_data_retention_cleanup_repository_port import (
@@ -7,11 +9,8 @@ from edi_dp_jobs_worker.ports.outbound.edi_data_retention_cleanup_repository_por
 logger = structlog.get_logger(__name__)
 
 
-import asyncio
-
-
 class EdiDataRetentionCleanupUseCase:
-    """Application UseCase to clean up old EDI Data Plane retention records (ProcessedEvents and TraceEvents)."""
+    """Application UseCase to clean up transient EDI Data Plane retention records (ProcessedEvents and TraceEvents)."""
 
     def __init__(self, repository: EdiDataRetentionCleanupRepositoryPort, retention_days: int = 14):
         if retention_days < 0:

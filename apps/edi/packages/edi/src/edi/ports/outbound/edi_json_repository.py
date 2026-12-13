@@ -46,6 +46,7 @@ class EdiJsonRepositoryPort(Protocol):
         account_id: str | None = None,
         account_name: str | None = None,
         standard: str | None = None,
+        doc_index: int | None = None,
         record_id: str | None = None,
     ) -> None: ...
 

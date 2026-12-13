@@ -92,6 +92,9 @@ class PipelineLifecycleUseCase:
                     gs_receiver_id=gs_receiver_id,
                     transaction_type=transaction_type,
                 )
+                await uow.business_jsons.update_non_failed_status(
+                    trace_id, MessageStatus.TRANSFORMED
+                )
             else:
                 trading_partner_id = (
                     str(payload.get("trading_partner_id"))
@@ -110,8 +113,16 @@ class PipelineLifecycleUseCase:
                         trading_partner_id=trading_partner_id,
                         standard=standard_val,
                     )
+                    await uow.business_jsons.update_routing_metadata(
+                        trace_id,
+                        trading_partner_id=trading_partner_id,
+                        standard=standard_val,
+                    )
 
                 await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.TRANSFORMED)
+                await uow.business_jsons.update_non_failed_status(
+                    trace_id, MessageStatus.TRANSFORMED
+                )
 
             deliver_key_seed = idempotency_key if idempotency_key else trace_id
             deliver_idempotency_key = generate_deterministic_id(
@@ -158,6 +169,7 @@ class PipelineLifecycleUseCase:
                 await uow.edi_messages.update_edi_message_status(trace_id, MessageStatus.FAILED)
             else:
                 await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.FAILED)
+                await uow.business_jsons.update_status(trace_id, MessageStatus.FAILED)
             await uow.commit()
 
     async def handle_delivery_successful(
@@ -187,6 +199,7 @@ class PipelineLifecycleUseCase:
                     trace_id, MessageStatus.DELIVERED
                 )
                 await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.DELIVERED)
+                await uow.business_jsons.update_non_failed_status(trace_id, MessageStatus.DELIVERED)
             else:
                 await uow.edi_messages.update_edi_message_status(trace_id, MessageStatus.DELIVERED)
                 await uow.ack_receipts.update_status_by_ack_trace_id(
@@ -223,6 +236,7 @@ class PipelineLifecycleUseCase:
                     trace_id, MessageStatus.FAILED
                 )
                 await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.FAILED)
+                await uow.business_jsons.update_status(trace_id, MessageStatus.FAILED)
             else:
                 await uow.edi_messages.update_edi_message_status(trace_id, MessageStatus.FAILED)
                 await uow.ack_receipts.update_status_by_ack_trace_id(

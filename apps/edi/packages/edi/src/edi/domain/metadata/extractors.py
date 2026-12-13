@@ -39,6 +39,11 @@ X12_997_MAPPING: dict[str, str] = {
     "business_reference": "$..AK1.AK102",
 }
 
+CONTRL_MAPPING: dict[str, str] = {
+    "control_number": "$..UCI.UCI01",
+    "business_reference": "$..UCI.UCI01",
+}
+
 EXTRACTOR_CONFIG: dict[str, dict[str, str]] = {
     EdiTransactionType.X12_850: X12_850_MAPPING,
     EdiTransactionType.X12_810: X12_810_MAPPING,
@@ -47,9 +52,12 @@ EXTRACTOR_CONFIG: dict[str, dict[str, str]] = {
     EdiTransactionType.X12_214: X12_214_MAPPING,
     EdiTransactionType.X12_210: X12_210_MAPPING,
     EdiTransactionType.X12_997: X12_997_MAPPING,
+    EdiTransactionType.X12_999: X12_997_MAPPING,
+    EdiTransactionType.CONTRL: CONTRL_MAPPING,
 }
 
 __all__ = [
+    "CONTRL_MAPPING",
     "EXTRACTOR_CONFIG",
     "X12_204_MAPPING",
     "X12_210_MAPPING",

@@ -5,13 +5,15 @@ from edi.application.use_cases.process_api_edi_json_use_case import (
     ProcessApiEdiJsonUseCase,
 )
 from edi.domain.enums import EDI_CONFIG_APP_ID
+from edi.domain.transaction.enums import OutboundPayloadFormat
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, status
 from identity.domain.authorization import Capability
 from seedwork.domain.types import JsonValue
 
 from unified_api.adapters.inbound.http.dependencies.edi.auth import get_current_tenant_id
 from unified_api.adapters.inbound.http.dependencies.edi.database import get_data_plane_uow
+from unified_api.adapters.inbound.http.dependencies.edi.headers import get_idempotency_key
 from unified_api.adapters.inbound.http.edi.dtos.edi_json import (
     OutboundMessageRequest,
     OutboundMessageResponse,
@@ -37,7 +39,7 @@ async def submit_outbound_message(
     request: OutboundMessageRequest,
     tenant_id: str = Depends(get_current_tenant_id),
     uow: DataPlaneUnitOfWorkPort = Depends(get_data_plane_uow),
-    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    idempotency_key: str | None = Depends(get_idempotency_key),
 ) -> OutboundMessageResponse:
     """
     Submits a JSON payload to be translated and transmitted via AS2.
@@ -53,6 +55,11 @@ async def submit_outbound_message(
             account_id=request.account_id,
             payload=cast(JsonValue, request.payload),
             transaction_type=request.transaction_type,
+            payload_format=(
+                OutboundPayloadFormat(request.payload_format)
+                if request.payload_format is not None
+                else None
+            ),
             idempotency_key=idempotency_key,
         )
     )

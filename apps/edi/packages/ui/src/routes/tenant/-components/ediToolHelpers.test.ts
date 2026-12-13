@@ -32,6 +32,19 @@ describe('inferJsonInputStandard', () => {
       inferJsonInputStandard('{"payload":[{"BEG":{"BEG01":"00"},"DTM":[{"DTM01":"002"}]}]}'),
     ).toBe('X12');
   });
+
+  it('detects EDIFACT from Canonical Business JSON standard field (bare, wrapped, or partial)', () => {
+    expect(inferJsonInputStandard('{"standard":"edifact","transaction_type":"ORDERS"}')).toBe(
+      'EDIFACT',
+    );
+    expect(
+      inferJsonInputStandard(
+        '{"account_id":"ACC-1","transaction_type":"ORDERS","payload":{"standard":"edifact","version":"D96A"}}',
+      ),
+    ).toBe('EDIFACT');
+    expect(inferJsonInputStandard('{"standard":"edifact","partial":')).toBe('EDIFACT');
+    expect(inferJsonInputStandard('{"standard":"x12","transaction_type":"204"}')).toBe('X12');
+  });
 });
 
 describe('inferJsonInputVersion', () => {
@@ -64,6 +77,25 @@ describe('inferJsonInputVersion', () => {
       ],
     });
     expect(inferJsonInputVersion(ast)).toBe('D01B');
+  });
+
+  it('extracts version from Canonical Business JSON top-level standard_version or version field', () => {
+    expect(
+      inferJsonInputVersion(
+        JSON.stringify({
+          standard: 'x12',
+          standard_version: '004010',
+          document_type: 'load_tender',
+          stops: [],
+        }),
+      ),
+    ).toBe('004010');
+    expect(
+      inferJsonInputVersion(JSON.stringify({ standard: 'x12', version: '005010', stops: [] })),
+    ).toBe('005010');
+    expect(
+      inferJsonInputVersion(JSON.stringify({ standard: 'edifact', version: 'D96A', lines: [] })),
+    ).toBe('D96A');
   });
 
   it('returns null when version cannot be inferred', () => {
@@ -120,6 +152,20 @@ describe('parseTransformSuccessResult', () => {
     expect(parsed.validationErrors).toEqual([]);
   });
 
+  it('extracts businessJson, businessApiPayload, and normalizedEdiJson when returned', () => {
+    const parsed = parseTransformSuccessResult({
+      valid: true,
+      result: 'ISA*00*...~',
+      business_json: '{"transaction_type":"204","shipment_id":"LOAD-1"}',
+      business_api_payload: '{"account_id":"ACC-1","transaction_type":"204","payload":{}}',
+      normalized_edi_json: '{"interchange_ISA":[]}',
+    });
+
+    expect(parsed.businessJson).toContain('"shipment_id":"LOAD-1"');
+    expect(parsed.businessApiPayload).toContain('"account_id":"ACC-1"');
+    expect(parsed.normalizedEdiJson).toContain('"interchange_ISA"');
+  });
+
   it('extracts structured message from invalid JSON error payload when errors array is omitted', () => {
     const parsed = parseTransformSuccessResult({
       valid: false,
@@ -159,6 +205,35 @@ describe('resolveCopyableOutput', () => {
     expect(resolveCopyableOutput('JSON', '{"data":1}', '{"account_id":"A"}')).toEqual({
       content: '{"data":1}',
       label: 'Output',
+    });
+  });
+
+  it('returns businessJson or businessApiPayload based on active tab and API format', () => {
+    expect(
+      resolveCopyableOutput(
+        'Business JSON',
+        '{"data":1}',
+        '{"api":1}',
+        '{"biz":1}',
+        '{"biz_api":1}',
+      ),
+    ).toEqual({
+      content: '{"biz":1}',
+      label: 'Business JSON',
+    });
+
+    expect(
+      resolveCopyableOutput(
+        'API Payload',
+        '{"data":1}',
+        '{"api":1}',
+        '{"biz":1}',
+        '{"biz_api":1}',
+        'BUSINESS_JSON',
+      ),
+    ).toEqual({
+      content: '{"biz_api":1}',
+      label: 'API Payload',
     });
   });
 });

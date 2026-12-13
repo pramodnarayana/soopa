@@ -36,6 +36,7 @@ class CreateInboundRouteCmd:
     content_match_rule: ContentMatchRule | None = None
     processing_mode: str | None = None
     functional_ack_mode: str | None = None
+    webhook_payload_format: str | None = None
     active: bool = True
 
 
@@ -87,6 +88,7 @@ class CreateInboundRouteUseCase:
             connection_type=cmd.connection_type,
             processing_mode=mode,
             functional_ack_mode=cmd.functional_ack_mode,
+            webhook_payload_format=cmd.webhook_payload_format,
             active=cmd.active,
             idempotency_key=idempotency_key,
         )

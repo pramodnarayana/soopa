@@ -10,13 +10,21 @@ from seedwork.domain.exceptions import ErrorCode, TerminalDomainError
 from seedwork.domain.types import JsonValue
 from seedwork.utils import generate_id
 
+from edi.application.use_cases.pipeline.canonical_projection_service import (
+    CanonicalProjectionContext,
+    project_canonical_business_json,
+)
 from edi.core.pipeline.metadata_extractor import MetadataExtractorService
+from edi.domain.canonical import (
+    CanonicalMapperRegistry,
+    build_default_canonical_registry,
+)
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.exceptions import EdiTransformationError
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import EdiStandard, MessageStatus, PipelineEventType
+from edi.domain.transaction.enums import EdiStandard, MessageStatus
 from edi.ports.outbound.transformer_port import ParsedEdiMessage, TransformerPort
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
@@ -51,10 +59,12 @@ class ComputeTransformUseCase:
         transformer: TransformerPort,
         uow_factory: Callable[[], contextlib.AbstractAsyncContextManager[DataPlaneUnitOfWorkPort]],
         publisher: OutboxPublisherPort | None = None,
+        canonical_registry: CanonicalMapperRegistry | None = None,
     ) -> None:
         self.transformer = transformer
         self.uow_factory = uow_factory
         self.publisher = publisher
+        self.canonical_registry = canonical_registry or build_default_canonical_registry()
 
     async def execute(self, command: ComputeTransformCommand) -> None:
         """Transforms an inbound X12 EDI payload to JSON and dispatches TRANSFORMATION_COMPLETED."""
@@ -148,8 +158,11 @@ class ComputeTransformUseCase:
     async def _handle_permanent_failure(
         self, trace_id: str, tenant_id: str, error: TerminalDomainError
     ) -> None:
-        logger.exception(
-            "compute_transform.permanent_failure", trace_id=trace_id, error=error.message
+        logger.error(
+            "compute_transform.permanent_failure",
+            trace_id=trace_id,
+            error_code=str(error.code),
+            error=error.message,
         )
         # Emit failure domain event in a separate transaction
         async with self.uow_factory() as failure_uow, failure_uow:
@@ -174,9 +187,8 @@ class ComputeTransformUseCase:
         transformed_txns: Sequence[ParsedEdiMessage],
         uow: DataPlaneUnitOfWorkPort,
     ) -> None:
-        extractor = MetadataExtractorService()
+        extractor = MetadataExtractorService(canonical_registry=self.canonical_registry)
 
-        json_payloads = []
         gs_sender_global = None
         gs_receiver_global = None
 
@@ -187,7 +199,7 @@ class ComputeTransformUseCase:
             if first_txn.usage_indicator:
                 edi_msg.usage_indicator = first_txn.usage_indicator
 
-        for txn in transformed_txns:
+        for doc_index, txn in enumerate(transformed_txns):
             txn_type = txn.transaction_type
             gs_sender = txn.gs_sender_id
             gs_receiver = txn.gs_receiver_id
@@ -196,7 +208,8 @@ class ComputeTransformUseCase:
                 gs_sender_global = gs_sender
                 gs_receiver_global = gs_receiver
 
-            json_dict = copy.deepcopy(txn.payload) if txn.payload else {}
+            raw_ast_dict = copy.deepcopy(txn.payload) if txn.payload else {}
+            json_dict = copy.deepcopy(raw_ast_dict)
             if isinstance(json_dict, dict):
                 json_dict["transaction_type"] = txn_type
             business_metadata = extractor.extract(
@@ -209,6 +222,7 @@ class ComputeTransformUseCase:
                     trace_id=trace_id,
                     tenant_id=edi_msg.tenant_id,
                     direction=EdiDirection.INBOUND,
+                    doc_index=doc_index,
                     trading_partner_id=edi_msg.trading_partner_id,
                     transaction_type=txn_type,
                     standard=standard,
@@ -220,12 +234,33 @@ class ComputeTransformUseCase:
                     original_trace_id=edi_msg.original_trace_id or edi_msg.trace_id,
                 )
             )
+            if isinstance(raw_ast_dict, dict):
+                await project_canonical_business_json(
+                    uow=uow,
+                    canonical_registry=self.canonical_registry,
+                    extractor=extractor,
+                    ctx=CanonicalProjectionContext(
+                        tenant_id=edi_msg.tenant_id,
+                        trace_id=trace_id,
+                        direction=EdiDirection.INBOUND,
+                        doc_index=doc_index,
+                        standard=standard,
+                        transaction_type=txn_type,
+                        standard_version=edi_msg.envelope_version,
+                        trading_partner_id=edi_msg.trading_partner_id,
+                        parent_trace_id=edi_msg.parent_trace_id,
+                        original_trace_id=edi_msg.original_trace_id or edi_msg.trace_id,
+                        replay_count=edi_msg.replay_count,
+                        log_prefix="compute_transform",
+                    ),
+                    ast_dict=raw_ast_dict,
+                )
             logger.info(
                 "compute_transform.edi_json_saved",
                 trace_id=trace_id,
                 transaction_type=txn_type,
+                doc_index=doc_index,
             )
-            json_payloads.append(json_dict)
 
         # Metadata to emit in event
         txn_type_for_parent = transformed_txns[0].transaction_type if transformed_txns else None
@@ -244,7 +279,6 @@ class ComputeTransformUseCase:
         logger.info(
             "compute_transform.outbox_event_dispatched",
             trace_id=trace_id,
-            event_type=PipelineEventType.TRANSFORMATION_SUCCESSFUL.value,
         )
 
         await uow.commit()

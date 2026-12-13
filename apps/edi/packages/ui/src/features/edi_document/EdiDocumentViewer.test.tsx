@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { filterDocumentNodes } from './DocumentSectionCard';
 import { EdiDocumentViewer } from './EdiDocumentViewer';
+import { FunctionalGroupOverviewPage } from './FunctionalGroupOverviewPage';
 import { interpretEdiDocument, resolveInitialDocumentSelection } from './interpretEdiDocument';
 import { TransactionDocumentPage } from './TransactionDocumentPage';
 import { loadStandardDictionary } from './useStandardDictionary';
@@ -77,8 +78,19 @@ const SAMPLE_204_AST = {
 };
 
 describe('EdiDocumentViewer', () => {
-  it('opens single-ST X12 directly on Transaction View with breadcrumb and side-by-side parties', async () => {
-    await loadStandardDictionary('X12');
+  it('opens enveloped X12 on Interchange Information by default', async () => {
+    const dict = await loadStandardDictionary('X12');
+    const model = interpretEdiDocument(SAMPLE_204_AST, dict, [], {
+      standard: 'X12',
+      version: '004010',
+      transactionType: '204',
+    });
+    expect(resolveInitialDocumentSelection(model)).toEqual({
+      level: 'interchange',
+      interchangeIndex: 0,
+      groupIndex: 0,
+      transactionIndex: 0,
+    });
 
     const html = renderToStaticMarkup(
       <EdiDocumentViewer
@@ -88,28 +100,71 @@ describe('EdiDocumentViewer', () => {
       />,
     );
 
-    expect(html).toContain('Interchange');
-    expect(html).toContain('Group (SM)');
-    expect(html).not.toContain('Interchange #');
-    expect(html).not.toContain('Group #');
-    expect(html).toContain('Load Tender');
-    expect(html).toContain('General Information');
-    expect(html).toContain('Shipment ID');
-    expect(html).toContain('30773883');
-    expect(html).toContain('Shipper:');
-    expect(html).toContain('Acme Shipper');
-    expect(html).toContain('Consignee:');
-    expect(html).toContain('Beta Consignee');
-    expect(html).toContain('Stop #1 — Complete Load');
-    expect(html).toContain('Ship From:');
-    expect(html).toContain('BRWY-- St. Louis');
-    expect(html).toContain('Feb 15, 2026 · 11:00 AM LT');
-    expect(html).not.toContain('Expand All');
-    expect(html).not.toContain('Collapse All');
-    expect(html).not.toContain('#0001');
-    expect(html).not.toContain('Loop loop_S5');
-    expect(html).not.toContain('Loop interchange_ISA');
-    expect(html).not.toContain('G62*69*260215*1100*LT~');
+    expect(html).toContain('Interchange Information');
+    expect(html).toContain('Groups');
+    expect(html).toContain('02/PARTNER');
+    expect(html).toContain('ZZ/SOOPAEDI');
+    expect(html).toContain('Inspect functional group 1');
+    expect(html).not.toContain('General Information');
+    expect(html).not.toContain('Stop #1 — Complete Load');
+  });
+
+  it('renders FunctionalGroupOverviewPage with clickable Transactions table', async () => {
+    const dict = await loadStandardDictionary('X12');
+    const model = interpretEdiDocument(SAMPLE_204_AST, dict, [], {
+      standard: 'X12',
+      version: '004010',
+      transactionType: '204',
+    });
+    const groupOverview = model.interchanges[0]?.groups[0];
+    expect(groupOverview).toBeDefined();
+    if (!groupOverview) return;
+
+    const groupHtml = renderToStaticMarkup(
+      <FunctionalGroupOverviewPage
+        group={groupOverview}
+        showEdiCodes={false}
+        onSelectTransaction={() => undefined}
+      />,
+    );
+    expect(groupHtml).toContain('Functional Group Information');
+    expect(groupHtml).toContain('Transactions');
+    expect(groupHtml).toContain('Inspect transaction 0001');
+    expect(groupHtml).toContain('204 — Load Tender');
+  });
+
+  it('renders TransactionDocumentPage with side-by-side parties and stops', async () => {
+    const dict = await loadStandardDictionary('X12');
+    const model = interpretEdiDocument(SAMPLE_204_AST, dict, [], {
+      standard: 'X12',
+      version: '004010',
+      transactionType: '204',
+    });
+    const tx = model.transactions[0];
+    expect(tx).toBeDefined();
+    if (!tx) return;
+
+    const txHtml = renderToStaticMarkup(
+      <TransactionDocumentPage transaction={tx} showEdiCodes={false} />,
+    );
+    expect(txHtml).toContain('Load Tender');
+    expect(txHtml).toContain('General Information');
+    expect(txHtml).toContain('Shipment ID');
+    expect(txHtml).toContain('30773883');
+    expect(txHtml).toContain('Shipper:');
+    expect(txHtml).toContain('Acme Shipper');
+    expect(txHtml).toContain('Consignee:');
+    expect(txHtml).toContain('Beta Consignee');
+    expect(txHtml).toContain('Stop #1 — Complete Load');
+    expect(txHtml).toContain('Ship From:');
+    expect(txHtml).toContain('BRWY-- St. Louis');
+    expect(txHtml).toContain('Feb 15, 2026 · 11:00 AM LT');
+    expect(txHtml).not.toContain('Expand All');
+    expect(txHtml).not.toContain('Collapse All');
+    expect(txHtml).not.toContain('#0001');
+    expect(txHtml).not.toContain('Loop loop_S5');
+    expect(txHtml).not.toContain('Loop interchange_ISA');
+    expect(txHtml).not.toContain('G62*69*260215*1100*LT~');
   });
 
   it('surfaces validation errors in summary alert banner and inline segment view', async () => {
@@ -151,7 +206,7 @@ describe('EdiDocumentViewer', () => {
     }
   });
 
-  it('lands multi-ST 204 interchange on Functional Group Information with Transactions table', async () => {
+  it('lands multi-ST 204 interchange on Interchange Information before drilling into Transactions', async () => {
     const dict = await loadStandardDictionary('X12');
 
     const multiSt204 = {
@@ -188,7 +243,7 @@ describe('EdiDocumentViewer', () => {
 
     const model = interpretEdiDocument(multiSt204, dict, []);
     expect(resolveInitialDocumentSelection(model)).toEqual({
-      level: 'group',
+      level: 'interchange',
       interchangeIndex: 0,
       groupIndex: 0,
       transactionIndex: 0,
@@ -202,13 +257,63 @@ describe('EdiDocumentViewer', () => {
       />,
     );
 
-    expect(html).toContain('Functional Group Information');
-    expect(html).toContain('Transactions');
-    expect(html).not.toContain('>Summary<');
-    const row1Idx = html.indexOf('0001');
-    const doc1Idx = html.indexOf('204 — Load Tender', row1Idx);
-    const row2Idx = html.indexOf('0002', doc1Idx);
-    const doc2Idx = html.indexOf('204 — Load Tender', row2Idx);
+    expect(html).toContain('Interchange Information');
+    expect(html).toContain('Groups');
+    expect(html).toContain('Inspect functional group 1');
+    expect(html).not.toContain('LOAD-ONE');
+  });
+
+  it('orders multi-ST rows cleanly inside FunctionalGroupOverviewPage', async () => {
+    const dict = await loadStandardDictionary('X12');
+    const multiSt204 = {
+      interchange_ISA: [
+        {
+          ISA: { ISA06: 'PARTNER', ISA08: 'SOOPAEDI', ISA12: '00401', ISA13: '000000001' },
+          group_GS: [
+            {
+              GS: {
+                GS01: 'SM',
+                GS02: 'PARTNER',
+                GS03: 'SOOPAEDI',
+                GS06: '1',
+                GS07: 'X',
+                GS08: '004010',
+              },
+              transaction_ST: [
+                {
+                  ST: { ST01: '204', ST02: '0001' },
+                  B2: { B202: 'TOHL', B204: 'LOAD-ONE', B206: 'PP' },
+                },
+                {
+                  ST: { ST01: '204', ST02: '0002' },
+                  B2: { B202: 'TOHL', B204: 'LOAD-TWO', B206: 'PP' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const model = interpretEdiDocument(multiSt204, dict, []);
+    const groupOverview = model.interchanges[0]?.groups[0];
+    expect(groupOverview).toBeDefined();
+    if (!groupOverview) return;
+
+    const groupHtml = renderToStaticMarkup(
+      <FunctionalGroupOverviewPage
+        group={groupOverview}
+        showEdiCodes={false}
+        onSelectTransaction={() => undefined}
+      />,
+    );
+    expect(groupHtml).toContain('Functional Group Information');
+    expect(groupHtml).toContain('Transactions');
+    expect(groupHtml).not.toContain('>Summary<');
+    const row1Idx = groupHtml.indexOf('0001');
+    const doc1Idx = groupHtml.indexOf('204 — Load Tender', row1Idx);
+    const row2Idx = groupHtml.indexOf('0002', doc1Idx);
+    const doc2Idx = groupHtml.indexOf('204 — Load Tender', row2Idx);
     expect(row1Idx).toBeGreaterThan(-1);
     expect(doc1Idx).toBeGreaterThan(row1Idx);
     expect(row2Idx).toBeGreaterThan(doc1Idx);
@@ -256,7 +361,7 @@ describe('EdiDocumentViewer', () => {
     expect(html).toContain('11');
   });
 
-  it('omits Group breadcrumb for 2-level EDIFACT UNB to UNH interchanges', async () => {
+  it('lands 2-level EDIFACT UNB to UNH interchanges on Interchange Information with Messages table', async () => {
     const edifactDict = await loadStandardDictionary('EDIFACT');
     const edifactTwoLevel = {
       interchange_UNB: [
@@ -280,7 +385,7 @@ describe('EdiDocumentViewer', () => {
 
     const edifactModel = interpretEdiDocument(edifactTwoLevel, edifactDict, []);
     expect(edifactModel.interchanges[0]?.groups[0]?.hasGroupEnvelope).toBe(false);
-    expect(resolveInitialDocumentSelection(edifactModel).level).toBe('transaction');
+    expect(resolveInitialDocumentSelection(edifactModel).level).toBe('interchange');
 
     const edifactHtml = renderToStaticMarkup(
       <EdiDocumentViewer
@@ -289,7 +394,9 @@ describe('EdiDocumentViewer', () => {
         metadata={{ standard: 'EDIFACT' }}
       />,
     );
-    expect(edifactHtml).toContain('Interchange');
+    expect(edifactHtml).toContain('Interchange Information');
+    expect(edifactHtml).toContain('Messages');
+    expect(edifactHtml).toContain('Inspect message M1');
     expect(edifactHtml).not.toContain('Interchange #');
     expect(edifactHtml).not.toContain('Group');
   });
@@ -336,7 +443,7 @@ describe('EdiDocumentViewer', () => {
     expect(emptyHtml).toContain('No segments found in this EDI payload.');
   });
 
-  it('renders accessible h3 headings and @soopa/ui Table headers on FunctionalGroupOverviewPage', async () => {
+  it('renders accessible h3 headings and @soopa/ui Table headers on InterchangeOverviewPage', async () => {
     await loadStandardDictionary('X12');
     const multiSt204 = {
       interchange_ISA: [
@@ -366,7 +473,7 @@ describe('EdiDocumentViewer', () => {
     expect(html).toContain('aria-current="step"');
     expect(html).toContain('<h3');
     expect(html).toContain('scope="col"');
-    expect(html).toContain('Inspect transaction 0001');
+    expect(html).toContain('Inspect functional group 1');
   });
 
   it('filters nestedParties cleanly inside stop loops when searching', async () => {
@@ -386,12 +493,73 @@ describe('EdiDocumentViewer', () => {
 
     const partyFiltered = filterDocumentNodes(model.nodes, 'St. Louis', false);
     const pTxNode = partyFiltered[0];
+    expect(pTxNode?.kind).toBe('group');
     if (pTxNode?.kind === 'group') {
       const stopNode = pTxNode.children.find((c) => c.kind === 'group' && c.rawKey === 'loop_S5');
+      expect(stopNode?.kind).toBe('group');
       if (stopNode?.kind === 'group') {
         expect(stopNode.nestedParties).toHaveLength(1);
         expect(stopNode.nestedParties[0]?.name).toBe('BRWY-- St. Louis');
       }
     }
+  });
+
+  it('interprets and renders Canonical Business JSON directly without EDI codes toggle', () => {
+    const businessJson = {
+      schema_version: '1.0',
+      document_type: 'load_tender',
+      transaction_type: '204',
+      standard: 'x12',
+      shipment_id: 'SHIP-BIZ-204',
+      carrier_scac: 'TOHL',
+      purpose: 'Original',
+      application_type: 'Load Tender',
+      payment_method: 'Prepaid (by Seller)',
+      parties: [
+        {
+          role: 'Shipper',
+          name: 'Acme Shipper',
+          address: { lines: ['100 MAIN ST'], city: 'CHICAGO', state: 'IL', postal_code: '60601' },
+        },
+      ],
+      stops: [
+        {
+          sequence: 1,
+          stop_type: 'Complete Load',
+          appointments: [{ event: 'Scheduled Pick-Up Date', date: '2026-03-01', time: '09:00' }],
+          location: { role: 'Ship From', name: 'BRWY-- St. Louis' },
+          handling_units: [
+            { packaging: 'Pallet', quantity: 10, description: 'PALLETIZED WIDGETS' },
+          ],
+          orders: [
+            {
+              order_id: 'ORD-1',
+              purchase_order_number: 'PO-777',
+              commodities: [
+                { line_number: '1', description: 'FROZEN WAFFLES', packaging: 'Cases' },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <EdiDocumentViewer
+        data={businessJson}
+        validationErrors={[]}
+        metadata={{ standard: 'X12', transactionType: '204' }}
+      />,
+    );
+
+    expect(html).toContain('Load Tender');
+    expect(html).toContain('SHIP-BIZ-204');
+    expect(html).toContain('Acme Shipper');
+    expect(html).toContain('Stop #1 — Complete Load');
+    expect(html).toContain('BRWY-- St. Louis');
+    expect(html).toContain('Scheduled Pick-Up Date');
+    expect(html).toContain('PALLETIZED WIDGETS');
+    expect(html).toContain('FROZEN WAFFLES');
+    expect(html).not.toContain('Show EDI Codes');
   });
 });

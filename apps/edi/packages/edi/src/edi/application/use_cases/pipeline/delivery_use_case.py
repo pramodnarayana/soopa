@@ -30,7 +30,7 @@ class DeliveryUseCase:
         key_str = str(idempotency_key) if idempotency_key else None
 
         if not key_str:
-            logger.warning("delivery.missing_idempotency_key", trace_id=trace_id)
+            logger.error("delivery.missing_idempotency_key", trace_id=trace_id)
 
         router = self._router_factory()
         try:

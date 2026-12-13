@@ -3,7 +3,7 @@ from collections.abc import Callable
 
 import structlog
 from outbox.ports.outbox_publisher_port import OutboxPublisherPort
-from seedwork.domain.types import JsonValue
+from seedwork.domain.types import JsonDict, JsonValue
 from seedwork.events import EventEnvelope
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_deterministic_id
@@ -11,6 +11,7 @@ from seedwork.utils import generate_deterministic_id
 from edi.application.use_cases.pipeline.reconcile_inbound_functional_ack_use_case import (
     InboundFunctionalAckReconciler,
 )
+from edi.application.use_cases.trace._stage_resolution import resolve_stage_edi_message
 from edi.domain.exceptions import (
     MissingRoutingInformationError,
     RouteNotFoundError,
@@ -54,11 +55,7 @@ class DeliveryRouterUseCase:
         logger.info("delivery_router.started", trace_id=trace_id)
 
         async with self.uow_factory() as uow, uow:
-            edi_msg = await uow.edi_messages.get_edi_message(trace_id)
-            if not edi_msg:
-                edi_json = await uow.edi_jsons.get_edi_json(trace_id)
-                if edi_json and edi_json.parent_trace_id:
-                    edi_msg = await uow.edi_messages.get_edi_message(edi_json.parent_trace_id)
+            edi_msg, _ = await resolve_stage_edi_message(uow, trace_id)
             if not edi_msg:
                 raise ValueError(f"No EDI Message found for trace_id={trace_id}")
 
@@ -112,6 +109,9 @@ class DeliveryRouterUseCase:
                     await uow.edi_messages.update_outbound_delivery_metadata(edi_msg)
                     await uow.edi_messages.flush_events(edi_msg)
                     await uow.edi_jsons.update_edi_json_status(trace_id, MessageStatus.SUCCESS)
+                    await uow.business_jsons.update_non_failed_status(
+                        trace_id, MessageStatus.SUCCESS
+                    )
                     await uow.commit()
                     logger.info(
                         "delivery_router.inbound_ack_completed_without_route",
@@ -358,16 +358,20 @@ class DeliveryRouterUseCase:
             strategy_type=strategy_type,
         )
 
+        command_payload: JsonDict = {
+            "trace_id": trace_id,
+            "tenant_id": edi_msg.tenant_id,
+            "partner_id": partner_id,
+            "strategy_type": strategy_type,
+            "connection_type": route.connection_type,
+        }
+        if isinstance(route, InboundRoute) and route.connection_type == EdiConnectionType.WEBHOOK:
+            command_payload["webhook_payload_format"] = route.webhook_payload_format.value
+
         envelope = await uow.outbox.append_event(
             tenant_id=edi_msg.tenant_id,
             idempotency_key=command_key,
             event_type=PipelineEventType.EXECUTE_DELIVERY_COMMAND.value,
-            payload={
-                "trace_id": trace_id,
-                "tenant_id": edi_msg.tenant_id,
-                "partner_id": partner_id,
-                "strategy_type": strategy_type,
-                "connection_type": route.connection_type,
-            },
+            payload=command_payload,
         )
         return envelope

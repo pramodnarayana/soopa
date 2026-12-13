@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import structlog
@@ -11,12 +11,18 @@ from seedwork.domain.exceptions import Result
 from seedwork.id_registry import SystemIdPrefix
 from strace.domain import TraceBulkReplayResultDTO, TraceReplayResultDTO
 
+from edi.application.use_cases.trace._stage_resolution import (
+    resolve_stage_business_jsons,
+    resolve_stage_edi_jsons,
+    resolve_stage_edi_message,
+)
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.exceptions import EdiError, TraceNotFoundEdiError
 from edi.domain.routing.enums import EdiDirection
+from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import ReplayCheckpoint
+from edi.domain.transaction.enums import OutboundPayloadFormat, ReplayCheckpoint
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -54,7 +60,7 @@ class EdiStageReplayProcessorPort(Protocol):
 
 
 def _to_trace_replay_result(
-    cloned: EdiMessage | EdiJson,
+    cloned: EdiMessage | EdiJson | BusinessJson,
     *,
     fallback_trace_id: str,
     stage: ReplayCheckpoint,
@@ -93,9 +99,14 @@ class TransformStageReplayProcessor:
         original_msg = await uow.edi_messages.get_edi_message(
             request.trace_id, tenant_id=request.tenant_id
         )
-        original_json = await uow.edi_jsons.get_edi_json(
+        original_jsons = await uow.edi_jsons.get_edi_jsons_by_trace_id(
             request.trace_id, tenant_id=request.tenant_id
         )
+        original_biz_jsons = await uow.business_jsons.get_by_trace_id(
+            request.trace_id, tenant_id=request.tenant_id
+        )
+        original_json = original_jsons[0] if original_jsons else None
+        original_biz = original_biz_jsons[0] if original_biz_jsons else None
 
         logger.info(
             "replay_transform.lookup",
@@ -103,15 +114,20 @@ class TransformStageReplayProcessor:
             trace_id=request.trace_id,
             found_msg=original_msg is not None,
             found_json=original_json is not None,
+            found_business_json=original_biz is not None,
         )
 
-        if not original_msg and not original_json:
+        if not original_msg and not original_json and not original_biz:
             return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
 
         direction = (
             original_msg.direction
             if original_msg
-            else (original_json.direction if original_json else None)
+            else (
+                original_json.direction
+                if original_json
+                else (original_biz.direction if original_biz else None)
+            )
         )
 
         logger.info(
@@ -123,57 +139,142 @@ class TransformStageReplayProcessor:
         )
 
         if direction == EdiDirection.INBOUND:
-            source_msg = original_msg
-            if not source_msg and original_json and original_json.parent_trace_id:
-                source_msg = await uow.edi_messages.get_edi_message(
-                    original_json.parent_trace_id, tenant_id=request.tenant_id
-                )
-            if not source_msg:
-                return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
-            new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
-            new_id = generate_id(DomainIdPrefix.EDI_MESSAGE.value)
-            cloned_msg = source_msg.clone_for_transform_retry(new_id, new_trace_id)
-            cloned_msg.mark_replay_triggered(request.actor)
-            cloned_msg.request_transformation(
-                trading_partner_id=cloned_msg.trading_partner_id,
-                sender_id=cloned_msg.sender_id,
-                receiver_id=cloned_msg.receiver_id,
-                edi_message_id=cloned_msg.id,
-            )
-            await uow.edi_messages.save(cloned_msg)
-            return Result.ok(
-                _to_trace_replay_result(
-                    cloned_msg,
-                    fallback_trace_id=request.trace_id,
-                    stage=ReplayCheckpoint.TRANSFORM,
-                )
-            )
-
+            return await self._replay_inbound(uow, request, original_msg, original_json)
         if direction == EdiDirection.OUTBOUND:
-            source_json = original_json
-            if not source_json and original_msg and original_msg.parent_trace_id:
-                source_json = await uow.edi_jsons.get_edi_json(
-                    original_msg.parent_trace_id, tenant_id=request.tenant_id
-                )
-            if not source_json:
-                return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
-            new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
-            new_id = generate_id(DomainIdPrefix.EDI_JSON.value)
-            cloned_json = source_json.clone_for_transform_retry(new_id, new_trace_id)
-            cloned_json.mark_replay_triggered(request.actor)
-            cloned_json.request_transformation(
-                trading_partner_id=cloned_json.trading_partner_id,
-            )
-            await uow.edi_jsons.save(cloned_json)
-            return Result.ok(
-                _to_trace_replay_result(
-                    cloned_json,
-                    fallback_trace_id=request.trace_id,
-                    stage=ReplayCheckpoint.TRANSFORM,
-                )
+            return await self._replay_outbound(
+                uow, request, original_msg, original_jsons, original_biz_jsons
             )
 
         return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
+
+    async def _replay_inbound(
+        self,
+        uow: DataPlaneUnitOfWorkPort,
+        request: EdiStageReplayRequest,
+        original_msg: EdiMessage | None,
+        original_json: EdiJson | None,
+    ) -> Result[TraceReplayResultDTO, EdiError]:
+        _ = original_json
+        source_msg = original_msg
+        anchor_on_clicked = None
+        if source_msg is None:
+            source_msg, anchor_on_clicked = await resolve_stage_edi_message(
+                uow, request.trace_id, tenant_id=request.tenant_id
+            )
+        if not source_msg:
+            return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
+        clicked_replay_count = (
+            anchor_on_clicked.replay_count
+            if anchor_on_clicked is not None
+            else source_msg.replay_count
+        )
+        new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
+        new_id = generate_id(DomainIdPrefix.EDI_MESSAGE.value)
+        cloned_msg = source_msg.clone_for_transform_retry(new_id, new_trace_id)
+        cloned_msg = replace(
+            cloned_msg,
+            parent_trace_id=request.trace_id,
+            replay_count=clicked_replay_count + 1,
+        )
+        cloned_msg.mark_replay_triggered(request.actor)
+        cloned_msg.request_transformation(
+            trading_partner_id=cloned_msg.trading_partner_id,
+            sender_id=cloned_msg.sender_id,
+            receiver_id=cloned_msg.receiver_id,
+            edi_message_id=cloned_msg.id,
+        )
+        await uow.edi_messages.save(cloned_msg)
+        return Result.ok(
+            _to_trace_replay_result(
+                cloned_msg,
+                fallback_trace_id=request.trace_id,
+                stage=ReplayCheckpoint.TRANSFORM,
+            )
+        )
+
+    async def _replay_outbound(
+        self,
+        uow: DataPlaneUnitOfWorkPort,
+        request: EdiStageReplayRequest,
+        original_msg: EdiMessage | None,
+        original_jsons: Sequence[EdiJson],
+        original_biz_jsons: Sequence[BusinessJson],
+    ) -> Result[TraceReplayResultDTO, EdiError]:
+        _ = original_msg
+        source_jsons = list(original_jsons)
+        anchor_edi = None
+        if not source_jsons:
+            source_jsons, anchor_edi = await resolve_stage_edi_jsons(
+                uow, request.trace_id, tenant_id=request.tenant_id
+            )
+        if source_jsons:
+            clicked_replay_count = (
+                anchor_edi.replay_count if anchor_edi is not None else source_jsons[0].replay_count
+            )
+            new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
+            cloned_jsons: list[EdiJson] = []
+            for idx, source_json in enumerate(source_jsons):
+                cloned_json = source_json.clone_for_transform_retry(
+                    generate_id(DomainIdPrefix.EDI_JSON.value), new_trace_id
+                )
+                cloned_json = replace(
+                    cloned_json,
+                    parent_trace_id=request.trace_id,
+                    replay_count=clicked_replay_count + 1,
+                )
+                if idx == 0:
+                    cloned_json.mark_replay_triggered(request.actor)
+                    cloned_json.request_transformation(
+                        trading_partner_id=cloned_json.trading_partner_id,
+                        source_format=OutboundPayloadFormat.EDI_JSON.value,
+                    )
+                await uow.edi_jsons.save(cloned_json)
+                cloned_jsons.append(cloned_json)
+            return Result.ok(
+                _to_trace_replay_result(
+                    cloned_jsons[0],
+                    fallback_trace_id=request.trace_id,
+                    stage=ReplayCheckpoint.TRANSFORM,
+                )
+            )
+
+        source_biz_jsons = list(original_biz_jsons)
+        anchor_biz = None
+        if not source_biz_jsons:
+            source_biz_jsons, anchor_biz = await resolve_stage_business_jsons(
+                uow, request.trace_id, tenant_id=request.tenant_id
+            )
+        if not source_biz_jsons:
+            return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
+        clicked_replay_count = (
+            anchor_biz.replay_count if anchor_biz is not None else source_biz_jsons[0].replay_count
+        )
+        new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
+        cloned_biz_list: list[BusinessJson] = []
+        for idx, source_biz in enumerate(source_biz_jsons):
+            cloned_biz = source_biz.clone_for_transform_retry(
+                generate_id(DomainIdPrefix.BUSINESS_JSON.value), new_trace_id
+            )
+            cloned_biz = replace(
+                cloned_biz,
+                parent_trace_id=request.trace_id,
+                replay_count=clicked_replay_count + 1,
+            )
+            if idx == 0:
+                cloned_biz.mark_replay_triggered(request.actor)
+                cloned_biz.request_transformation(
+                    trading_partner_id=cloned_biz.trading_partner_id,
+                    source_format=OutboundPayloadFormat.BUSINESS_JSON.value,
+                )
+            await uow.business_jsons.save(cloned_biz)
+            cloned_biz_list.append(cloned_biz)
+        return Result.ok(
+            _to_trace_replay_result(
+                cloned_biz_list[0],
+                fallback_trace_id=request.trace_id,
+                stage=ReplayCheckpoint.TRANSFORM,
+            )
+        )
 
     async def bulk_replay(
         self,
@@ -219,6 +320,7 @@ class TransformStageReplayProcessor:
         await uow.edi_messages.save_all(originals)
         await uow.edi_messages.increment_replay_count(request.tenant_id, unique_trace_ids)
         await uow.edi_jsons.increment_replay_count(request.tenant_id, unique_trace_ids)
+        await uow.business_jsons.increment_replay_count(request.tenant_id, unique_trace_ids)
         return Result.ok(
             TraceBulkReplayResultDTO(
                 stage=ReplayCheckpoint.TRANSFORM.value,
@@ -241,9 +343,17 @@ class DeliveryStageReplayProcessor:
         original_msg = await uow.edi_messages.get_edi_message(
             request.trace_id, tenant_id=request.tenant_id
         )
-        original_json = await uow.edi_jsons.get_edi_json(
-            request.trace_id, tenant_id=request.tenant_id
-        )
+        original_json: EdiJson | None = None
+        original_biz: BusinessJson | None = None
+        if original_msg is None:
+            original_json = await uow.edi_jsons.get_edi_json(
+                request.trace_id, tenant_id=request.tenant_id
+            )
+            if original_json is None:
+                original_biz_jsons = await uow.business_jsons.get_by_trace_id(
+                    request.trace_id, tenant_id=request.tenant_id
+                )
+                original_biz = original_biz_jsons[0] if original_biz_jsons else None
 
         logger.info(
             "replay_deliver.lookup",
@@ -251,15 +361,20 @@ class DeliveryStageReplayProcessor:
             trace_id=request.trace_id,
             found_msg=original_msg is not None,
             found_json=original_json is not None,
+            found_business_json=original_biz is not None,
         )
 
-        if not original_msg and not original_json:
+        if not original_msg and not original_json and not original_biz:
             return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
 
         direction = (
             original_msg.direction
             if original_msg
-            else (original_json.direction if original_json else None)
+            else (
+                original_json.direction
+                if original_json
+                else (original_biz.direction if original_biz else None)
+            )
         )
 
         logger.info(
@@ -271,40 +386,59 @@ class DeliveryStageReplayProcessor:
         )
 
         if direction == EdiDirection.INBOUND:
-            return await self._replay_inbound(uow, request, original_msg)
+            return await self._replay_inbound(uow, request)
         if direction == EdiDirection.OUTBOUND:
-            return await self._replay_outbound(uow, request, original_msg, original_json)
+            return await self._replay_outbound(uow, request, original_msg)
         return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
 
     async def _replay_inbound(
         self,
         uow: DataPlaneUnitOfWorkPort,
         request: EdiStageReplayRequest,
-        original_msg: EdiMessage | None,
     ) -> Result[TraceReplayResultDTO, EdiError]:
-        source_jsons = await uow.edi_jsons.get_edi_jsons_by_trace_id(
-            request.trace_id, request.tenant_id
+        source_jsons, anchor_edi = await resolve_stage_edi_jsons(
+            uow, request.trace_id, tenant_id=request.tenant_id
         )
-        if not source_jsons and original_msg and original_msg.parent_trace_id:
-            source_jsons = await uow.edi_jsons.get_edi_jsons_by_trace_id(
-                original_msg.parent_trace_id, request.tenant_id
-            )
         if not source_jsons:
             return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
 
+        source_biz_jsons, _ = await resolve_stage_business_jsons(
+            uow, request.trace_id, tenant_id=request.tenant_id
+        )
+
+        clicked_replay_count = (
+            anchor_edi.replay_count if anchor_edi is not None else source_jsons[0].replay_count
+        )
         new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
         cloned_jsons: list[EdiJson] = []
         for index, source_json in enumerate(source_jsons):
             new_id = generate_id(DomainIdPrefix.EDI_JSON.value)
             cloned_json = source_json.clone_for_delivery_retry(new_id, new_trace_id)
-            cloned_json.mark_replay_triggered(request.actor)
+            cloned_json = replace(
+                cloned_json,
+                parent_trace_id=request.trace_id,
+                replay_count=clicked_replay_count + 1,
+            )
             if index == 0:
+                cloned_json.mark_replay_triggered(request.actor)
                 cloned_json.request_delivery(
                     trading_partner_id=cloned_json.trading_partner_id,
                     transaction_type=cloned_json.transaction_type,
                 )
             await uow.edi_jsons.save(cloned_json)
             cloned_jsons.append(cloned_json)
+
+        for source_biz in source_biz_jsons:
+            cloned_biz = source_biz.clone_for_delivery_retry(
+                generate_id(DomainIdPrefix.BUSINESS_JSON.value), new_trace_id
+            )
+            cloned_biz = replace(
+                cloned_biz,
+                parent_trace_id=request.trace_id,
+                replay_count=clicked_replay_count + 1,
+            )
+            await uow.business_jsons.save(cloned_biz)
+
         return Result.ok(
             _to_trace_replay_result(
                 cloned_jsons[0],
@@ -318,19 +452,29 @@ class DeliveryStageReplayProcessor:
         uow: DataPlaneUnitOfWorkPort,
         request: EdiStageReplayRequest,
         original_msg: EdiMessage | None,
-        original_json: EdiJson | None,
     ) -> Result[TraceReplayResultDTO, EdiError]:
         source_msg = original_msg
-        if not source_msg and original_json and original_json.parent_trace_id:
-            source_msg = await uow.edi_messages.get_edi_message(
-                original_json.parent_trace_id, tenant_id=request.tenant_id
+        anchor_on_clicked = None
+        if source_msg is None:
+            source_msg, anchor_on_clicked = await resolve_stage_edi_message(
+                uow, request.trace_id, tenant_id=request.tenant_id
             )
         if not source_msg:
             return Result.fail(TraceNotFoundEdiError.for_trace_id(request.trace_id))
 
+        clicked_replay_count = (
+            anchor_on_clicked.replay_count
+            if anchor_on_clicked is not None
+            else source_msg.replay_count
+        )
         new_trace_id = generate_id(SystemIdPrefix.TRACE.value)
         new_id = generate_id(DomainIdPrefix.EDI_MESSAGE.value)
         cloned_msg = source_msg.clone_for_delivery_retry(new_id, new_trace_id)
+        cloned_msg = replace(
+            cloned_msg,
+            parent_trace_id=request.trace_id,
+            replay_count=clicked_replay_count + 1,
+        )
         cloned_msg.mark_replay_triggered(request.actor)
         cloned_msg.request_delivery(
             trading_partner_id=cloned_msg.trading_partner_id,

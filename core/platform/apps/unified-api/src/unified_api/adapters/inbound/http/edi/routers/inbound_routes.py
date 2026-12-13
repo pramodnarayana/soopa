@@ -130,6 +130,7 @@ def _to_item(view: InboundRouteReadModel) -> InboundRouteItem:
         functional_ack_mode=(
             domain.functional_ack_mode.value if domain.functional_ack_mode is not None else None
         ),
+        webhook_payload_format=domain.webhook_payload_format.value,
     )
 
 
@@ -180,6 +181,7 @@ async def create_inbound_route(
             as2_connection_id=request.as2_connection_id,
             sftp_connection_id=request.sftp_connection_id,
             functional_ack_mode=request.functional_ack_mode,
+            webhook_payload_format=request.webhook_payload_format,
         )
         create_res = await use_case.create_inbound_route(
             tenant_id, cmd, idempotency_key=idempotency_key
@@ -243,6 +245,9 @@ async def update_inbound_route(
             ),
             functional_ack_mode=(
                 request.functional_ack_mode if "functional_ack_mode" in fields_set else UNSET
+            ),
+            webhook_payload_format=(
+                request.webhook_payload_format if "webhook_payload_format" in fields_set else UNSET
             ),
             active=(
                 request.active if "active" in fields_set and request.active is not None else UNSET

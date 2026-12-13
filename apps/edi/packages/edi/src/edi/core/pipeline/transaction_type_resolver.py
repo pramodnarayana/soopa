@@ -12,7 +12,13 @@ across all Application Use Cases that need to infer the transaction type.
 from collections.abc import Mapping
 
 import structlog
-from seedwork.domain.types import JsonValue
+from seedwork.domain.types import JsonDict, JsonValue
+
+from edi.domain.canonical.format_detector import is_business_json_dict
+from edi.domain.canonical.registry import (
+    CanonicalMapperRegistry,
+    build_default_canonical_registry,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -35,7 +41,12 @@ class TransactionTypeResolver:
     """
 
     @staticmethod
-    def resolve(explicit_type: str | None, payload: JsonValue) -> str | None:
+    def resolve(
+        explicit_type: str | None,
+        payload: JsonValue,
+        *,
+        canonical_registry: CanonicalMapperRegistry | None = None,
+    ) -> str | None:
         """
         Resolve the transaction type for the given payload.
 
@@ -43,6 +54,7 @@ class TransactionTypeResolver:
             explicit_type: Caller-supplied type (e.g. from the HTTP request body
                            or a route config). Takes precedence over all extraction.
             payload: The raw JSON payload (dict or list of dicts).
+            canonical_registry: Optional CanonicalMapperRegistry for Business JSON lookup.
 
         Returns:
             The resolved transaction type string, or ``None`` if unresolvable.
@@ -55,7 +67,10 @@ class TransactionTypeResolver:
         if not isinstance(first, dict):
             return None
 
-        return TransactionTypeResolver._extract_from_dict(first)
+        return TransactionTypeResolver._extract_from_dict(
+            first,
+            canonical_registry=canonical_registry,
+        )
 
     @staticmethod
     def _resolve_heading_dict(payload_dict: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -89,11 +104,22 @@ class TransactionTypeResolver:
         return None
 
     @staticmethod
-    def _extract_from_dict(payload_dict: Mapping[str, object]) -> str | None:
+    def _extract_from_dict(
+        payload_dict: Mapping[str, JsonValue],
+        *,
+        canonical_registry: CanonicalMapperRegistry | None = None,
+    ) -> str | None:
         """Extract from a single payload dict using the ordered cascade."""
         val = payload_dict.get("transaction_type")
         if isinstance(val, str) and val.strip():
             return val.strip()
+
+        if is_business_json_dict(payload_dict):
+            registry = canonical_registry or build_default_canonical_registry()
+            canonical_dict: JsonDict = dict(payload_dict)
+            resolved = registry.resolve_transaction_type(canonical_dict)
+            if resolved is not None:
+                return resolved
 
         heading = TransactionTypeResolver._resolve_heading_dict(payload_dict)
         if heading is not None:

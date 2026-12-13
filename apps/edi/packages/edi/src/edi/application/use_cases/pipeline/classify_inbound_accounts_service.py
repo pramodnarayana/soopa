@@ -143,6 +143,14 @@ class ClassifyInboundAccountsService:
                 account_name=resolved_account_name,
                 record_id=edi_json.id,
             )
+            await uow.business_jsons.update_routing_metadata(
+                trace_id,
+                trading_partner_id=trading_partner_id if needs_partner_update else None,
+                partner_account_id=resolved_partner_account_id,
+                account_id=resolved_account_id,
+                account_name=resolved_account_name,
+                doc_index=edi_json.doc_index,
+            )
 
     async def classify_trace(
         self,

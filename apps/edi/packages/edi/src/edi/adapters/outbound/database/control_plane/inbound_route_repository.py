@@ -58,6 +58,7 @@ class SqlAlchemyInboundRouteRepository(GlobalSqlAlchemyRepository, InboundRouteR
             if aggregate.functional_ack_mode is not None
             else None
         )
+        record.webhook_payload_format = aggregate.webhook_payload_format.value
         record.connection_type = (
             aggregate.connection_type.value
             if aggregate.connection_type

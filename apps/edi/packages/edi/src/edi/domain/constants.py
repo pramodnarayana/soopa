@@ -7,6 +7,9 @@ class EdiConstants(StrEnum):
     EDI_APP_SLUG = "edi"
 
 
+CANONICAL_SCHEMA_VERSION = "1.0"
+
+
 class EdiIdPrefix(StrEnum):
     """Domain-specific ID prefixes for EDI aggregates and entities."""
 
@@ -25,12 +28,14 @@ class EdiIdPrefix(StrEnum):
     EDI_OUTBOUND_ROUTE = "edi_outb_rt"
     EDI_MESSAGE = "edi_msg"
     EDI_JSON = "edi_json"
+    BUSINESS_JSON = "edi_biz_json"
     EDI_API_GATEWAY = "edi_api_gw"
     EDI_TRACE_EVENT = "edi_trace_evt"
     EDI_ACK = "edi_ack"
 
 
 __all__ = [
+    "CANONICAL_SCHEMA_VERSION",
     "EdiConstants",
     "EdiIdPrefix",
 ]

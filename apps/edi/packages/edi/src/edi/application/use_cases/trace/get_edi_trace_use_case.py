@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import MutableMapping, Sequence
+from dataclasses import dataclass, field
 
 import structlog
 from seedwork.domain.exceptions import Result
@@ -9,6 +9,7 @@ from seedwork.domain.exceptions import Result
 from edi.application.responses import (
     AckReceiptDTO,
     ApiGatewayDTO,
+    BusinessJsonDTO,
     EdiJsonDTO,
     EdiMessageDTO,
     EdiTraceDTO,
@@ -22,10 +23,12 @@ from edi.application.use_cases.routing_resolution_use_case import (
 )
 from edi.application.use_cases.trace._lineage_index import (
     MAX_LINEAGE_ATTEMPTS,
+    EdiLineageLoadResult,
     load_edi_lineage_index,
 )
 from edi.domain.exceptions import EdiError, TraceNotFoundEdiError
 from edi.domain.routing.enums import EdiDirection
+from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.summary import (
@@ -43,6 +46,15 @@ class GetEdiTraceQuery:
     trace_id: str
 
 
+@dataclass(frozen=True)
+class _EdiLineageCache:
+    """Request-scoped cache preventing duplicate lineage index reads across hydration passes."""
+
+    entries: MutableMapping[tuple[str, str, EdiDirection], EdiLineageLoadResult] = field(
+        default_factory=dict
+    )
+
+
 class GetEdiTraceUseCase:
     def __init__(
         self,
@@ -53,33 +65,23 @@ class GetEdiTraceUseCase:
         self._uow = uow
         self._routing_uow = routing_uow
 
-    async def _hydrate_edi_message(
-        self, tenant_id: str, edi_jsons: Sequence[EdiJson]
-    ) -> EdiMessage | None:
-        if not edi_jsons:
-            return None
-        first_json = edi_jsons[0]
-        direction = first_json.direction
-
-        if first_json.parent_trace_id:
-            direct = await self._uow.edi_messages.get_edi_message(
-                first_json.parent_trace_id, tenant_id=tenant_id
-            )
-            if direct is not None and direct.direction == direction:
-                return direct
-
-        orig_id = first_json.original_trace_id
-        if not orig_id or orig_id in (first_json.trace_id, first_json.parent_trace_id):
-            return None
-
-        if not first_json.parent_trace_id:
-            root_msg = await self._uow.edi_messages.get_edi_message(orig_id, tenant_id=tenant_id)
-            return root_msg if root_msg is not None and root_msg.direction == direction else None
-
+    async def _load_lineage_once(
+        self,
+        lineage_cache: _EdiLineageCache,
+        *,
+        tenant_id: str,
+        original_trace_id: str,
+        direction: EdiDirection,
+        trace_id: str,
+    ) -> EdiLineageLoadResult:
+        cache_key = (tenant_id, original_trace_id, direction)
+        cached = lineage_cache.entries.get(cache_key)
+        if cached is not None:
+            return cached
         loaded = await load_edi_lineage_index(
             self._uow,
             tenant_id=tenant_id,
-            original_trace_id=orig_id,
+            original_trace_id=original_trace_id,
             direction=direction,
             limit=MAX_LINEAGE_ATTEMPTS,
         )
@@ -87,13 +89,55 @@ class GetEdiTraceUseCase:
             logger.warning(
                 "get_edi_trace.lineage_attempt_limit_reached",
                 tenant_id=tenant_id,
-                trace_id=first_json.trace_id,
-                original_trace_id=orig_id,
+                trace_id=trace_id,
+                original_trace_id=original_trace_id,
                 limit=MAX_LINEAGE_ATTEMPTS,
             )
+        lineage_cache.entries[cache_key] = loaded
+        return loaded
+
+    async def _hydrate_edi_message(
+        self,
+        tenant_id: str,
+        edi_jsons: Sequence[EdiJson],
+        business_jsons: Sequence[BusinessJson] = (),
+        *,
+        lineage_cache: _EdiLineageCache | None = None,
+    ) -> EdiMessage | None:
+        if not edi_jsons and not business_jsons:
+            return None
+        anchor: EdiJson | BusinessJson = edi_jsons[0] if edi_jsons else business_jsons[0]
+        direction = anchor.direction
+        if direction != EdiDirection.INBOUND:
+            return None
+
+        if anchor.parent_trace_id:
+            direct = await self._uow.edi_messages.get_edi_message(
+                anchor.parent_trace_id, tenant_id=tenant_id
+            )
+            if direct is not None and direct.direction == direction:
+                return direct
+
+        orig_id = anchor.original_trace_id
+        if not orig_id or orig_id in (anchor.trace_id, anchor.parent_trace_id):
+            return None
+
+        if not anchor.parent_trace_id:
+            root_msg = await self._uow.edi_messages.get_edi_message(orig_id, tenant_id=tenant_id)
+            return root_msg if root_msg is not None and root_msg.direction == direction else None
+
+        cache = lineage_cache if lineage_cache is not None else _EdiLineageCache()
+        loaded = await self._load_lineage_once(
+            cache,
+            tenant_id=tenant_id,
+            original_trace_id=orig_id,
+            direction=direction,
+            trace_id=anchor.trace_id,
+        )
         resolved = loaded.index.resolve_upstream_message(
             own_msg=None,
             own_jsons=edi_jsons,
+            own_business_jsons=business_jsons,
             orig_trace_id=orig_id,
         )
         if resolved is None:
@@ -106,7 +150,11 @@ class GetEdiTraceUseCase:
         return resolved
 
     async def _hydrate_edi_jsons(
-        self, tenant_id: str, edi_message: EdiMessage | None
+        self,
+        tenant_id: str,
+        edi_message: EdiMessage | None,
+        *,
+        lineage_cache: _EdiLineageCache | None = None,
     ) -> list[EdiJson]:
         if edi_message is None:
             return []
@@ -136,21 +184,14 @@ class GetEdiTraceUseCase:
                 if j.direction == direction
             ]
 
-        loaded = await load_edi_lineage_index(
-            self._uow,
+        cache = lineage_cache if lineage_cache is not None else _EdiLineageCache()
+        loaded = await self._load_lineage_once(
+            cache,
             tenant_id=tenant_id,
             original_trace_id=orig_id,
             direction=direction,
-            limit=MAX_LINEAGE_ATTEMPTS,
+            trace_id=edi_message.trace_id,
         )
-        if loaded.limit_reached:
-            logger.warning(
-                "get_edi_trace.lineage_attempt_limit_reached",
-                tenant_id=tenant_id,
-                trace_id=edi_message.trace_id,
-                original_trace_id=orig_id,
-                limit=MAX_LINEAGE_ATTEMPTS,
-            )
         resolved_jsons = loaded.index.resolve_upstream_jsons(
             own_msg=edi_message,
             own_jsons=(),
@@ -170,6 +211,68 @@ class GetEdiTraceUseCase:
                 return hydrated
         return list(resolved_jsons)
 
+    async def _hydrate_business_jsons(
+        self,
+        tenant_id: str,
+        edi_message: EdiMessage | None,
+        *,
+        lineage_cache: _EdiLineageCache | None = None,
+    ) -> list[BusinessJson]:
+        if edi_message is None:
+            return []
+        direction = edi_message.direction
+
+        if edi_message.parent_trace_id:
+            direct = [
+                b
+                for b in await self._uow.business_jsons.get_by_trace_id(
+                    edi_message.parent_trace_id, tenant_id=tenant_id
+                )
+                if b.direction == direction
+            ]
+            if direct:
+                return direct
+
+        orig_id = edi_message.original_trace_id
+        if not orig_id or orig_id in (edi_message.trace_id, edi_message.parent_trace_id):
+            return []
+
+        if not edi_message.parent_trace_id:
+            return [
+                b
+                for b in await self._uow.business_jsons.get_by_trace_id(
+                    orig_id, tenant_id=tenant_id
+                )
+                if b.direction == direction
+            ]
+
+        cache = lineage_cache if lineage_cache is not None else _EdiLineageCache()
+        loaded = await self._load_lineage_once(
+            cache,
+            tenant_id=tenant_id,
+            original_trace_id=orig_id,
+            direction=direction,
+            trace_id=edi_message.trace_id,
+        )
+        resolved = loaded.index.resolve_upstream_business_jsons(
+            own_msg=edi_message,
+            own_business_jsons=(),
+            orig_trace_id=orig_id,
+        )
+        if not resolved:
+            return []
+        if any(b.storage_uri for b in resolved):
+            hydrated = [
+                b
+                for b in await self._uow.business_jsons.get_by_trace_id(
+                    resolved[0].trace_id, tenant_id=tenant_id
+                )
+                if b.direction == direction
+            ]
+            if hydrated:
+                return hydrated
+        return list(resolved)
+
     async def execute(self, query: GetEdiTraceQuery) -> Result[EdiTraceDTO, EdiError]:
         """
         Assembles the composite EDI trace waterfall from the UoW stage repositories.
@@ -181,23 +284,37 @@ class GetEdiTraceUseCase:
         own_jsons = await self._uow.edi_jsons.get_edi_jsons_by_trace_id(
             query.trace_id, tenant_id=query.tenant_id
         )
+        own_business_jsons = await self._uow.business_jsons.get_by_trace_id(
+            query.trace_id, tenant_id=query.tenant_id
+        )
         api_gateways = await self._uow.api_gateway_receipts.get_api_gateways_by_trace_id(
             query.tenant_id, query.trace_id
         )
+        lineage_cache = _EdiLineageCache()
 
         hydrated_message = (
-            await self._hydrate_edi_message(query.tenant_id, own_jsons)
-            if own_message is None and own_jsons
+            await self._hydrate_edi_message(
+                query.tenant_id, own_jsons, own_business_jsons, lineage_cache=lineage_cache
+            )
+            if own_message is None and (own_jsons or own_business_jsons)
             else None
         )
         hydrated_jsons = (
-            await self._hydrate_edi_jsons(query.tenant_id, own_message)
+            await self._hydrate_edi_jsons(query.tenant_id, own_message, lineage_cache=lineage_cache)
             if not own_jsons and own_message is not None
+            else []
+        )
+        hydrated_business_jsons = (
+            await self._hydrate_business_jsons(
+                query.tenant_id, own_message, lineage_cache=lineage_cache
+            )
+            if not own_business_jsons and own_message is not None
             else []
         )
 
         edi_message = own_message if own_message is not None else hydrated_message
         edi_jsons = own_jsons if own_jsons else hydrated_jsons
+        business_jsons = own_business_jsons if own_business_jsons else hydrated_business_jsons
 
         logger.info(
             "get_edi_trace.assembled",
@@ -205,10 +322,11 @@ class GetEdiTraceUseCase:
             trace_id=query.trace_id,
             edi_message_found=edi_message is not None,
             edi_json_count=len(edi_jsons),
+            business_json_count=len(business_jsons),
             api_gateway_count=len(api_gateways),
         )
 
-        if edi_message is None and not edi_jsons and not api_gateways:
+        if edi_message is None and not edi_jsons and not business_jsons and not api_gateways:
             not_found = TraceNotFoundEdiError.for_trace_id(query.trace_id)
             logger.error(
                 "get_edi_trace.not_found",
@@ -222,7 +340,15 @@ class GetEdiTraceUseCase:
         raw_direction = (
             edi_message.direction.value
             if edi_message
-            else (edi_jsons[0].direction.value if edi_jsons else EdiDirection.INBOUND.value)
+            else (
+                edi_jsons[0].direction.value
+                if edi_jsons
+                else (
+                    business_jsons[0].direction.value
+                    if business_jsons
+                    else EdiDirection.INBOUND.value
+                )
+            )
         )
         diagnostics = derive_trace_diagnostics(
             direction=raw_direction,
@@ -231,12 +357,17 @@ class GetEdiTraceUseCase:
             gateways=api_gateways,
             fallback_msg=hydrated_message,
             fallback_jsons=hydrated_jsons,
+            business_jsons=own_business_jsons,
+            fallback_business_jsons=hydrated_business_jsons,
         )
 
         msg_dto = EdiMessageDTO.from_domain(edi_message) if edi_message else None
         json_dtos = tuple(EdiJsonDTO.from_domain(j) for j in edi_jsons)
-        resolved_partner_id: str | None = (msg_dto.trading_partner_id if msg_dto else None) or (
-            json_dtos[0].trading_partner_id if json_dtos else None
+        business_json_dtos = tuple(BusinessJsonDTO.from_domain(b) for b in business_jsons)
+        resolved_partner_id: str | None = (
+            (msg_dto.trading_partner_id if msg_dto else None)
+            or (json_dtos[0].trading_partner_id if json_dtos else None)
+            or (business_json_dtos[0].trading_partner_id if business_json_dtos else None)
         )
         resolved_partner_name: str | None = None
 
@@ -246,6 +377,7 @@ class GetEdiTraceUseCase:
                     tenant_id=query.tenant_id,
                     edi_message=msg_dto,
                     edi_jsons=json_dtos,
+                    business_jsons=business_json_dtos,
                 )
             )
             msg_dto = routing_ctx.enrich_message(msg_dto)
@@ -256,7 +388,7 @@ class GetEdiTraceUseCase:
             direction=raw_direction,
             pipeline=diagnostics.pipeline,
             msg=own_message or edi_message,
-            jsons=own_jsons or edi_jsons,
+            jsons=own_jsons or edi_jsons or own_business_jsons or business_jsons,
             gateways=api_gateways,
             events=trace_events,
         )
@@ -274,6 +406,7 @@ class GetEdiTraceUseCase:
             EdiTraceDTO(
                 edi_message=msg_dto,
                 edi_jsons=json_dtos,
+                business_jsons=business_json_dtos,
                 api_gateways=tuple(ApiGatewayDTO.from_domain(r) for r in api_gateways),
                 trace_events=tuple(TraceEventDTO.from_domain(ev) for ev in trace_events),
                 ack_receipts=tuple(AckReceiptDTO.from_domain(a) for a in ack_records),

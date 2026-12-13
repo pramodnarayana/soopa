@@ -93,11 +93,19 @@ class EdiComputeDispatcher:
             "D96A" if standard_upper == EdiEnvelopeStandard.EDIFACT.value else "005010"
         )
 
+        raw_source_fmt = payload.get("source_format")
+        source_format = (
+            str(raw_source_fmt).strip()
+            if isinstance(raw_source_fmt, str) and raw_source_fmt.strip()
+            else None
+        )
+
         return ComputeOutboundTransformCommand(
             trace_id=trace_id,
             tenant_id=tenant_id,
             idempotency_key=idempotency_key,
             standard=standard,
+            source_format=source_format,
             edi_headers=EdiEnvelopeHeaders(
                 standard=standard_upper,
                 version=str(payload.get("version") or default_version).strip(),

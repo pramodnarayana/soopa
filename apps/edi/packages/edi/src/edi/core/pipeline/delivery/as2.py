@@ -21,7 +21,7 @@ from edi.domain.partner.as2.connection import As2Connection
 from edi.domain.partner.as2.local_profile import LocalAs2Profile
 from edi.domain.partner.as2.messages import OutboundAS2Message
 from edi.domain.partner.as2.protocol import evaluate_mdn_disposition, parse_mdn
-from edi.domain.routing.enums import EdiDirection
+from edi.domain.routing.enums import EdiDirection, WebhookPayloadFormat
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.ports.outbound.as2_delivery_port import AS2DeliveryPort
 from edi.ports.outbound.crypto_service_port import CryptoServicePort
@@ -170,7 +170,9 @@ class As2DeliveryStrategy(BaseDeliveryStrategy):
         partner_id: str,
         edi_msg: EdiMessage,
         idempotency_key: str | None = None,
+        webhook_payload_format: WebhookPayloadFormat = WebhookPayloadFormat.EDI_JSON,
     ) -> None:
+        _ = webhook_payload_format
         direction = str(edi_msg.direction) if edi_msg.direction else EdiDirection.OUTBOUND.value
         as2_connection_id = partner_id
 

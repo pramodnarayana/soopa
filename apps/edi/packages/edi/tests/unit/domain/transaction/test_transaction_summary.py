@@ -223,3 +223,101 @@ def test_derive_trace_diagnostics_preserves_completed_for_unrouted_inbound_ack()
         gateways=(_StubGatewayRecord(status=MessageStatus.SUCCESS, http_status_code=200),),
     )
     assert routed.pipeline.overall_status == TransactionOverallStatus.DELIVERED
+
+
+def test_outbound_diagnostics_use_pending_business_json_when_edi_json_absent() -> None:
+    pending_biz = (_StubStageRecord(status=MessageStatus.RECEIVED),)
+    pending = derive_trace_diagnostics(
+        direction="OUTBOUND",
+        msg=None,
+        jsons=(),
+        gateways=(),
+        business_jsons=pending_biz,
+    )
+    assert pending.pipeline.ingest == TransactionStageState.COMPLETED
+    assert pending.pipeline.transform == TransactionStageState.PENDING
+    assert pending.pipeline.overall_status == TransactionOverallStatus.IN_PROGRESS
+
+
+def test_outbound_diagnostics_surface_failed_business_json_when_edi_json_absent() -> None:
+    failed_biz = (
+        _StubStageRecord(
+            status=MessageStatus.FAILED,
+            error_code="CANONICAL_SCHEMA_INVALID",
+            status_message="Missing shipment_id",
+        ),
+    )
+    failed = derive_trace_diagnostics(
+        direction="OUTBOUND",
+        msg=None,
+        jsons=(),
+        gateways=(),
+        business_jsons=failed_biz,
+    )
+    assert failed.pipeline.transform == TransactionStageState.FAILED
+    assert failed.pipeline.overall_status == TransactionOverallStatus.FAILED
+    assert failed.error_code == "CANONICAL_SCHEMA_INVALID"
+    assert failed.status_message == "Missing shipment_id"
+
+
+def test_outbound_diagnostics_suppress_business_json_errors_once_edi_json_exists() -> None:
+    diagnostics = derive_trace_diagnostics(
+        direction="OUTBOUND",
+        msg=None,
+        jsons=(_StubStageRecord(status=MessageStatus.FAILED),),
+        gateways=(),
+        business_jsons=(
+            _StubStageRecord(
+                status=MessageStatus.FAILED,
+                error_code="CANONICAL_SCHEMA_INVALID",
+                status_message="Stale error",
+            ),
+        ),
+    )
+    assert diagnostics.pipeline.overall_status == TransactionOverallStatus.FAILED
+    assert diagnostics.error_code is None
+    assert diagnostics.status_message is None
+
+
+def test_inbound_diagnostics_isolate_business_json_canonical_mapping_failure() -> None:
+    msg = _StubStageRecord(status=MessageStatus.TRANSFORMED)
+    edi_jsons = (_StubStageRecord(status=MessageStatus.DELIVERED),)
+    failed_biz = (
+        _StubStageRecord(
+            status=MessageStatus.FAILED,
+            error_code="CANONICAL_MAPPING_FAILED",
+            status_message="Unsupported canonical doc",
+        ),
+    )
+    diagnostics = derive_trace_diagnostics(
+        direction="INBOUND",
+        msg=msg,
+        jsons=edi_jsons,
+        gateways=(_StubGatewayRecord(status=MessageStatus.DELIVERED, http_status_code=200),),
+        business_jsons=failed_biz,
+    )
+    assert diagnostics.pipeline.overall_status == TransactionOverallStatus.DELIVERED
+    assert diagnostics.error_code is None
+
+
+def test_inbound_failed_business_json_does_not_overwrite_edi_json_diagnostics() -> None:
+    msg = _StubStageRecord(status=MessageStatus.TRANSFORMED)
+    edi_jsons = (_StubStageRecord(status=MessageStatus.TRANSFORMED),)
+    failed_biz = (
+        _StubStageRecord(
+            status=MessageStatus.FAILED,
+            error_code="CANONICAL_SCHEMA_INVALID",
+            status_message="Bad canonical stop",
+        ),
+    )
+    diagnostics = derive_trace_diagnostics(
+        direction="INBOUND",
+        msg=msg,
+        jsons=edi_jsons,
+        gateways=(),
+        business_jsons=failed_biz,
+    )
+    assert diagnostics.pipeline.transform == TransactionStageState.COMPLETED
+    assert diagnostics.pipeline.overall_status == TransactionOverallStatus.IN_PROGRESS
+    assert diagnostics.error_code is None
+    assert diagnostics.status_message is None

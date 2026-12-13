@@ -1,4 +1,4 @@
-import { CopyableIdPill } from '@soopa/ui';
+import { useClipboardCopy } from '@soopa/ui';
 import { Button } from '@soopa/ui/components/ui/button';
 import {
   DropdownMenu,
@@ -8,19 +8,21 @@ import {
 } from '@soopa/ui/components/ui/dropdown-menu';
 import { PageHeader } from '@soopa/ui/components/ui/page-header';
 import { Skeleton } from '@soopa/ui/components/ui/skeleton';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@soopa/ui/components/ui/tabs';
 import {
   AlertCircle,
-  CheckCircle2,
+  Check,
   ChevronDown,
   Clock,
+  Copy,
   FileCode2,
   FileJson,
   FileText,
   History,
-  Minus,
   Pencil,
   RotateCw,
   Send,
+  X,
 } from 'lucide-react';
 import type React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -30,13 +32,17 @@ import {
   useTransactionDetailQuery,
   useTransactionLineageQuery,
 } from '../api/transactionsApi';
-import type { ReplayCheckpoint, TransactionDetailResponse, TransactionStageState } from '../types';
+import type {
+  ModifyPayloadFormat,
+  ReplayCheckpoint,
+  TransactionDetailResponse,
+  TransactionStageState,
+} from '../types';
 import {
   type DetailPipelineStage,
   deriveDetailPipelineStages,
   filterVisibleTimelineEvents,
   formatDurationMs,
-  formatRelativeTime,
   formatUtcTimestamp,
   getDetailDirection,
   getDetailFailureInfo,
@@ -44,14 +50,15 @@ import {
   getDetailOverallStatus,
   getEditableArtifact,
   type LineageSummary,
+  resolveSlotEditTargetTab,
   summarizeLineageAttempts,
   type TransactionDetailTab,
 } from '../utils/transactionFormatters';
 import {
   DeliveryReceiptsArtifactTab,
+  DocumentArtifactTab,
   JsonArtifactTab,
   RawEdiArtifactTab,
-  SummaryArtifactTab,
 } from './TransactionDetailArtifacts';
 import { TransactionStatusBadge } from './TransactionStatusPrimitives';
 import { TransactionTimelinePanel } from './TransactionTimelinePanel';
@@ -69,19 +76,151 @@ export interface TransactionDetailPageProps {
   readonly onSelectPartner?: (partnerId: string) => void;
 }
 
-function StageStateIcon({ state }: { readonly state: TransactionStageState }) {
+function resolveStepConnectorClass(
+  fromState: TransactionStageState,
+  toState: TransactionStageState,
+): string {
+  if (fromState === 'COMPLETED' && toState === 'COMPLETED') {
+    return 'bg-emerald-600 dark:bg-emerald-500';
+  }
+  if (fromState === 'COMPLETED' && toState === 'FAILED') {
+    return 'bg-destructive';
+  }
+  if (fromState === 'COMPLETED' && toState === 'PENDING') {
+    return 'bg-emerald-600/50';
+  }
+  return 'bg-border';
+}
+
+function StepNodeCircle({
+  state,
+  stepNumber,
+  isActiveTarget,
+}: {
+  readonly state: TransactionStageState;
+  readonly stepNumber: number;
+  readonly isActiveTarget: boolean;
+}) {
+  const activeRingClass = isActiveTarget
+    ? 'ring-2 ring-foreground/25 ring-offset-2 ring-offset-background'
+    : '';
   switch (state) {
     case 'COMPLETED':
       return (
-        <CheckCircle2 aria-hidden="true" className="h-4 w-4 text-[var(--status-healthy-fg)]" />
+        <span
+          className={`flex h-7 w-7 items-center justify-center rounded-full bg-emerald-700 text-white shadow-xs transition-transform group-hover:scale-105 ${activeRingClass}`}
+        >
+          <Check aria-hidden="true" className="h-3.5 w-3.5 stroke-[2.5]" />
+        </span>
       );
     case 'FAILED':
-      return <AlertCircle aria-hidden="true" className="h-4 w-4 text-destructive" />;
+      return (
+        <span
+          className={`flex h-7 w-7 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow-xs transition-transform group-hover:scale-105 ${activeRingClass}`}
+        >
+          <X aria-hidden="true" className="h-3.5 w-3.5 stroke-[2.5]" />
+        </span>
+      );
     case 'PENDING':
-      return <Clock aria-hidden="true" className="h-4 w-4 text-[var(--status-warning-fg)]" />;
+      return (
+        <span
+          className={`flex h-7 w-7 items-center justify-center rounded-full border-2 border-[var(--status-warning-fg)] bg-background text-[var(--status-warning-fg)] transition-transform group-hover:scale-105 ${activeRingClass}`}
+        >
+          <Clock aria-hidden="true" className="h-3.5 w-3.5" />
+        </span>
+      );
     case 'SKIPPED':
-      return <Minus aria-hidden="true" className="h-4 w-4 text-muted-foreground/40" />;
+      return (
+        <span
+          className={`flex h-7 w-7 items-center justify-center rounded-full border border-border bg-background text-[11px] font-medium text-muted-foreground transition-transform group-hover:scale-105 ${activeRingClass}`}
+        >
+          {stepNumber}
+        </span>
+      );
   }
+}
+
+function PipelineProgressStepper({
+  stages,
+  activeTab,
+  onSelectStage,
+}: {
+  readonly stages: readonly DetailPipelineStage[];
+  readonly activeTab: TransactionDetailTab;
+  readonly onSelectStage: (targetTab: TransactionDetailTab) => void;
+}) {
+  return (
+    <ol
+      aria-label="Processing pipeline"
+      className="grid grid-cols-2 gap-y-4 pt-1 sm:grid-cols-4 sm:gap-y-0"
+    >
+      {stages.map((stage, index) => {
+        const prevStage = index > 0 ? stages[index - 1] : undefined;
+        const nextStage = index < stages.length - 1 ? stages[index + 1] : undefined;
+        const isActiveTarget = activeTab === stage.targetTab;
+        const accessibleLabel = `Step ${index + 1}: ${stage.label} (${stage.state.toLowerCase()}) — ${stage.subtitle}`;
+        const tooltip = [
+          stage.label,
+          stage.subtitle,
+          stage.durationMs !== null && stage.durationMs !== undefined
+            ? formatDurationMs(stage.durationMs)
+            : null,
+          stage.timestamp ? formatUtcTimestamp(stage.timestamp) : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+
+        const labelClass =
+          stage.state === 'FAILED'
+            ? 'font-semibold text-destructive'
+            : stage.state === 'COMPLETED'
+              ? 'font-medium text-foreground'
+              : stage.state === 'PENDING'
+                ? 'font-medium text-[var(--status-warning-fg)]'
+                : 'text-muted-foreground';
+
+        return (
+          <li key={stage.id} className="relative flex min-w-0 flex-col items-center">
+            {prevStage ? (
+              <div
+                aria-hidden="true"
+                className={`absolute top-3.5 right-1/2 left-0 hidden h-0.5 sm:block ${resolveStepConnectorClass(prevStage.state, stage.state)}`}
+              />
+            ) : null}
+            {nextStage ? (
+              <div
+                aria-hidden="true"
+                className={`absolute top-3.5 right-0 left-1/2 hidden h-0.5 sm:block ${resolveStepConnectorClass(stage.state, nextStage.state)}`}
+              />
+            ) : null}
+
+            <button
+              type="button"
+              title={tooltip}
+              aria-label={accessibleLabel}
+              aria-pressed={isActiveTarget}
+              aria-current={
+                stage.state === 'PENDING' || stage.state === 'FAILED' ? 'step' : undefined
+              }
+              onClick={() => onSelectStage(stage.targetTab)}
+              className="group relative z-10 flex max-w-full flex-col items-center gap-1.5 rounded-md px-1.5 pt-0 pb-0.5 text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2"
+            >
+              <StepNodeCircle
+                state={stage.state}
+                stepNumber={index + 1}
+                isActiveTarget={isActiveTarget}
+              />
+              <span
+                className={`max-w-full truncate text-[11px] transition-colors group-hover:text-foreground sm:text-xs ${labelClass}`}
+              >
+                {stage.label}
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ol>
+  );
 }
 
 export function TransactionDetailPage({
@@ -105,6 +244,7 @@ export function TransactionDetailPage({
         <Skeleton className="h-20 rounded-lg" />
         <div className="flex items-center gap-7 border-b border-border pb-3">
           <Skeleton className="h-5 w-20 rounded-sm" />
+          <Skeleton className="h-5 w-24 rounded-sm" />
           <Skeleton className="h-5 w-20 rounded-sm" />
           <Skeleton className="h-5 w-16 rounded-sm" />
           <Skeleton className="h-5 w-32 rounded-sm" />
@@ -203,11 +343,19 @@ function TransactionDetailContent({
 }) {
   const replayMutation = useReplayTransactionMutation();
   const modifyAndReplay = useModifyAndReplayMutation();
+  const { copied: traceCopied, copyText: copyTraceId } = useClipboardCopy(1_600);
 
   const [activeTab, setActiveTab] = useState<TransactionDetailTab>(() =>
-    detail.edi_json.length > 0 ? 'summary' : 'raw_edi',
+    detail.edi_json.length > 0 || detail.business_json.length > 0 ? 'document' : 'raw_edi',
   );
-  const [selectedDocIndex, setSelectedDocIndex] = useState(0);
+  const docIndices = useMemo(() => {
+    const indexSet = new Set<number>();
+    detail.edi_json.forEach((doc, idx) => indexSet.add(doc.doc_index ?? idx));
+    detail.business_json.forEach((doc, idx) => indexSet.add(doc.doc_index ?? idx));
+    return Array.from(indexSet).sort((a, b) => a - b);
+  }, [detail.edi_json, detail.business_json]);
+
+  const [selectedDocIndex, setSelectedDocIndex] = useState(() => docIndices[0] ?? 0);
   const [isEditingArtifact, setIsEditingArtifact] = useState(false);
   const [editSession, setEditSession] = useState(0);
 
@@ -219,7 +367,9 @@ function TransactionDetailContent({
   const editableArtifact = useMemo(() => getEditableArtifact(detail), [detail]);
 
   const msg = detail.edi_message;
-  const primaryJson = detail.edi_json[0] ?? null;
+  const primaryJson = detail.edi_json[0] ?? detail.business_json[0] ?? null;
+  const businessDocCount = detail.business_json.length;
+  const ediJsonDocCount = detail.edi_json.length;
   const latestGw = detail.api_gateway[detail.api_gateway.length - 1] ?? null;
 
   const replayCount = Math.max(
@@ -245,10 +395,16 @@ function TransactionDetailContent({
     return `Pending${ackSuffix}`;
   }, [detail.ack_receipts, direction, latestGw, msg]);
 
-  const processingTimeLabel =
-    formatDurationMs(detail.processing_time_ms, {
-      isInProgress: overallStatus === 'IN_PROGRESS',
-    }) ?? '—';
+  const timestampRaw = msg?.created_at ?? primaryJson?.created_at ?? null;
+  const timestampLabel = timestampRaw ? formatUtcTimestamp(timestampRaw) : '—';
+  const timestampTooltip = [
+    timestampLabel !== '—' ? timestampLabel : null,
+    detail.processing_time_ms !== null && detail.processing_time_ms !== undefined
+      ? `Duration: ${formatDurationMs(detail.processing_time_ms)}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const triggerReplay = (checkpoint: ReplayCheckpoint) => {
     replayMutation.mutate(
@@ -269,14 +425,21 @@ function TransactionDetailContent({
   };
 
   const handleOpenEditAndReplay = () => {
-    if (!editableArtifact) return;
-    setActiveTab(editableArtifact.language === 'edi' ? 'raw_edi' : 'json');
+    const targetTab = resolveSlotEditTargetTab(detail, selectedDocIndex, activeTab);
+    if (!editableArtifact || !targetTab) return;
+    if (activeTab !== targetTab) {
+      setActiveTab(targetTab);
+    }
     startEditingArtifact();
   };
 
-  const handleSubmitModified = (modifiedPayload: string) => {
+  const handleSubmitModified = (
+    modifiedPayload: string,
+    payloadFormat: ModifyPayloadFormat = 'RAW_EDI',
+    docIndex = 0,
+  ) => {
     modifyAndReplay.mutate(
-      { traceId, modifiedPayload },
+      { traceId, modifiedPayload, payloadFormat, docIndex },
       {
         onSuccess: (res) => {
           setIsEditingArtifact(false);
@@ -306,14 +469,20 @@ function TransactionDetailContent({
     readonly icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
   }[] = useMemo(
     () => [
-      { id: 'summary', label: 'Summary', icon: FileText },
-      { id: 'raw_edi', label: 'Raw EDI', icon: FileCode2 },
+      { id: 'document', label: 'Document', icon: FileText },
       {
-        id: 'json',
-        label: 'JSON',
-        count: detail.edi_json.length > 0 ? detail.edi_json.length : undefined,
+        id: 'business_json',
+        label: 'Business JSON',
+        count: businessDocCount > 0 ? businessDocCount : undefined,
         icon: FileJson,
       },
+      {
+        id: 'edi_json',
+        label: 'EDI JSON',
+        count: ediJsonDocCount > 0 ? ediJsonDocCount : undefined,
+        icon: FileJson,
+      },
+      { id: 'raw_edi', label: 'Raw EDI', icon: FileCode2 },
       {
         id: 'delivery',
         label: 'Delivery & Receipts',
@@ -325,13 +494,14 @@ function TransactionDetailContent({
       },
       {
         id: 'timeline',
-        label: 'Timeline',
+        label: 'Audit Log',
         count: visibleTimelineCount > 0 ? visibleTimelineCount : undefined,
         icon: History,
       },
     ],
     [
-      detail.edi_json.length,
+      businessDocCount,
+      ediJsonDocCount,
       detail.api_gateway.length,
       detail.ack_receipts?.length,
       visibleTimelineCount,
@@ -340,9 +510,10 @@ function TransactionDetailContent({
 
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabTriggerRefs = useRef<Record<TransactionDetailTab, HTMLButtonElement | null>>({
-    summary: null,
+    document: null,
+    business_json: null,
+    edi_json: null,
     raw_edi: null,
-    json: null,
     delivery: null,
     timeline: null,
   });
@@ -364,7 +535,14 @@ function TransactionDetailContent({
 
   useLayoutEffect(() => {
     measureIndicator();
-  }, [measureIndicator, detail.edi_json.length, detail.api_gateway.length, visibleTimelineCount]);
+  }, [
+    measureIndicator,
+    businessDocCount,
+    ediJsonDocCount,
+    detail.api_gateway.length,
+    detail.ack_receipts?.length,
+    visibleTimelineCount,
+  ]);
 
   useEffect(() => {
     const listEl = tabListRef.current;
@@ -377,11 +555,6 @@ function TransactionDetailContent({
   const headerSubtitle = [
     direction === 'OUTBOUND' ? 'Outbound' : 'Inbound',
     msg?.connection_type && msg.connection_type !== 'UNKNOWN' ? msg.connection_type : null,
-    msg?.format_standard ? msg.format_standard.toUpperCase() : null,
-    partnerName,
-    msg?.created_at || primaryJson?.created_at
-      ? formatUtcTimestamp(msg?.created_at ?? primaryJson?.created_at)
-      : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -394,6 +567,23 @@ function TransactionDetailContent({
         backButton={onBack ? { label: 'Transactions', onClick: onBack } : undefined}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              title={traceId}
+              onClick={() => void copyTraceId(traceId)}
+              aria-label={traceCopied ? `Copied ${traceId}` : `Copy trace ID ${traceId}`}
+              className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+            >
+              {traceCopied ? (
+                <Check aria-hidden="true" className="h-3.5 w-3.5 text-[var(--status-healthy-fg)]" />
+              ) : (
+                <Copy aria-hidden="true" className="h-3.5 w-3.5" />
+              )}
+              <span>{traceCopied ? 'Copied' : 'Copy Trace ID'}</span>
+            </Button>
+
             <TransactionStatusBadge status={overallStatus} replayCount={replayCount} />
 
             <DropdownMenu>
@@ -454,6 +644,16 @@ function TransactionDetailContent({
         }
       />
 
+      {/* Horizontal Pipeline Stepper */}
+      <PipelineProgressStepper
+        stages={stages}
+        activeTab={activeTab}
+        onSelectStage={(targetTab) => {
+          setIsEditingArtifact(false);
+          setActiveTab(targetTab);
+        }}
+      />
+
       {/* Actionable Failure Banner */}
       {failureInfo ? (
         <div
@@ -503,8 +703,8 @@ function TransactionDetailContent({
         </div>
       ) : null}
 
-      {/* Compact Operational Identity Strip */}
-      <div className="grid grid-cols-2 gap-x-6 gap-y-3 rounded-lg border border-border bg-card px-4 py-3.5 text-xs sm:grid-cols-3 lg:grid-cols-7">
+      {/* Operational Identity Strip */}
+      <div className="grid grid-cols-2 gap-x-6 gap-y-3 rounded-lg border border-border bg-card px-4 py-3 text-xs lg:grid-cols-4">
         <div className="min-w-0">
           <p className="text-[11px] font-medium text-muted-foreground">Trading Partner</p>
           {partnerName && partnerId && onSelectPartner ? (
@@ -527,81 +727,26 @@ function TransactionDetailContent({
           <p className="text-[11px] font-medium text-muted-foreground">Account</p>
           <p
             className="mt-0.5 truncate font-medium text-foreground"
-            title={accountLabel ?? undefined}
+            title={
+              primaryJson?.account_name && primaryJson?.account_id
+                ? `${primaryJson.account_name} (${primaryJson.account_id})`
+                : (accountLabel ?? undefined)
+            }
           >
             {accountLabel ?? '—'}
           </p>
-          {primaryJson?.account_name && primaryJson?.account_id ? (
-            <p className="truncate font-mono text-[10px] text-muted-foreground">
-              {primaryJson.account_id}
-            </p>
-          ) : null}
         </div>
 
         <div className="min-w-0">
-          <p className="text-[11px] font-medium text-muted-foreground">ISA / GS Pair</p>
-          <p
-            className="mt-0.5 truncate font-mono text-foreground"
-            title={
-              msg?.sender_id || msg?.receiver_id
-                ? `${msg?.sender_id ?? '—'} → ${msg?.receiver_id ?? '—'}`
-                : undefined
-            }
-          >
-            {msg?.sender_id || msg?.receiver_id
-              ? `${msg?.sender_id ?? '—'} → ${msg?.receiver_id ?? '—'}`
-              : '—'}
+          <p className="text-[11px] font-medium text-muted-foreground">
+            {direction === 'OUTBOUND' ? 'Sent' : 'Received'}
           </p>
-          {msg?.gs_sender_id || msg?.gs_receiver_id ? (
-            <p className="truncate font-mono text-[10px] text-muted-foreground">
-              GS: {msg.gs_sender_id ?? '—'} → {msg.gs_receiver_id ?? '—'}
-            </p>
-          ) : null}
-        </div>
-
-        <div className="min-w-0">
-          <p className="text-[11px] font-medium text-muted-foreground">Control #</p>
-          <p
-            className="mt-0.5 truncate font-mono text-foreground"
-            title={msg?.interchange_control_no ?? undefined}
-          >
-            {msg?.interchange_control_no ?? '—'}
-          </p>
-          {msg?.envelope_version ? (
-            <p className="font-mono text-[10px] text-muted-foreground">
-              v{msg.envelope_version}
-              {msg.usage_indicator ? ` · ${msg.usage_indicator}` : ''}
-            </p>
-          ) : null}
-        </div>
-
-        <div className="min-w-0">
-          <p className="text-[11px] font-medium text-muted-foreground">Processing Time</p>
           <p
             className="mt-0.5 truncate font-mono font-medium text-foreground tabular-nums"
-            title={
-              detail.processing_time_ms !== null && detail.processing_time_ms !== undefined
-                ? `End-to-end processing time: ${detail.processing_time_ms} ms`
-                : undefined
-            }
+            title={timestampTooltip || undefined}
           >
-            {processingTimeLabel}
+            {timestampLabel}
           </p>
-          {detail.stage_timings?.transform_duration_ms != null ||
-          detail.stage_timings?.delivery_duration_ms != null ? (
-            <p className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
-              {[
-                detail.stage_timings.transform_duration_ms != null
-                  ? `T ${formatDurationMs(detail.stage_timings.transform_duration_ms)}`
-                  : null,
-                detail.stage_timings.delivery_duration_ms != null
-                  ? `D ${formatDurationMs(detail.stage_timings.delivery_duration_ms)}`
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </p>
-          ) : null}
         </div>
 
         <div className="min-w-0">
@@ -613,123 +758,94 @@ function TransactionDetailContent({
             {receiptSummary}
           </p>
         </div>
-
-        <div className="min-w-0">
-          <p className="text-[11px] font-medium text-muted-foreground">Trace ID</p>
-          <div className="mt-0.5 max-w-full">
-            <CopyableIdPill value={traceId} truncateLength={22} />
-          </div>
-        </div>
       </div>
 
-      {/* Horizontal 4-Stage Pipeline Stepper */}
-      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-        {stages.map((stage: DetailPipelineStage, index: number) => {
-          const isFailed = stage.state === 'FAILED';
-          const isActiveTarget = activeTab === stage.targetTab;
-          return (
-            <button
-              key={stage.id}
-              type="button"
-              onClick={() => {
-                setIsEditingArtifact(false);
-                setActiveTab(stage.targetTab);
-              }}
-              className={`group flex flex-col justify-between gap-2 rounded-lg border px-3.5 py-3 text-left transition-colors ${
-                isFailed
-                  ? 'border-destructive/40 bg-destructive/5 hover:bg-destructive/10'
-                  : isActiveTarget
-                    ? 'border-foreground/30 bg-muted/40'
-                    : 'border-border bg-card hover:bg-muted/30'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <StageStateIcon state={stage.state} />
-                  <span className="text-xs font-semibold text-foreground">
-                    {index + 1}. {stage.label}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {stage.durationMs !== null && stage.durationMs !== undefined ? (
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-foreground/80">
-                      {formatDurationMs(stage.durationMs)}
-                    </span>
-                  ) : null}
-                  {stage.timestamp ? (
-                    <span title={formatUtcTimestamp(stage.timestamp)}>
-                      {formatRelativeTime(stage.timestamp)}
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-              <p className="truncate text-[11px] text-muted-foreground" title={stage.subtitle}>
-                {stage.subtitle}
-              </p>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Animated Underline Artifact Tabs */}
-      <nav
-        ref={tabListRef}
-        aria-label="Transaction artifacts"
-        className="relative flex w-full items-center justify-start gap-7 overflow-x-auto border-b border-border"
+      {/* Radix Artifact Tabs with Animated Underline */}
+      <Tabs
+        value={activeTab}
+        onValueChange={(nextTab) => {
+          setIsEditingArtifact(false);
+          setActiveTab(nextTab as TransactionDetailTab);
+        }}
       >
-        {tabs.map((tab) => {
-          const Icon = tab.icon;
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              ref={(el) => {
-                tabTriggerRefs.current[tab.id] = el;
-              }}
-              type="button"
-              aria-current={isActive ? 'page' : undefined}
-              onClick={() => {
-                setIsEditingArtifact(false);
-                setActiveTab(tab.id);
-              }}
-              className={`relative flex shrink-0 items-center gap-2 px-0.5 pt-1 pb-3 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                isActive ? 'text-foreground' : 'text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              <Icon aria-hidden={true} className="h-4 w-4" />
-              <span>{tab.label}</span>
-              {tab.count !== undefined ? (
-                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {tab.count}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
+        <TabsList
+          ref={tabListRef}
+          aria-label="Transaction artifacts"
+          className="relative flex h-auto w-full items-center justify-start gap-7 overflow-x-auto rounded-none border-b border-border bg-transparent p-0"
+        >
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            return (
+              <TabsTrigger
+                key={tab.id}
+                ref={(el) => {
+                  tabTriggerRefs.current[tab.id] = el;
+                }}
+                value={tab.id}
+                className="relative flex shrink-0 items-center gap-2 rounded-none bg-transparent px-0.5 pt-1 pb-3 text-sm font-medium text-muted-foreground shadow-none transition-colors duration-150 hover:text-foreground data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none"
+              >
+                <Icon aria-hidden={true} className="h-4 w-4" />
+                <span>{tab.label}</span>
+                {tab.count !== undefined ? (
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {tab.count}
+                  </span>
+                ) : null}
+              </TabsTrigger>
+            );
+          })}
 
-        <span
-          aria-hidden="true"
-          style={{
-            transform: `translateX(${indicator.left}px)`,
-            width: `${indicator.width}px`,
-          }}
-          className={`pointer-events-none absolute -bottom-px left-0 h-0.5 rounded-full bg-foreground transition-[transform,width] duration-200 ease-out motion-reduce:transition-none ${
-            indicator.ready ? 'opacity-100' : 'opacity-0'
-          }`}
-        />
-      </nav>
+          <span
+            aria-hidden="true"
+            style={{
+              transform: `translateX(${indicator.left}px)`,
+              width: `${indicator.width}px`,
+            }}
+            className={`pointer-events-none absolute -bottom-px left-0 h-0.5 rounded-full bg-foreground transition-[transform,width] duration-200 ease-out motion-reduce:transition-none ${
+              indicator.ready ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        </TabsList>
 
-      <div>
-        {activeTab === 'summary' ? (
-          <SummaryArtifactTab
+        <TabsContent value="document" className="mt-4">
+          <DocumentArtifactTab detail={detail} onSwitchTab={setActiveTab} />
+        </TabsContent>
+
+        <TabsContent value="business_json" className="mt-4">
+          <JsonArtifactTab
+            key={`business-json-${traceId}`}
             detail={detail}
+            traceId={traceId}
+            format="BUSINESS_JSON"
             selectedDocIndex={selectedDocIndex}
             onSelectDocIndex={setSelectedDocIndex}
-            onSwitchTab={setActiveTab}
+            editSession={editSession}
+            isEditing={isEditingArtifact}
+            onStartEdit={startEditingArtifact}
+            onCancelEdit={() => setIsEditingArtifact(false)}
+            onSubmitModified={handleSubmitModified}
+            isSubmitting={modifyAndReplay.isPending}
           />
-        ) : null}
+        </TabsContent>
 
-        {activeTab === 'raw_edi' ? (
+        <TabsContent value="edi_json" className="mt-4">
+          <JsonArtifactTab
+            key={`edi-json-${traceId}`}
+            detail={detail}
+            traceId={traceId}
+            format="EDI_JSON"
+            selectedDocIndex={selectedDocIndex}
+            onSelectDocIndex={setSelectedDocIndex}
+            editSession={editSession}
+            isEditing={isEditingArtifact}
+            onStartEdit={startEditingArtifact}
+            onCancelEdit={() => setIsEditingArtifact(false)}
+            onSubmitModified={handleSubmitModified}
+            isSubmitting={modifyAndReplay.isPending}
+          />
+        </TabsContent>
+
+        <TabsContent value="raw_edi" className="mt-4">
           <RawEdiArtifactTab
             key={`raw-edi-${traceId}-${editSession}`}
             detail={detail}
@@ -740,28 +856,13 @@ function TransactionDetailContent({
             onSubmitModified={handleSubmitModified}
             isSubmitting={modifyAndReplay.isPending}
           />
-        ) : null}
+        </TabsContent>
 
-        {activeTab === 'json' ? (
-          <JsonArtifactTab
-            key={`json-${traceId}-${selectedDocIndex}-${editSession}`}
-            detail={detail}
-            traceId={traceId}
-            selectedDocIndex={selectedDocIndex}
-            onSelectDocIndex={setSelectedDocIndex}
-            isEditing={isEditingArtifact}
-            onStartEdit={startEditingArtifact}
-            onCancelEdit={() => setIsEditingArtifact(false)}
-            onSubmitModified={handleSubmitModified}
-            isSubmitting={modifyAndReplay.isPending}
-          />
-        ) : null}
-
-        {activeTab === 'delivery' ? (
+        <TabsContent value="delivery" className="mt-4">
           <DeliveryReceiptsArtifactTab detail={detail} onTraceClick={onTraceClick} />
-        ) : null}
+        </TabsContent>
 
-        {activeTab === 'timeline' ? (
+        <TabsContent value="timeline" className="mt-4">
           <TransactionTimelinePanel
             traceId={traceId}
             overallStatus={overallStatus}
@@ -769,8 +870,8 @@ function TransactionDetailContent({
             fallbackEvents={detail.trace_events ?? []}
             processingTimeMs={detail.processing_time_ms ?? null}
           />
-        ) : null}
-      </div>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

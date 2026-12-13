@@ -59,6 +59,7 @@ class TransactionSummaryDTO:
     sender_id: str | None = None
     receiver_id: str | None = None
     interchange_control_no: str | None = None
+    file_name: str | None = None
     http_status_code: int | None = None
     error_code: str | None = None
     status_message: str | None = None
@@ -92,6 +93,7 @@ class TransactionSummaryDTO:
             sender_id=summary.sender_id,
             receiver_id=summary.receiver_id,
             interchange_control_no=summary.interchange_control_no,
+            file_name=summary.file_name,
             http_status_code=summary.http_status_code,
             error_code=summary.error_code,
             status_message=summary.status_message,

@@ -118,6 +118,7 @@ async def test_list_transactions_compiles_postgresql_cte_query() -> None:
     assert "filtered_transactions" in count_sql
     assert "EXISTS" in count_sql
     assert "ILIKE" in count_sql
+    assert "file_name" in page_sql
     assert "LIMIT" in page_sql
     assert "OFFSET" in page_sql
     assert "NULLS LAST" in page_sql
@@ -231,3 +232,26 @@ async def test_get_dashboard_summary_compiles_date_bin_for_15m_granularity() -> 
     )
     _, series_sql, _ = session.compiled_sql
     assert "date_bin(" in series_sql
+
+
+@pytest.mark.asyncio
+async def test_list_transactions_sql_unions_business_json_cte() -> None:
+    session = _RecordingAsyncSession(count_val=2)
+    repo = SqlAlchemyTransactionQueryRepository(cast(TenantSession, session))
+
+    await repo.list_transactions(
+        TransactionListCriteria(
+            tenant_id="tnt_123",
+            partner_account_ids=("edi_acct_1",),
+            transaction_types=("204",),
+            search="20415391",
+        )
+    )
+
+    count_sql, page_sql = session.compiled_sql
+    assert "business_json_agg" in count_sql
+    assert "business_json_first" in count_sql
+    assert "business_json_err" in count_sql
+    assert "FROM business_json" in count_sql
+    assert "edi_json_agg.trace_id IS NULL" in page_sql
+    assert "WHEN (overall_status = " in page_sql or "CASE WHEN (" in page_sql

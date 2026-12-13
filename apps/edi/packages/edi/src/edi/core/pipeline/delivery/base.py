@@ -7,6 +7,7 @@ from seedwork.domain.exceptions import TerminalDomainError, TransientDomainError
 from seedwork.id_registry import SystemIdPrefix
 from seedwork.utils import generate_deterministic_id
 
+from edi.domain.routing.enums import WebhookPayloadFormat
 from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import PipelineEventType
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
@@ -62,5 +63,6 @@ class BaseDeliveryStrategy:
         partner_id: str,
         edi_msg: EdiMessage,
         idempotency_key: str | None = None,
+        webhook_payload_format: WebhookPayloadFormat = WebhookPayloadFormat.EDI_JSON,
     ) -> None:
         raise NotImplementedError

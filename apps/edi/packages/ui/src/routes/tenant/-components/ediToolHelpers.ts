@@ -2,7 +2,8 @@ import type { EdiEnvelopeStandard } from '../../../features/edi_envelopes/types'
 import { EDI_VERSIONS_BY_STANDARD } from '../../../features/edi_envelopes/utils/envelopePreview';
 
 export type EdiToolInputFormat = 'EDI' | 'JSON';
-export type EdiToolOutputFormat = 'JSON' | 'API Payload' | 'Human Readable' | 'EDI';
+export type EdiToolOutputFormat = 'JSON' | 'Business JSON' | 'API Payload' | 'Document' | 'EDI';
+export type EdiToolApiPayloadFormat = 'EDI_JSON' | 'BUSINESS_JSON';
 
 const EDIFACT_AST_KEYS = new Set([
   'interchange_UNB',
@@ -26,6 +27,9 @@ export interface EdiToolTransformResponse {
   readonly detected_version?: string | null;
   readonly detected_transaction_type?: string | null;
   readonly api_payload?: string | null;
+  readonly business_json?: string | null;
+  readonly business_api_payload?: string | null;
+  readonly normalized_edi_json?: string | null;
 }
 
 export interface EdiToolTransformVariables {
@@ -38,6 +42,9 @@ export interface EdiToolTransformVariables {
 export interface ParsedEdiToolResult {
   readonly outputResult: string;
   readonly apiPayload: string;
+  readonly businessJson: string;
+  readonly businessApiPayload: string;
+  readonly normalizedEdiJson: string;
   readonly validationErrors: string[];
   readonly detectedStandard: string | null;
   readonly detectedVersion: string | null;
@@ -48,22 +55,37 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function hasEdifactKeyInValue(value: unknown, depth: number): boolean {
+const EDIFACT_STANDARD_PATTERN = /"standard"\s*:\s*"edifact"/i;
+
+function inferStandardFromValue(value: unknown, depth: number): EdiEnvelopeStandard | null {
   if (depth > 4 || value === null || typeof value !== 'object') {
-    return false;
+    return null;
   }
   if (Array.isArray(value)) {
-    return value.some((item) => hasEdifactKeyInValue(item, depth + 1));
+    for (const item of value) {
+      const detected = inferStandardFromValue(item, depth + 1);
+      if (detected) return detected;
+    }
+    return null;
   }
-  for (const [key, child] of Object.entries(value)) {
+  const record = value as Record<string, unknown>;
+  if (typeof record.standard === 'string') {
+    const normalized = record.standard.trim().toLowerCase();
+    if (normalized === 'edifact') return 'EDIFACT';
+    if (normalized === 'x12') return 'X12';
+  }
+  for (const key of Object.keys(record)) {
     if (EDIFACT_AST_KEYS.has(key)) {
-      return true;
-    }
-    if ((key === 'data' || key === 'payload') && hasEdifactKeyInValue(child, depth + 1)) {
-      return true;
+      return 'EDIFACT';
     }
   }
-  return false;
+  for (const containerKey of ['data', 'payload'] as const) {
+    if (record[containerKey] !== undefined) {
+      const detected = inferStandardFromValue(record[containerKey], depth + 1);
+      if (detected) return detected;
+    }
+  }
+  return null;
 }
 
 export function inferJsonInputStandard(payload: string): EdiEnvelopeStandard {
@@ -71,9 +93,11 @@ export function inferJsonInputStandard(payload: string): EdiEnvelopeStandard {
   if (!trimmed) return 'X12';
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    return hasEdifactKeyInValue(parsed, 0) ? 'EDIFACT' : 'X12';
+    return inferStandardFromValue(parsed, 0) ?? 'X12';
   } catch {
-    return EDIFACT_KEY_PATTERN.test(trimmed) ? 'EDIFACT' : 'X12';
+    return EDIFACT_KEY_PATTERN.test(trimmed) || EDIFACT_STANDARD_PATTERN.test(trimmed)
+      ? 'EDIFACT'
+      : 'X12';
   }
 }
 
@@ -133,6 +157,16 @@ export function inferJsonInputVersion(payload: string): string | null {
     const root = unwrapJsonPayloadRoot(JSON.parse(trimmed));
     const doc = Array.isArray(root) ? root[0] : root;
     if (!isPlainRecord(doc)) return null;
+
+    const rawVer = doc.standard_version ?? doc.version;
+    if (typeof rawVer === 'string') {
+      const x12Canonical = normalizeX12Version(rawVer);
+      if (x12Canonical) return x12Canonical;
+      const edifactCanonical = rawVer.trim().toUpperCase();
+      if (EDI_VERSIONS_BY_STANDARD.EDIFACT.includes(edifactCanonical)) {
+        return edifactCanonical;
+      }
+    }
 
     const interchanges = Array.isArray(doc.interchange_ISA) ? doc.interchange_ISA : [doc];
     for (const ic of interchanges) {
@@ -204,6 +238,9 @@ export function parseTransformSuccessResult(data: EdiToolTransformResponse): Par
   const detectedVersion = data.detected_version ?? null;
   const detectedTransactionType = data.detected_transaction_type ?? null;
   const apiPayload = data.api_payload ?? '';
+  const businessJson = data.business_json ?? '';
+  const businessApiPayload = data.business_api_payload ?? '';
+  const normalizedEdiJson = data.normalized_edi_json ?? '';
 
   if (!data.result) {
     let parsedErrors: string[] = [];
@@ -228,6 +265,9 @@ export function parseTransformSuccessResult(data: EdiToolTransformResponse): Par
     return {
       outputResult: data.valid ? 'Valid format.' : data.error || 'Unknown error occurred.',
       apiPayload,
+      businessJson,
+      businessApiPayload,
+      normalizedEdiJson,
       validationErrors: parsedErrors,
       detectedStandard,
       detectedVersion,
@@ -252,6 +292,9 @@ export function parseTransformSuccessResult(data: EdiToolTransformResponse): Par
       return {
         outputResult: resultString,
         apiPayload,
+        businessJson,
+        businessApiPayload,
+        normalizedEdiJson,
         validationErrors: parsed.meta.validation_errors || [],
         detectedStandard: detectedStandard ?? parsed.meta.standard ?? null,
         detectedVersion: detectedVersion ?? parsed.meta.version ?? null,
@@ -273,6 +316,9 @@ export function parseTransformSuccessResult(data: EdiToolTransformResponse): Par
   return {
     outputResult: data.result,
     apiPayload,
+    businessJson,
+    businessApiPayload,
+    normalizedEdiJson,
     validationErrors: lineErrors,
     detectedStandard,
     detectedVersion,
@@ -284,9 +330,16 @@ export function resolveCopyableOutput(
   outputFormat: EdiToolOutputFormat,
   outputResult: string,
   apiPayload: string,
+  businessJson = '',
+  businessApiPayload = '',
+  apiPayloadFormat: EdiToolApiPayloadFormat = 'EDI_JSON',
 ): { readonly content: string; readonly label: string } {
+  if (outputFormat === 'Business JSON') {
+    return { content: businessJson, label: 'Business JSON' };
+  }
   if (outputFormat === 'API Payload') {
-    return { content: apiPayload, label: 'API Payload' };
+    const content = apiPayloadFormat === 'BUSINESS_JSON' ? businessApiPayload : apiPayload;
+    return { content, label: 'API Payload' };
   }
   return { content: outputResult, label: 'Output' };
 }

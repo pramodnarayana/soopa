@@ -66,6 +66,7 @@ def upgrade() -> None:
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("direction", sa.String(length=50), nullable=False),
+        sa.Column("doc_index", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("transaction_type", sa.String(length=50), nullable=True),
         sa.Column("webhook_url", sa.String(length=1024), nullable=True),
         sa.Column("http_status_code", sa.Integer(), nullable=True),
@@ -174,6 +175,7 @@ def upgrade() -> None:
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("direction", sa.String(length=50), nullable=False),
+        sa.Column("doc_index", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("trading_partner_id", sa.String(length=255), nullable=True),
         sa.Column("partner_account_id", sa.String(length=128), nullable=True),
         sa.Column("account_id", sa.String(length=128), nullable=True),
@@ -213,6 +215,14 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id"),
     )
+    op.create_index("ix_edi_json_trace_doc", "edi_json", ["trace_id", "doc_index"], unique=False)
+    op.create_index("ix_edi_json_created_at", "edi_json", ["created_at"], unique=False)
+    op.create_index(
+        "uq_edi_json_tenant_trace_dir_doc",
+        "edi_json",
+        ["tenant_id", "trace_id", "direction", "doc_index"],
+        unique=True,
+    )
     op.create_index(
         "ix_edi_json_business_metadata",
         "edi_json",
@@ -233,10 +243,110 @@ def upgrade() -> None:
         op.f("ix_edi_json_transaction_type"), "edi_json", ["transaction_type"], unique=False
     )
     op.create_table(
+        "business_json",
+        sa.Column("id", sa.String(length=128), nullable=False),
+        sa.Column("trace_id", sa.String(length=128), nullable=False),
+        sa.Column("direction", sa.String(length=50), nullable=False),
+        sa.Column("doc_index", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("trading_partner_id", sa.String(length=255), nullable=True),
+        sa.Column("partner_account_id", sa.String(length=128), nullable=True),
+        sa.Column("account_id", sa.String(length=128), nullable=True),
+        sa.Column("account_name", sa.String(length=255), nullable=True),
+        sa.Column("transaction_type", sa.String(length=50), nullable=True),
+        sa.Column("standard", sa.String(length=50), nullable=True),
+        sa.Column("document_type", sa.String(length=128), nullable=False),
+        sa.Column("schema_version", sa.String(length=32), server_default="1.0", nullable=False),
+        sa.Column("business_metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("payload", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("storage_uri", sa.String(length=1024), nullable=True),
+        sa.Column("status", sa.String(length=50), nullable=False),
+        sa.Column("status_message", sa.Text(), nullable=True),
+        sa.Column("error_code", sa.String(length=50), nullable=True),
+        sa.Column("error_details", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("replay_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column("parent_trace_id", sa.String(length=128), nullable=True),
+        sa.Column("original_trace_id", sa.String(length=128), nullable=True),
+        sa.Column(
+            "tenant_id",
+            sa.String(length=128),
+            server_default=sa.text("current_setting('platform.current_tenant_id')::varchar"),
+            nullable=False,
+        ),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.CheckConstraint(
+            "(payload IS NOT NULL OR storage_uri IS NOT NULL)",
+            name="chk_business_json_data_or_uri",
+        ),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    op.create_index(
+        "ix_business_json_business_metadata",
+        "business_json",
+        ["business_metadata"],
+        unique=False,
+        postgresql_using="gin",
+    )
+    op.create_index(
+        "ix_business_json_trace_doc",
+        "business_json",
+        ["trace_id", "doc_index"],
+        unique=False,
+    )
+    op.create_index("ix_business_json_created_at", "business_json", ["created_at"], unique=False)
+    op.create_index(
+        "uq_business_json_tenant_trace_dir_doc",
+        "business_json",
+        ["tenant_id", "trace_id", "direction", "doc_index"],
+        unique=True,
+    )
+    op.create_index(
+        op.f("ix_business_json_tenant_id"), "business_json", ["tenant_id"], unique=False
+    )
+    op.create_index(op.f("ix_business_json_trace_id"), "business_json", ["trace_id"], unique=False)
+    op.create_index(
+        op.f("ix_business_json_trading_partner_id"),
+        "business_json",
+        ["trading_partner_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_business_json_partner_account_id"),
+        "business_json",
+        ["partner_account_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_business_json_account_id"), "business_json", ["account_id"], unique=False
+    )
+    op.create_index(
+        op.f("ix_business_json_transaction_type"),
+        "business_json",
+        ["transaction_type"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_business_json_document_type"),
+        "business_json",
+        ["document_type"],
+        unique=False,
+    )
+    op.create_table(
         "edi_messages",
         sa.Column("id", sa.String(length=128), nullable=False),
         sa.Column("trace_id", sa.String(length=128), nullable=False),
         sa.Column("direction", sa.String(length=50), nullable=False),
+        sa.Column("doc_index", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("connection_type", sa.String(length=50), nullable=True),
         sa.Column("sender_id", sa.String(length=255), nullable=True),
         sa.Column("receiver_id", sa.String(length=255), nullable=True),
@@ -665,6 +775,12 @@ def upgrade() -> None:
         ),
         sa.Column("active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         sa.Column("functional_ack_mode", sa.String(length=24), nullable=True),
+        sa.Column(
+            "webhook_payload_format",
+            sa.String(length=32),
+            server_default="EDI_JSON",
+            nullable=False,
+        ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
@@ -678,6 +794,10 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "functional_ack_mode IS NULL OR functional_ack_mode IN ('NONE', 'ON_ACCEPT', 'ALWAYS')",
             name="chk_inbound_routes_ack_mode",
+        ),
+        sa.CheckConstraint(
+            "webhook_payload_format IN ('EDI_JSON', 'BUSINESS_JSON')",
+            name="chk_inbound_routes_webhook_payload_format",
         ),
         sa.ForeignKeyConstraint(
             ["trading_partner_id"], ["trading_partners.id"], ondelete="RESTRICT"
@@ -814,6 +934,7 @@ def upgrade() -> None:
         "local_as2_profiles",
         "trading_partners",
         "edi_json",
+        "business_json",
         "edi_messages",
         "jobs",
         "edi_envelopes",
@@ -852,6 +973,7 @@ def downgrade() -> None:
     op.drop_table("edi_envelopes")
     op.drop_table("jobs")
     op.drop_table("edi_messages")
+    op.drop_table("business_json")
     op.drop_table("edi_json")
     op.drop_table("trading_partners")
     op.drop_table("local_as2_profiles")

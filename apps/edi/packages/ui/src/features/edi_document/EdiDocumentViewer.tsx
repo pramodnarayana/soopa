@@ -110,19 +110,21 @@ export function EdiDocumentViewer({ data, validationErrors, metadata }: EdiDocum
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            type="button"
-            variant={showEdiCodes ? 'secondary' : 'outline'}
-            size="sm"
-            className="h-7 gap-1.5 px-2.5 text-xs"
-            aria-pressed={showEdiCodes}
-            onClick={() => setShowEdiCodes((prev) => !prev)}
-          >
-            <Code2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Show EDI Codes</span>
-          </Button>
-        </div>
+        {model.hasEdiCodes !== false ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              variant={showEdiCodes ? 'secondary' : 'outline'}
+              size="sm"
+              className="h-7 gap-1.5 px-2.5 text-xs"
+              aria-pressed={showEdiCodes}
+              onClick={() => setShowEdiCodes((prev) => !prev)}
+            >
+              <Code2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Show EDI Codes</span>
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       {dictionaryError ? (

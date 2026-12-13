@@ -17,6 +17,7 @@ class TransformRequestedEvent(DomainEvent):
     receiver_id: str | None = None
     direction: str | None = None
     edi_message_id: str | None = None
+    source_format: str | None = None
 
     @property
     def event_name(self) -> str:
@@ -41,6 +42,9 @@ class TransformSuccessful(DomainEvent):
     gs_sender_id: str | None = None
     gs_receiver_id: str | None = None
     transaction_type: str | None = None
+    trading_partner_id: str | None = None
+    standard: str | None = None
+    source_format: str | None = None
 
     @property
     def event_name(self) -> str:

@@ -43,6 +43,7 @@ _CONFLICT_CODES: frozenset[EdiErrorCode] = frozenset(
 _UNPROCESSABLE_CODES: frozenset[EdiErrorCode] = frozenset(
     {
         EdiErrorCode.INVALID_CONTENT_MATCH_RULE,
+        EdiErrorCode.CANONICAL_SCHEMA_INVALID,
     }
 )
 

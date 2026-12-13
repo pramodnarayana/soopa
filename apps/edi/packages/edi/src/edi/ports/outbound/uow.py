@@ -11,6 +11,7 @@ from strace.ports import TraceRepositoryPort
 from edi.ports.outbound.ack_receipt_repository import AckReceiptRepositoryPort
 from edi.ports.outbound.api_gateway_repository import ApiGatewayRepositoryPort
 from edi.ports.outbound.as2_connection_repository import As2ConnectionRepositoryPort
+from edi.ports.outbound.business_json_repository import BusinessJsonRepositoryPort
 from edi.ports.outbound.control_plane_outbox_repository_port import (
     ControlPlaneOutboxRepositoryPort,
 )
@@ -67,6 +68,7 @@ class DataPlaneUnitOfWorkPort(Protocol):
 
     edi_messages: EdiMessageRepositoryPort
     edi_jsons: EdiJsonRepositoryPort
+    business_jsons: BusinessJsonRepositoryPort
     api_gateway_receipts: ApiGatewayRepositoryPort
     ack_receipts: AckReceiptRepositoryPort
     transactions: TransactionQueryRepositoryPort

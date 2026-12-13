@@ -2,14 +2,6 @@ from collections.abc import Mapping
 from datetime import datetime
 
 import structlog
-from edi.application.responses import (
-    AckReceiptDTO,
-    ApiGatewayDTO,
-    EdiJsonDTO,
-    EdiMessageDTO,
-    TraceEventDTO,
-    TraceProcessingMetricsDTO,
-)
 from edi.application.use_cases.replay.bulk_replay_stage_use_case import (
     BulkReplayStageCommand,
     BulkReplayStageUseCase,
@@ -37,7 +29,6 @@ from edi.application.use_cases.trace.get_edi_trace_use_case import (
 from edi.application.use_cases.trace.list_transactions_use_case import (
     ListTransactionsQuery,
     ListTransactionsUseCase,
-    TransactionSummaryDTO,
 )
 from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.transaction.enums import ReplayCheckpoint
@@ -45,13 +36,11 @@ from edi.domain.transaction.summary import (
     SortOrder,
     TransactionOverallStatus,
     TransactionSortField,
-    TransactionStageState,
 )
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Query
 from identity.domain.authorization import Capability
 from identity.domain.identity_context import IdentityContext
-from pydantic import BaseModel, Field
 from strace.domain import TraceBulkReplayResultDTO, TraceReplayResultDTO
 
 from unified_api.adapters.inbound.http.dependencies.edi.auth import (
@@ -59,8 +48,19 @@ from unified_api.adapters.inbound.http.dependencies.edi.auth import (
     get_identity_context,
 )
 from unified_api.adapters.inbound.http.dependencies.edi.database import get_data_plane_uow
+from unified_api.adapters.inbound.http.dependencies.edi.headers import get_idempotency_key
 from unified_api.adapters.inbound.http.dependencies.edi.services import (
     get_edi_stage_replay_processors,
+)
+from unified_api.adapters.inbound.http.edi.dtos.transactions import (
+    BulkReplayFailureItemResponse,
+    BulkReplayRequest,
+    BulkReplayResponse,
+    EdiTraceResponse,
+    ModifyAndReplayRequest,
+    ReplayRequest,
+    ReplayResponse,
+    TransactionListResponse,
 )
 from unified_api.adapters.inbound.http.edi.error_mapper import raise_http_for_edi_error
 from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
@@ -82,72 +82,6 @@ def _resolve_actor(identity: IdentityContext) -> str:
     if isinstance(raw_email, str) and raw_email.strip():
         return raw_email.strip()
     return identity.subject
-
-
-class TransactionListResponse(BaseModel):
-    items: list[TransactionSummaryDTO]
-    total_count: int
-    limit: int
-    offset: int
-
-
-class EdiTraceResponse(BaseModel):
-    # edi_message is Optional: outbound replay commits EdiJson as the root record;
-    # EdiMessage is created asynchronously by the transform worker.
-    edi_message: EdiMessageDTO | None = None
-    edi_json: list[EdiJsonDTO]
-    api_gateway: list[ApiGatewayDTO]
-    trace_events: list[TraceEventDTO] = Field(default_factory=list)
-    ack_receipts: list[AckReceiptDTO] = Field(default_factory=list)
-    trading_partner_id: str | None = None
-    trading_partner_name: str | None = None
-    overall_status: str = TransactionOverallStatus.IN_PROGRESS.value
-    ingest_status: str = TransactionStageState.PENDING.value
-    transform_status: str = TransactionStageState.PENDING.value
-    delivery_status: str = TransactionStageState.PENDING.value
-    failed_stage: str | None = None
-    error_code: str | None = None
-    status_message: str | None = None
-    processing_time_ms: int | None = None
-    stage_timings: TraceProcessingMetricsDTO | None = None
-
-
-class BulkReplayRequest(BaseModel):
-    trace_ids: list[str] = Field(..., min_length=1, max_length=100)
-    checkpoint: ReplayCheckpoint
-
-
-class ReplayRequest(BaseModel):
-    checkpoint: ReplayCheckpoint
-
-
-class ReplayResponse(BaseModel):
-    status: str = "accepted"
-    original_trace_id: str
-    parent_trace_id: str
-    new_trace_id: str
-    stage: str
-    replay_count: int
-    correlation_id: str | None = None
-
-
-class BulkReplayFailureItemResponse(BaseModel):
-    trace_id: str
-    error_code: str
-    message: str
-
-
-class BulkReplayResponse(BaseModel):
-    status: str = "accepted"
-    stage: str
-    replayed_count: int
-    succeeded_trace_ids: list[str] = Field(default_factory=list)
-    new_trace_ids: list[str] = Field(default_factory=list)
-    failed_items: list[BulkReplayFailureItemResponse] = Field(default_factory=list)
-
-
-class ModifyAndReplayRequest(BaseModel):
-    modified_payload: str
 
 
 def _map_replay_outcome_to_http(outcome: TraceReplayResultDTO) -> ReplayResponse:
@@ -263,6 +197,8 @@ async def modify_and_replay_transaction(
                 original_trace_id=trace_id,
                 modified_payload=request.modified_payload,
                 actor=actor,
+                payload_format=request.payload_format,
+                doc_index=request.doc_index,
             )
         )
         if replay_res.is_err:
@@ -302,17 +238,19 @@ async def get_edi_trace(
             raise_http_for_edi_error(err)
         result = trace_res.unwrap()
 
-    log.info(
-        "get_edi_trace.use_case_result",
-        has_edi_message=result.edi_message is not None,
-        edi_json_count=len(result.edi_jsons),
-        api_gateway_count=len(result.api_gateways),
-        trace_event_count=len(result.trace_events),
-    )
+        log.info(
+            "get_edi_trace.use_case_result",
+            has_edi_message=result.edi_message is not None,
+            edi_json_count=len(result.edi_jsons),
+            business_json_count=len(result.business_jsons),
+            api_gateway_count=len(result.api_gateways),
+            trace_event_count=len(result.trace_events),
+        )
 
     return EdiTraceResponse(
         edi_message=result.edi_message,
         edi_json=list(result.edi_jsons),
+        business_json=list(result.business_jsons),
         api_gateway=list(result.api_gateways),
         trace_events=list(result.trace_events),
         ack_receipts=list(result.ack_receipts),
@@ -403,7 +341,7 @@ async def bulk_replay(
     stage_processors: Mapping[ReplayCheckpoint, EdiStageReplayProcessorPort] = Depends(
         get_edi_stage_replay_processors
     ),
-    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    idempotency_key: str | None = Depends(get_idempotency_key),
 ) -> BulkReplayResponse:
     actor = _resolve_actor(identity)
     log = logger.bind(

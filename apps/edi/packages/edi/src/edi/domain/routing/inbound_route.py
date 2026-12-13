@@ -24,9 +24,53 @@ from edi.domain.routing.enums import (
     FunctionalAckMode,
     OutboundRouteType,
     ProcessingMode,
+    WebhookPayloadFormat,
 )
 
 __all__ = ["InboundRoute"]
+
+
+def _parse_webhook_payload_format(
+    value: str | WebhookPayloadFormat | None,
+) -> Result[WebhookPayloadFormat, EdiRoutingError]:
+    if value is None:
+        return Result.ok(WebhookPayloadFormat.EDI_JSON)
+    if isinstance(value, WebhookPayloadFormat):
+        return Result.ok(value)
+    cleaned = value.strip().upper()
+    if not cleaned:
+        return Result.ok(WebhookPayloadFormat.EDI_JSON)
+    try:
+        return Result.ok(WebhookPayloadFormat(cleaned))
+    except ValueError:
+        return Result.fail(
+            EdiRoutingError(
+                code=EdiErrorCode.VALIDATION_FAILED,
+                message=(
+                    f"Invalid webhook_payload_format '{value}'. "
+                    "Expected 'EDI_JSON' or 'BUSINESS_JSON'."
+                ),
+                details={"webhook_payload_format": value},
+            )
+        )
+
+
+def _parse_optional_ack_and_payload_format(
+    ack_value: str | FunctionalAckMode | None,
+    format_value: str | WebhookPayloadFormat | None,
+) -> Result[tuple[FunctionalAckMode | None, WebhookPayloadFormat], EdiRoutingError]:
+    resolved_ack: FunctionalAckMode | None = None
+    ack_res = _parse_optional_ack_mode(ack_value)
+    if ack_res is not None:
+        if ack_res.is_err:
+            return Result.fail(ack_res.unwrap_err())
+        resolved_ack = ack_res.unwrap()
+
+    fmt_res = _parse_webhook_payload_format(format_value)
+    if fmt_res.is_err:
+        return Result.fail(fmt_res.unwrap_err())
+
+    return Result.ok((resolved_ack, fmt_res.unwrap()))
 
 
 def _parse_optional_ack_mode(
@@ -108,6 +152,7 @@ class InboundRoute(AggregateRoot):
     direction: EdiDirection = EdiDirection.INBOUND
     destination: RouteDestination | None = None
     functional_ack_mode: FunctionalAckMode | None = None
+    webhook_payload_format: WebhookPayloadFormat = WebhookPayloadFormat.EDI_JSON
 
     def __init__(
         self,
@@ -135,6 +180,7 @@ class InboundRoute(AggregateRoot):
         connection_type: EdiConnectionType | None = None,
         destination_name: str | None = None,
         functional_ack_mode: FunctionalAckMode | str | None = None,
+        webhook_payload_format: WebhookPayloadFormat | str | None = None,
     ) -> None:
         super().__init__()
         self.id = id
@@ -160,6 +206,15 @@ class InboundRoute(AggregateRoot):
         else:
             cleaned_ack = functional_ack_mode.strip().upper()
             self.functional_ack_mode = FunctionalAckMode(cleaned_ack) if cleaned_ack else None
+        if webhook_payload_format is None:
+            self.webhook_payload_format = WebhookPayloadFormat.EDI_JSON
+        elif isinstance(webhook_payload_format, WebhookPayloadFormat):
+            self.webhook_payload_format = webhook_payload_format
+        else:
+            cleaned_fmt = webhook_payload_format.strip().upper()
+            self.webhook_payload_format = (
+                WebhookPayloadFormat(cleaned_fmt) if cleaned_fmt else WebhookPayloadFormat.EDI_JSON
+            )
 
         if destination is not None:
             self.destination = destination
@@ -221,6 +276,7 @@ class InboundRoute(AggregateRoot):
         connection_type: EdiConnectionType | None = None,
         destination_name: str | None = None,
         functional_ack_mode: str | FunctionalAckMode | None = None,
+        webhook_payload_format: str | WebhookPayloadFormat | None = None,
         active: bool = False,
         idempotency_key: str | None = None,
     ) -> Result[InboundRoute, EdiRoutingError]:
@@ -282,12 +338,12 @@ class InboundRoute(AggregateRoot):
             else:
                 resolved_dest = dest_res.unwrap()
 
-        resolved_ack_mode: FunctionalAckMode | None = None
-        ack_mode_res = _parse_optional_ack_mode(functional_ack_mode)
-        if ack_mode_res is not None:
-            if ack_mode_res.is_err:
-                return Result.fail(ack_mode_res.unwrap_err())
-            resolved_ack_mode = ack_mode_res.unwrap()
+        ack_fmt_res = _parse_optional_ack_and_payload_format(
+            functional_ack_mode, webhook_payload_format
+        )
+        if ack_fmt_res.is_err:
+            return Result.fail(ack_fmt_res.unwrap_err())
+        resolved_ack_mode, resolved_webhook_payload_format = ack_fmt_res.unwrap()
 
         route_id = id or cls.new_id()
         now = datetime.now(UTC)
@@ -311,6 +367,7 @@ class InboundRoute(AggregateRoot):
             direction=EdiDirection.INBOUND,
             destination=resolved_dest,
             functional_ack_mode=resolved_ack_mode,
+            webhook_payload_format=resolved_webhook_payload_format,
         )
 
         route.add_domain_event(
@@ -450,6 +507,7 @@ class InboundRoute(AggregateRoot):
         sftp_connection_id: str | UnsetType | None = UNSET,
         connection_type: EdiConnectionType | UnsetType | None = UNSET,
         functional_ack_mode: str | FunctionalAckMode | UnsetType | None = UNSET,
+        webhook_payload_format: str | WebhookPayloadFormat | UnsetType | None = UNSET,
         active: bool | UnsetType = UNSET,
         idempotency_key: str | None = None,
     ) -> Result[InboundRoute, EdiRoutingError]:
@@ -514,14 +572,13 @@ class InboundRoute(AggregateRoot):
                 )
             )
 
-        next_ack_mode: FunctionalAckMode | None = None
-        ack_mode_res = _parse_optional_ack_mode(
-            resolve_unset(functional_ack_mode, self.functional_ack_mode)
+        ack_fmt_res = _parse_optional_ack_and_payload_format(
+            resolve_unset(functional_ack_mode, self.functional_ack_mode),
+            resolve_unset(webhook_payload_format, self.webhook_payload_format),
         )
-        if ack_mode_res is not None:
-            if ack_mode_res.is_err:
-                return Result.fail(ack_mode_res.unwrap_err())
-            next_ack_mode = ack_mode_res.unwrap()
+        if ack_fmt_res.is_err:
+            return Result.fail(ack_fmt_res.unwrap_err())
+        next_ack_mode, next_webhook_payload_format = ack_fmt_res.unwrap()
 
         if (
             next_destination,
@@ -536,6 +593,7 @@ class InboundRoute(AggregateRoot):
             validated_trading_partner_id,
             updated_partner_account_id,
             next_ack_mode,
+            next_webhook_payload_format,
             next_active,
         ) == (
             self.destination,
@@ -550,6 +608,7 @@ class InboundRoute(AggregateRoot):
             self.trading_partner_id,
             self.partner_account_id,
             self.functional_ack_mode,
+            self.webhook_payload_format,
             self.active,
         ):
             return Result.ok(self)
@@ -566,6 +625,7 @@ class InboundRoute(AggregateRoot):
         self.trading_partner_id = validated_trading_partner_id
         self.partner_account_id = updated_partner_account_id
         self.functional_ack_mode = next_ack_mode
+        self.webhook_payload_format = next_webhook_payload_format
         self.active = next_active
 
         self.updated_at = datetime.now(UTC)
