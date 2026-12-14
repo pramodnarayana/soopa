@@ -1715,6 +1715,58 @@ class TestModifyAndReplayUseCase:
         assert res.unwrap_err().code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
 
     @pytest.mark.asyncio
+    async def test_modify_outbound_business_json_persists_normalized_canonical_payload(
+        self,
+    ) -> None:
+        initial_doc = {
+            "schema_version": "1.0",
+            "document_type": "load_tender",
+            "transaction_type": "204",
+            "standard": "x12",
+            "shipment_id": "SHIP-RAW",
+            "stops": [{"sequence": 1, "stop_type": "Load"}],
+        }
+        self.uow.business_jsons.seed(
+            BusinessJson(
+                id="biz-norm-1",
+                tenant_id=self.tenant_id,
+                trace_id="trc-biz-norm",
+                direction=Direction.OUTBOUND,
+                doc_index=0,
+                document_type="load_tender",
+                schema_version="1.0",
+                transaction_type="204",
+                standard="x12",
+                status=RecordStatus.FAILED,
+                payload=initial_doc,
+            )
+        )
+        edited_with_unnormalized_fields = {
+            **initial_doc,
+            "standard": "X12",
+            "shipment_id": "SHIP-NORM",
+            "carrier_scac": None,
+        }
+        res = await self.use_case.execute(
+            ModifyAndReplayCommand(
+                tenant_id=self.tenant_id,
+                original_trace_id="trc-biz-norm",
+                modified_payload=json.dumps(edited_with_unnormalized_fields),
+                actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.BUSINESS_JSON,
+                doc_index=0,
+            )
+        )
+        assert res.is_ok
+        cloned = await self.uow.business_jsons.get_by_trace_id(
+            res.unwrap().new_trace_id, self.tenant_id
+        )
+        assert len(cloned) == 1
+        assert cloned[0].payload is not None
+        assert cloned[0].payload["standard"] == "x12"
+        assert "carrier_scac" not in cloned[0].payload
+
+    @pytest.mark.asyncio
     async def test_modify_business_json_resolves_multi_hop_with_clicked_anchor(
         self,
     ) -> None:

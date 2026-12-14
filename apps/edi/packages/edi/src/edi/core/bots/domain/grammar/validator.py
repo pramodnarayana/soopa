@@ -478,7 +478,11 @@ def checknestedcollision(grammar_obj, structure, collision=None):
     levelcollision = [] if not collision else collision[:]
     for i in reversed(structure):
         if i.level:
-            if i.min_occ == i.max_occ == 1 or i.max_occ == 1:
+            if i.id == "LS" and any(child.id == "LE" and child.min_occ >= 1 for child in i.level):
+                # X12 LS/LE explicitly brackets an inner loop (e.g. 940/945 LS->LX->LE),
+                # preventing outer loop tags like LX from colliding across the LE boundary.
+                isa_safeheadersegment = checknestedcollision(grammar_obj, i.level, [])
+            elif i.min_occ == i.max_occ == 1 or i.max_occ == 1:
                 isa_safeheadersegment = checknestedcollision(grammar_obj, i.level, levelcollision)
             else:
                 isa_safeheadersegment = checknestedcollision(

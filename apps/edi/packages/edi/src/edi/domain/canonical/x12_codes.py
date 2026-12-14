@@ -6,24 +6,37 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 __all__ = [
+    "ACK_STATUS_CODES",
     "APPLICATION_TYPES",
+    "APPOINTMENT_STATUS_CODES",
     "CONTACT_CHANNELS",
     "CONTACT_ROLES",
+    "CONTAINER_STATUS_CODES",
     "DATE_EVENTS",
+    "DECLINE_REASONS",
     "EQUIPMENT_TYPES",
+    "FREIGHT_RATE_QUALIFIERS",
+    "HL_LEVEL_CODES",
     "LOCATION_ID_TYPES",
     "PACKAGING_TYPES",
     "PALLET_EXCHANGE_TYPES",
     "PARTY_ROLES",
     "PAYMENT_METHODS",
+    "PORT_FUNCTIONS",
     "PRODUCT_ID_TYPES",
     "PURPOSE_TYPES",
     "REFERENCE_TYPES",
+    "SHIPMENT_STATUS_EVENTS",
+    "SHIPMENT_STATUS_REASONS",
+    "SPECIAL_CHARGE_CODES",
     "STOP_TYPES",
+    "TENDER_ACTIONS",
     "TIMEZONES",
     "TIME_QUALIFIERS",
     "TRANSPORT_METHODS",
     "VOLUME_UNITS",
+    "WAREHOUSE_ADVICE_ACTIONS",
+    "WAREHOUSE_ORDER_ACTIONS",
     "WEIGHT_TYPES",
     "WEIGHT_UNITS",
     "CodeLookup",
@@ -63,6 +76,11 @@ class CodeLookup:
         """Return wire code for a business label/alias, falling back to input."""
         cleaned = label_or_code.strip()
         return self.label_to_code.get(cleaned.upper(), cleaned)
+
+    def is_known(self, label_or_code: str) -> bool:
+        """Return True when input matches a registered wire code, business label, or alias."""
+        cleaned = label_or_code.strip()
+        return bool(cleaned) and cleaned.upper() in self.label_to_code
 
 
 PURPOSE_TYPES = CodeLookup.build(
@@ -394,5 +412,187 @@ VOLUME_UNITS = CodeLookup.build(
         "E": "Cubic Feet",
         "L": "Liters",
         "X": "Cubic Yards",
+    }
+)
+
+TENDER_ACTIONS = CodeLookup.build(
+    {
+        "A": "Accept",
+        "D": "Decline",
+        "R": "Counter / Resubmit",
+    },
+    aliases={
+        "ACCEPT": "A",
+        "ACCEPTED": "A",
+        "COUNTER": "R",
+        "DECLINE": "D",
+        "DECLINED": "D",
+        "RESUBMIT": "R",
+    },
+)
+
+DECLINE_REASONS = CodeLookup.build(
+    {
+        "EQ": "Equipment Unavailable",
+        "NA": "Normal Appointment",
+        "NS": "No Show",
+        "RC": "Rate Conflict",
+        "TM": "Transit Time",
+    },
+    aliases={
+        "EQUIPMENT_UNAVAILABLE": "EQ",
+        "NORMAL_APPOINTMENT": "NA",
+        "RATE_CONFLICT": "RC",
+    },
+)
+
+SHIPMENT_STATUS_EVENTS = CodeLookup.build(
+    {
+        "AE": "Loaded on Vessel",
+        "AF": "Carrier Departed Pick-up Location",
+        "AG": "Estimated Delivery",
+        "AR": "Rail Arrival at Destination Intermodal Ramp",
+        "AV": "Available for Delivery",
+        "CD": "Carrier Departed Delivery Location",
+        "CP": "Completed Loading",
+        "CR": "Carrier Released",
+        "CT": "Customs Released",
+        "D1": "Completed Unloading",
+        "I": "In-Gate",
+        "NS": "Normal Status",
+        "OA": "Out-Gate",
+        "RL": "Rail Departure",
+        "SD": "Shipment Delayed",
+        "UV": "Unloaded from Vessel",
+        "VA": "Vessel Arrived",
+        "VD": "Vessel Departed",
+        "X1": "Arrived at Delivery Location",
+        "X3": "Arrived at Pick-up Location",
+        "X6": "En Route to Delivery Location",
+    }
+)
+
+SHIPMENT_STATUS_REASONS = CodeLookup.build(
+    {
+        "AI": "Mechanical Breakdown",
+        "BD": "Border Delay",
+        "HB": "Hold Billing",
+        "NS": "Normal Status",
+        "T1": "Traffic",
+        "WE": "Weather",
+    }
+)
+
+APPOINTMENT_STATUS_CODES = CodeLookup.build(
+    {
+        "AA": "Pick-up Appointment",
+        "AB": "Delivery Appointment",
+        "AG": "Estimated Delivery",
+    }
+)
+
+FREIGHT_RATE_QUALIFIERS = CodeLookup.build(
+    {
+        "CW": "Per Hundred Weight",
+        "FR": "Flat Rate",
+        "PC": "Percentage",
+        "PM": "Per Mile",
+        "PU": "Per Unit",
+    }
+)
+
+SPECIAL_CHARGE_CODES = CodeLookup.build(
+    {
+        "DET": "Detention",
+        "DSC": "Discount",
+        "FUE": "Fuel Surcharge",
+        "LIN": "Linehaul",
+        "LUM": "Lumper",
+        "STP": "Stop-off Charge",
+    }
+)
+
+ACK_STATUS_CODES = CodeLookup.build(
+    {
+        "A": "Accepted",
+        "E": "Accepted with Errors",
+        "M": "Rejected (MAC Failure)",
+        "P": "Partially Accepted",
+        "R": "Rejected",
+        "W": "Rejected (Assurance Failed)",
+        "X": "Rejected After Assurance",
+    },
+    aliases={
+        "ACCEPTED": "A",
+        "ACCEPTED_WITH_ERRORS": "E",
+        "PARTIALLY_ACCEPTED": "P",
+        "REJECTED": "R",
+    },
+)
+
+HL_LEVEL_CODES = CodeLookup.build(
+    {
+        "I": "Item",
+        "O": "Order",
+        "P": "Pack / Carton",
+        "S": "Shipment",
+        "T": "Tare / Pallet",
+    },
+    aliases={
+        "ITEM": "I",
+        "ORDER": "O",
+        "PACK": "P",
+        "SHIPMENT": "S",
+        "TARE": "T",
+    },
+)
+
+WAREHOUSE_ORDER_ACTIONS = CodeLookup.build(
+    {
+        "F": "Cancel",
+        "N": "Original Order",
+        "R": "Replace",
+    },
+    aliases={
+        "CANCEL": "F",
+        "ORIGINAL": "N",
+        "REPLACE": "R",
+    },
+)
+
+WAREHOUSE_ADVICE_ACTIONS = CodeLookup.build(
+    {
+        "F": "Confirmation Complete",
+        "J": "Original Confirmation",
+    },
+    aliases={
+        "COMPLETE": "F",
+        "ORIGINAL": "J",
+    },
+)
+
+PORT_FUNCTIONS = CodeLookup.build(
+    {
+        "1": "Final Port of Discharge",
+        "5": "Activity Location",
+        "D": "Port of Discharge",
+        "E": "Place of Delivery",
+        "I": "Intermediate Port",
+        "K": "Port of Embarkation",
+        "L": "Port of Loading",
+        "R": "Place of Receipt",
+        "Y": "Port of Entry",
+        "Z": "Port of Exit",
+    },
+    aliases={
+        "LOAD_PORT": "L",
+        "DISCHARGE_PORT": "D",
+    },
+)
+
+CONTAINER_STATUS_CODES = CodeLookup.build(
+    {
+        "E": "Empty",
+        "L": "Loaded",
     }
 )

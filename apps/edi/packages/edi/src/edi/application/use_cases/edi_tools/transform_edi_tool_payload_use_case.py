@@ -306,7 +306,9 @@ class TransformEdiToolPayloadUseCase:
         bots_txns: list[JsonDict] = []
         resolved_biz_tx: str | None = normalized.transaction_type
         for biz_doc in normalized.documents:
-            bots_res = self._canonical_registry.to_bots_ast(biz_doc)
+            bots_res = self._canonical_registry.to_bots_ast(
+                biz_doc, standard_version=command.version
+            )
             if bots_res.is_err:
                 err = bots_res.unwrap_err()
                 logger.error(

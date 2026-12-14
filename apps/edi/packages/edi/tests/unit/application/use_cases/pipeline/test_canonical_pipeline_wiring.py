@@ -129,8 +129,7 @@ def _sample_canonical_204(shipment_id: str = "20415391") -> JsonDict:
             }
         ],
         "totals": {
-            "weight": 41405.0,
-            "weight_type": "Gross Weight",
+            "weight": {"value": 41405.0, "unit": "Pounds", "type": "Gross Weight"},
             "lading_quantity": 2221,
         },
     }
