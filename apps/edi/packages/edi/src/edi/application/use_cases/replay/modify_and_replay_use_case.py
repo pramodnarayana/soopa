@@ -441,7 +441,7 @@ class ModifyAndReplayUseCase:
                     standard=mapped.standard.value,
                     transaction_type=updated_txn_type,
                     business_metadata=_merge_sanitized_metadata(orig.business_metadata, extracted),
-                    payload=parsed_dict,
+                    payload=mapped.payload,
                 )
             cloned_rows.append(cloned)
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 from seedwork.domain.exceptions import Result
@@ -10,28 +9,32 @@ from seedwork.domain.types import JsonDict
 
 from edi.domain.canonical.envelope import (
     DateEvent,
+    EquipmentRef,
     Note,
     Party,
     Reference,
     VolumeQuantity,
     WeightQuantity,
-    json_number,
     opt_float,
     opt_int,
     opt_str,
+    parse_canonical_envelope,
     parse_dict_list,
     parse_optional_dict,
     parse_optional_str_list,
+    parse_volume_field,
+    parse_weight_field,
+    put_list,
+    put_number,
+    put_str,
     req_str,
 )
 from edi.domain.canonical.outcome import CanonicalMappingError
-from edi.domain.canonical.x12_codes import WEIGHT_UNITS
 from edi.domain.constants import CANONICAL_SCHEMA_VERSION
 from edi.domain.transaction.enums import EdiStandard
 
 __all__ = [
     "CommodityLine204",
-    "Equipment204",
     "HandlingUnit204",
     "InterlineCarrier204",
     "LoadTender204",
@@ -45,52 +48,16 @@ __all__ = [
 _DOC_TYPE = "load_tender"
 
 
-def _parse_weight_field(
-    raw: JsonDict,
-    key: str,
-    *,
-    field_path: str,
-) -> Result[WeightQuantity | None, CanonicalMappingError]:
-    return parse_optional_dict(
-        raw,
-        key,
-        parser=lambda w_dict: WeightQuantity.from_dict(
-            w_dict, document_type=_DOC_TYPE, field_path=field_path
-        ),
-        document_type=_DOC_TYPE,
-        field_path=field_path,
-    )
-
-
-def _parse_volume_field(
-    raw: JsonDict,
-    *,
-    field_path: str,
-) -> Result[VolumeQuantity | None, CanonicalMappingError]:
-    return parse_optional_dict(
-        raw,
-        "volume",
-        parser=lambda v_dict: VolumeQuantity.from_dict(
-            v_dict, document_type=_DOC_TYPE, field_path=field_path
-        ),
-        document_type=_DOC_TYPE,
-        field_path=field_path,
-    )
-
-
 def _put_number(out: JsonDict, key: str, value: float | None) -> None:
-    if value is not None:
-        out[key] = json_number(value)
+    put_number(out, key, value)
 
 
 def _put_str(out: JsonDict, key: str, value: str | None) -> None:
-    if value is not None:
-        out[key] = value
+    put_str(out, key, value)
 
 
 def _put_list(out: JsonDict, key: str, items: list[JsonDict]) -> None:
-    if items:
-        out[key] = list(items)
+    put_list(out, key, items)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -143,7 +110,9 @@ class PalletInfo204:
                     document_type=_DOC_TYPE,
                 )
             )
-        weight_res = _parse_weight_field(raw, "weight", field_path=f"{field_path}.weight")
+        weight_res = parse_weight_field(
+            raw, "weight", document_type=_DOC_TYPE, field_path=f"{field_path}.weight"
+        )
         if weight_res.is_err:
             return Result.fail(weight_res.unwrap_err())
         return Result.ok(
@@ -185,10 +154,14 @@ class HandlingUnit204:
     def from_dict(
         cls, raw: JsonDict, *, field_path: str
     ) -> Result[HandlingUnit204, CanonicalMappingError]:
-        unit_w_res = _parse_weight_field(raw, "unit_weight", field_path=f"{field_path}.unit_weight")
+        unit_w_res = parse_weight_field(
+            raw, "unit_weight", document_type=_DOC_TYPE, field_path=f"{field_path}.unit_weight"
+        )
         if unit_w_res.is_err:
             return Result.fail(unit_w_res.unwrap_err())
-        weight_res = _parse_weight_field(raw, "weight", field_path=f"{field_path}.weight")
+        weight_res = parse_weight_field(
+            raw, "weight", document_type=_DOC_TYPE, field_path=f"{field_path}.weight"
+        )
         if weight_res.is_err:
             return Result.fail(weight_res.unwrap_err())
         pids_res = parse_dict_list(
@@ -251,10 +224,14 @@ class CommodityLine204:
     def from_dict(
         cls, raw: JsonDict, *, field_path: str
     ) -> Result[CommodityLine204, CanonicalMappingError]:
-        weight_res = _parse_weight_field(raw, "weight", field_path=f"{field_path}.weight")
+        weight_res = parse_weight_field(
+            raw, "weight", document_type=_DOC_TYPE, field_path=f"{field_path}.weight"
+        )
         if weight_res.is_err:
             return Result.fail(weight_res.unwrap_err())
-        vol_res = _parse_volume_field(raw, field_path=f"{field_path}.volume")
+        vol_res = parse_volume_field(
+            raw, document_type=_DOC_TYPE, field_path=f"{field_path}.volume"
+        )
         if vol_res.is_err:
             return Result.fail(vol_res.unwrap_err())
 
@@ -319,10 +296,14 @@ class Order204:
     def from_dict(
         cls, raw: JsonDict, *, field_path: str
     ) -> Result[Order204, CanonicalMappingError]:
-        weight_res = _parse_weight_field(raw, "weight", field_path=f"{field_path}.weight")
+        weight_res = parse_weight_field(
+            raw, "weight", document_type=_DOC_TYPE, field_path=f"{field_path}.weight"
+        )
         if weight_res.is_err:
             return Result.fail(weight_res.unwrap_err())
-        vol_res = _parse_volume_field(raw, field_path=f"{field_path}.volume")
+        vol_res = parse_volume_field(
+            raw, document_type=_DOC_TYPE, field_path=f"{field_path}.volume"
+        )
         if vol_res.is_err:
             return Result.fail(vol_res.unwrap_err())
         dates_res = parse_dict_list(
@@ -371,66 +352,6 @@ class Order204:
                 dates=dates_res.unwrap(),
                 handling_units=hu_res.unwrap(),
                 commodities=comms_res.unwrap(),
-            )
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class Equipment204:
-    """Trailer or container equipment details and seals."""
-
-    initial: str | None = None
-    number: str
-    equipment_type: str | None = None
-    owner_scac: str | None = None
-    length: float | None = None
-    weight: WeightQuantity | None = None
-    volume: VolumeQuantity | None = None
-    seal_numbers: tuple[str, ...] = ()
-
-    def to_dict(self) -> JsonDict:
-        out: JsonDict = {}
-        _put_str(out, "initial", self.initial)
-        out["number"] = self.number
-        _put_str(out, "equipment_type", self.equipment_type)
-        _put_str(out, "owner_scac", self.owner_scac)
-        _put_number(out, "length", self.length)
-        if self.weight is not None:
-            out["weight"] = self.weight.to_dict()
-        if self.volume is not None:
-            out["volume"] = self.volume.to_dict()
-        if self.seal_numbers:
-            out["seal_numbers"] = list(self.seal_numbers)
-        return out
-
-    @classmethod
-    def from_dict(
-        cls, raw: JsonDict, *, field_path: str
-    ) -> Result[Equipment204, CanonicalMappingError]:
-        num_res = req_str(raw, "number", document_type=_DOC_TYPE, field_path=f"{field_path}.number")
-        if num_res.is_err:
-            return Result.fail(num_res.unwrap_err())
-        weight_res = _parse_weight_field(raw, "weight", field_path=f"{field_path}.weight")
-        if weight_res.is_err:
-            return Result.fail(weight_res.unwrap_err())
-        vol_res = _parse_volume_field(raw, field_path=f"{field_path}.volume")
-        if vol_res.is_err:
-            return Result.fail(vol_res.unwrap_err())
-        seals_res = parse_optional_str_list(
-            raw, "seal_numbers", document_type=_DOC_TYPE, field_path=f"{field_path}.seal_numbers"
-        )
-        if seals_res.is_err:
-            return Result.fail(seals_res.unwrap_err())
-        return Result.ok(
-            cls(
-                initial=opt_str(raw, "initial"),
-                number=num_res.unwrap(),
-                equipment_type=opt_str(raw, "equipment_type"),
-                owner_scac=opt_str(raw, "owner_scac"),
-                length=opt_float(raw, "length"),
-                weight=weight_res.value,
-                volume=vol_res.value,
-                seal_numbers=seals_res.unwrap(),
             )
         )
 
@@ -500,7 +421,7 @@ class Stop204:
     orders: tuple[Order204, ...] = ()
     handling_units: tuple[HandlingUnit204, ...] = ()
     commodities: tuple[CommodityLine204, ...] = ()
-    equipment: tuple[Equipment204, ...] = ()
+    equipment: tuple[EquipmentRef, ...] = ()
 
     def to_dict(self) -> JsonDict:
         out: JsonDict = {
@@ -567,10 +488,14 @@ class Stop204:
         ],
         CanonicalMappingError,
     ]:
-        weight_res = _parse_weight_field(raw, "weight", field_path=f"{field_path}.weight")
+        weight_res = parse_weight_field(
+            raw, "weight", document_type=_DOC_TYPE, field_path=f"{field_path}.weight"
+        )
         if weight_res.is_err:
             return Result.fail(weight_res.unwrap_err())
-        vol_res = _parse_volume_field(raw, field_path=f"{field_path}.volume")
+        vol_res = parse_volume_field(
+            raw, document_type=_DOC_TYPE, field_path=f"{field_path}.volume"
+        )
         if vol_res.is_err:
             return Result.fail(vol_res.unwrap_err())
         pallets_res = parse_optional_dict(
@@ -648,7 +573,7 @@ class Stop204:
             tuple[Order204, ...],
             tuple[HandlingUnit204, ...],
             tuple[CommodityLine204, ...],
-            tuple[Equipment204, ...],
+            tuple[EquipmentRef, ...],
         ],
         CanonicalMappingError,
     ]:
@@ -690,8 +615,8 @@ class Stop204:
             "equipment",
             document_type=_DOC_TYPE,
             field_prefix=field_path,
-            parser=lambda item, e_idx: Equipment204.from_dict(
-                item, field_path=f"{field_path}.equipment[{e_idx}]"
+            parser=lambda item, e_idx: EquipmentRef.from_dict(
+                item, document_type=_DOC_TYPE, field_path=f"{field_path}.equipment[{e_idx}]"
             ),
         )
         if equip_res.is_err:
@@ -765,40 +690,19 @@ class LoadTenderTotals204:
 
     @classmethod
     def from_dict(cls, raw: JsonDict) -> Result[LoadTenderTotals204, CanonicalMappingError]:
-        raw_weight = raw.get("weight")
-        weight: WeightQuantity | None = None
-        if isinstance(raw_weight, dict):
-            w_res = _parse_weight_field(raw, "weight", field_path="totals.weight")
-            if w_res.is_err:
-                return Result.fail(w_res.unwrap_err())
-            weight = w_res.value
-        elif (
-            isinstance(raw_weight, (int, float))
-            and not isinstance(raw_weight, bool)
-            and math.isfinite(float(raw_weight))
-        ):
-            unit_raw = opt_str(raw, "weight_unit") or "Pounds"
-            unit = WEIGHT_UNITS.to_label(WEIGHT_UNITS.to_code(unit_raw))
-            weight = WeightQuantity(
-                value=float(raw_weight),
-                unit=unit,
-                type=opt_str(raw, "weight_type"),
-            )
-        elif raw_weight is not None:
-            return Result.fail(
-                CanonicalMappingError.invalid_schema(
-                    message="Expected object for 'totals.weight'.",
-                    details={"field_path": "totals.weight", "document_type": _DOC_TYPE},
-                )
-            )
+        w_res = parse_weight_field(
+            raw, "weight", document_type=_DOC_TYPE, field_path="totals.weight"
+        )
+        if w_res.is_err:
+            return Result.fail(w_res.unwrap_err())
 
-        vol_res = _parse_volume_field(raw, field_path="totals.volume")
+        vol_res = parse_volume_field(raw, document_type=_DOC_TYPE, field_path="totals.volume")
         if vol_res.is_err:
             return Result.fail(vol_res.unwrap_err())
 
         return Result.ok(
             cls(
-                weight=weight,
+                weight=w_res.value,
                 lading_quantity=opt_int(raw, "lading_quantity"),
                 charge=opt_str(raw, "charge"),
                 freight_rate=opt_str(raw, "freight_rate"),
@@ -834,7 +738,7 @@ class LoadTender204:
     notes: tuple[Note, ...] = ()
     handling_instructions: tuple[str, ...] = ()
     parties: tuple[Party, ...] = ()
-    equipment: tuple[Equipment204, ...] = ()
+    equipment: tuple[EquipmentRef, ...] = ()
     interline_carriers: tuple[InterlineCarrier204, ...] = ()
     stops: tuple[Stop204, ...] = ()
     commodities: tuple[CommodityLine204, ...] = ()
@@ -843,10 +747,13 @@ class LoadTender204:
 
     def extract_search_metadata(self) -> JsonDict:
         """Return indexed GIN business_metadata matching X12_204_MAPPING."""
-        return {
+        meta: JsonDict = {
             "load_number": self.shipment_id,
             "business_reference": self.shipment_id,
         }
+        if self.carrier_scac is not None:
+            meta["carrier_scac"] = self.carrier_scac
+        return meta
 
     def to_dict(self) -> JsonDict:
         out: JsonDict = {
@@ -889,45 +796,14 @@ class LoadTender204:
 
     @classmethod
     def _validate_envelope_header(cls, raw: JsonDict) -> Result[str, CanonicalMappingError]:
-        doc_type = opt_str(raw, "document_type")
-        if doc_type is None or doc_type.lower() != cls.DOCUMENT_TYPE:
-            return Result.fail(
-                CanonicalMappingError.missing_field(
-                    field_path="document_type",
-                    document_type=cls.DOCUMENT_TYPE,
-                )
-            )
-        if "schema_version" in raw and raw["schema_version"] is not None:
-            schema_ver = opt_str(raw, "schema_version")
-            if schema_ver != cls.SCHEMA_VERSION:
-                return Result.fail(
-                    CanonicalMappingError.invalid_schema(
-                        message=(
-                            f"Unsupported schema_version '{raw['schema_version']}' for "
-                            f"'{cls.DOCUMENT_TYPE}'; expected '{cls.SCHEMA_VERSION}'."
-                        ),
-                        details={
-                            "field_path": "schema_version",
-                            "document_type": cls.DOCUMENT_TYPE,
-                        },
-                    )
-                )
-        std = opt_str(raw, "standard")
-        if std is not None and std.lower() != cls.STANDARD.value:
-            return Result.fail(
-                CanonicalMappingError.invalid_schema(
-                    message=f"Expected standard '{cls.STANDARD.value}' for '{cls.DOCUMENT_TYPE}', got '{std}'.",
-                    details={"standard": std, "document_type": cls.DOCUMENT_TYPE},
-                )
-            )
-        txn_type = opt_str(raw, "transaction_type") or cls.TRANSACTION_TYPE
-        if txn_type.upper() != cls.TRANSACTION_TYPE:
-            return Result.fail(
-                CanonicalMappingError.invalid_schema(
-                    message=f"Expected transaction_type '{cls.TRANSACTION_TYPE}' for '{cls.DOCUMENT_TYPE}', got '{txn_type}'.",
-                    details={"transaction_type": txn_type, "document_type": cls.DOCUMENT_TYPE},
-                )
-            )
+        env_res = parse_canonical_envelope(
+            raw,
+            expected_document_type=cls.DOCUMENT_TYPE,
+            expected_standard=cls.STANDARD,
+            expected_transaction_type=cls.TRANSACTION_TYPE,
+        )
+        if env_res.is_err:
+            return Result.fail(env_res.unwrap_err())
         return req_str(
             raw, "shipment_id", document_type=cls.DOCUMENT_TYPE, field_path="shipment_id"
         )
@@ -1033,7 +909,7 @@ class LoadTender204:
         cls, raw: JsonDict
     ) -> Result[
         tuple[
-            tuple[Equipment204, ...],
+            tuple[EquipmentRef, ...],
             tuple[InterlineCarrier204, ...],
             tuple[CommodityLine204, ...],
             tuple[HandlingUnit204, ...],
@@ -1045,8 +921,8 @@ class LoadTender204:
             raw,
             "equipment",
             document_type=cls.DOCUMENT_TYPE,
-            parser=lambda item, e_idx: Equipment204.from_dict(
-                item, field_path=f"equipment[{e_idx}]"
+            parser=lambda item, e_idx: EquipmentRef.from_dict(
+                item, document_type=cls.DOCUMENT_TYPE, field_path=f"equipment[{e_idx}]"
             ),
         )
         if equip_res.is_err:

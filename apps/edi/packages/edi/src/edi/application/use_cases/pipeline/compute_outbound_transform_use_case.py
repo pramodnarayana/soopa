@@ -164,6 +164,7 @@ class ComputeOutboundTransformUseCase:
         trace_id: str,
         standard: str,
         transaction_type: str,
+        standard_version: str | None = None,
     ) -> tuple[list[AstNode], BusinessJson, CanonicalMappingError | None]:
         ast_nodes: list[AstNode] = []
         for biz in biz_rows:
@@ -173,7 +174,9 @@ class ComputeOutboundTransformUseCase:
                     code=ErrorCode.INVALID_PAYLOAD,
                     details={"trace_id": trace_id, "doc_index": biz.doc_index},
                 )
-            ast_res = self.canonical_registry.to_bots_ast(biz.payload)
+            ast_res = self.canonical_registry.to_bots_ast(
+                biz.payload, standard_version=standard_version
+            )
             if ast_res.is_err:
                 return [], biz_rows[0], ast_res.unwrap_err()
             ast_dict = ast_res.unwrap()
@@ -286,6 +289,7 @@ class ComputeOutboundTransformUseCase:
                         trace_id=trace_id,
                         standard=standard,
                         transaction_type=command.edi_headers.transaction_type,
+                        standard_version=command.edi_headers.version,
                     )
                 else:
                     ast_nodes = await self._project_business_jsons_from_edi_rows(

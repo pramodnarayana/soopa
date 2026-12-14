@@ -374,7 +374,10 @@ _SAMPLE_CANONICAL_204 = {
             ],
         }
     ],
-    "totals": {"weight": 41405.0, "weight_type": "Gross Weight", "lading_quantity": 2221},
+    "totals": {
+        "weight": {"value": 41405.0, "unit": "Pounds", "type": "Gross Weight"},
+        "lading_quantity": 2221,
+    },
 }
 
 

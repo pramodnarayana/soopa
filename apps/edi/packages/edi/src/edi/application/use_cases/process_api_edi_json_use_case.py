@@ -185,7 +185,7 @@ class ProcessApiEdiJsonUseCase:
             validated_docs.append(val_res.unwrap())
 
         explicit_txn = trim(command.transaction_type)
-        for doc_index, (raw_item, mapped) in enumerate(zip(items, validated_docs, strict=True)):
+        for doc_index, (_raw_item, mapped) in enumerate(zip(items, validated_docs, strict=True)):
             if explicit_txn and explicit_txn.upper() != mapped.transaction_type.upper():
                 return Result.fail(
                     CanonicalMappingError.invalid_schema(
@@ -222,7 +222,7 @@ class ProcessApiEdiJsonUseCase:
                 transaction_type=transaction_type,
                 standard=mapped.standard.value,
                 business_metadata=business_metadata,
-                payload=raw_item,
+                payload=mapped.payload,
                 status=RecordStatus.RECEIVED,
             )
             if doc_index == 0:

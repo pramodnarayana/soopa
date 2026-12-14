@@ -8,7 +8,20 @@ from seedwork.domain.exceptions import Result
 from seedwork.domain.types import JsonDict
 
 from edi.domain.canonical.envelope import opt_str
+from edi.domain.canonical.mappers.edifact_contrl import EdifactContrlMapper
+from edi.domain.canonical.mappers.edifact_desadv import EdifactDesadvMapper
+from edi.domain.canonical.mappers.edifact_iftmin import EdifactIftminMapper
+from edi.domain.canonical.mappers.edifact_iftsta import EdifactIftstaMapper
 from edi.domain.canonical.mappers.x12_204 import X12LoadTender204Mapper
+from edi.domain.canonical.mappers.x12_210 import X12FreightInvoice210Mapper
+from edi.domain.canonical.mappers.x12_214 import X12ShipmentStatus214Mapper
+from edi.domain.canonical.mappers.x12_304 import X12ShippingInstructions304Mapper
+from edi.domain.canonical.mappers.x12_315 import X12OceanStatus315Mapper
+from edi.domain.canonical.mappers.x12_856 import X12AdvanceShipNotice856Mapper
+from edi.domain.canonical.mappers.x12_940 import X12WarehouseOrder940Mapper
+from edi.domain.canonical.mappers.x12_945 import X12WarehouseAdvice945Mapper
+from edi.domain.canonical.mappers.x12_990 import X12LoadTenderResponse990Mapper
+from edi.domain.canonical.mappers.x12_ack import X12Ack997Mapper, X12Ack999Mapper
 from edi.domain.canonical.outcome import (
     CanonicalMapOutcome,
     CanonicalMappedDocument,
@@ -62,7 +75,10 @@ class CanonicalDocumentMapper(Protocol):
     ) -> Result[CanonicalMappedDocument, CanonicalMappingError]: ...
 
     def to_bots_ast(
-        self, business_payload: JsonDict
+        self,
+        business_payload: JsonDict,
+        *,
+        standard_version: str | None = None,
     ) -> Result[JsonDict, CanonicalMappingError]: ...
 
 
@@ -71,7 +87,7 @@ class CanonicalMapperRegistry:
 
     def __init__(self) -> None:
         self._by_txn_key: dict[tuple[EdiStandard, str], CanonicalDocumentMapper] = {}
-        self._by_doc_key: dict[tuple[str, EdiStandard], CanonicalDocumentMapper] = {}
+        self._by_doc_key: dict[tuple[str, EdiStandard], list[CanonicalDocumentMapper]] = {}
         self._doc_types: dict[str, list[CanonicalDocumentMapper]] = {}
 
     def register(self, mapper: CanonicalDocumentMapper) -> None:
@@ -79,10 +95,67 @@ class CanonicalMapperRegistry:
         txn_key = (mapper.standard, mapper.transaction_type.strip().upper())
         doc_key = (mapper.document_type.strip().lower(), mapper.standard)
         self._by_txn_key[txn_key] = mapper
-        self._by_doc_key[doc_key] = mapper
+        doc_std_list = self._by_doc_key.setdefault(doc_key, [])
+        if mapper not in doc_std_list:
+            doc_std_list.append(mapper)
         existing = self._doc_types.setdefault(mapper.document_type.strip().lower(), [])
         if mapper not in existing:
             existing.append(mapper)
+
+    def _resolve_with_explicit_standard(
+        self,
+        std_str: str,
+        doc_type: str,
+        normalized_doc: str,
+        txn_str: str | None,
+    ) -> Result[CanonicalDocumentMapper, CanonicalMappingError]:
+        std = _normalize_standard(std_str)
+        if std is None:
+            return Result.fail(
+                CanonicalMappingError.invalid_schema(
+                    message=f"Unsupported canonical standard '{std_str}'.",
+                    details={"standard": std_str, "document_type": doc_type},
+                )
+            )
+        if txn_str is not None:
+            by_txn = self._by_txn_key.get((std, txn_str.upper()))
+            if by_txn is None or by_txn.document_type != normalized_doc:
+                return Result.fail(
+                    CanonicalMappingError.invalid_schema(
+                        message=(
+                            f"Canonical document_type '{doc_type}' does not match "
+                            f"standard '{std.value}' transaction_type '{txn_str}'."
+                        ),
+                        details={
+                            "document_type": doc_type,
+                            "standard": std.value,
+                            "transaction_type": txn_str,
+                        },
+                    )
+                )
+            return Result.ok(by_txn)
+        by_doc_list = self._by_doc_key.get((normalized_doc, std), [])
+        if len(by_doc_list) == 1:
+            return Result.ok(by_doc_list[0])
+        if len(by_doc_list) > 1:
+            return Result.fail(
+                CanonicalMappingError.invalid_schema(
+                    message=(
+                        f"Canonical document_type '{doc_type}' maps to multiple "
+                        f"transaction types in '{std.value}'; 'transaction_type' is required."
+                    ),
+                    details={"document_type": doc_type, "standard": std.value},
+                )
+            )
+        return Result.fail(
+            CanonicalMappingError.invalid_schema(
+                message=(
+                    f"No canonical schema registered for document_type '{doc_type}' "
+                    f"and standard '{std.value}'."
+                ),
+                details={"document_type": doc_type, "standard": std.value},
+            )
+        )
 
     def _resolve_mapper_for_business_json(
         self, business_payload: JsonDict
@@ -96,48 +169,11 @@ class CanonicalMapperRegistry:
                 )
             )
         normalized_doc = doc_type.lower()
-
         std_str = opt_str(business_payload, "standard")
         txn_str = opt_str(business_payload, "transaction_type")
 
         if std_str is not None:
-            std = _normalize_standard(std_str)
-            if std is None:
-                return Result.fail(
-                    CanonicalMappingError.invalid_schema(
-                        message=f"Unsupported canonical standard '{std_str}'.",
-                        details={"standard": std_str, "document_type": doc_type},
-                    )
-                )
-            if txn_str is not None:
-                by_txn = self._by_txn_key.get((std, txn_str.upper()))
-                if by_txn is None or by_txn.document_type != normalized_doc:
-                    return Result.fail(
-                        CanonicalMappingError.invalid_schema(
-                            message=(
-                                f"Canonical document_type '{doc_type}' does not match "
-                                f"standard '{std.value}' transaction_type '{txn_str}'."
-                            ),
-                            details={
-                                "document_type": doc_type,
-                                "standard": std.value,
-                                "transaction_type": txn_str,
-                            },
-                        )
-                    )
-                return Result.ok(by_txn)
-            by_doc = self._by_doc_key.get((normalized_doc, std))
-            if by_doc is not None:
-                return Result.ok(by_doc)
-            return Result.fail(
-                CanonicalMappingError.invalid_schema(
-                    message=(
-                        f"No canonical schema registered for document_type '{doc_type}' "
-                        f"and standard '{std.value}'."
-                    ),
-                    details={"document_type": doc_type, "standard": std.value},
-                )
-            )
+            return self._resolve_with_explicit_standard(std_str, doc_type, normalized_doc, txn_str)
 
         candidates = self._doc_types.get(normalized_doc, [])
         if len(candidates) == 1:
@@ -199,12 +235,17 @@ class CanonicalMapperRegistry:
             return Result.fail(mapper_res.unwrap_err())
         return mapper_res.unwrap().validate_payload(business_payload)
 
-    def to_bots_ast(self, business_payload: JsonDict) -> Result[JsonDict, CanonicalMappingError]:
+    def to_bots_ast(
+        self,
+        business_payload: JsonDict,
+        *,
+        standard_version: str | None = None,
+    ) -> Result[JsonDict, CanonicalMappingError]:
         """Convert a Canonical Business JSON payload back into lossless Bots AST."""
         mapper_res = self._resolve_mapper_for_business_json(business_payload)
         if mapper_res.is_err:
             return Result.fail(mapper_res.unwrap_err())
-        return mapper_res.unwrap().to_bots_ast(business_payload)
+        return mapper_res.unwrap().to_bots_ast(business_payload, standard_version=standard_version)
 
     def resolve_transaction_type(self, business_payload: JsonDict) -> str | None:
         """Deterministically resolve the protocol transaction_type for a Business JSON payload."""
@@ -218,4 +259,18 @@ def build_default_canonical_registry() -> CanonicalMapperRegistry:
     """Build the default canonical mapper registry with active transaction mappers."""
     registry = CanonicalMapperRegistry()
     registry.register(X12LoadTender204Mapper())
+    registry.register(X12LoadTenderResponse990Mapper())
+    registry.register(X12ShipmentStatus214Mapper())
+    registry.register(EdifactIftstaMapper())
+    registry.register(X12FreightInvoice210Mapper())
+    registry.register(X12Ack997Mapper())
+    registry.register(X12Ack999Mapper())
+    registry.register(EdifactContrlMapper())
+    registry.register(X12AdvanceShipNotice856Mapper())
+    registry.register(EdifactDesadvMapper())
+    registry.register(X12WarehouseOrder940Mapper())
+    registry.register(X12WarehouseAdvice945Mapper())
+    registry.register(X12ShippingInstructions304Mapper())
+    registry.register(X12OceanStatus315Mapper())
+    registry.register(EdifactIftminMapper())
     return registry

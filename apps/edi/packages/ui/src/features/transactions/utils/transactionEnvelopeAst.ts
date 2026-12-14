@@ -5,6 +5,8 @@ const X12_FUNCTIONAL_CODE_BY_TX: Readonly<Record<string, string>> = {
   '204': 'SM',
   '210': 'IM',
   '214': 'QM',
+  '304': 'SO',
+  '315': 'QO',
   '810': 'IN',
   '850': 'PO',
   '855': 'PR',

@@ -37,18 +37,26 @@ class EdiStandard(StrEnum):
 
 
 class EdiTransactionType(StrEnum):
-    """Well-known X12 transaction set identifiers plus the generic envelope type."""
+    """Well-known X12 & EDIFACT transaction/message type identifiers plus envelope."""
 
     ENVELOPE = "envelope"
     X12_204 = "204"
     X12_210 = "210"
     X12_214 = "214"
+    X12_304 = "304"
+    X12_315 = "315"
     X12_810 = "810"
     X12_850 = "850"
+    X12_856 = "856"
+    X12_940 = "940"
+    X12_945 = "945"
     X12_990 = "990"
     X12_997 = "997"
     X12_999 = "999"
     CONTRL = "CONTRL"
+    DESADV = "DESADV"
+    IFTMIN = "IFTMIN"
+    IFTSTA = "IFTSTA"
 
 
 class PipelineEventType(StrEnum):

@@ -3,6 +3,8 @@ export const EDI_DOC_TYPE_LABELS: Readonly<Record<string, string>> = {
   '204': 'Load Tender',
   '210': 'Freight Invoice',
   '214': 'Shipment Status',
+  '304': 'Shipping Instructions',
+  '315': 'Ocean Shipment Status',
   '810': 'Invoice',
   '850': 'Purchase Order',
   '855': 'PO Acknowledgment',
@@ -17,4 +19,6 @@ export const EDI_DOC_TYPE_LABELS: Readonly<Record<string, string>> = {
   INVOIC: 'EDIFACT Invoice',
   DESADV: 'EDIFACT Despatch Advice',
   CONTRL: 'EDIFACT Control Acknowledgment',
+  IFTSTA: 'EDIFACT Shipment Status',
+  IFTMIN: 'EDIFACT Shipping Instructions',
 };

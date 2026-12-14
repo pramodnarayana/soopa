@@ -245,6 +245,7 @@ def test_x12_204_forward_mapping_projects_pure_business_vocabulary() -> None:
     assert outcome.search_metadata == {
         "load_number": "20415391",
         "business_reference": "20415391",
+        "carrier_scac": "TYLV",
     }
 
     payload = outcome.payload
@@ -271,7 +272,7 @@ def test_x12_204_forward_mapping_projects_pure_business_vocabulary() -> None:
     assert _collect_all_keys(payload).isdisjoint(_FORBIDDEN_EDI_KEYS)
 
 
-def test_x12_204_maps_oid_orders_lad_handling_units_and_nested_commodities() -> None:
+def test_x12_204_projects_stop_orders_with_handling_units() -> None:
     registry = build_default_canonical_registry()
     mapped_res = registry.map_to_business_json(
         EdiStandard.X12,
@@ -330,7 +331,7 @@ def test_x12_204_maps_oid_orders_lad_handling_units_and_nested_commodities() -> 
     assert rebuilt["loop_S5"][0]["LAD"][0]["LAD08"] == "SKU-001"
 
 
-def test_x12_204_v3040_maps_lx_commodities_and_handling_units_bidirectionally() -> None:
+def test_x12_204_v3040_maps_lx_items_bidirectionally() -> None:
     registry = build_default_canonical_registry()
     ast_3040: JsonDict = {
         "B2": {"B202": "SCAC", "B204": "LOAD-3040", "B206": "PP"},
@@ -364,6 +365,15 @@ def test_x12_204_v3040_maps_lx_commodities_and_handling_units_bidirectionally() 
     assert rebuilt["loop_LX"][0]["L5"][0]["L502"] == "AUTO PARTS"
     assert rebuilt["loop_LX"][0]["L5"][0]["L505"] == "CRT"
     assert rebuilt["loop_LX"][0]["LAD"][0]["LAD13"] == "WOOD CRATES"
+
+
+def test_x12_204_rejects_unknown_stop_type() -> None:
+    registry = build_default_canonical_registry()
+    payload = _sample_canonical_204_dict()
+    payload["stops"] = [{"sequence": 1, "stop_type": "Teleportation"}]
+    res = registry.to_bots_ast(payload)
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
 
 
 def test_x12_204_round_trips_004010_canonical_ast_fields() -> None:
@@ -440,12 +450,17 @@ def test_to_bots_ast_translates_hand_crafted_canonical_204() -> None:
     ]
 
 
-def test_format_detector_handles_single_and_batch_outbound_payloads() -> None:
+def test_format_detector_handles_single_outbound_payload() -> None:
     biz = _sample_canonical_204_dict()
     ast = _sample_bots_204_ast()
 
     assert detect_outbound_payload_format(biz).unwrap() == OutboundPayloadFormat.BUSINESS_JSON
     assert detect_outbound_payload_format(ast).unwrap() == OutboundPayloadFormat.EDI_JSON
+
+
+def test_format_detector_handles_batch_outbound_payloads() -> None:
+    biz = _sample_canonical_204_dict()
+
     assert (
         detect_outbound_payload_format([biz, biz]).unwrap() == OutboundPayloadFormat.BUSINESS_JSON
     )
@@ -470,7 +485,11 @@ def test_format_detector_rejects_conflicting_explicit_format() -> None:
 def test_metadata_extractor_extracts_from_business_json() -> None:
     extractor = MetadataExtractorService()
     meta = extractor.extract_from_business_json(_sample_canonical_204_dict())
-    assert meta == {"load_number": "30773883", "business_reference": "30773883"}
+    assert meta == {
+        "load_number": "30773883",
+        "business_reference": "30773883",
+        "carrier_scac": "TOHL",
+    }
 
 
 def test_metadata_extractor_extracts_ack_control_references() -> None:
@@ -492,7 +511,7 @@ def test_transaction_type_resolver_resolves_canonical_doc_without_explicit_txn_t
     assert resolved == "204"
 
 
-def test_business_json_aggregate_clones_and_emits_source_format_event() -> None:
+def test_business_json_aggregate_clone_emits_source_format_event() -> None:
     original = BusinessJson(
         id="edi_biz_json_01",
         tenant_id="ten_01",
@@ -655,3 +674,71 @@ def test_business_json_clone_with_modified_payload_rejects_inbound() -> None:
     )
     assert res.is_err
     assert res.unwrap_err().code == EdiErrorCode.INVALID_PAYLOAD
+
+
+def test_to_bots_ast_uses_explicit_standard_version_fallback_when_omitted_in_payload() -> None:
+    registry = build_default_canonical_registry()
+    payload = _sample_canonical_204_dict()
+    assert "standard_version" not in payload
+
+    res = registry.to_bots_ast(payload, standard_version="003040")
+    assert res.is_ok
+    ast = res.unwrap()
+    assert "N9" in ast
+    assert "K1" in ast
+
+
+def test_to_bots_ast_rejects_unsupported_standard_version() -> None:
+    registry = build_default_canonical_registry()
+    payload = _sample_canonical_204_dict()
+
+    res = registry.to_bots_ast(payload, standard_version="009999")
+    assert res.is_err
+    err = res.unwrap_err()
+    assert err.code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
+    assert err.details["field_path"] == "standard_version"
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("standard", ""),
+        ("transaction_type", ""),
+        ("standard_version", ""),
+    ],
+)
+def test_canonical_envelope_rejects_empty_metadata_strings(
+    field_name: str,
+    bad_value: str,
+) -> None:
+    registry = build_default_canonical_registry()
+    payload = _sample_canonical_204_dict()
+    payload[field_name] = bad_value
+
+    res = registry.validate_business_json(payload)
+    assert res.is_err
+    assert res.unwrap_err().code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
+
+
+def test_totals_weight_rejects_missing_unit() -> None:
+    registry = build_default_canonical_registry()
+    payload = _sample_canonical_204_dict()
+    payload["totals"] = {"weight": {"value": 12000}}
+
+    res = registry.validate_business_json(payload)
+    assert res.is_err
+    err = res.unwrap_err()
+    assert err.code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
+    assert err.details["field_path"] == "totals.weight.unit"
+
+
+def test_totals_weight_rejects_legacy_scalar_number() -> None:
+    registry = build_default_canonical_registry()
+    payload = _sample_canonical_204_dict()
+    payload["totals"] = {"weight": 12000}
+
+    res = registry.validate_business_json(payload)
+    assert res.is_err
+    err = res.unwrap_err()
+    assert err.code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
+    assert err.details["field_path"] == "totals.weight"
