@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from seedwork.domain.exceptions import Result
-from seedwork.domain.types import JsonDict, JsonValue
+from seedwork.domain.types import JsonDict
 
 from edi.domain.canonical.envelope import (
     CANONICAL_SCHEMA_VERSION,
@@ -316,7 +316,7 @@ class LoadTenderResponse990:
     notes: tuple[Note, ...] = ()
     stop_responses: tuple[StopResponse990, ...] = ()
 
-    def extract_search_metadata(self) -> dict[str, JsonValue]:
+    def extract_search_metadata(self) -> JsonDict:
         """Extract canonical search metadata fields aligned with X12_990_MAPPING."""
         return {
             "load_number": self.shipment_id,

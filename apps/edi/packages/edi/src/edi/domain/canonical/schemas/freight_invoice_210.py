@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from seedwork.domain.exceptions import Result
-from seedwork.domain.types import JsonDict, JsonValue
+from seedwork.domain.types import JsonDict
 
 from edi.domain.canonical.envelope import (
     CANONICAL_SCHEMA_VERSION,
@@ -366,9 +366,9 @@ class FreightInvoice210:
     line_items: tuple[FreightLineItem210, ...] = ()
     totals: InvoiceTotals210 | None = None
 
-    def extract_search_metadata(self) -> dict[str, JsonValue]:
+    def extract_search_metadata(self) -> JsonDict:
         """Extract canonical search metadata fields aligned with X12_210_MAPPING."""
-        meta: dict[str, JsonValue] = {
+        meta: JsonDict = {
             "invoice_number": self.invoice_number,
             "business_reference": self.invoice_number,
         }

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from seedwork.domain.exceptions import Result
-from seedwork.domain.types import JsonDict, JsonValue
+from seedwork.domain.types import JsonDict
 
 from edi.domain.canonical.envelope import (
     CANONICAL_SCHEMA_VERSION,
@@ -161,9 +161,9 @@ class OceanShipmentStatus315:
     ports: tuple[OceanPortCall, ...] = ()
     status_events: tuple[str, ...] = ()
 
-    def extract_search_metadata(self) -> dict[str, JsonValue]:
+    def extract_search_metadata(self) -> JsonDict:
         """Extract canonical search metadata fields for X12 315."""
-        meta: dict[str, JsonValue] = {}
+        meta: JsonDict = {}
         ref = next(
             (r.value for r in self.references if r.type in {"Bill of Lading", "Booking Number"}),
             None,

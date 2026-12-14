@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from seedwork.domain.exceptions import Result
-from seedwork.domain.types import JsonDict, JsonValue
+from seedwork.domain.types import JsonDict
 
 from edi.domain.canonical.edifact_codes import EDIFACT_CONTROL_ACK_CODES
 from edi.domain.canonical.envelope import (
@@ -315,9 +315,9 @@ class FunctionalAck:
     interchange_receiver_id: str | None = None
     transactions: tuple[AckTransactionResponse, ...] = ()
 
-    def extract_search_metadata(self) -> dict[str, JsonValue]:
+    def extract_search_metadata(self) -> JsonDict:
         """Extract canonical search metadata fields aligned with 997/999/CONTRL extractors."""
-        meta: dict[str, JsonValue] = {"ack_status": self.ack_status}
+        meta: JsonDict = {"ack_status": self.ack_status}
         if self.standard == EdiStandard.EDIFACT.value:
             ctrl = self.interchange_control_number or self.group_control_number
             if ctrl:
