@@ -7,7 +7,7 @@ from secret_store.ports.secret_store_port import (
     normalize_prefixed_category_ref,
 )
 
-from edi.bootstrap.container import create_edi_data_plane_uow
+from edi.bootstrap.container import Container, create_edi_data_plane_uow
 from tests.test_settings import get_test_settings
 
 load_dotenv()
@@ -20,26 +20,27 @@ import pytest_asyncio
 from database.provider import get_async_engine
 from database.testing import get_test_shard_url_async
 from dependency_injector import providers
-from fastapi import Depends, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from httpx import ASGITransport, AsyncClient
 from identity.domain.authorization import Capability
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
+from identity.testing.authz_fakes import StandaloneIdentityAuthzFallback
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from unified_api.adapters.inbound.http.dependencies.edi.auth import (
+
+from edi.adapters.inbound.http.dependencies.auth import (
     get_current_tenant_id,
     get_current_user_profile,
     get_platform_user_profile,
     require_platform_admin,
 )
-from unified_api.adapters.inbound.http.dependencies.edi.database import (
+from edi.adapters.inbound.http.dependencies.database import (
     get_data_plane_uow,
     get_global_session,
     get_tenant_session,
 )
-from unified_api.adapters.inbound.http.dependencies.edi.services import get_secret_store
-
-from edi.module import create_edi_app
+from edi.adapters.inbound.http.dependencies.services import get_secret_store
+from edi.module import EdiApiModule
 from edi.testing.fakes.pipeline_fakes import InMemoryStorageAdapter
 
 
@@ -221,11 +222,22 @@ _ALL_EDI_CAPABILITIES: frozenset[str] = frozenset(
 )
 
 
+def _build_edi_test_app() -> tuple[FastAPI, Container]:
+    app = FastAPI()
+    EdiApiModule().register_routes(app)
+    test_settings = get_test_settings()
+    container = Container()
+    container.config.from_pydantic(test_settings)
+    app.state.edi_container = container
+    app.state.authz_fallback_strategy = StandaloneIdentityAuthzFallback()
+    return app, container
+
+
 @pytest_asyncio.fixture(scope="function")
 async def client(
     override_get_global_session, override_get_tenant_session, override_get_secret_store
 ):
-    app = create_edi_app(settings=get_test_settings())
+    app, container = _build_edi_test_app()
 
     tenant_identity = IdentityContext(
         subject="test-user",
@@ -247,8 +259,8 @@ async def client(
         return await call_next(request)
 
     app.state.db_router = None
-    app.state.tenant_resolver = None
-    app.container.vault_port.override(providers.Object(override_get_secret_store))
+    app.state.edi_tenant_resolver = None
+    container.vault_port.override(providers.Object(override_get_secret_store))
 
     old_overrides = dict(app.dependency_overrides)
     app.dependency_overrides[get_global_session] = override_get_global_session
@@ -294,7 +306,7 @@ async def client(
             finally:
                 await ts_gen.aclose()
 
-    app.container.dp_factory.override(providers.Factory(FakeDpFactory))
+    container.dp_factory.override(providers.Factory(FakeDpFactory))
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
@@ -306,7 +318,7 @@ async def client(
 async def platform_client(
     override_get_global_session, override_get_tenant_session, override_get_secret_store
 ):
-    app = create_edi_app(settings=get_test_settings())
+    app, container = _build_edi_test_app()
 
     platform_identity = IdentityContext(
         subject="admin-user",
@@ -328,8 +340,8 @@ async def platform_client(
         return await call_next(request)
 
     app.state.db_router = None
-    app.state.tenant_resolver = None
-    app.container.vault_port.override(providers.Object(override_get_secret_store))
+    app.state.edi_tenant_resolver = None
+    container.vault_port.override(providers.Object(override_get_secret_store))
 
     old_overrides = dict(app.dependency_overrides)
     app.dependency_overrides[get_global_session] = override_get_global_session

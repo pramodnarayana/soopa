@@ -3,15 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import structlog
-from database.provider import DatabaseProvider
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
+from identity.adapters.inbound.http.guards import resolve_identity, resolve_runtime_and_db
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.routing import Match, Mount, Router
 from starlette.types import ASGIApp, Scope
-
-from unified_api.bootstrap.identity_authz import IdentityAuthzRuntime
 
 logger = structlog.get_logger(__name__)
 
@@ -27,13 +25,8 @@ _TENANT_EXEMPT_PATHS: frozenset[str] = frozenset(
     }
 )
 
-# Route prefixes that are platform-level administrative endpoints without tenant scoping.
-_TENANT_EXEMPT_PREFIXES: tuple[str, ...] = (
-    "/api/v1/as2/",
-    "/api/v1/edi-tools/",
-    "/api/v1/endpoints",
-    "/api/v1/internal/",
-)
+# Route prefixes that are platform-level internal endpoints without tenant scoping.
+_PLATFORM_TENANT_EXEMPT_PREFIXES: tuple[str, ...] = ("/api/v1/internal/",)
 
 
 @dataclass(frozen=True)
@@ -57,10 +50,14 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
         app: ASGIApp,
         public_paths: frozenset[str],
         tenant_exempt_paths: frozenset[str] | None = None,
+        tenant_exempt_prefixes: tuple[str, ...] = (),
     ) -> None:
         super().__init__(app)
         self.public_paths = public_paths
         self.tenant_exempt_paths = tenant_exempt_paths or frozenset()
+        self.tenant_exempt_prefixes = _PLATFORM_TENANT_EXEMPT_PREFIXES + tuple(
+            tenant_exempt_prefixes
+        )
 
     def _extract_route_tenant_params(self, router: ASGIApp, scope: Scope) -> _RouteTenantParams:
         """
@@ -95,15 +92,7 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def _resolve_identity(request: Request) -> IdentityContext | None:
-        scoped_identity = request.scope.get("identity")
-        if isinstance(scoped_identity, IdentityContext):
-            return scoped_identity
-        scope_state = request.scope.get("state")
-        if isinstance(scope_state, dict):
-            state_identity = scope_state.get("identity")
-            if isinstance(state_identity, IdentityContext):
-                return state_identity
-        return None
+        return resolve_identity(request)
 
     @staticmethod
     async def _has_hierarchical_access(
@@ -112,11 +101,7 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
         user_id: str,
         target_tenant_id: str,
     ) -> bool:
-        try:
-            authz_runtime: IdentityAuthzRuntime | None = request.app.state.identity_authz
-            db_provider: DatabaseProvider | None = request.app.state.db_provider
-        except AttributeError:
-            return False
+        authz_runtime, db_provider = resolve_runtime_and_db(request)
         if authz_runtime is None or db_provider is None:
             return False
         async with db_provider.session() as session:
@@ -128,6 +113,7 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         request.state.tenant_id = None
+        request.state.ucp_tenant_id = None
 
         if request.url.path in self.public_paths:
             return await call_next(request)
@@ -175,17 +161,17 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
         if not active_tenant_id and is_platform_admin:
             active_tenant_id = PLATFORM_TENANT_ID
 
-        # Always set it on state so we never throw AttributeError later
-        request.state.tenant_id = active_tenant_id
-
-        # ONLY exempt exact-match or prefix-matched routes that inherently lack a tenant context
         normalized_path = request.url.path.rstrip("/")
         is_exempt = normalized_path in self.tenant_exempt_paths or any(
-            normalized_path.startswith(prefix) for prefix in _TENANT_EXEMPT_PREFIXES
+            normalized_path.startswith(prefix) for prefix in self.tenant_exempt_prefixes
         )
 
+        if is_exempt:
+            logger.debug("tenant_context_exempt_route", path=request.url.path)
+            return await call_next(request)
+
         if not active_tenant_id:
-            if is_exempt or route_params.tenant_slug is not None:
+            if route_params.tenant_slug is not None:
                 return await call_next(request)
             logger.error(
                 "tenant_context_missing_tenant_id",
@@ -197,13 +183,13 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Tenant ID missing from request."},
             )
 
-        # 2. Validate Authorization (direct membership or L1-cached ltree subtree inheritance)
+        # 2. Validate & canonicalize tenant context before mutating request.state.
         canonical_target = str(identity.tenant_mapping.get(active_tenant_id, active_tenant_id))
         has_direct_access = (
             active_tenant_id in identity.authorized_tenants
             or canonical_target in identity.authorized_tenants
         )
-        if not is_platform_admin and not has_direct_access and not is_exempt:
+        if not is_platform_admin and not has_direct_access:
             has_inherited_access = await self._has_hierarchical_access(
                 request=request,
                 user_id=identity.subject,
@@ -222,10 +208,14 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
                     },
                 )
 
+        # Always store canonical UCP tenant ID on state so downstream handlers read one source of truth.
+        request.state.tenant_id = canonical_target
+        request.state.ucp_tenant_id = canonical_target
+
         # 3. Inject Context
         logger.debug(
             "tenant_context_resolved",
-            active_tenant_id=active_tenant_id,
+            active_tenant_id=canonical_target,
         )
 
         return await call_next(request)

@@ -20,7 +20,7 @@ class LaunchableApiModule(Protocol):
 
     @property
     def name(self) -> str:
-        """Canonical bounded-context identifier (e.g. 'ip', 'edi')."""
+        """Canonical bounded-context identifier (e.g. 'billing', 'orders')."""
         ...
 
     def register_routes(self, app: FastAPI) -> None:
@@ -36,4 +36,14 @@ class LaunchableApiModule(Protocol):
         ...
 
 
-__all__ = ["LaunchableApiModule"]
+@runtime_checkable
+class TenantExemptPrefixContributor(Protocol):
+    """Optional API module capability advertising HTTP path prefixes without tenant scoping."""
+
+    @property
+    def tenant_exempt_prefixes(self) -> tuple[str, ...]:
+        """URL path prefixes registered by this module that operate without tenant scoping."""
+        ...
+
+
+__all__ = ["LaunchableApiModule", "TenantExemptPrefixContributor"]

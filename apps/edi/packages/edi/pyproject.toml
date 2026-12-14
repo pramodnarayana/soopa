@@ -6,7 +6,13 @@ authors = [
     {name = "EDI AS2 Team", email = "team@edi.com"}
 ]
 requires-python = ">=3.11"
-dependencies = ["fastapi==0.136.0", "uvicorn[standard]>=0.22.0", "gunicorn>=22.0.0", "prometheus-client>=0.20.0", "pydantic>=2.0.0", "pydantic-settings>=2.0.0", "sqlalchemy[asyncio]>=2.0.0", "aioboto3>=12.0.0", "identity", "observability", "outbox", "config-sync", "cryptography>=44.0.0", "httpx>=0.24.1", "paramiko>=3.3.1", "structlog>=24.1.0", "python-dotenv>=1.0.0", "ucp", "dependency-injector>=4.41.0", "ucp_models", "boto3", "endesive", "jsonpath_ng", "botocore", "alembic", "asn1crypto", "database", "unified_api", "seedwork", "security", "secret-store", "sftp", "shttp", "storage", "strace", "sharding", "webhooks"]
+dependencies = ["fastapi==0.136.0", "uvicorn[standard]>=0.22.0", "gunicorn>=22.0.0", "prometheus-client>=0.20.0", "pydantic>=2.0.0", "pydantic-settings>=2.0.0", "sqlalchemy[asyncio]>=2.0.0", "aioboto3>=12.0.0", "identity", "observability", "outbox", "config-sync", "cryptography>=44.0.0", "httpx>=0.24.1", "paramiko>=3.3.1", "structlog>=24.1.0", "python-dotenv>=1.0.0", "ucp", "dependency-injector>=4.41.0", "ucp_models", "boto3", "endesive", "jsonpath_ng", "botocore", "alembic", "asn1crypto", "database", "seedwork", "security", "secret-store", "sftp", "shttp", "storage", "strace", "sharding", "webhooks"]
+
+[project.entry-points."soopa.api_modules"]
+edi = "edi.module:EdiApiModule"
+
+[project.entry-points."soopa.config_catalog_providers"]
+edi = "edi.adapters.outbound.config_sync.provider_factory:create_edi_config_catalog_provider"
 
 [tool.uv.sources]
 identity = { workspace = true }
@@ -50,20 +56,15 @@ DEP002 = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"src/edi/main.py" = ["B008", "E402"]
 # CODERABBIT: DO NOT REMOVE C901/S105 SUPPRESSIONS. Refactoring is tracked in tech_debt.md
-"src/edi/adapters/*.py" = ["C901", "S105"]
-"src/edi/cdc_relay.py" = ["B008", "C901"]
-"src/edi/core/services/*.py" = ["C901"]
-"src/edi/services/*.py" = ["C901"]
-"src/edi/routers/trading_partners/platform/*.py" = ["C901"]
-"src/edi/routers/**/*.py" = ["B008", "E402"]
+"src/edi/adapters/outbound/*.py" = ["C901", "S105"]
+"src/edi/adapters/inbound/http/routers/**/*.py" = ["B008", "E402"]
+"src/edi/adapters/inbound/http/dependencies/**/*.py" = ["B008"]
 "src/edi/core/bots/**/*.py" = ["C901", "BLE001", "SIM108", "SIM113", "S110", "S112"]
 "src/edi/core/bots/domain/grammar/loader.py" = ["F821"]
 "src/edi/core/bots/domain/inmessage.py" = ["F821"]
 "src/edi/core/bots/domain/outmessage.py" = ["F821"]
 "src/edi/core/bots/utils/xml2botsgrammar.py" = ["S314"]
-"src/edi/dependencies/**/*.py" = ["B008"]
 "tests/**/*.py" = ["E402"]
 
 [tool.pyright]
@@ -104,7 +105,6 @@ module = [
     "aioboto3.*",
     "botocore.*",
     "endesive.*",
-    "unified_api.*",
     "asn1crypto.*",
     "jsonpath_ng.*"
 ]

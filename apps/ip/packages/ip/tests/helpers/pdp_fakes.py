@@ -61,6 +61,9 @@ class StubEntitlements(TenantEntitlementPort):
     async def get_enabled_app_slugs(self, *, tenant_id: str) -> frozenset[str]:
         return self.enabled_by_tenant.get(tenant_id, frozenset())
 
+    async def is_app_enabled(self, *, tenant_id: str, app_slug: str) -> bool:
+        return app_slug in self.enabled_by_tenant.get(tenant_id, frozenset())
+
 
 class StubDbProvider:
     @contextlib.asynccontextmanager
@@ -70,8 +73,8 @@ class StubDbProvider:
 
 @dataclass
 class StubAuthzRuntime(AuthzRuntimePort[object]):
-    directory: StubAuthzDirectory
-    entitlements: StubEntitlements
+    directory: AuthzDirectoryPort
+    entitlements: TenantEntitlementPort
     global_catalog: InMemoryGlobalAuthzCatalog = field(default_factory=InMemoryGlobalAuthzCatalog)
     principal_cache: L1LruPrincipalCache = field(
         default_factory=lambda: L1LruPrincipalCache(max_principals=100, ttl_seconds=60.0)
@@ -241,6 +244,10 @@ class _AllTenantsIpEntitled(TenantEntitlementPort):
     async def get_enabled_app_slugs(self, *, tenant_id: str) -> frozenset[str]:
         _ = tenant_id
         return frozenset({IP_APP_SLUG})
+
+    async def is_app_enabled(self, *, tenant_id: str, app_slug: str) -> bool:
+        _ = tenant_id
+        return app_slug == IP_APP_SLUG
 
 
 def wire_dynamic_pdp_runtime(

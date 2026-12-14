@@ -1,0 +1,69 @@
+from typing import cast
+
+from fastapi import APIRouter, Depends, status
+from identity.adapters.inbound.http.guards import RequireCapability
+from identity.domain.authorization import Capability
+from seedwork.domain.types import JsonValue
+
+from edi.adapters.inbound.http.dependencies.auth import get_current_tenant_id
+from edi.adapters.inbound.http.dependencies.database import get_data_plane_uow
+from edi.adapters.inbound.http.dependencies.headers import get_idempotency_key
+from edi.adapters.inbound.http.dtos.edi_json import (
+    OutboundMessageRequest,
+    OutboundMessageResponse,
+    OutboundMessageStatus,
+)
+from edi.adapters.inbound.http.error_mapper import raise_http_for_edi_error
+from edi.application.use_cases.process_api_edi_json_use_case import (
+    ProcessApiEdiJsonCommand,
+    ProcessApiEdiJsonUseCase,
+)
+from edi.domain.enums import EDI_CONFIG_APP_ID
+from edi.domain.transaction.enums import OutboundPayloadFormat
+from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
+
+router = APIRouter(prefix="/api/v1/edi_json", tags=["EDI JSON"])
+
+_REQUIRE_TRANSACTIONS_WRITE = Depends(
+    RequireCapability(Capability.EDI_TRANSACTIONS_WRITE, app_slug=EDI_CONFIG_APP_ID)
+)
+
+
+@router.post(
+    "",
+    response_model=OutboundMessageResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[_REQUIRE_TRANSACTIONS_WRITE],
+)
+async def submit_outbound_message(
+    request: OutboundMessageRequest,
+    tenant_id: str = Depends(get_current_tenant_id),
+    uow: DataPlaneUnitOfWorkPort = Depends(get_data_plane_uow),
+    idempotency_key: str | None = Depends(get_idempotency_key),
+) -> OutboundMessageResponse:
+    """
+    Submits a JSON payload to be translated and transmitted via AS2.
+
+    Authentication: Single API Token via Bearer Authorization
+      Authorization: Bearer <client_id>_<client_secret>
+    """
+    service = ProcessApiEdiJsonUseCase(uow=uow)
+
+    res = await service.process_api_edi_json(
+        ProcessApiEdiJsonCommand(
+            tenant_id=tenant_id,
+            account_id=request.account_id,
+            payload=cast(JsonValue, request.payload),
+            transaction_type=request.transaction_type,
+            payload_format=(
+                OutboundPayloadFormat(request.payload_format)
+                if request.payload_format is not None
+                else None
+            ),
+            idempotency_key=idempotency_key,
+        )
+    )
+    if res.is_err:
+        raise_http_for_edi_error(res.unwrap_err())
+
+    return OutboundMessageResponse(trace_id=res.unwrap(), status=OutboundMessageStatus.ACCEPTED)

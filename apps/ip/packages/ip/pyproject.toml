@@ -46,6 +46,12 @@ dependencies = [
     "zstandard>=0.22.0",
 ]
 
+[project.entry-points."soopa.api_modules"]
+ip = "ip.module:IpApiModule"
+
+[project.entry-points."soopa.config_catalog_providers"]
+ip = "ip.engine.bootstrap.config_sync_provider:create_ip_config_catalog_provider"
+
 [tool.uv.sources]
 seedwork = { workspace = true }
 database = { workspace = true }

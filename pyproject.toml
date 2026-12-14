@@ -263,11 +263,8 @@ extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header", 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**/*.py" = ["S105", "S106", "S101"]
 # FastAPI dependencies use default arguments
-"apps/edi/packages/edi/src/api/main.py" = ["B008", "E402"]
-"apps/edi/packages/edi/src/api/cdc_relay.py" = ["B008", "C901"]
-"apps/edi/packages/edi/src/api/routers/**/*.py" = ["B008", "C901"]
-"apps/edi/packages/edi/src/edi/routers/**/*.py" = ["B008", "C901"]
-"apps/edi/packages/edi/src/api/dependencies/**/*.py" = ["B008"]
+"apps/edi/packages/edi/src/edi/adapters/inbound/http/routers/**/*.py" = ["B008", "C901"]
+"apps/edi/packages/edi/src/edi/adapters/inbound/http/dependencies/**/*.py" = ["B008"]
 "apps/edi/apps/edi-as2-server/src/as2_server/main.py" = ["B008"]
 "apps/edi/legacy_libs/identity/src/identity/dependencies.py" = ["B008"]
 "core/platform/packages/identity/src/identity/**/*.py" = ["B008"]

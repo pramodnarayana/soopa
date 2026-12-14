@@ -68,6 +68,11 @@ class IpApiModule:
     def name(self) -> str:
         return "ip"
 
+    @property
+    def tenant_exempt_prefixes(self) -> tuple[str, ...]:
+        """IP route prefixes that resolve tenant context without a `{tenant_id}` path segment."""
+        return ("/api/v1/endpoints",)
+
     def register_routes(self, app: FastAPI) -> None:
         """Registers all Integration Platform HTTP routers and attaches IpApiProvider onto `app.state`."""
         app.state.ip_api_provider = self._api_provider_factory()

@@ -3,6 +3,7 @@ from typing import Annotated
 
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, Header, status
+from identity.adapters.inbound.http.guards import RequireCapability
 from identity.domain.authorization import Capability
 from identity.domain.identity_context import IdentityContext
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +17,6 @@ from ucp.bootstrap.container import Container
 from ucp.bootstrap.dependencies import get_db_session
 from ucp.domain.webhook import Webhook
 
-from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 from unified_api.adapters.inbound.http.guards.tenant_auth_guard import require_tenant_member
 from unified_api.adapters.inbound.http.ucp.dtos.webhook_dtos import (
     CreateWebhookRequest,

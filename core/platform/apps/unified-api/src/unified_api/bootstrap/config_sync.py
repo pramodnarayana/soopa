@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
-from typing import Literal
+from collections.abc import Mapping
+from typing import Literal, cast
 
 from config_sync.adapters.inbound.watch_auth_strategies import (
     AllowUnauthenticatedDevWatchAuthStrategy,
@@ -13,38 +13,34 @@ from config_sync.adapters.inbound.watch_auth_strategies import (
     FailClosedUnconfiguredAuthStrategy,
 )
 from config_sync.gateway import create_config_watch_gateway_app
-from config_sync.ports.config_catalog_provider_port import ConfigCatalogProviderPort
+from config_sync.ports.config_catalog_provider_port import (
+    ConfigCatalogProviderFactory,
+    ConfigCatalogProviderPort,
+    SessionScopeFactory,
+)
 from config_sync.ports.config_changelog_port import ConfigChangelogRepositoryPort
 from config_sync.ports.config_watch_auth_port import ConfigWatchAuthStrategyPort
 from config_sync.provider import ConfigSyncProvider
 from database.config_changelog import CONTROL_PLANE_OLTP_SERVER_SETTINGS
 from database.provider import DatabaseProvider
-from edi.adapters.outbound.config_sync.edi_config_catalog_provider import EdiConfigCatalogProvider
-from edi.adapters.outbound.database.replication_registry import (
-    REPLICATION_GRAPH as EDI_REPLICATION_GRAPH,
-)
 from fastapi import FastAPI
 from identity.adapters.outbound.config_sync.identity_config_catalog_provider import (
     IdentityConfigCatalogProvider,
 )
 from identity.domain.identity_context import PLATFORM_TENANT_ID
-from ip.engine.adapters.outbound.config_sync.ip_config_catalog_provider import (
-    IpConfigCatalogProvider,
-)
-from ip.engine.bootstrap.container import create_ip_control_plane_uow
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import SettingsConfigDict
-from seedwork.infra.config import CleanBaseSettings, load_settings_safely
+from seedwork.infra.config import CleanBaseSettings, load_settings_safely, normalize_env_alias
 from seedwork.infra.config_models import PlatformDatabaseSettings
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from unified_api.bootstrap.observability import setup_observability
-from unified_api.settings import normalize_env_alias
-
-SessionScopeFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+from unified_api.registry import discover_api_module_entry_points, parse_enabled_app_names
 
 # Single canonical platform sentinel tenant shared across all tenants (zero dual `*` sentinel).
 PLATFORM_SHARED_CONFIG_TENANT_IDS: tuple[str, ...] = (PLATFORM_TENANT_ID,)
+
+CONFIG_CATALOG_PROVIDERS_ENTRY_POINT_GROUP = "soopa.config_catalog_providers"
 
 
 class WatchGatewaySettings(CleanBaseSettings):
@@ -67,7 +63,7 @@ class WatchGatewaySettings(CleanBaseSettings):
 
     database: PlatformDatabaseSettings = Field(default_factory=PlatformDatabaseSettings)
     enabled_apps: str = Field(
-        default="edi,ip",
+        default="*",
         validation_alias="ENABLED_APPS",
     )
     config_sync_internal_token: str = Field(
@@ -84,9 +80,14 @@ class WatchGatewaySettings(CleanBaseSettings):
     )
 
 
-def parse_enabled_app_names(enabled_apps: str) -> set[str]:
-    """Parses comma-separated `ENABLED_APPS` string into normalized app names."""
-    return {item.strip().lower() for item in enabled_apps.split(",") if item.strip()}
+def discover_config_catalog_provider_entry_points() -> dict[str, importlib.metadata.EntryPoint]:
+    """Discovers installed ``soopa.config_catalog_providers`` entry points by app name."""
+    discovered: dict[str, importlib.metadata.EntryPoint] = {}
+    for ep in importlib.metadata.entry_points(group=CONFIG_CATALOG_PROVIDERS_ENTRY_POINT_GROUP):
+        normalized = ep.name.strip().lower()
+        if normalized:
+            discovered[normalized] = ep
+    return discovered
 
 
 def resolve_watch_auth_strategy(
@@ -105,34 +106,53 @@ def resolve_watch_auth_strategy(
 
 def build_config_catalog_providers(
     *,
-    session_factory: SessionScopeFactory,
+    session_factory: SessionScopeFactory[AsyncSession],
     changelog_repo: ConfigChangelogRepositoryPort,
     enabled_apps: str,
+    provider_entry_points: Mapping[str, importlib.metadata.EntryPoint] | None = None,
 ) -> list[ConfigCatalogProviderPort]:
-    """Assembles `ConfigCatalogProviderPort` adapters for all enabled bounded contexts."""
-    enabled = parse_enabled_app_names(enabled_apps)
+    """Assembles `ConfigCatalogProviderPort` adapters for identity + enabled app plugins."""
+    catalog = (
+        provider_entry_points
+        if provider_entry_points is not None
+        else discover_config_catalog_provider_entry_points()
+    )
+    known_apps = (
+        set(catalog)
+        if provider_entry_points is not None
+        else set(catalog) | set(discover_api_module_entry_points())
+    )
+    app_names = parse_enabled_app_names(enabled_apps, available_apps=known_apps)
     providers: list[ConfigCatalogProviderPort] = [
         IdentityConfigCatalogProvider(
             session_factory=session_factory,
             changelog_repo=changelog_repo,
         )
     ]
-    if "edi" in enabled:
-        providers.append(
-            EdiConfigCatalogProvider(
-                session_factory=session_factory,
-                changelog_repo=changelog_repo,
-                replication_graph=EDI_REPLICATION_GRAPH,
+    for app_name in app_names:
+        ep = catalog.get(app_name)
+        if ep is None:
+            continue
+        try:
+            loaded = ep.load()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load config catalog provider '{app_name}' ({ep.value}): {exc}"
+            ) from exc
+        if not isinstance(loaded, ConfigCatalogProviderFactory):
+            raise TypeError(
+                f"Entry point '{ep.name}' ({ep.value}) does not satisfy ConfigCatalogProviderFactory"
             )
+        factory = cast(ConfigCatalogProviderFactory[AsyncSession], loaded)
+        provider = factory(
+            session_factory=session_factory,
+            changelog_repo=changelog_repo,
         )
-    if "ip" in enabled:
-        providers.append(
-            IpConfigCatalogProvider(
-                session_factory=session_factory,
-                changelog_repo=changelog_repo,
-                cp_uow_factory=create_ip_control_plane_uow,
+        if not isinstance(provider, ConfigCatalogProviderPort):
+            raise TypeError(
+                f"Factory '{ep.name}' ({ep.value}) returned object not satisfying ConfigCatalogProviderPort"
             )
-        )
+        providers.append(provider)
     return providers
 
 
@@ -180,10 +200,11 @@ def create_watch_gateway_app(enabled_apps: str | None = None) -> FastAPI:
 
 
 __all__ = [
+    "CONFIG_CATALOG_PROVIDERS_ENTRY_POINT_GROUP",
     "PLATFORM_SHARED_CONFIG_TENANT_IDS",
     "WatchGatewaySettings",
     "build_config_catalog_providers",
     "create_watch_gateway_app",
-    "parse_enabled_app_names",
+    "discover_config_catalog_provider_entry_points",
     "resolve_watch_auth_strategy",
 ]

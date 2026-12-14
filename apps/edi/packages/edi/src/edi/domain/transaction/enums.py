@@ -95,3 +95,11 @@ class ReplayCheckpoint(StrEnum):
 
     TRANSFORM = "TRANSFORM"
     DELIVERY = "DELIVERY"
+
+
+class ReplayMode(StrEnum):
+    """Audit initiation mode recorded on REPLAY_REQUESTED and child RECEIVED events."""
+
+    STANDARD = "STANDARD"
+    BULK = "BULK"
+    MODIFIED = "MODIFIED"

@@ -12,10 +12,21 @@ MAX_STAGE_ANCESTOR_HOPS = 12
 
 __all__ = [
     "MAX_STAGE_ANCESTOR_HOPS",
+    "flush_anchor_trace_events",
     "resolve_stage_business_jsons",
     "resolve_stage_edi_jsons",
     "resolve_stage_edi_message",
 ]
+
+
+async def flush_anchor_trace_events(uow: DataPlaneUnitOfWorkPort, anchor: EdiRecordBase) -> None:
+    """Persist parent-side trace events using the repository matching `anchor`."""
+    if isinstance(anchor, EdiMessage):
+        await uow.edi_messages.flush_events(anchor)
+    elif isinstance(anchor, EdiJson):
+        await uow.edi_jsons.flush_events(anchor)
+    elif isinstance(anchor, BusinessJson):
+        await uow.business_jsons.flush_events(anchor)
 
 
 async def _step_to_next_ancestor(

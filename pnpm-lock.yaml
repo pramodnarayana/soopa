@@ -751,15 +751,15 @@ importers:
 
   core/platform/apps/unified-api:
     devDependencies:
-      '@soopa/api':
-        specifier: workspace:*
-        version: link:../../../../apps/edi/packages/edi
       '@soopa/config-sync':
         specifier: workspace:*
         version: link:../../packages/config-sync
-      '@soopa/ip':
+      '@soopa/database':
         specifier: workspace:*
-        version: link:../../../../apps/ip/packages/ip
+        version: link:../../packages/database
+      '@soopa/identity':
+        specifier: workspace:*
+        version: link:../../packages/identity
       '@soopa/notification':
         specifier: workspace:*
         version: link:../../packages/notification
@@ -772,6 +772,9 @@ importers:
       '@soopa/security':
         specifier: workspace:*
         version: link:../../packages/security
+      '@soopa/seedwork':
+        specifier: workspace:*
+        version: link:../../packages/seedwork
       '@soopa/ucp':
         specifier: workspace:*
         version: link:../../../ucp/packages/ucp

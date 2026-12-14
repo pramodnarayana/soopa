@@ -17,17 +17,16 @@ from collections.abc import Callable
 import structlog
 from dependency_injector.wiring import Provide, inject
 from fastapi import Depends, HTTPException, Path, Request, status
+from identity.adapters.inbound.http.guards import (
+    resolve_identity,
+    resolve_runtime_and_db,
+)
 from identity.domain.constants import CANONICAL_TENANT_ID_PREFIXES
 from identity.domain.identity_context import IdentityContext
 from sqlalchemy.ext.asyncio import AsyncSession
 from ucp.bootstrap.container import Container
 from ucp.bootstrap.dependencies import get_db_session
 from ucp.ports.outbound.tenant_repository_port import TenantRepositoryPort
-
-from unified_api.adapters.inbound.http.guards.request_context import (
-    resolve_identity,
-    resolve_runtime_and_db,
-)
 
 logger = structlog.get_logger(__name__)
 

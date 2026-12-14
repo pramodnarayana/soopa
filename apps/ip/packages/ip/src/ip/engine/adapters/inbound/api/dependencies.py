@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from typing import Annotated
+from collections.abc import AsyncGenerator, Mapping
+from typing import Annotated, Protocol
 
 import structlog
 from database.olap.ports.olap_client_port import OlapClientPort
@@ -11,11 +11,15 @@ from database.olap.provider import OlapProvider
 from database.provider import DatabaseProvider
 from database.router import DatabaseRouterPort
 from fastapi import Depends, HTTPException, Path, Request, status
+from identity.adapters.inbound.http.guards import (
+    resolve_identity,
+    resolve_principal,
+    resolve_runtime_and_db,
+)
 from identity.adapters.inbound.http.require_authorization import http_status_for_authz_reason
 from identity.domain.constants import CANONICAL_TENANT_ID_PREFIXES
-from identity.domain.dtos import AuthzRequest, PrincipalContext
+from identity.domain.dtos import AuthzRequest
 from identity.domain.identity_context import IdentityContext
-from identity.ports.outbound.authorization_engine_port import AuthzRuntimePort
 from ip.engine.application.api_provider_port import IpApiProviderPort
 from ip.engine.application.use_cases.connections.connection_entity_use_cases import (
     AddConnectionEntityUseCase,
@@ -150,45 +154,13 @@ def get_ip_data_plane_uow_provider(request: Request) -> IpDataPlaneUnitOfWorkPro
     return uow_provider
 
 
-def _resolve_ip_authz_runtime(
-    request: Request,
-) -> tuple[AuthzRuntimePort[AsyncSession] | None, DatabaseProvider | None]:
-    try:
-        app = request.app
-    except KeyError:
-        return None, None
-    try:
-        runtime: AuthzRuntimePort[AsyncSession] | None = app.state.identity_authz
-    except AttributeError:
-        runtime = None
-    try:
-        db_provider: DatabaseProvider | None = app.state.db_provider
-    except AttributeError:
-        db_provider = None
-    return runtime, db_provider
-
-
-def _resolve_principal(request: Request) -> PrincipalContext | None:
-    try:
-        principal: object = request.state.principal
-    except AttributeError:
-        principal = None
-    if isinstance(principal, PrincipalContext):
-        return principal
-    scoped = request.scope.get("principal")
-    return scoped if isinstance(scoped, PrincipalContext) else None
-
-
 async def require_tenant_member(
     request: Request,
     tenant_repo: Annotated[TenantRepositoryPort, Depends(get_tenant_repository)],
     tenant_id: Annotated[str, Path(...)],
 ) -> IdentityContext:
     """Enforces authenticated tenant membership for tenant-scoped IP routes."""
-    try:
-        identity: IdentityContext | None = request.state.identity
-    except AttributeError:
-        identity = None
+    identity = resolve_identity(request)
     if identity is None:
         logger.error("ip_tenant_authentication_missing", requested_tenant_id=tenant_id)
         raise HTTPException(
@@ -217,7 +189,7 @@ async def require_tenant_member(
         return identity
 
     canonical_tenant_id = str(identity.tenant_mapping.get(tenant_id, tenant_id))
-    authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
+    authz_runtime, db_provider = resolve_runtime_and_db(request)
     if authz_runtime is not None and db_provider is not None:
         async with db_provider.session() as session:
             if await authz_runtime.has_hierarchical_tenant_access(
@@ -265,10 +237,7 @@ async def resolve_tenant_id_by_slug(
     tenant_summary = await tenant_repo.get_by_slug(tenant_slug)
     resolved_id = tenant_summary.id if tenant_summary is not None else None
 
-    try:
-        identity: IdentityContext | None = request.state.identity
-    except AttributeError:
-        identity = None
+    identity = resolve_identity(request)
 
     if (
         identity is not None
@@ -283,7 +252,7 @@ async def resolve_tenant_id_by_slug(
         has_hierarchical_access = False
         if resolved_id is not None:
             candidate_tid = str(identity.tenant_mapping.get(resolved_id, resolved_id))
-            authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
+            authz_runtime, db_provider = resolve_runtime_and_db(request)
             if authz_runtime is not None and db_provider is not None:
                 async with db_provider.session() as session:
                     has_hierarchical_access = await authz_runtime.has_hierarchical_tenant_access(
@@ -319,9 +288,20 @@ async def resolve_tenant_id_by_slug(
     return canonical_tenant_id
 
 
+class IpPermissionDependency(Protocol):
+    """Typed FastAPI dependency callable supporting both DI and direct keyword invocation."""
+
+    async def __call__(
+        self,
+        request: Request,
+        identity: IdentityContext,
+        effective_tenant_id: str,
+    ) -> IdentityContext: ...
+
+
 def require_ip_permission(
     permission: IpPermission,
-) -> Callable[[Request, IdentityContext, str], Awaitable[IdentityContext]]:
+) -> IpPermissionDependency:
     """FastAPI dependency factory enforcing a specific discrete IP resource permission.
 
     Delegates strictly to the host shell's 4-Layer Local PDP (`app_slug="ip"`), enforcing
@@ -352,8 +332,8 @@ async def enforce_ip_permission(
     permission: IpPermission,
 ) -> IdentityContext:
     """Enforces an IP capability via the 4-Layer Local PDP (strict fail-closed 503/401/403)."""
-    authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
-    principal = _resolve_principal(request)
+    authz_runtime, db_provider = resolve_runtime_and_db(request)
+    principal = resolve_principal(request)
     if authz_runtime is None or db_provider is None or principal is None:
         logger.error(
             "ip_authz_pdp_unavailable",
@@ -407,8 +387,8 @@ async def evaluate_ip_permission(
 ) -> bool:
     """Evaluates whether the current caller holds an optional IP permission (strict fail-closed)."""
     _ = identity
-    authz_runtime, db_provider = _resolve_ip_authz_runtime(request)
-    principal = _resolve_principal(request)
+    authz_runtime, db_provider = resolve_runtime_and_db(request)
+    principal = resolve_principal(request)
     if authz_runtime is None or db_provider is None or principal is None:
         logger.error(
             "ip_authz_pdp_unavailable_for_optional_capability",

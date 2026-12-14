@@ -9,6 +9,7 @@ from outbox.adapters.outbound.sqlalchemy_sharded_outbox_repository import (
 from outbox.ports.shard_outbox_drain_port import ShardOutboxDrainPort
 from secret_store import PlatformSecretStoreSettings, SecretStoreProvider
 from security.provider import SecurityProvider
+from seedwork.infra.config import load_settings_safely
 from seedwork.infra.config_models import PlatformAwsSettings
 from sqlalchemy.ext.asyncio import AsyncSession
 from storage import PlatformStorageSettings, StorageProvider
@@ -118,7 +119,7 @@ from edi.adapters.outbound.security.certificates import (
 from edi.adapters.outbound.security.smime_crypto_service import SmimeCryptoService
 from edi.adapters.outbound.sftp.paramiko_sftp_tester import ParamikoSftpTesterAdapter
 from edi.adapters.outbound.transformer.infrastructure.adapters.bots_adapter import BotsEDIAdapter
-from edi.bootstrap.publisher_factory import create_edi_pipeline_publisher
+from edi.config.models import EdiApiSettings
 from edi.domain.constants import EdiConstants
 from edi.domain.enums import EDI_CONFIG_APP_ID, EdiOutboxSource
 from edi.ports.outbound.storage_port import StoragePort
@@ -243,7 +244,7 @@ class Container(containers.DeclarativeContainer):
 
     wiring_config = containers.WiringConfiguration(
         packages=[
-            "unified_api.adapters.inbound.http.dependencies.edi",
+            "edi.adapters.inbound.http.dependencies",
         ]
     )
 
@@ -264,6 +265,7 @@ class Container(containers.DeclarativeContainer):
         allow_private_ips=config.allow_private_ips,
         crypto_service=crypto_service,
     )
+    api_settings = providers.Singleton(load_settings_safely, EdiApiSettings)
     secrets_settings = providers.Dependency(instance_of=PlatformSecretStoreSettings)
     storage_settings = providers.Dependency(instance_of=PlatformStorageSettings)
     aws_settings = providers.Dependency(instance_of=PlatformAwsSettings)
@@ -294,15 +296,3 @@ class Container(containers.DeclarativeContainer):
     cp_uow = providers.Factory(create_edi_control_plane_uow)
     dp_uow = providers.Factory(create_edi_data_plane_uow, storage=storage)
     dp_factory = providers.Factory(create_edi_dp_uow_factory, storage=storage)
-
-    # -----------------------------------------------------------------------
-    # Publisher
-    # -----------------------------------------------------------------------
-    outbox_publisher = providers.Singleton(
-        create_edi_pipeline_publisher,
-        compute_queue_url=config.sqs.compute_queue_url,
-        orchestrator_queue_url=config.sqs.orchestrator_queue_url,
-        deliver_queue_url=config.sqs.deliver_queue_url,
-        region_name=config.aws.resolved_region,
-        endpoint_url=config.aws.endpoint_url,
-    )

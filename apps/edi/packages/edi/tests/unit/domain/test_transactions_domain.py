@@ -12,7 +12,7 @@ from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import MessageStatus
+from edi.domain.transaction.enums import MessageStatus, ReplayCheckpoint, ReplayMode
 from edi.domain.transaction.events import (
     DeliverRequestedEvent,
     DeliveryFailed,
@@ -120,7 +120,7 @@ class TestEdiRecordBaseTraceAndStateTransitions:
             EdiTraceEventType.DELIVERY_SUCCESSFUL,
         ]
 
-    def test_mark_transform_failed_and_mark_transformed_and_replay_triggered(self) -> None:
+    def test_edi_json_lifecycle_transitions_to_replay_requested(self) -> None:
         rec = EdiJson(
             id=generate_id(EdiIdPrefix.EDI_JSON),
             tenant_id=generate_id(EdiIdPrefix.TENANT),
@@ -143,13 +143,23 @@ class TestEdiRecordBaseTraceAndStateTransitions:
         assert rec.error_code is None
         assert rec.error_details is None
 
-        rec.mark_replay_triggered(actor="ops@soopa.io")
+        rec.record_replay_requested(
+            checkpoint=ReplayCheckpoint.TRANSFORM,
+            mode=ReplayMode.STANDARD,
+            actor="ops@soopa.io",
+            new_trace_id="trace_child_1",
+        )
         assert [e.event_type for e in rec.trace_events] == [
             EdiTraceEventType.TRANSFORMATION_FAILED,
             EdiTraceEventType.TRANSFORMATION_SUCCESSFUL,
-            EdiTraceEventType.REPLAY_TRIGGERED,
+            EdiTraceEventType.REPLAY_REQUESTED,
         ]
         assert rec.trace_events[-1].actor == "ops@soopa.io"
+        assert rec.trace_events[-1].metadata == {
+            "checkpoint": "TRANSFORM",
+            "mode": "STANDARD",
+            "new_trace_id": "trace_child_1",
+        }
 
 
 class TestEdiAggregateReplayCloningAndFactories:

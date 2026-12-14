@@ -679,14 +679,7 @@ class SqlAlchemyTransactionQueryRepository(
             select(
                 OrmTraceEvent.trace_id.label("trace_id"),
                 func.min(OrmTraceEvent.created_at)
-                .filter(
-                    OrmTraceEvent.event_type.in_(
-                        (
-                            EdiTraceEventType.RECEIVED.value,
-                            EdiTraceEventType.CREATED_FROM_MODIFICATION.value,
-                        )
-                    )
-                )
+                .filter(OrmTraceEvent.event_type == EdiTraceEventType.RECEIVED.value)
                 .label("first_ingest_at"),
                 func.max(OrmTraceEvent.created_at)
                 .filter(

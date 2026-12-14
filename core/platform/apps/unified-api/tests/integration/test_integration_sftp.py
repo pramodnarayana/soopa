@@ -4,10 +4,9 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from edi.adapters.inbound.http.dependencies.services import get_sftp_tester
 from edi.adapters.outbound.sftp.paramiko_sftp_tester import ParamikoSftpTesterAdapter
 from fastapi import FastAPI
-
-from unified_api.adapters.inbound.http.dependencies.edi.services import get_sftp_tester
 
 pytestmark = pytest.mark.integration
 
@@ -88,10 +87,8 @@ async def test_sftp_connections_crud_security_guards(
     assert "SSRF blocked" in imds_res.json()["reason"]
 
     # 4b. Production SSRF posture (allow_local=False) blocks loopback/private addresses
-    edi_sub_app: FastAPI | None = app.state.edi_app
-    assert edi_sub_app is not None
     strict_tester = ParamikoSftpTesterAdapter(allow_local=False)
-    edi_sub_app.dependency_overrides[get_sftp_tester] = lambda: strict_tester
+    app.dependency_overrides[get_sftp_tester] = lambda: strict_tester
     try:
         ssrf_res = await auth_client.post(
             f"{sftp_url}/test",
@@ -106,7 +103,7 @@ async def test_sftp_connections_crud_security_guards(
         assert ssrf_res.json()["success"] is False
         assert "SSRF blocked" in ssrf_res.json()["reason"]
     finally:
-        edi_sub_app.dependency_overrides.pop(get_sftp_tester, None)
+        app.dependency_overrides.pop(get_sftp_tester, None)
 
     # 5. Create SFTP Connection without credentials returns 422/400 validation error
     missing_creds = await auth_client.post(
@@ -153,7 +150,7 @@ async def test_sftp_connections_crud_security_guards(
 
     # 8. Test Saved & Ad-Hoc SFTP Connection via injected stub tester
     stub_tester = _StubSftpTester(lambda: (True, None))
-    edi_sub_app.dependency_overrides[get_sftp_tester] = lambda: stub_tester
+    app.dependency_overrides[get_sftp_tester] = lambda: stub_tester
     try:
         saved_ok = await auth_client.post(f"{sftp_url}/{conn_id}/test")
         assert saved_ok.status_code == 200
@@ -163,7 +160,7 @@ async def test_sftp_connections_crud_security_guards(
         missing_conn = await auth_client.post(f"{sftp_url}/sftp_missing_conn/test")
         assert missing_conn.status_code == 404
     finally:
-        edi_sub_app.dependency_overrides.pop(get_sftp_tester, None)
+        app.dependency_overrides.pop(get_sftp_tester, None)
 
     # 9. Delete SFTP Connection & Trading Partner
     del_conn = await auth_client.delete(f"{sftp_url}/{conn_id}")

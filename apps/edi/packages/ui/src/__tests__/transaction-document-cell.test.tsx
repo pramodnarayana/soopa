@@ -48,6 +48,7 @@ describe('TransactionDocumentCell', () => {
 
     expect(html).toContain('30773883');
     expect(html).toContain('Load Tender · X12');
+    expect(html).toContain('border-indigo-500/25 bg-indigo-500/10');
     expect(html).not.toContain('#000000123');
     expect(html).not.toContain('sys_trac_01JXYZSECRETTRACE');
   });

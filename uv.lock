@@ -1188,7 +1188,6 @@ dependencies = [
     { name = "structlog" },
     { name = "ucp" },
     { name = "ucp-models" },
-    { name = "unified-api" },
     { name = "uvicorn", extra = ["standard"] },
     { name = "webhooks" },
 ]
@@ -1234,7 +1233,6 @@ requires-dist = [
     { name = "structlog", specifier = ">=24.1.0" },
     { name = "ucp", editable = "core/ucp/packages/ucp" },
     { name = "ucp-models", editable = "core/ucp/packages/models" },
-    { name = "unified-api", editable = "core/platform/apps/unified-api" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.22.0" },
     { name = "webhooks", editable = "core/platform/packages/webhooks" },
 ]
@@ -4655,13 +4653,15 @@ version = "0.1.0"
 source = { editable = "core/platform/apps/unified-api" }
 dependencies = [
     { name = "config-sync" },
-    { name = "edi" },
+    { name = "database" },
+    { name = "dependency-injector" },
     { name = "fastapi" },
-    { name = "ip" },
+    { name = "identity" },
     { name = "notification" },
     { name = "observability" },
     { name = "secret-store" },
     { name = "security" },
+    { name = "seedwork" },
     { name = "storage" },
     { name = "strace" },
     { name = "ucp" },
@@ -4685,9 +4685,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "config-sync", editable = "core/platform/packages/config-sync" },
-    { name = "edi", editable = "apps/edi/packages/edi" },
+    { name = "database", editable = "core/platform/packages/database" },
+    { name = "dependency-injector", specifier = ">=4.48.3" },
     { name = "fastapi", specifier = "==0.136.0" },
-    { name = "ip", editable = "apps/ip/packages/ip" },
+    { name = "identity", editable = "core/platform/packages/identity" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10.0" },
     { name = "notification", editable = "core/platform/packages/notification" },
     { name = "observability", editable = "core/platform/packages/observability" },
@@ -4696,6 +4697,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5.0" },
     { name = "secret-store", editable = "core/platform/packages/secret-store" },
     { name = "security", editable = "core/platform/packages/security" },
+    { name = "seedwork", editable = "core/platform/packages/seedwork" },
     { name = "storage", editable = "core/platform/packages/storage" },
     { name = "strace", editable = "core/platform/packages/strace" },
     { name = "ucp", editable = "core/ucp/packages/ucp" },

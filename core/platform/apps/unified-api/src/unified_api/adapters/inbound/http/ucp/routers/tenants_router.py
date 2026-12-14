@@ -4,6 +4,7 @@ from typing import Annotated
 import structlog
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from identity.adapters.inbound.http.guards import RequireCapability
 from identity.domain.authorization import Capability
 from identity.domain.identity_context import IdentityContext
 from identity.ports.outbound.role_repository_port import RoleRepositoryPort
@@ -37,7 +38,6 @@ from ucp.domain.tenant import Tenant
 from ucp.ports.outbound.tenant_query_service_port import TenantQueryServicePort
 from ucp.ports.outbound.tenant_repository_port import TenantRepositoryPort
 
-from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 from unified_api.adapters.inbound.http.guards.tenant_auth_guard import require_tenant_member
 from unified_api.adapters.inbound.http.ucp.dtos.tenant_dtos import (
     ProvisionTenantRequest,

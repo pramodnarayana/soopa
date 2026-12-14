@@ -2,6 +2,7 @@
 
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from identity.adapters.inbound.http.guards import RequireCapability
 from identity.domain.authorization import Capability
 from notification.bootstrap.container import Container
 from notification.domain.enums import Channel
@@ -14,7 +15,6 @@ from pydantic import BaseModel, field_validator
 from unified_api.adapters.inbound.http.guards.notification_auth_guard import (
     assert_tenant_authorized,
 )
-from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notification-preferences"])
 

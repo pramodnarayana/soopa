@@ -57,6 +57,7 @@ from edi.domain.transaction.enums import (
     OutboundPayloadFormat,
     RecordStatus,
     ReplayCheckpoint,
+    ReplayMode,
 )
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
 from edi.domain.transaction.summary import (
@@ -1424,9 +1425,9 @@ class TestGetEdiTraceLineageUseCase:
                 id="ev-mod",
                 tenant_id=self.tenant_id,
                 trace_id="t-mod",
-                event_type=EdiTraceEventType.CREATED_FROM_MODIFICATION.value,
+                event_type=EdiTraceEventType.RECEIVED.value,
                 actor="ops@soopa.io",
-                metadata={},
+                metadata={"replay_mode": ReplayMode.MODIFIED.value, "checkpoint": "TRANSFORM"},
             )
         )
 
@@ -1492,9 +1493,15 @@ class TestModifyAndReplayUseCase:
         old_events = await self.trace_repo.list_trace_events(self.tenant_id, "trc-in-orig")
         new_events = await self.trace_repo.list_trace_events(self.tenant_id, new_trace_id)
         assert len(old_events) == 1
-        assert old_events[0].event_type == EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM.value
+        assert old_events[0].event_type == EdiTraceEventType.REPLAY_REQUESTED.value
+        assert old_events[0].metadata == {
+            "checkpoint": "TRANSFORM",
+            "mode": "MODIFIED",
+            "new_trace_id": new_trace_id,
+        }
         assert len(new_events) == 1
-        assert new_events[0].event_type == EdiTraceEventType.CREATED_FROM_MODIFICATION.value
+        assert new_events[0].event_type == EdiTraceEventType.RECEIVED.value
+        assert new_events[0].metadata.get("replay_mode") == ReplayMode.MODIFIED.value
 
     @pytest.mark.asyncio
     async def test_modify_outbound_edi_message_creates_transformed_clone_for_delivery(
@@ -1708,7 +1715,7 @@ class TestModifyAndReplayUseCase:
         assert res.unwrap_err().code == EdiErrorCode.CANONICAL_SCHEMA_INVALID
 
     @pytest.mark.asyncio
-    async def test_modify_business_json_resolves_multi_hop_and_anchors_lineage_on_clicked_trace(
+    async def test_modify_business_json_resolves_multi_hop_with_clicked_anchor(
         self,
     ) -> None:
         valid_doc = {
@@ -1787,7 +1794,66 @@ class TestModifyAndReplayUseCase:
 
         anchor_events = await self.trace_repo.list_trace_events(self.tenant_id, "trc-hop-3")
         assert any(
-            ev.event_type == EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM.value
+            ev.event_type == EdiTraceEventType.REPLAY_REQUESTED.value
+            and ev.metadata.get("mode") == ReplayMode.MODIFIED.value
+            for ev in anchor_events
+        )
+
+    @pytest.mark.asyncio
+    async def test_modify_raw_edi_resolves_multi_hop_with_clicked_anchor(
+        self,
+    ) -> None:
+        self.uow.edi_messages.seed(
+            EdiMessage(
+                id="msg-raw-hop-1",
+                tenant_id=self.tenant_id,
+                trace_id="trc-raw-hop-1",
+                original_trace_id="trc-raw-hop-1",
+                direction=EdiDirection.INBOUND,
+                status=RecordStatus.TRANSFORMED,
+                edi_data="ISA*RAW1~",
+            )
+        )
+        self.uow.edi_jsons.seed(
+            EdiJson(
+                id="json-raw-hop-2",
+                tenant_id=self.tenant_id,
+                trace_id="trc-raw-hop-2",
+                parent_trace_id="trc-raw-hop-1",
+                original_trace_id="trc-raw-hop-1",
+                direction=Direction.INBOUND,
+                status=RecordStatus.FAILED,
+                payload={"ST01": "850"},
+                replay_count=1,
+            )
+        )
+
+        res = await self.use_case.execute(
+            ModifyAndReplayCommand(
+                tenant_id=self.tenant_id,
+                original_trace_id="trc-raw-hop-2",
+                modified_payload="ISA*RAW-FIXED~",
+                actor="ops@soopa.io",
+                payload_format=EditReplayPayloadFormat.RAW_EDI,
+            )
+        )
+        assert res.is_ok
+        outcome = res.unwrap()
+        assert outcome.parent_trace_id == "trc-raw-hop-2"
+        assert outcome.original_trace_id == "trc-raw-hop-1"
+        assert outcome.replay_count == 2
+
+        cloned_msg = await self.uow.edi_messages.get_edi_message(outcome.new_trace_id)
+        assert cloned_msg is not None
+        assert cloned_msg.edi_data == "ISA*RAW-FIXED~"
+        assert cloned_msg.parent_trace_id == "trc-raw-hop-2"
+        assert cloned_msg.original_trace_id == "trc-raw-hop-1"
+        assert cloned_msg.replay_count == 2
+
+        anchor_events = await self.trace_repo.list_trace_events(self.tenant_id, "trc-raw-hop-2")
+        assert any(
+            ev.event_type == EdiTraceEventType.REPLAY_REQUESTED.value
+            and ev.metadata.get("mode") == ReplayMode.MODIFIED.value
             for ev in anchor_events
         )
 
@@ -1832,6 +1898,18 @@ async def test_transform_stage_replay_retries_business_json_outbound_trace() -> 
     payload = uow.outbox_events[-1]["payload"]
     assert isinstance(payload, dict)
     assert payload["source_format"] == OutboundPayloadFormat.BUSINESS_JSON.value
+
+    parent_events = await trace_repo.list_trace_events(tenant_id, "trc-biz-fail")
+    assert [e.event_type for e in parent_events] == [EdiTraceEventType.REPLAY_REQUESTED.value]
+    assert parent_events[0].metadata == {
+        "checkpoint": "TRANSFORM",
+        "mode": "STANDARD",
+        "new_trace_id": tx_child,
+    }
+    child_events = await trace_repo.list_trace_events(tenant_id, tx_child)
+    assert [e.event_type for e in child_events] == [EdiTraceEventType.RECEIVED.value]
+    assert child_events[0].metadata.get("replay_mode") == ReplayMode.STANDARD.value
+    assert child_events[0].metadata.get("checkpoint") == ReplayCheckpoint.TRANSFORM.value
 
 
 @pytest.mark.asyncio
@@ -1995,8 +2073,12 @@ async def test_bulk_replay_transform_and_deliver_commit_and_record_trace_events(
     assert del_res.unwrap().replayed_count == 1
     recorded_events = await trace_repo.list_trace_events(tenant_id, "trace-1")
     assert [e.event_type for e in recorded_events] == [
-        EdiTraceEventType.REPLAY_TRANSFORM.value,
-        EdiTraceEventType.REPLAY_DELIVER.value,
+        EdiTraceEventType.REPLAY_REQUESTED.value,
+        EdiTraceEventType.REPLAY_REQUESTED.value,
+    ]
+    assert [e.metadata for e in recorded_events] == [
+        {"checkpoint": "TRANSFORM", "mode": "BULK"},
+        {"checkpoint": "DELIVERY", "mode": "BULK"},
     ]
 
     missing_res = await use_case.execute(

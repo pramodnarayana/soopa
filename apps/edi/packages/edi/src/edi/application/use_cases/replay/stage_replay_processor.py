@@ -12,6 +12,7 @@ from seedwork.id_registry import SystemIdPrefix
 from strace.domain import TraceBulkReplayResultDTO, TraceReplayResultDTO
 
 from edi.application.use_cases.trace._stage_resolution import (
+    flush_anchor_trace_events,
     resolve_stage_business_jsons,
     resolve_stage_edi_jsons,
     resolve_stage_edi_message,
@@ -22,7 +23,8 @@ from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
-from edi.domain.transaction.enums import OutboundPayloadFormat, ReplayCheckpoint
+from edi.domain.transaction.enums import OutboundPayloadFormat, ReplayCheckpoint, ReplayMode
+from edi.domain.transaction.record_base import EdiRecordBase
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
 
 logger = structlog.get_logger(__name__)
@@ -57,6 +59,34 @@ class EdiStageReplayProcessorPort(Protocol):
         uow: DataPlaneUnitOfWorkPort,
         request: EdiBulkStageReplayRequest,
     ) -> Result[TraceBulkReplayResultDTO, EdiError]: ...
+
+
+async def _record_standard_replay_audit(
+    uow: DataPlaneUnitOfWorkPort,
+    *,
+    parent_anchor: EdiRecordBase | None,
+    child_anchor: EdiRecordBase,
+    checkpoint: ReplayCheckpoint,
+    actor: str,
+    parent_trace_id: str,
+    new_trace_id: str,
+) -> None:
+    """Record parent `REPLAY_REQUESTED` and child `RECEIVED` audit events with structured metadata."""
+    if parent_anchor is not None:
+        parent_anchor.record_replay_requested(
+            checkpoint=checkpoint,
+            mode=ReplayMode.STANDARD,
+            actor=actor,
+            new_trace_id=new_trace_id,
+        )
+        await flush_anchor_trace_events(uow, parent_anchor)
+    child_anchor.record_received(
+        actor=actor,
+        replay_mode=ReplayMode.STANDARD.value,
+        checkpoint=checkpoint.value,
+        parent_trace_id=parent_trace_id,
+        original_trace_id=child_anchor.original_trace_id,
+    )
 
 
 def _to_trace_replay_result(
@@ -176,7 +206,15 @@ class TransformStageReplayProcessor:
             parent_trace_id=request.trace_id,
             replay_count=clicked_replay_count + 1,
         )
-        cloned_msg.mark_replay_triggered(request.actor)
+        await _record_standard_replay_audit(
+            uow,
+            parent_anchor=anchor_on_clicked or source_msg,
+            child_anchor=cloned_msg,
+            checkpoint=ReplayCheckpoint.TRANSFORM,
+            actor=request.actor,
+            parent_trace_id=request.trace_id,
+            new_trace_id=new_trace_id,
+        )
         cloned_msg.request_transformation(
             trading_partner_id=cloned_msg.trading_partner_id,
             sender_id=cloned_msg.sender_id,
@@ -223,7 +261,15 @@ class TransformStageReplayProcessor:
                     replay_count=clicked_replay_count + 1,
                 )
                 if idx == 0:
-                    cloned_json.mark_replay_triggered(request.actor)
+                    await _record_standard_replay_audit(
+                        uow,
+                        parent_anchor=anchor_edi or source_jsons[0],
+                        child_anchor=cloned_json,
+                        checkpoint=ReplayCheckpoint.TRANSFORM,
+                        actor=request.actor,
+                        parent_trace_id=request.trace_id,
+                        new_trace_id=new_trace_id,
+                    )
                     cloned_json.request_transformation(
                         trading_partner_id=cloned_json.trading_partner_id,
                         source_format=OutboundPayloadFormat.EDI_JSON.value,
@@ -261,7 +307,15 @@ class TransformStageReplayProcessor:
                 replay_count=clicked_replay_count + 1,
             )
             if idx == 0:
-                cloned_biz.mark_replay_triggered(request.actor)
+                await _record_standard_replay_audit(
+                    uow,
+                    parent_anchor=anchor_biz or source_biz_jsons[0],
+                    child_anchor=cloned_biz,
+                    checkpoint=ReplayCheckpoint.TRANSFORM,
+                    actor=request.actor,
+                    parent_trace_id=request.trace_id,
+                    new_trace_id=new_trace_id,
+                )
                 cloned_biz.request_transformation(
                     trading_partner_id=cloned_biz.trading_partner_id,
                     source_format=OutboundPayloadFormat.BUSINESS_JSON.value,
@@ -420,7 +474,15 @@ class DeliveryStageReplayProcessor:
                 replay_count=clicked_replay_count + 1,
             )
             if index == 0:
-                cloned_json.mark_replay_triggered(request.actor)
+                await _record_standard_replay_audit(
+                    uow,
+                    parent_anchor=anchor_edi or source_jsons[0],
+                    child_anchor=cloned_json,
+                    checkpoint=ReplayCheckpoint.DELIVERY,
+                    actor=request.actor,
+                    parent_trace_id=request.trace_id,
+                    new_trace_id=new_trace_id,
+                )
                 cloned_json.request_delivery(
                     trading_partner_id=cloned_json.trading_partner_id,
                     transaction_type=cloned_json.transaction_type,
@@ -475,7 +537,15 @@ class DeliveryStageReplayProcessor:
             parent_trace_id=request.trace_id,
             replay_count=clicked_replay_count + 1,
         )
-        cloned_msg.mark_replay_triggered(request.actor)
+        await _record_standard_replay_audit(
+            uow,
+            parent_anchor=anchor_on_clicked or source_msg,
+            child_anchor=cloned_msg,
+            checkpoint=ReplayCheckpoint.DELIVERY,
+            actor=request.actor,
+            parent_trace_id=request.trace_id,
+            new_trace_id=new_trace_id,
+        )
         cloned_msg.request_delivery(
             trading_partner_id=cloned_msg.trading_partner_id,
             transaction_type=cloned_msg.transaction_type,

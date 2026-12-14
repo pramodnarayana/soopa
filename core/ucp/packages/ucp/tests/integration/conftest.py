@@ -7,10 +7,10 @@ import pytest_asyncio
 from database.provider import get_async_engine
 from fastapi import Request
 from httpx import ASGITransport, AsyncClient
+from identity.adapters.inbound.http.guards import RequireCapability, require_platform_admin
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-from unified_api.adapters.inbound.http.guards import platform_auth_guard, tenant_auth_guard
-from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
+from unified_api.adapters.inbound.http.guards import tenant_auth_guard
 from unified_api.main import app
 
 from ucp.bootstrap.dependencies import (
@@ -100,15 +100,14 @@ async def client(
     app.dependency_overrides[get_db_session] = override_get_db_session
     # Override the auth guard inner dependencies to bypass real JWT verification.
     # This correctly isolates the "boundary" (JWT token parsing) from the business logic.
-    app.dependency_overrides[platform_auth_guard.require_platform_admin] = (
-        _fake_platform_admin_guard
-    )
+    app.dependency_overrides[require_platform_admin] = _fake_platform_admin_guard
     app.dependency_overrides[tenant_auth_guard.require_tenant_member] = _fake_tenant_member_guard
 
     # Also patch RequireCapability since it reads directly from request.state.identity
 
-    def fake_require_capability(self, request: Request) -> IdentityContext:
+    async def fake_require_capability(self, request: Request) -> IdentityContext:
         request.state.identity = FAKE_PLATFORM_ADMIN
+        request.state.ucp_tenant_id = PLATFORM_TENANT_ID
         return FAKE_PLATFORM_ADMIN
 
     monkeypatch.setattr(RequireCapability, "__call__", fake_require_capability)

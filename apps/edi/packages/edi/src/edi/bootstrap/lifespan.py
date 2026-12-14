@@ -42,15 +42,19 @@ async def startup(
             shard_overrides=shard_overrides or {},
         )
 
-    app.state.db_router = resolved_router
-    app.state.owns_db_router = owns_db_router
+    if owns_db_router:
+        app.state.db_router = resolved_router
+    app.state.edi_owns_db_router = owns_db_router
 
     resolver = SqlAlchemyTenantResolver(resolved_router)
     slug_resolver = SqlAlchemyTenantSlugResolver(resolved_router)
-    app.state.tenant_resolver = resolver
-    app.state.tenant_slug_resolver = slug_resolver
+    app.state.edi_tenant_resolver = resolver
+    app.state.edi_tenant_slug_resolver = slug_resolver
 
-    container: Container | None = app.state.edi_container
+    try:
+        container: Container | None = app.state.edi_container
+    except AttributeError:
+        container = None
     if container is not None:
         container.tenant_resolver.override(providers.Object(resolver))
         container.tenant_slug_resolver.override(providers.Object(slug_resolver))
@@ -63,7 +67,10 @@ async def shutdown(app: FastAPI | None = None) -> None:
     if app is None:
         return
 
-    container: Container | None = app.state.edi_container
+    try:
+        container: Container | None = app.state.edi_container
+    except AttributeError:
+        container = None
     if container is not None:
         logger.info("edi_shutting_down_as2_tester")
         try:
@@ -73,16 +80,24 @@ async def shutdown(app: FastAPI | None = None) -> None:
         except Exception:
             logger.exception("edi_as2_tester_close_failed")
 
-    db_router: DatabaseRouterPort | None = app.state.db_router
-    owns_db_router: bool = bool(app.state.owns_db_router)
+    try:
+        db_router: DatabaseRouterPort | None = app.state.db_router
+    except AttributeError:
+        db_router = None
+    try:
+        owns_db_router = bool(app.state.edi_owns_db_router)
+    except AttributeError:
+        owns_db_router = False
     if db_router is not None and owns_db_router:
         logger.info("edi_shutting_down_db_router")
         try:
             await db_router.close_all()
         except Exception:
             logger.exception("edi_db_router_close_failed")
+        app.state.db_router = None
 
-    app.state.db_router = None
-    app.state.owns_db_router = False
-    app.state.tenant_resolver = None
-    app.state.tenant_slug_resolver = None
+    app.state.edi_owns_db_router = False
+    app.state.edi_tenant_resolver = None
+    app.state.edi_tenant_slug_resolver = None
+    app.state.edi_container = None
+    app.state.edi_settings = None

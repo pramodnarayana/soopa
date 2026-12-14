@@ -10,8 +10,8 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from edi.domain.enums import EDI_CONFIG_APP_ID
 from fastapi import Depends, FastAPI
+from identity.adapters.inbound.http.guards import RequireCapability
 from identity.adapters.outbound.cache.in_memory_global_authz_catalog import (
     InMemoryGlobalAuthzCatalog,
 )
@@ -46,7 +46,6 @@ from ucp.application.use_cases.authenticators.api_key_strategy import ApiKeyStra
 from ucp.bootstrap.dependencies import get_db_session
 from ucp.testing.fakes import DummyApiTokenRepository, FakeUcpUnitOfWork
 
-from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 from unified_api.adapters.inbound.http.guards.tenant_auth_guard import require_tenant_member
 from unified_api.adapters.inbound.http.identity.dtos.api_token_dtos import (
     ApiTokenCreatedResponse,
@@ -158,7 +157,7 @@ class _InMemoryAuthzRuntime:
 def _build_full_stack_m2m_app(
     *,
     scopes: tuple[str, ...],
-    enabled_apps: frozenset[str] = frozenset({EDI_CONFIG_APP_ID}),
+    enabled_apps: frozenset[str] = frozenset({"integration"}),
     tamper_stored_scopes: tuple[str, ...] | None = None,
 ) -> tuple[FastAPI, str, ApiToken, DummyApiTokenRepository]:
     token_repo = DummyApiTokenRepository()
@@ -181,22 +180,22 @@ def _build_full_stack_m2m_app(
     catalog = InMemoryGlobalAuthzCatalog(
         capabilities=(
             CapabilityDescriptor(
-                code=Capability.EDI_TRANSACTIONS_WRITE.value,
-                domain="edi",
-                resource="transactions",
+                code=Capability.WEBHOOKS_WRITE.value,
+                domain="integration",
+                resource="webhooks",
                 action="write",
-                display_name="EDI Transactions Write",
-                description="Send outbound EDI JSON messages.",
+                display_name="Webhooks Write",
+                description="Manage webhook subscriptions.",
                 is_sensitive=True,
                 machine_allowed=True,
             ),
             CapabilityDescriptor(
-                code=Capability.EDI_TRANSACTIONS_READ.value,
-                domain="edi",
-                resource="transactions",
+                code=Capability.WEBHOOKS_READ.value,
+                domain="integration",
+                resource="webhooks",
                 action="read",
-                display_name="EDI Transactions Read",
-                description="Read EDI transactions.",
+                display_name="Webhooks Read",
+                description="Read webhook subscriptions.",
                 machine_allowed=True,
             ),
             CapabilityDescriptor(
@@ -256,18 +255,18 @@ def _build_full_stack_m2m_app(
     )
 
     @app.post(
-        "/api/v1/edi_json",
+        "/api/v1/webhooks/dispatch",
         status_code=202,
         dependencies=[
             Depends(
                 RequireCapability(
-                    Capability.EDI_TRANSACTIONS_WRITE,
-                    app_slug=EDI_CONFIG_APP_ID,
+                    Capability.WEBHOOKS_WRITE,
+                    app_slug="integration",
                 )
             )
         ],
     )
-    async def submit_edi_json() -> dict[str, str]:
+    async def dispatch_webhook() -> dict[str, str]:
         return {"status": "accepted"}
 
     @app.get(
@@ -281,17 +280,17 @@ def _build_full_stack_m2m_app(
 
 
 @pytest.mark.asyncio
-async def test_m2m_http_pipeline_allows_edi_json_with_write_scope_and_records_usage() -> None:
-    app, raw_bearer, token, _ = _build_full_stack_m2m_app(
-        scopes=(Capability.EDI_TRANSACTIONS_WRITE.value,)
-    )
+async def test_m2m_http_pipeline_allows_webhook_dispatch_with_write_scope_and_records_usage() -> (
+    None
+):
+    app, raw_bearer, token, _ = _build_full_stack_m2m_app(scopes=(Capability.WEBHOOKS_WRITE.value,))
     assert token.last_used_at is None
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         res = await client.post(
-            "/api/v1/edi_json",
+            "/api/v1/webhooks/dispatch",
             headers={"Authorization": f"Bearer {raw_bearer}"},
         )
 
@@ -301,16 +300,14 @@ async def test_m2m_http_pipeline_allows_edi_json_with_write_scope_and_records_us
 
 
 @pytest.mark.asyncio
-async def test_m2m_http_pipeline_denies_edi_json_without_write_scope() -> None:
-    app, raw_bearer, _, _ = _build_full_stack_m2m_app(
-        scopes=(Capability.EDI_TRANSACTIONS_READ.value,)
-    )
+async def test_m2m_http_pipeline_denies_webhook_dispatch_without_write_scope() -> None:
+    app, raw_bearer, _, _ = _build_full_stack_m2m_app(scopes=(Capability.WEBHOOKS_READ.value,))
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         res = await client.post(
-            "/api/v1/edi_json",
+            "/api/v1/webhooks/dispatch",
             headers={"Authorization": f"Bearer {raw_bearer}"},
         )
 
@@ -321,7 +318,7 @@ async def test_m2m_http_pipeline_denies_edi_json_without_write_scope() -> None:
 @pytest.mark.asyncio
 async def test_m2m_http_pipeline_blocks_human_only_endpoint_even_if_db_scopes_tampered() -> None:
     app, raw_bearer, _, _ = _build_full_stack_m2m_app(
-        scopes=(Capability.EDI_TRANSACTIONS_READ.value,),
+        scopes=(Capability.WEBHOOKS_READ.value,),
         tamper_stored_scopes=(Capability.API_KEYS_READ.value,),
     )
 
@@ -339,15 +336,13 @@ async def test_m2m_http_pipeline_blocks_human_only_endpoint_even_if_db_scopes_ta
 
 @pytest.mark.asyncio
 async def test_m2m_http_pipeline_blocks_cross_tenant_header_spoofing() -> None:
-    app, raw_bearer, _, _ = _build_full_stack_m2m_app(
-        scopes=(Capability.EDI_TRANSACTIONS_WRITE.value,)
-    )
+    app, raw_bearer, _, _ = _build_full_stack_m2m_app(scopes=(Capability.WEBHOOKS_WRITE.value,))
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         res = await client.post(
-            "/api/v1/edi_json",
+            "/api/v1/webhooks/dispatch",
             headers={
                 "Authorization": f"Bearer {raw_bearer}",
                 "X-Tenant-Id": OTHER_TENANT_ID,
@@ -360,7 +355,7 @@ async def test_m2m_http_pipeline_blocks_cross_tenant_header_spoofing() -> None:
 @pytest.mark.asyncio
 async def test_token_endpoints_reject_unknown_fields_and_enforce_scope_ceiling_http() -> None:
     fake_uow = FakeUcpUnitOfWork()
-    fake_uow.tenant_entitlement_repo.enabled_apps_by_tenant[TENANT_ID] = frozenset({"edi"})
+    fake_uow.tenant_entitlement_repo.enabled_apps_by_tenant[TENANT_ID] = frozenset({"integration"})
     caller_identity = IdentityContext(
         subject="iam_usr_dev_1",
         tenant_id=TENANT_ID,
@@ -371,7 +366,7 @@ async def test_token_endpoints_reject_unknown_fields_and_enforce_scope_ceiling_h
         capabilities={
             Capability.API_KEYS_READ.value,
             Capability.API_KEYS_WRITE.value,
-            Capability.EDI_TRANSACTIONS_READ.value,
+            Capability.WEBHOOKS_READ.value,
         },
         claims={"iat": int(datetime.now(UTC).timestamp())},
     )
@@ -456,28 +451,26 @@ async def test_token_endpoints_reject_unknown_fields_and_enforce_scope_ceiling_h
         # 1. Unknown field `scope` typo rejected with HTTP 422 (extra="forbid")
         typo_res = await client.post(
             f"/api/v1/tenants/{TENANT_ID}/tokens",
-            json={"name": "Typo Token", "scope": [Capability.EDI_TRANSACTIONS_READ.value]},
+            json={"name": "Typo Token", "scope": [Capability.WEBHOOKS_READ.value]},
         )
         assert typo_res.status_code == 422
 
         # 2. Scope catalog returns only caller's grantable scopes for subscribed apps
         scopes_res = await client.get(f"/api/v1/tenants/{TENANT_ID}/tokens/scopes")
         assert scopes_res.status_code == 200
-        assert [item["code"] for item in scopes_res.json()] == [
-            Capability.EDI_TRANSACTIONS_READ.value
-        ]
+        assert [item["code"] for item in scopes_res.json()] == [Capability.WEBHOOKS_READ.value]
 
         # 3. Escalation attempt returns HTTP 403 Forbidden
         esc_res = await client.post(
             f"/api/v1/tenants/{TENANT_ID}/tokens",
-            json={"name": "Escalated Token", "scopes": [Capability.EDI_AS2_WRITE.value]},
+            json={"name": "Escalated Token", "scopes": [Capability.WEBHOOKS_WRITE.value]},
         )
         assert esc_res.status_code == 403
 
         # 4. In-ceiling scope succeeds with HTTP 201
         ok_res = await client.post(
             f"/api/v1/tenants/{TENANT_ID}/tokens",
-            json={"name": "Valid Dev Token", "scopes": [Capability.EDI_TRANSACTIONS_READ.value]},
+            json={"name": "Valid Dev Token", "scopes": [Capability.WEBHOOKS_READ.value]},
         )
         assert ok_res.status_code == 201
-        assert ok_res.json()["scopes"] == [Capability.EDI_TRANSACTIONS_READ.value]
+        assert ok_res.json()["scopes"] == [Capability.WEBHOOKS_READ.value]
