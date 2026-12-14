@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from typing import Annotated
+from collections.abc import AsyncGenerator, Mapping
+from typing import Annotated, Protocol
 
 import structlog
 from database.olap.ports.olap_client_port import OlapClientPort
@@ -288,9 +288,20 @@ async def resolve_tenant_id_by_slug(
     return canonical_tenant_id
 
 
+class IpPermissionDependency(Protocol):
+    """Typed FastAPI dependency callable supporting both DI and direct keyword invocation."""
+
+    async def __call__(
+        self,
+        request: Request,
+        identity: IdentityContext,
+        effective_tenant_id: str,
+    ) -> IdentityContext: ...
+
+
 def require_ip_permission(
     permission: IpPermission,
-) -> Callable[[Request, IdentityContext, str], Awaitable[IdentityContext]]:
+) -> IpPermissionDependency:
     """FastAPI dependency factory enforcing a specific discrete IP resource permission.
 
     Delegates strictly to the host shell's 4-Layer Local PDP (`app_slug="ip"`), enforcing

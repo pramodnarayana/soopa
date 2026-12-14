@@ -23,7 +23,7 @@ def test_is_allowed_ingress_header_blocks_sensitive_headers() -> None:
     assert _is_allowed_ingress_header("X-Bearer-Token") is False
 
 
-def test_is_allowed_ingress_header_allows_metadata_and_webhook_signatures() -> None:
+def test_is_allowed_ingress_header_allows_metadata_headers() -> None:
     assert _is_allowed_ingress_header("Content-Type") is True
     assert _is_allowed_ingress_header("User-Agent") is True
     assert _is_allowed_ingress_header("X-Correlation-ID") is True
@@ -31,5 +31,8 @@ def test_is_allowed_ingress_header_allows_metadata_and_webhook_signatures() -> N
     assert _is_allowed_ingress_header("X-Vendor") is True
     assert _is_allowed_ingress_header("X-Idempotency-Key") is True
     assert _is_allowed_ingress_header("idempotency-key") is True
+
+
+def test_is_allowed_ingress_header_allows_webhook_signatures() -> None:
     assert _is_allowed_ingress_header("stripe-signature") is True
     assert _is_allowed_ingress_header("x-hub-signature-256") is True

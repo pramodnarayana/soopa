@@ -318,7 +318,7 @@ async def test_require_tenant_member_validates_federated_tenant_scope() -> None:
         tenant_id="org_01",
         authorized_tenants={"org_01"},
         tenant_mapping={"org_01": "ten_01"},
-        tenant_roles={"org_01": (IpRole.CUSTOMER_SUPPORT.value,)},
+        tenant_roles={"org_01": [IpRole.CUSTOMER_SUPPORT.value]},
     )
     member_req = _make_request(app, identity=member_identity)
     resolved = await require_tenant_member(
@@ -381,7 +381,7 @@ async def test_ip_permission_rbac_enforcement() -> None:
         tenant_id="ten_01",
         authorized_tenants={"ten_01"},
         roles=(IpRole.CUSTOMER_SUPPORT.value,),
-        tenant_roles={"ten_01": (IpRole.CUSTOMER_SUPPORT.value,)},
+        tenant_roles={"ten_01": [IpRole.CUSTOMER_SUPPORT.value]},
     )
     support_req = _make_request(support_app, identity=support_identity)
     support_req.state.principal = wire_test_pdp_runtime(
@@ -411,7 +411,7 @@ async def test_ip_permission_rbac_enforcement() -> None:
         tenant_id="ten_01",
         authorized_tenants={"ten_01"},
         roles=(IpRole.CUSTOMER.value,),
-        tenant_roles={"ten_01": (IpRole.CUSTOMER.value,)},
+        tenant_roles={"ten_01": [IpRole.CUSTOMER.value]},
     )
     customer_req = _make_request(customer_app, identity=customer_identity)
     customer_req.state.principal = wire_test_pdp_runtime(
@@ -590,6 +590,9 @@ class _StubIpEntitlements(TenantEntitlementPort):
     async def get_enabled_app_slugs(self, *, tenant_id: str) -> frozenset[str]:
         return self.enabled_by_tenant.get(tenant_id, frozenset())
 
+    async def is_app_enabled(self, *, tenant_id: str, app_slug: str) -> bool:
+        return app_slug in self.enabled_by_tenant.get(tenant_id, frozenset())
+
 
 class _StubIpDbProvider:
     @contextlib.asynccontextmanager
@@ -723,7 +726,8 @@ async def test_require_ip_permission_enforces_local_pdp_app_entitlements() -> No
     with pytest.raises(HTTPException) as unsub_exc:
         await require_flows_read(request=req, identity=identity, effective_tenant_id="ten_01")
     assert unsub_exc.value.status_code == 403
-    assert unsub_exc.value.detail == {
+    unsub_detail: object = unsub_exc.value.detail
+    assert unsub_detail == {
         "code": AuthzReasonCode.DENIED_APP_NOT_SUBSCRIBED.value,
         "obligations": [],
     }
@@ -759,7 +763,8 @@ async def test_require_ip_permission_rejects_revoked_token_with_bearer_challenge
         )
     assert revoked_exc.value.status_code == 401
     assert revoked_exc.value.headers == {"WWW-Authenticate": "Bearer"}
-    assert revoked_exc.value.detail == {
+    revoked_detail: object = revoked_exc.value.detail
+    assert revoked_detail == {
         "code": AuthzReasonCode.DENIED_TOKEN_REVOKED.value,
         "obligations": [],
     }
@@ -789,17 +794,12 @@ async def test_require_ip_permission_fails_closed_when_pdp_runtime_incomplete() 
     assert incomplete_exc.value.status_code == 503
 
 
-def test_ip_api_module_entry_points_and_exempt_prefixes_registered() -> None:
+def test_ip_api_module_entry_points_registered() -> None:
     api_eps = {ep.name: ep for ep in importlib.metadata.entry_points(group="soopa.api_modules")}
     assert "ip" in api_eps
     loaded_mod_cls = api_eps["ip"].load()
     assert loaded_mod_cls is SolutionIpApiModule
     assert issubclass(loaded_mod_cls, IpApiModule)
-
-    for mod in (SolutionIpApiModule(), IpApiModule()):
-        assert isinstance(mod, LaunchableApiModule)
-        assert isinstance(mod, TenantExemptPrefixContributor)
-        assert mod.tenant_exempt_prefixes == ("/api/v1/endpoints",)
 
     cfg_eps = {
         ep.name: ep
@@ -807,3 +807,10 @@ def test_ip_api_module_entry_points_and_exempt_prefixes_registered() -> None:
     }
     assert "ip" in cfg_eps
     assert cfg_eps["ip"].load() is create_ip_config_catalog_provider
+
+
+def test_ip_api_module_exempt_prefixes_registered() -> None:
+    for mod in (SolutionIpApiModule(), IpApiModule()):
+        assert isinstance(mod, LaunchableApiModule)
+        assert isinstance(mod, TenantExemptPrefixContributor)
+        assert mod.tenant_exempt_prefixes == ("/api/v1/endpoints",)
