@@ -486,6 +486,7 @@ describe('lineage normalization and summary helpers', () => {
     expect(formatTraceEventLabel('ACK_RECONCILED')).toBe('Functional ACK Reconciled');
     expect(formatTraceEventLabel('ACK_STORED_UNMATCHED')).toBe('Functional ACK Stored (Unmatched)');
     expect(formatTraceEventLabel('DELIVERY_SUCCESSFUL')).toBe('Delivery Succeeded');
+    expect(formatTraceEventLabel('REPLAY_REQUESTED')).toBe('Replay Requested');
     expect(formatTraceEventLabel('CUSTOM_AUDIT_STEP')).toBe('Custom Audit Step');
     expect(filterVisibleTimelineEvents([], 'COMPLETED')).toEqual([]);
 

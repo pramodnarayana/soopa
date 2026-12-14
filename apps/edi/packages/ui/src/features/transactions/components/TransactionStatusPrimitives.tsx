@@ -244,7 +244,7 @@ export function TransactionDocumentCell({ tx }: { readonly tx: TransactionSummar
   return (
     <div className="flex min-w-0 items-center gap-2.5">
       <span
-        className="inline-flex h-6 min-w-[2.5rem] shrink-0 items-center justify-center rounded-md border border-border bg-muted/60 px-1.5 font-mono text-xs font-semibold text-foreground"
+        className="inline-flex h-6 min-w-[2.5rem] shrink-0 items-center justify-center rounded-md border border-indigo-500/25 bg-indigo-500/10 px-1.5 font-mono text-xs font-semibold text-indigo-700 dark:text-indigo-300"
         title={docLabel ?? undefined}
       >
         {tx.transaction_type ?? 'EDI'}

@@ -8,10 +8,14 @@ from datetime import UTC, datetime
 from seedwork.domain.exceptions import Result
 
 from edi.domain.constants import CANONICAL_SCHEMA_VERSION
-from edi.domain.enums import EdiTraceEventType
 from edi.domain.exceptions import InvalidPayloadEdiError
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.transaction.enums import MessageStatus, OutboundPayloadFormat
+from edi.domain.transaction.enums import (
+    MessageStatus,
+    OutboundPayloadFormat,
+    ReplayCheckpoint,
+    ReplayMode,
+)
 from edi.domain.transaction.record_base import EdiRecordBase
 from edi.domain.types import JsonDict
 
@@ -168,14 +172,17 @@ class BusinessJson(EdiRecordBase):
             trading_partner_id=cloned.trading_partner_id,
             source_format=OutboundPayloadFormat.BUSINESS_JSON.value,
         )
-        self.record_modified_and_replayed(
+        self.record_replay_requested(
+            checkpoint=ReplayCheckpoint.TRANSFORM,
+            mode=ReplayMode.MODIFIED,
             new_trace_id=new_trace_id,
-            event_type=EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM,
             actor=actor,
         )
-        cloned.record_created_from_modification(
+        cloned.record_received(
+            actor=actor,
+            replay_mode=ReplayMode.MODIFIED.value,
+            checkpoint=ReplayCheckpoint.TRANSFORM.value,
             parent_trace_id=effective_parent,
             original_trace_id=root_trace_id,
-            actor=actor,
         )
         return Result.ok(cloned)

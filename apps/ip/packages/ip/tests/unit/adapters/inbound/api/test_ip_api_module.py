@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import os
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
@@ -66,11 +67,13 @@ from ip.engine.adapters.inbound.api.dtos.error_dtos import (
     from_ip_error,
     to_error_response,
 )
+from ip.engine.bootstrap.config_sync_provider import create_ip_config_catalog_provider
 from ip.engine.domain.authorization import IP_APP_SLUG, IpPermission, IpRole, TenantSummary
 from ip.engine.domain.exceptions import ConnectorNotFoundError
 from ip.engine.module import IpApiModule
 from ip.engine.ports.outbound.tenant_repository_port import TenantRepositoryPort
-from seedwork.infra.api import LaunchableApiModule
+from ip.module import IpApiModule as SolutionIpApiModule
+from seedwork.infra.api import LaunchableApiModule, TenantExemptPrefixContributor
 from starlette.requests import Request
 
 
@@ -784,3 +787,23 @@ async def test_require_ip_permission_fails_closed_when_pdp_runtime_incomplete() 
     with pytest.raises(HTTPException) as incomplete_exc:
         await require_flows_read(request=req, identity=identity, effective_tenant_id="ten_01")
     assert incomplete_exc.value.status_code == 503
+
+
+def test_ip_api_module_entry_points_and_exempt_prefixes_registered() -> None:
+    api_eps = {ep.name: ep for ep in importlib.metadata.entry_points(group="soopa.api_modules")}
+    assert "ip" in api_eps
+    loaded_mod_cls = api_eps["ip"].load()
+    assert loaded_mod_cls is SolutionIpApiModule
+    assert issubclass(loaded_mod_cls, IpApiModule)
+
+    for mod in (SolutionIpApiModule(), IpApiModule()):
+        assert isinstance(mod, LaunchableApiModule)
+        assert isinstance(mod, TenantExemptPrefixContributor)
+        assert mod.tenant_exempt_prefixes == ("/api/v1/endpoints",)
+
+    cfg_eps = {
+        ep.name: ep
+        for ep in importlib.metadata.entry_points(group="soopa.config_catalog_providers")
+    }
+    assert "ip" in cfg_eps
+    assert cfg_eps["ip"].load() is create_ip_config_catalog_provider

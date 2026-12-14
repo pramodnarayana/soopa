@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import structlog
 from fastapi import HTTPException, Request, status
-
-from unified_api.adapters.inbound.http.guards.request_context import resolve_identity
+from identity.adapters.inbound.http.guards import resolve_identity
 
 logger = structlog.get_logger(__name__)
 

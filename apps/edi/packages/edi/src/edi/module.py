@@ -1,23 +1,18 @@
-from collections.abc import AsyncGenerator
-from typing import ClassVar, Protocol
+from __future__ import annotations
 
-import fastapi
+from collections.abc import Callable
+
 import structlog
 from database.router import DatabaseRouterPort
 from dependency_injector import providers
-from dotenv import load_dotenv
 from fastapi import FastAPI
-from fastapi.exceptions import RequestValidationError
 from fastapi.requests import Request
 from fastapi.responses import JSONResponse
-from identity import PlatformIdentitySettings
-from pydantic.fields import FieldInfo
-from pydantic_settings import BaseSettings
 from secret_store import PlatformSecretStoreSettings
 from seedwork.infra.config import load_settings_safely
-from seedwork.infra.config_models import PlatformDatabaseSettings
 from storage import PlatformStorageSettings
-from unified_api.adapters.inbound.http.edi.routers import (
+
+from edi.adapters.inbound.http.routers import (
     as2_connections,
     as2_settings,
     edi_envelopes,
@@ -31,30 +26,14 @@ from unified_api.adapters.inbound.http.edi.routers import (
     trading_partners,
     transactions,
 )
-from unified_api.adapters.inbound.http.edi.routers.tenant import dashboard
-
+from edi.adapters.inbound.http.routers.tenant import dashboard
 from edi.bootstrap.container import Container
 from edi.bootstrap.lifespan import shutdown, startup
-from edi.config.models import EdiAwsSettings, EdiDataPlaneSqsSettings
+from edi.config.models import EdiApiSettings, EdiAwsSettings
+from edi.domain.enums import EDI_CONFIG_APP_ID
 from edi.domain.exceptions import OrchestrationError, VaultError
 
-load_dotenv()
-
 logger = structlog.get_logger(__name__)
-
-
-class EdiHostSettingsProtocol(Protocol):
-    database: PlatformDatabaseSettings
-    identity: PlatformIdentitySettings
-    secrets: PlatformSecretStoreSettings
-    storage: PlatformStorageSettings
-    model_fields: ClassVar[dict[str, FieldInfo]]
-
-
-class EdiFastAPI(FastAPI):
-    """Typed FastAPI application subclass carrying the EDI IoC Container."""
-
-    container: Container
 
 
 def _register_edi_domain_exception_handlers(app: FastAPI) -> None:
@@ -85,178 +64,86 @@ def _register_edi_domain_exception_handlers(app: FastAPI) -> None:
         )
 
 
-def _setup_edi_exception_handlers(app: FastAPI) -> None:
-    @app.exception_handler(RequestValidationError)
-    async def validation_exception_handler(
-        request: Request, exc: RequestValidationError
-    ) -> JSONResponse:
-        errors = exc.errors()
-        sanitized_errors = []
-        for error in errors:
-            error_dict = dict(error)
-            error_dict.pop("input", None)
-            error_dict.pop("url", None)
-            ctx = error_dict.pop("ctx", None)
-            if ctx:
-                error_dict["ctx"] = {k: str(v) for k, v in ctx.items()}
-            sanitized_errors.append(error_dict)
-
-        logger.error(
-            "request_validation_failed",
-            request_url_path=request.url.path,
-            sanitized_errors=sanitized_errors,
-        )
-        return JSONResponse(
-            status_code=422,
-            content={"detail": sanitized_errors},
-        )
-
-    _register_edi_domain_exception_handlers(app)
-
-    @app.exception_handler(Exception)
-    async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        sanitized_path = (
-            request.url.path.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-        )
-        logger.exception("unhandled_exception", path=sanitized_path)
-        return JSONResponse(
-            status_code=500,
-            content={"detail": "Internal Server Error"},
-        )
-
-
-def create_edi_app(settings: EdiHostSettingsProtocol | None = None) -> EdiFastAPI:
-    if settings is None:
-        raise ValueError("Settings must be injected into create_edi_app")
-    if not isinstance(settings, BaseSettings):
-        raise TypeError("create_edi_app requires a Pydantic BaseSettings instance")
-
-    db_settings = settings.database
-    identity_settings = settings.identity
-
-    @fastapi.concurrency.asynccontextmanager
-    async def app_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        await startup(
-            app,
-            global_db_url=str(db_settings.global_url),
-            pool_size=db_settings.pool_size,
-            max_overflow=db_settings.max_overflow,
-            shard_overrides=db_settings.shard_overrides,
-        )
-        try:
-            yield
-        finally:
-            await shutdown(app)
-
-    app = EdiFastAPI(
-        title="EDI AS2 Platform API",
-        description="Main gateway for the EDI AS2 Platform",
-        version="1.0.0",
-        lifespan=app_lifespan,
-        swagger_ui_oauth2_redirect_url="/docs/oauth2-redirect",
-        swagger_ui_init_oauth={
-            "clientId": identity_settings.oauth_client_id,
-            "appName": "EDI AS2 Platform API",
-            "usePkceWithAuthorizationCodeGrant": True,
-            "scopes": "openid profile email",
-        },
-    )
-
-    _setup_edi_exception_handlers(app)
-
-    # Self-Service Multi-Tenant EDI & AS2 Routers
+def _include_edi_routers(app: FastAPI) -> None:
+    """Registers all EDI self-service & operational API routers on `app`."""
     app.include_router(local_as2_profiles.router)
     app.include_router(trading_partners.router)
     app.include_router(partner_accounts.router)
     app.include_router(as2_connections.router)
     app.include_router(sftp_connections.router)
-    app.include_router(as2_settings.router, prefix="/api/v1")
+    app.include_router(as2_settings.router)
     app.include_router(inbound_routes.router)
     app.include_router(outbound_routes.router)
     app.include_router(edi_envelopes.router)
-    app.include_router(edi_tools.router, prefix="/api/v1")
+    app.include_router(edi_tools.router)
     app.include_router(edi_json.router)
     app.include_router(transactions.router)
     app.include_router(dashboard.router)
 
-    container = Container()
-    container.config.from_pydantic(settings)
-    declared_fields = type(settings).model_fields
-    if "storage" not in declared_fields:
-        storage_settings = load_settings_safely(PlatformStorageSettings)
-        container.config.storage.from_pydantic(storage_settings)
-    else:
-        storage_settings = settings.storage
-    if "secrets" not in declared_fields:
-        secrets_settings = load_settings_safely(PlatformSecretStoreSettings)
-        container.config.secrets.from_pydantic(secrets_settings)
-    else:
-        secrets_settings = settings.secrets
-    if "sqs" not in declared_fields:
-        container.config.sqs.from_pydantic(load_settings_safely(EdiDataPlaneSqsSettings))
+
+def _build_edi_container() -> Container:
+    """Assembles and configures the EDI Declarative IoC Container for HTTP serving."""
+    edi_api_settings = load_settings_safely(EdiApiSettings)
+    storage_settings = load_settings_safely(PlatformStorageSettings)
+    secrets_settings = load_settings_safely(PlatformSecretStoreSettings)
     aws_settings = load_settings_safely(EdiAwsSettings)
-    if "aws" not in declared_fields:
-        container.config.aws.from_pydantic(aws_settings)
 
     secrets_settings.validate_against_aws(aws_settings)
     storage_settings.validate_against_aws(aws_settings)
 
-    container.secrets_settings.override(providers.Object(secrets_settings))
-    container.storage_settings.override(providers.Object(storage_settings))
-    container.aws_settings.override(providers.Object(aws_settings))
+    container = Container()
+    container.config.allow_private_ips.from_value(edi_api_settings.allow_private_ips)
+    container.config.storage.from_pydantic(storage_settings)
+    container.config.secrets.from_pydantic(secrets_settings)
+    container.config.aws.from_pydantic(aws_settings)
     container.config.aws.resolved_region.from_value(aws_settings.resolved_region)
     container.config.aws.endpoint_url.from_value(aws_settings.endpoint_url)
 
-    app.container = container
-    app.state.db_router = None
-    app.state.owns_db_router = False
-    app.state.tenant_resolver = None
-    app.state.tenant_slug_resolver = None
-    app.state.edi_container = container
-
-    return app
+    container.api_settings.override(providers.Object(edi_api_settings))
+    container.secrets_settings.override(providers.Object(secrets_settings))
+    container.storage_settings.override(providers.Object(storage_settings))
+    container.aws_settings.override(providers.Object(aws_settings))
+    return container
 
 
 class EdiApiModule:
     """Self-contained API module for the EDI bounded context."""
 
-    def __init__(self) -> None:
-        self._edi_app: EdiFastAPI | None = None
+    def __init__(
+        self,
+        *,
+        container_configurator: Callable[[Container], object] | None = None,
+    ) -> None:
+        self._container_configurator = container_configurator
 
     @property
     def name(self) -> str:
-        return "edi"
+        return EDI_CONFIG_APP_ID
 
     def register_routes(self, app: FastAPI) -> None:
-        """Creates and mounts the EDI sub-application onto the host FastAPI shell."""
-        host_settings: EdiHostSettingsProtocol | None = app.state.settings
-        if host_settings is None:
-            raise ValueError("Host FastAPI shell must attach settings to app.state.settings")
+        """Registers EDI HTTP routers and exception handlers directly on the host shell."""
         _register_edi_domain_exception_handlers(app)
-        edi_app = create_edi_app(settings=host_settings)
-        try:
-            edi_app.state.identity_authz = app.state.identity_authz
-        except AttributeError:
-            edi_app.state.identity_authz = None
-        self._edi_app = edi_app
-        app.state.edi_app = edi_app
-        app.mount("/", edi_app)
+        _include_edi_routers(app)
+
+        app.state.edi_owns_db_router = False
+        app.state.edi_tenant_resolver = None
+        app.state.edi_tenant_slug_resolver = None
+        app.state.edi_container = None
+        app.state.edi_settings = None
         logger.info("edi_api_module_routes_registered")
 
     async def startup(self, app: FastAPI, db_router: DatabaseRouterPort) -> None:
-        """Initializes the EDI sub-application using the host shell's shared DatabaseRouter."""
-        edi_app = self._edi_app
-        if edi_app is None:
-            return
-        if app.state.db_provider is not None:
-            edi_app.state.db_provider = app.state.db_provider
-        try:
-            if app.state.identity_authz is not None:
-                edi_app.state.identity_authz = app.state.identity_authz
-        except AttributeError:
-            logger.debug("edi_startup_host_identity_authz_absent")
-        await startup(edi_app, db_router=db_router)
+        """Initializes EDI IoC container, settings, and tenant resolvers using host DatabaseRouter."""
+        container = _build_edi_container()
+        if self._container_configurator is not None:
+            self._container_configurator(container)
+        app.state.edi_container = container
+        app.state.edi_settings = container.api_settings()
+        await startup(app, db_router=db_router)
 
     async def shutdown(self, app: FastAPI) -> None:
-        """Gracefully shuts down EDI sub-application resources."""
-        await shutdown(self._edi_app)
+        """Gracefully shuts down EDI module resources on application shutdown."""
+        await shutdown(app)
+
+
+__all__ = ["EdiApiModule"]

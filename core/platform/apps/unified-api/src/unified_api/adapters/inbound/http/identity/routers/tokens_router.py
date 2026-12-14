@@ -3,6 +3,7 @@ from typing import Annotated
 
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, status
+from identity.adapters.inbound.http.guards import RequireCapability
 from identity.domain.api_token import ApiToken
 from identity.domain.authorization import Capability
 from identity.domain.identity_context import IdentityContext
@@ -23,7 +24,6 @@ from ucp.application.use_cases.api_tokens.update_api_token_use_case import Updat
 from ucp.bootstrap.container import Container
 from ucp.bootstrap.dependencies import get_db_session
 
-from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 from unified_api.adapters.inbound.http.guards.tenant_auth_guard import require_tenant_member
 from unified_api.adapters.inbound.http.identity.dtos.api_token_dtos import (
     ApiTokenCreatedResponse,

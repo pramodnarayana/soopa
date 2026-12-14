@@ -17,6 +17,23 @@ from seedwork.domain.exceptions import DomainError, ErrorCode, Result
 from seedwork.domain.types import JsonDict
 from seedwork.infra.repo_root import find_repo_root
 
+_ENV_ALIAS_MAP: dict[str, str] = {
+    "dev": "development",
+    "local": "development",
+    "test": "development",
+    "stage": "staging",
+    "prod": "production",
+}
+
+
+def normalize_env_alias(value: object) -> object:
+    """Normalize shorthand environment names (`dev`, `stage`, `prod`) into canonical values."""
+    if not isinstance(value, str):
+        return value
+    normalized = value.strip().lower()
+    return _ENV_ALIAS_MAP.get(normalized, normalized)
+
+
 logger = structlog.get_logger(__name__)
 
 T = TypeVar("T", bound=BaseSettings)

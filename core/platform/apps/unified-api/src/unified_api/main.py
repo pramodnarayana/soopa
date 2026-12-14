@@ -3,8 +3,8 @@ Unified API Shell — Composition Root.
 
 This is the single public HTTP entrypoint for the Soopa Modular Monolith.
 It wires together Core Platform capabilities (`ucp`, `identity`, `notification`)
-and dynamically loads enabled business bounded contexts (`ip`, `edi`) via
-`LaunchableApiModule` plugins configured by `ENABLED_APPS`.
+and dynamically loads enabled bounded-context `LaunchableApiModule` plugins
+discovered via `soopa.api_modules` entry points and `ENABLED_APPS`.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from identity.adapters.outbound.database.external_identity_repository import (
 )
 from identity.adapters.outbound.database.role_repository import SqlAlchemyRoleRepository
 from identity.adapters.outbound.database.user_repository import SqlAlchemyUserRepository
+from seedwork.infra.api import LaunchableApiModule, TenantExemptPrefixContributor
 from ucp.adapters.outbound.database.tenant_repository import SqlAlchemyTenantRepository
 from ucp.application.use_cases.authenticators.api_key_strategy import ApiKeyStrategy
 from ucp.application.use_cases.authenticators.jwt_strategy import JwtStrategy
@@ -61,10 +62,22 @@ from unified_api.registry import load_enabled_api_modules
 from unified_api.settings import get_settings
 
 
+def _collect_module_tenant_exempt_prefixes(
+    api_modules: list[LaunchableApiModule],
+) -> tuple[str, ...]:
+    prefixes: list[str] = []
+    for module in api_modules:
+        if isinstance(module, TenantExemptPrefixContributor):
+            prefixes.extend(module.tenant_exempt_prefixes)
+    return tuple(prefixes)
+
+
 def create_app(enabled_apps: str | None = None) -> FastAPI:
     """Creates and configures the Unified API Shell application."""
     settings = get_settings()
     resolved_enabled_apps = enabled_apps if enabled_apps is not None else settings.enabled_apps
+    api_modules = load_enabled_api_modules(resolved_enabled_apps)
+    module_exempt_prefixes = _collect_module_tenant_exempt_prefixes(api_modules)
 
     shell = FastAPI(
         title="Unified Platform API (Host)",
@@ -76,8 +89,7 @@ def create_app(enabled_apps: str | None = None) -> FastAPI:
     shell.state.db_provider = None
     shell.state.db_router = None
     shell.state.ucp_container = None
-    shell.state.api_modules = []
-    shell.state.edi_app = None
+    shell.state.api_modules = api_modules
     identity_authz = create_identity_authz_runtime(settings.identity)
     shell.state.identity_authz = identity_authz
     setup_observability(shell)
@@ -87,6 +99,7 @@ def create_app(enabled_apps: str | None = None) -> FastAPI:
         TenantContextMiddleware,
         public_paths=_PUBLIC_PATHS,
         tenant_exempt_paths=_TENANT_EXEMPT_PATHS,
+        tenant_exempt_prefixes=module_exempt_prefixes,
     )
 
     # Layer 2 — Perimeter Authentication
@@ -180,9 +193,7 @@ def create_app(enabled_apps: str | None = None) -> FastAPI:
             "enabled_apps": ",".join(m.name for m in shell.state.api_modules),
         }
 
-    # Dynamically load and mount enabled bounded-context API modules
-    api_modules = load_enabled_api_modules(resolved_enabled_apps)
-    shell.state.api_modules = api_modules
+    # Dynamically mount enabled bounded-context API modules
     for module in api_modules:
         module.register_routes(shell)
 
@@ -190,4 +201,3 @@ def create_app(enabled_apps: str | None = None) -> FastAPI:
 
 
 app = create_app()
-edi_app: FastAPI | None = app.state.edi_app

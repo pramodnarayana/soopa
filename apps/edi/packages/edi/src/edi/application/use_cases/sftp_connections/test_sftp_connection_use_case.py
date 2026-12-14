@@ -43,10 +43,10 @@ class TestSftpConnectionUseCase:
 
     def __init__(
         self,
-        uow: ControlPlaneUnitOfWorkPort,
+        uow: ControlPlaneUnitOfWorkPort | None,
         sftp_tester: SftpTesterPort,
-        field_encryption: CipherPort,
-        secret_store: SecretStorePort,
+        field_encryption: CipherPort | None = None,
+        secret_store: SecretStorePort | None = None,
     ) -> None:
         self._uow = uow
         self._sftp_tester = sftp_tester
@@ -68,6 +68,10 @@ class TestSftpConnectionUseCase:
     async def execute_saved(
         self, tenant_id: str, connection_id: str
     ) -> Result[TestSftpConnectionResult, EdiError]:
+        if self._uow is None or self._field_encryption is None or self._secret_store is None:
+            raise RuntimeError(
+                "execute_saved requires uow, field_encryption, and secret_store dependencies."
+            )
         conn = await self._uow.sftp_connections.get_by_id(tenant_id, connection_id)
         if conn is None:
             return Result.fail(SftpConnectionNotFoundEdiError.for_id(connection_id, tenant_id))

@@ -13,14 +13,15 @@ from seedwork.utils import trim
 from strace.domain import TraceReplayResultDTO
 
 from edi.application.use_cases.trace._stage_resolution import (
+    flush_anchor_trace_events,
     resolve_stage_business_jsons,
     resolve_stage_edi_jsons,
+    resolve_stage_edi_message,
 )
 from edi.core.pipeline.metadata_extractor import MetadataExtractorService
 from edi.core.pipeline.transaction_type_resolver import TransactionTypeResolver
 from edi.domain.canonical import CanonicalMapperRegistry, build_default_canonical_registry
 from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
-from edi.domain.enums import EdiTraceEventType
 from edi.domain.exceptions import (
     EdiError,
     EdiErrorCode,
@@ -34,6 +35,8 @@ from edi.domain.transaction.edi_message import EdiMessage
 from edi.domain.transaction.enums import (
     EditReplayPayloadFormat,
     OutboundPayloadFormat,
+    ReplayCheckpoint,
+    ReplayMode,
 )
 from edi.domain.transaction.record_base import EdiRecordBase
 from edi.ports.outbound.uow import DataPlaneUnitOfWorkPort
@@ -98,8 +101,8 @@ class ModifyAndReplayUseCase:
         )
 
         if command.payload_format == EditReplayPayloadFormat.RAW_EDI:
-            original_msg = await self._uow.edi_messages.get_edi_message(
-                command.original_trace_id, tenant_id=command.tenant_id
+            original_msg, clicked_anchor = await resolve_stage_edi_message(
+                self._uow, command.original_trace_id, tenant_id=command.tenant_id
             )
             if original_msg is None:
                 return self._fail_not_found(command)
@@ -107,6 +110,7 @@ class ModifyAndReplayUseCase:
                 command=command,
                 new_trace_id=new_trace_id,
                 original=original_msg,
+                clicked_anchor=clicked_anchor,
             )
             return Result.ok(outcome)
 
@@ -230,17 +234,13 @@ class ModifyAndReplayUseCase:
         new_trace_id: str,
         actor: str,
     ) -> None:
-        anchor.record_modified_and_replayed(
+        anchor.record_replay_requested(
+            checkpoint=ReplayCheckpoint.TRANSFORM,
+            mode=ReplayMode.MODIFIED,
             new_trace_id=new_trace_id,
-            event_type=EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM,
             actor=actor,
         )
-        if isinstance(anchor, EdiMessage):
-            await self._uow.edi_messages.flush_events(anchor)
-        elif isinstance(anchor, EdiJson):
-            await self._uow.edi_jsons.flush_events(anchor)
-        elif isinstance(anchor, BusinessJson):
-            await self._uow.business_jsons.flush_events(anchor)
+        await flush_anchor_trace_events(self._uow, anchor)
 
     def _build_replay_result(
         self,
@@ -276,15 +276,18 @@ class ModifyAndReplayUseCase:
         command: ModifyAndReplayCommand,
         new_trace_id: str,
         original: EdiMessage,
+        clicked_anchor: EdiRecordBase | None = None,
     ) -> TraceReplayResultDTO:
+        anchor = clicked_anchor or original
         new_msg = original.clone_with_modified_payload(
             new_id=generate_id(DomainIdPrefix.EDI_MESSAGE.value),
             new_trace_id=new_trace_id,
             modified_payload=command.modified_payload,
             actor=command.actor,
+            anchor_record=anchor,
         )
         await self._uow.edi_messages.save(new_msg)
-        await self._uow.edi_messages.flush_events(original)
+        await flush_anchor_trace_events(self._uow, anchor)
         await self._uow.commit()
         logger.info(
             "modify_and_replay.completed",
@@ -355,10 +358,12 @@ class ModifyAndReplayUseCase:
             trading_partner_id=anchor_cloned.trading_partner_id,
             source_format=OutboundPayloadFormat.EDI_JSON.value,
         )
-        anchor_cloned.record_created_from_modification(
+        anchor_cloned.record_received(
+            actor=command.actor,
+            replay_mode=ReplayMode.MODIFIED.value,
+            checkpoint=ReplayCheckpoint.TRANSFORM.value,
             parent_trace_id=command.original_trace_id,
             original_trace_id=root_trace_id,
-            actor=command.actor,
         )
 
         for row in cloned_rows:
@@ -446,10 +451,12 @@ class ModifyAndReplayUseCase:
             trading_partner_id=anchor_cloned.trading_partner_id,
             source_format=OutboundPayloadFormat.BUSINESS_JSON.value,
         )
-        anchor_cloned.record_created_from_modification(
+        anchor_cloned.record_received(
+            actor=command.actor,
+            replay_mode=ReplayMode.MODIFIED.value,
+            checkpoint=ReplayCheckpoint.TRANSFORM.value,
             parent_trace_id=command.original_trace_id,
             original_trace_id=root_trace_id,
-            actor=command.actor,
         )
 
         for row in cloned_rows:

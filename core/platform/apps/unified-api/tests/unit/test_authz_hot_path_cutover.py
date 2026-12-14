@@ -12,6 +12,10 @@ import pytest
 import structlog.testing
 from fastapi import Depends, FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient
+from identity.adapters.inbound.http.guards import (
+    RequireCapability,
+    require_platform_admin,
+)
 from identity.adapters.outbound.cache.in_memory_global_authz_catalog import (
     InMemoryGlobalAuthzCatalog,
 )
@@ -39,6 +43,7 @@ from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
 from identity.ports.outbound.authorization_engine_port import AuthorizationEnginePort
 from identity.ports.outbound.tenant_entitlement_port import TenantEntitlementPort
 from identity.ports.outbound.tenant_hierarchy_port import AuthzDirectoryPort
+from identity.testing.authz_fakes import StandaloneIdentityAuthzFallback
 from seedwork.domain.exceptions import Result
 from sqlalchemy.ext.asyncio import AsyncSession
 from ucp.ports.outbound.tenant_repository_port import TenantRepositoryPort
@@ -47,8 +52,6 @@ from unified_api.adapters.inbound.http.guards.notification_auth_guard import (
     assert_tenant_authorized,
     assert_user_matches_identity,
 )
-from unified_api.adapters.inbound.http.guards.platform_auth_guard import require_platform_admin
-from unified_api.adapters.inbound.http.guards.require_capability_guard import RequireCapability
 from unified_api.adapters.inbound.http.guards.tenant_auth_guard import require_tenant_member
 from unified_api.adapters.inbound.http.middleware.authentication import (
     AuthenticationMiddleware,
@@ -671,7 +674,14 @@ async def test_platform_and_notification_guards_log_errors_never_warnings() -> N
         authorized_tenants={"ten_a"},
         claims={},
     )
-    request = Request(scope={"type": "http", "path": "/api/v1/admin/secret", "headers": []})
+    request = Request(
+        scope={
+            "type": "http",
+            "path": "/api/v1/admin/secret",
+            "headers": [],
+            "authz_fallback_strategy": StandaloneIdentityAuthzFallback(),
+        }
+    )
     request.state.identity = non_admin
 
     with structlog.testing.capture_logs() as cap_logs:
@@ -824,5 +834,66 @@ async def test_require_capability_fails_closed_when_pdp_runtime_is_incomplete() 
     assert exc_info.value.status_code == 503
     assert any(
         entry["event"] == "authz.pdp.runtime_incomplete" and entry["log_level"] == "error"
+        for entry in cap_logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_require_capability_fails_closed_when_pdp_runtime_is_missing() -> None:
+    app = FastAPI()
+    identity = IdentityContext(
+        subject="iam_usr_admin",
+        tenant_id="ten_a",
+        authorized_tenants={"ten_a"},
+        capabilities={Capability.USERS_WRITE.value},
+        claims={},
+    )
+    request = Request(
+        scope={
+            "type": "http",
+            "path": "/api/v1/tenants/ten_a/users",
+            "headers": [],
+            "app": app,
+        }
+    )
+    request.state.identity = identity
+
+    guard = RequireCapability(Capability.USERS_WRITE)
+    with structlog.testing.capture_logs() as cap_logs, pytest.raises(HTTPException) as exc_info:
+        await guard(request)
+
+    assert exc_info.value.status_code == 503
+    assert any(
+        entry["event"] == "authz.pdp.runtime_missing" and entry["log_level"] == "error"
+        for entry in cap_logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_require_platform_admin_fails_closed_when_pdp_runtime_is_missing() -> None:
+    app = FastAPI()
+    identity = IdentityContext(
+        subject="iam_usr_admin",
+        tenant_id="ten_a",
+        authorized_tenants={"ten_a"},
+        claims={},
+    )
+    request = Request(
+        scope={
+            "type": "http",
+            "path": "/api/v1/tenants",
+            "headers": [],
+            "app": app,
+        }
+    )
+    request.state.identity = identity
+
+    with structlog.testing.capture_logs() as cap_logs, pytest.raises(HTTPException) as exc_info:
+        await require_platform_admin(request)
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == {"code": "AUTHZ_UNAVAILABLE", "obligations": []}
+    assert any(
+        entry["event"] == "authz.pdp.runtime_missing" and entry["log_level"] == "error"
         for entry in cap_logs
     )

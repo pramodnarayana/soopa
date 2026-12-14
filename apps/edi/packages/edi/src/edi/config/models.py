@@ -5,9 +5,9 @@ from typing import Literal
 from urllib.parse import urlparse
 
 from pubsub.config import PlatformPubSubSettings
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from seedwork.infra.config import CleanBaseSettings, load_settings_safely
+from seedwork.infra.config import CleanBaseSettings, load_settings_safely, normalize_env_alias
 from seedwork.infra.config_models import (
     PlatformAwsSettings,
     PlatformDatabaseSettings,
@@ -157,3 +157,71 @@ class CommonSettings(CleanBaseSettings):
 @lru_cache
 def get_worker_settings() -> CommonSettings:
     return load_settings_safely(CommonSettings)
+
+
+class EdiApiSettings(CleanBaseSettings):
+    """HTTP API & self-service AS2 configuration owned by the EDI bounded context."""
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    env: Literal["development", "staging", "production"] = Field(
+        validation_alias=AliasChoices("ENV", "ENVIRONMENT"), default="development"
+    )
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _normalize_env_alias(cls, value: object) -> object:
+        return normalize_env_alias(value)
+
+    allow_private_ips: bool = Field(
+        validation_alias="EDI_ALLOW_PRIVATE_IPS",
+        default=False,
+    )
+    as2_base_domain: str = Field(
+        default="as2.localhost",
+        validation_alias="AS2_BASE_DOMAIN",
+        description="Wildcard base domain for Host-routed tenant AS2 ingress (e.g., as2.soopa.io)",
+    )
+    as2_local_http_port: int = Field(
+        default=8001,
+        validation_alias="AS2_LOCAL_HTTP_PORT",
+        gt=0,
+        le=65535,
+        description="HTTP port appended to generated AS2 URLs when AS2_BASE_DOMAIN is *.localhost",
+    )
+
+    @model_validator(mode="after")
+    def _enforce_non_dev_as2_guardrails(self) -> "EdiApiSettings":
+        if self.env != "development":
+            candidate = self.as2_base_domain.strip().lower()
+            if "://" in candidate or "/" in candidate:
+                raise ValueError(
+                    "AS2_BASE_DOMAIN must be a bare hostname without scheme or path outside development."
+                )
+            parsed_url = urlparse(f"http://{candidate}")
+            normalized = (parsed_url.hostname or "").rstrip(".")
+            if not normalized:
+                raise ValueError("AS2_BASE_DOMAIN cannot be empty outside development.")
+            if normalized == "localhost" or normalized.endswith(".localhost"):
+                raise ValueError(
+                    "AS2_BASE_DOMAIN cannot be a localhost domain outside development."
+                )
+            try:
+                parsed_ip = ipaddress.ip_address(normalized)
+            except ValueError:
+                parsed_ip = None
+            if parsed_ip is not None and (
+                parsed_ip.is_loopback or parsed_ip.is_unspecified or parsed_ip.is_private
+            ):
+                raise ValueError(
+                    "AS2_BASE_DOMAIN cannot be a loopback, private, or unspecified IP outside development."
+                )
+            if self.allow_private_ips:
+                raise ValueError("EDI_ALLOW_PRIVATE_IPS cannot be enabled outside development.")
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_edi_api_settings() -> EdiApiSettings:
+    """Returns cached HTTP API settings for the EDI bounded context."""
+    return load_settings_safely(EdiApiSettings)

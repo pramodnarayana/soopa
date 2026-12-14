@@ -7,12 +7,7 @@ import tempfile
 import time
 
 import database.provider
-import edi.bootstrap.lifespan
 import httpx
-import ip.engine.adapters.outbound.database.models.control_plane as _ip_cp_models
-import ip.engine.adapters.outbound.database.models.data_plane as _ip_dp_models
-import ip.solutions.domains.energy.models as _ip_energy_models
-import ip.solutions.domains.tms.models as _ip_tms_models
 import pytest
 import pytest_asyncio
 from database.models import Role as OrmRole
@@ -22,13 +17,10 @@ from database.models.identity import TenantUser as TenantUserORM
 from database.models.identity import User as UserORM
 from database.models.identity import UserRole as UserRoleORM
 from database.provider import get_async_engine
-from edi.adapters.outbound.database.models.data_plane import TenantBase
-from edi.domain.enums import EDI_CONFIG_APP_ID
 from identity.adapters.outbound.database.user_repository import SqlAlchemyUserRepository
 from identity.domain.authorization import M2M_ALLOWED_CAPABILITIES
 from identity.domain.constants import IdentityIdPrefix, MembershipScope, MembershipStatus
 from identity.domain.identity_context import PLATFORM_TENANT_ID, IdentityContext
-from ip.engine.adapters.outbound.database.models.base import IpGlobalBase, IpTenantBase
 from orchestration.adapters.outbound.database.models import WorkflowBase
 from secret_store import SecretStoreBackend, SecretStorePort, SecretStoreProvider
 from seedwork import generate_id
@@ -43,17 +35,44 @@ from ucp_models.subscriptions import App as UcpApp
 from ucp_models.subscriptions import AppSubscription as UcpAppSubscription
 
 import unified_api.bootstrap.lifespan
-from unified_api.adapters.inbound.http.dependencies.edi.services import get_secret_store
 from unified_api.bootstrap.lifespan import shell_lifespan
 from unified_api.main import app as _app
-from unified_api.main import edi_app
 
-_IP_MODEL_MODULES = (
-    _ip_energy_models,
-    _ip_tms_models,
-    _ip_cp_models,
-    _ip_dp_models,
-)
+try:
+    import edi.bootstrap.lifespan as _edi_lifespan
+    from edi.adapters.inbound.http.dependencies.services import (
+        get_secret_store as _get_edi_secret_store,
+    )
+    from edi.adapters.outbound.database.models.data_plane import TenantBase as _EdiTenantBase
+    from edi.domain.enums import EDI_CONFIG_APP_ID as _EDI_CONFIG_APP_ID
+except ImportError:  # App-isolated unified-api test execution without edi installed
+    _edi_lifespan = None
+    _get_edi_secret_store = None
+    _EdiTenantBase = None
+    _EDI_CONFIG_APP_ID = "edi"
+
+try:
+    import ip.engine.adapters.outbound.database.models.control_plane as _ip_cp_models
+    import ip.engine.adapters.outbound.database.models.data_plane as _ip_dp_models
+    import ip.solutions.domains.energy.models as _ip_energy_models
+    import ip.solutions.domains.tms.models as _ip_tms_models
+    from ip.engine.adapters.outbound.database.models.base import (
+        IpGlobalBase as _IpGlobalBase,
+    )
+    from ip.engine.adapters.outbound.database.models.base import (
+        IpTenantBase as _IpTenantBase,
+    )
+
+    _IP_MODEL_MODULES = (
+        _ip_energy_models,
+        _ip_tms_models,
+        _ip_cp_models,
+        _ip_dp_models,
+    )
+except ImportError:  # App-isolated unified-api test execution without ip installed
+    _IpGlobalBase = None
+    _IpTenantBase = None
+    _IP_MODEL_MODULES = ()
 
 
 @pytest.fixture(scope="session")
@@ -75,19 +94,25 @@ async def db_engine():
 
     # In integration tests, ensure schemas and tables exist on the test database
     async with engine.begin() as conn:
-        await conn.execute(text("CREATE SCHEMA IF NOT EXISTS ip;"))
+        if _IP_MODEL_MODULES:
+            await conn.execute(text("CREATE SCHEMA IF NOT EXISTS ip;"))
         if not _IP_TENANT_TABLES_SYNCED:
-            await conn.run_sync(IpTenantBase.metadata.drop_all)
-            edi_only_tables = [
-                tbl
-                for name, tbl in TenantBase.metadata.tables.items()
-                if name not in _PLATFORM_SHARED_TABLES
-            ]
-            await conn.run_sync(TenantBase.metadata.drop_all, tables=edi_only_tables)
+            if _IpTenantBase is not None:
+                await conn.run_sync(_IpTenantBase.metadata.drop_all)
+            if _EdiTenantBase is not None:
+                edi_only_tables = [
+                    tbl
+                    for name, tbl in _EdiTenantBase.metadata.tables.items()
+                    if name not in _PLATFORM_SHARED_TABLES
+                ]
+                await conn.run_sync(_EdiTenantBase.metadata.drop_all, tables=edi_only_tables)
             _IP_TENANT_TABLES_SYNCED = True
-        await conn.run_sync(TenantBase.metadata.create_all)
-        await conn.run_sync(IpGlobalBase.metadata.create_all)
-        await conn.run_sync(IpTenantBase.metadata.create_all)
+        if _EdiTenantBase is not None:
+            await conn.run_sync(_EdiTenantBase.metadata.create_all)
+        if _IpGlobalBase is not None:
+            await conn.run_sync(_IpGlobalBase.metadata.create_all)
+        if _IpTenantBase is not None:
+            await conn.run_sync(_IpTenantBase.metadata.create_all)
         await conn.run_sync(WorkflowBase.metadata.create_all)
 
     yield engine
@@ -164,9 +189,8 @@ async def db_session_factory(db_engine, monkeypatch):
         classmethod(lambda cls, url, **kwargs: fake_provider),
     )
 
-    monkeypatch.setattr(
-        edi.bootstrap.lifespan, "DatabaseRouter", lambda *args, **kwargs: fake_router
-    )
+    if _edi_lifespan is not None:
+        monkeypatch.setattr(_edi_lifespan, "DatabaseRouter", lambda *args, **kwargs: fake_router)
     monkeypatch.setattr(
         unified_api.bootstrap.lifespan,
         "DatabaseRouter",
@@ -188,7 +212,7 @@ async def app(db_session_factory):
         secret_store = SecretStoreProvider.get_secret_store(
             secrets_mount_path=temp_secrets_dir,
             backend=SecretStoreBackend.FILE,
-            namespace=EDI_CONFIG_APP_ID,
+            namespace=_EDI_CONFIG_APP_ID,
         )
 
         async def override_get_secret_store() -> SecretStorePort:
@@ -196,9 +220,8 @@ async def app(db_session_factory):
 
         prev_provider = getattr(_app.state, "db_provider", None)
         prev_router = getattr(_app.state, "db_router", None)
-        _app.dependency_overrides[get_secret_store] = override_get_secret_store
-        if edi_app is not None:
-            edi_app.dependency_overrides[get_secret_store] = override_get_secret_store
+        if _get_edi_secret_store is not None:
+            _app.dependency_overrides[_get_edi_secret_store] = override_get_secret_store
 
         try:
             async with shell_lifespan(_app):
@@ -206,9 +229,8 @@ async def app(db_session_factory):
         finally:
             _app.state.db_provider = prev_provider
             _app.state.db_router = prev_router
-            _app.dependency_overrides.pop(get_secret_store, None)
-            if edi_app is not None:
-                edi_app.dependency_overrides.pop(get_secret_store, None)
+            if _get_edi_secret_store is not None:
+                _app.dependency_overrides.pop(_get_edi_secret_store, None)
 
 
 @pytest_asyncio.fixture(scope="function")

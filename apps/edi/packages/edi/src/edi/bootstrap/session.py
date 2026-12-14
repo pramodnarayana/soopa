@@ -18,7 +18,10 @@ async def get_global_session(request: Request) -> AsyncGenerator[AsyncSession, N
     Yields a shared Global database session for the entire HTTP request lifecycle.
     This acts as the single source of truth for global DB connections across all bounded contexts.
     """
-    db_router: DatabaseRouterPort | None = request.app.state.db_router
+    try:
+        db_router: DatabaseRouterPort | None = request.app.state.db_router
+    except AttributeError:
+        db_router = None
     if db_router is None:
         raise RuntimeError("DatabaseRouter not initialized in app state")
 
@@ -39,11 +42,17 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
     """
     Yields a database session per request for AS2 Server (which defaults to PLATFORM_TENANT_ID).
     """
-    db_router: DatabaseRouterPort | None = request.app.state.db_router
+    try:
+        db_router: DatabaseRouterPort | None = request.app.state.db_router
+    except AttributeError:
+        db_router = None
     if db_router is None:
         raise RuntimeError("DatabaseRouter not initialized in app state")
 
-    resolver: TenantPort | None = request.app.state.tenant_resolver
+    try:
+        resolver: TenantPort | None = request.app.state.edi_tenant_resolver
+    except AttributeError:
+        resolver = None
     if resolver is None:
         raise RuntimeError("TenantResolver not initialized in app state")
 

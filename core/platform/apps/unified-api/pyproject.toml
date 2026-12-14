@@ -4,16 +4,18 @@ version = "0.1.0"
 description = "Universal Control Plane - Unified Shell Host"
 requires-python = ">=3.12"
 dependencies = [
+    "dependency-injector>=4.48.3",
     "fastapi==0.136.0",
     "uvicorn>=0.30.1",
+    "seedwork",
+    "database",
+    "identity",
     "ucp",
-    "edi",
     "observability",
     "notification",
     "security",
     "secret-store",
     "storage",
-    "ip",
     "strace",
     "config-sync",
 ]
@@ -45,14 +47,15 @@ plugins = ["pydantic.mypy"]
 disable_error_code = ["prop-decorator"]
 
 [tool.uv.sources]
+seedwork = { workspace = true }
+database = { workspace = true }
+identity = { workspace = true }
 ucp = { workspace = true }
-edi = { workspace = true }
 observability = { workspace = true }
 notification = { workspace = true }
 security = { workspace = true }
 secret-store = { workspace = true }
 storage = { workspace = true }
-ip = { workspace = true }
 strace = { workspace = true }
 config-sync = { workspace = true }
 

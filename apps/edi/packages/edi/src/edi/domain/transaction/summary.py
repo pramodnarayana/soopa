@@ -481,12 +481,7 @@ class TraceProcessingMetrics:
     delivery_duration_ms: int | None = None
 
 
-_INGEST_EVENT_TYPES: frozenset[str] = frozenset(
-    {
-        EdiTraceEventType.RECEIVED.value,
-        EdiTraceEventType.CREATED_FROM_MODIFICATION.value,
-    }
-)
+_INGEST_EVENT_TYPES: frozenset[str] = frozenset({EdiTraceEventType.RECEIVED.value})
 _TRANSFORM_DONE_EVENT_TYPES: frozenset[str] = frozenset(
     {
         EdiTraceEventType.TRANSFORMATION_SUCCESSFUL.value,

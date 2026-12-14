@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import tempfile
 from contextlib import AbstractAsyncContextManager
 
 import pytest
 import structlog.testing
 from database.models.identity import Role as RoleORM
 from database.models.identity import Tenant as TenantORM
-from edi.domain.enums import EDI_CONFIG_APP_ID
 from identity.domain.constants import IdentityIdPrefix
 from identity.domain.identity_context import PLATFORM_TENANT_ID
-from secret_store import SecretStoreBackend, SecretStorePort, SecretStoreProvider
 from seedwork import generate_id
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -23,11 +20,9 @@ from ucp.bootstrap.identity_bootstrap import (
 )
 from ucp.domain.constants import LifecycleStatus
 
-from unified_api.adapters.inbound.http.dependencies.edi.services import get_secret_store
 from unified_api.bootstrap.identity_drift_guard import verify_platform_tenant_idp_alignment
 from unified_api.bootstrap.lifespan import shell_lifespan
 from unified_api.main import app as _app
-from unified_api.main import edi_app
 
 pytestmark = pytest.mark.integration
 
@@ -52,40 +47,17 @@ async def test_shell_lifespan_awaits_identity_drift_guard_on_startup(
             platform_tenant.deleted_at = None
         await session.commit()
 
-    with tempfile.TemporaryDirectory() as temp_secrets_dir:
-        secret_store = SecretStoreProvider.get_secret_store(
-            secrets_mount_path=temp_secrets_dir,
-            backend=SecretStoreBackend.FILE,
-            namespace=EDI_CONFIG_APP_ID,
-        )
+    with structlog.testing.capture_logs() as captured:
+        async with shell_lifespan(_app):
+            mismatch_logs = [
+                entry
+                for entry in captured
+                if entry.get("event") == "local_identity_org_id_mismatch"
+            ]
+            assert len(mismatch_logs) == 1
+            assert mismatch_logs[0]["db_org_id"] == "org_drifted_startup_probe"
 
-        async def override_get_secret_store() -> SecretStorePort:
-            return secret_store
-
-        prev_provider = _app.state.db_provider
-        prev_router = _app.state.db_router
-        _app.dependency_overrides[get_secret_store] = override_get_secret_store
-        if edi_app is not None:
-            edi_app.dependency_overrides[get_secret_store] = override_get_secret_store
-
-        try:
-            with structlog.testing.capture_logs() as captured:
-                async with shell_lifespan(_app):
-                    mismatch_logs = [
-                        entry
-                        for entry in captured
-                        if entry.get("event") == "local_identity_org_id_mismatch"
-                    ]
-                    assert len(mismatch_logs) == 1
-                    assert mismatch_logs[0]["db_org_id"] == "org_drifted_startup_probe"
-
-            assert _app.state.db_provider.closed is True
-        finally:
-            _app.state.db_provider = prev_provider
-            _app.state.db_router = prev_router
-            _app.dependency_overrides.pop(get_secret_store, None)
-            if edi_app is not None:
-                edi_app.dependency_overrides.pop(get_secret_store, None)
+    assert _app.state.db_provider.closed is True
 
 
 @pytest.mark.asyncio

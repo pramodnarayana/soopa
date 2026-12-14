@@ -533,7 +533,17 @@ def test_business_json_aggregate_clones_and_emits_source_format_event() -> None:
     orig_trace_events = list(original.trace_events)
     original.clear_trace_events()
     assert len(orig_trace_events) == 1
-    assert orig_trace_events[0].event_type == EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM.value
+    assert orig_trace_events[0].event_type == EdiTraceEventType.REPLAY_REQUESTED.value
+    assert orig_trace_events[0].metadata == {
+        "checkpoint": "TRANSFORM",
+        "mode": "MODIFIED",
+        "new_trace_id": "trace_02",
+    }
+
+    edited_trace_events = list(edited.trace_events)
+    assert len(edited_trace_events) == 1
+    assert edited_trace_events[0].event_type == EdiTraceEventType.RECEIVED.value
+    assert edited_trace_events[0].metadata.get("replay_mode") == "MODIFIED"
 
 
 def test_canonical_204_rejects_mismatched_transaction_type() -> None:

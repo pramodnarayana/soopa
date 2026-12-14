@@ -5,9 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
-from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.transaction.enums import MessageStatus, OutboundPayloadFormat
+from edi.domain.transaction.enums import (
+    MessageStatus,
+    OutboundPayloadFormat,
+    ReplayCheckpoint,
+    ReplayMode,
+)
 from edi.domain.transaction.record_base import EdiRecordBase
 from edi.domain.types import JsonDict, JsonValue
 
@@ -141,22 +145,25 @@ class EdiJson(EdiRecordBase):
                 trading_partner_id=new_json.trading_partner_id,
                 source_format=OutboundPayloadFormat.EDI_JSON.value,
             )
-            audit_type = EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM
+            checkpoint = ReplayCheckpoint.TRANSFORM
         else:
             new_json.request_delivery(
                 trading_partner_id=new_json.trading_partner_id,
                 transaction_type=new_json.transaction_type,
             )
-            audit_type = EdiTraceEventType.MODIFY_AND_REPLAY_DELIVER
+            checkpoint = ReplayCheckpoint.DELIVERY
 
-        self.record_modified_and_replayed(
+        self.record_replay_requested(
+            checkpoint=checkpoint,
+            mode=ReplayMode.MODIFIED,
             new_trace_id=new_trace_id,
-            event_type=audit_type,
             actor=actor,
         )
-        new_json.record_created_from_modification(
+        new_json.record_received(
+            actor=actor,
+            replay_mode=ReplayMode.MODIFIED.value,
+            checkpoint=checkpoint.value,
             parent_trace_id=self.trace_id,
             original_trace_id=root_trace_id,
-            actor=actor,
         )
         return new_json

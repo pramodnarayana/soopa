@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.transaction.enums import MessageStatus
+from edi.domain.transaction.enums import MessageStatus, ReplayCheckpoint, ReplayMode
 from edi.domain.transaction.events import TransformRequestedEvent
 from edi.domain.transaction.record_base import EdiRecordBase
 from edi.domain.types import JsonValue
@@ -87,17 +87,19 @@ class EdiMessage(EdiRecordBase):
         new_trace_id: str,
         modified_payload: str,
         actor: str,
+        anchor_record: EdiRecordBase | None = None,
     ) -> EdiMessage:
         """Clone with operator-corrected raw EDI payload and record audit traces on both records."""
-        root_trace_id = self.original_trace_id or self.trace_id
+        anchor = anchor_record or self
+        root_trace_id = anchor.original_trace_id or self.original_trace_id or anchor.trace_id
         is_inbound = self.direction == EdiDirection.INBOUND
         new_msg = EdiMessage(
             id=new_id,
             tenant_id=self.tenant_id,
             trace_id=new_trace_id,
-            parent_trace_id=self.trace_id,
+            parent_trace_id=anchor.trace_id,
             original_trace_id=root_trace_id,
-            replay_count=self.replay_count + 1,
+            replay_count=anchor.replay_count + 1,
             direction=self.direction,
             status=MessageStatus.RECEIVED if is_inbound else MessageStatus.TRANSFORMED,
             format_standard=self.format_standard,
@@ -121,23 +123,26 @@ class EdiMessage(EdiRecordBase):
                 receiver_id=new_msg.receiver_id,
                 edi_message_id=new_msg.id,
             )
-            audit_type = EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM
+            checkpoint = ReplayCheckpoint.TRANSFORM
         else:
             new_msg.request_delivery(
                 trading_partner_id=new_msg.trading_partner_id,
                 transaction_type=new_msg.transaction_type,
             )
-            audit_type = EdiTraceEventType.MODIFY_AND_REPLAY_DELIVER
+            checkpoint = ReplayCheckpoint.DELIVERY
 
-        self.record_modified_and_replayed(
+        anchor.record_replay_requested(
+            checkpoint=checkpoint,
+            mode=ReplayMode.MODIFIED,
             new_trace_id=new_trace_id,
-            event_type=audit_type,
             actor=actor,
         )
-        new_msg.record_created_from_modification(
-            parent_trace_id=self.trace_id,
-            original_trace_id=root_trace_id,
+        new_msg.record_received(
             actor=actor,
+            replay_mode=ReplayMode.MODIFIED.value,
+            checkpoint=checkpoint.value,
+            parent_trace_id=anchor.trace_id,
+            original_trace_id=root_trace_id,
         )
         return new_msg
 
@@ -150,7 +155,11 @@ class EdiMessage(EdiRecordBase):
                 edi_message_id=self.id,
                 idempotency_key=idempotency_key,
             )
-        self.record_bulk_replay_transform(actor=actor)
+        self.record_replay_requested(
+            checkpoint=ReplayCheckpoint.TRANSFORM,
+            mode=ReplayMode.BULK,
+            actor=actor,
+        )
 
     def prepare_bulk_delivery_replay(self, *, actor: str, idempotency_key: str) -> None:
         self.request_delivery(
@@ -158,7 +167,11 @@ class EdiMessage(EdiRecordBase):
             transaction_type=self.transaction_type,
             idempotency_key=idempotency_key,
         )
-        self.record_bulk_replay_deliver(actor=actor)
+        self.record_replay_requested(
+            checkpoint=ReplayCheckpoint.DELIVERY,
+            mode=ReplayMode.BULK,
+            actor=actor,
+        )
 
     def mark_outbound_pending_delivery(
         self,

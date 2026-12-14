@@ -18,6 +18,11 @@ source_roots = [
     "core/platform/packages/strace/src",
     "core/platform/packages/cache/src",
     "core/platform/packages/config-sync/src",
+    "core/platform/apps/unified-api/src",
+    "core/platform/packages/seedwork/src",
+    "core/platform/packages/database/src",
+    "core/platform/packages/notification/src",
+    "core/platform/packages/storage/src",
     "core/platform/packages/sharding/src"
 ]
 
@@ -483,6 +488,36 @@ depends_on = [
 
 
 [[modules]]
+path = "seedwork"
+depends_on = []
+
+[[modules]]
+path = "unified_api"
+depends_on = [
+    "seedwork",
+    "database",
+    "identity",
+    "ucp",
+    "notification",
+    "security",
+    "secret_store",
+    "storage",
+    "strace",
+    "config_sync",
+    "cache",
+    "sharding",
+    "schemas",
+    "shttp",
+    "orchestration"
+]
+
+[[modules]]
+path = "edi.config"
+depends_on = [
+    "seedwork"
+]
+
+[[modules]]
 path = "edi.domain"
 depends_on = [
     "strace.domain"
@@ -503,6 +538,56 @@ depends_on = [
     "sharding.provider",
     "config_sync.domain",
     "config_sync.ports"
+]
+
+[[modules]]
+path = "edi.adapters.inbound.http"
+depends_on = [
+    "edi.domain",
+    "edi.ports",
+    "edi.application",
+    "edi.adapters",
+    "edi.bootstrap",
+    "edi.config",
+    "edi.core",
+    "identity",
+    "secret_store",
+    "security",
+    "seedwork",
+    "database",
+    "strace.domain",
+    "strace.ports"
+]
+
+[[modules]]
+path = "edi.bootstrap"
+depends_on = [
+    "edi.domain",
+    "edi.ports",
+    "edi.application",
+    "edi.adapters",
+    "edi.config",
+    "edi.core",
+    "database",
+    "secret_store",
+    "security",
+    "seedwork",
+    "storage",
+    "strace.adapters",
+    "sharding"
+]
+
+[[modules]]
+path = "edi.module"
+depends_on = [
+    "edi.domain",
+    "edi.config",
+    "edi.bootstrap",
+    "edi.adapters.inbound.http",
+    "database",
+    "secret_store",
+    "seedwork",
+    "storage"
 ]
 
 [[modules]]

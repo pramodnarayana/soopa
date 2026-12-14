@@ -23,6 +23,7 @@ from edi.domain.routing.enums import EdiDirection
 from edi.domain.transaction.business_json import BusinessJson
 from edi.domain.transaction.edi_json import EdiJson
 from edi.domain.transaction.edi_message import EdiMessage
+from edi.domain.transaction.enums import ReplayMode
 from edi.domain.transaction.gateway_receipt import ApiGatewayReceipt
 from edi.domain.transaction.summary import (
     TransactionOverallStatus,
@@ -94,8 +95,14 @@ def _detect_replay_trigger(
     has_own_jsons: bool,
     events: Sequence[TraceEventDTO],
 ) -> str:
-    if any(ev.event_type == EdiTraceEventType.CREATED_FROM_MODIFICATION.value for ev in events):
-        return ReplayTriggerKind.MODIFIED.value
+    for ev in events:
+        if ev.event_type == EdiTraceEventType.RECEIVED.value:
+            mode = (ev.metadata or {}).get("replay_mode")
+            if mode == ReplayMode.MODIFIED.value:
+                return ReplayTriggerKind.MODIFIED.value
+            checkpoint = (ev.metadata or {}).get("checkpoint")
+            if checkpoint in (ReplayTriggerKind.TRANSFORM.value, ReplayTriggerKind.DELIVERY.value):
+                return str(checkpoint)
     if replay_count == 0:
         return ReplayTriggerKind.ORIGINAL.value
     if direction == EdiDirection.INBOUND:

@@ -12,26 +12,28 @@ import uuid
 from collections.abc import Callable, Generator
 
 import pytest
-from fastapi import Request, Response
+from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 from identity.domain.authorization import Capability
 from identity.domain.identity_context import IdentityContext
+from identity.testing.authz_fakes import StandaloneIdentityAuthzFallback
 from secret_store.ports.secret_store_port import (
     Category,
     normalize_prefixed_category_ref,
 )
-from unified_api.adapters.inbound.http.dependencies.edi.auth import (
+
+from edi.adapters.inbound.http.dependencies.auth import (
     get_current_tenant_id,
     get_current_user_profile,
 )
-from unified_api.adapters.inbound.http.dependencies.edi.database import get_control_plane_uow
-from unified_api.adapters.inbound.http.dependencies.edi.services import (
+from edi.adapters.inbound.http.dependencies.database import get_control_plane_uow
+from edi.adapters.inbound.http.dependencies.services import (
     get_as2_tester,
     get_secret_store,
     get_tenant_slug_resolver,
 )
-
-from edi.module import create_edi_app
+from edi.bootstrap.container import Container
+from edi.module import EdiApiModule
 from edi.ports.outbound.tenant_slug_resolver_port import TenantRoutingInfo
 from edi.testing.fakes.api_fakes import FakeControlPlaneUnitOfWork
 from tests.test_settings import get_test_settings
@@ -39,7 +41,12 @@ from tests.test_settings import get_test_settings
 pytestmark = pytest.mark.integration
 
 TENANT_ID = "ten_as2_test"
-app = create_edi_app(settings=get_test_settings())
+app = FastAPI()
+EdiApiModule().register_routes(app)
+_container = Container()
+_container.config.from_pydantic(get_test_settings())
+app.state.edi_container = _container
+app.state.authz_fallback_strategy = StandaloneIdentityAuthzFallback()
 
 
 @app.middleware("http")

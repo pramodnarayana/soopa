@@ -221,7 +221,8 @@ async def test_bulk_replay_queues_each_unique_stage_record(
 
     events_1 = await uow.traces.list_trace_events(tenant_id, trace_id_1)
     assert len(events_1) == 1
-    assert events_1[0].event_type == EdiTraceEventType.REPLAY_TRANSFORM.value
+    assert events_1[0].event_type == EdiTraceEventType.REPLAY_REQUESTED.value
+    assert events_1[0].metadata == {"checkpoint": "TRANSFORM", "mode": "BULK"}
 
 
 @pytest.mark.asyncio
@@ -349,12 +350,18 @@ async def test_modify_and_replay_and_get_lineage_use_case_against_postgres(
     root_events = await uow.traces.list_trace_events(tenant_id, root_trace_id)
     assert [e.event_type for e in root_events] == [
         EdiTraceEventType.TRANSFORMATION_FAILED.value,
-        EdiTraceEventType.MODIFY_AND_REPLAY_TRANSFORM.value,
+        EdiTraceEventType.REPLAY_REQUESTED.value,
     ]
+    assert root_events[1].metadata == {
+        "checkpoint": "TRANSFORM",
+        "mode": "MODIFIED",
+        "new_trace_id": new_trace_id,
+    }
     new_events = await uow.traces.list_trace_events(tenant_id, new_trace_id)
     assert [e.event_type for e in new_events] == [
-        EdiTraceEventType.CREATED_FROM_MODIFICATION.value,
+        EdiTraceEventType.RECEIVED.value,
     ]
+    assert new_events[0].metadata.get("replay_mode") == "MODIFIED"
 
     lineage_svc = GetEdiTraceLineageUseCase(uow)
     lineage = await lineage_svc.execute(

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
 import structlog
 from database.config_changelog import CONTROL_PLANE_OLTP_SERVER_SETTINGS
@@ -43,14 +43,6 @@ async def _module_lifecycle(
             await module.startup(app, db_router)
             started_modules.append(module)
 
-        try:
-            edi_app = app.state.edi_app
-        except AttributeError:
-            edi_app = None
-        if edi_app is not None:
-            with suppress(AttributeError):
-                app.state.tenant_resolver = edi_app.state.tenant_resolver
-
         yield
     finally:
         for module in reversed(started_modules):
@@ -59,7 +51,6 @@ async def _module_lifecycle(
                 await module.shutdown(app)
             except Exception:
                 logger.exception("shell_shutdown_module_failed", module=module.name)
-        app.state.tenant_resolver = None
         logger.info("shell_shutdown_closing_db_router")
         await db_router.close_all()
 
@@ -113,7 +104,11 @@ async def shell_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     shard_overrides=settings.database.shard_overrides or {},
                 )
                 app.state.db_router = db_router
-                api_modules: list[LaunchableApiModule] = list(app.state.api_modules)
+                try:
+                    raw_modules = app.state.api_modules
+                except AttributeError:
+                    raw_modules = ()
+                api_modules: list[LaunchableApiModule] = list(raw_modules)
                 async with _module_lifecycle(app, db_router, api_modules):
                     yield
             finally:

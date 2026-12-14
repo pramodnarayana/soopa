@@ -16,7 +16,12 @@ from edi.domain.constants import EdiIdPrefix as DomainIdPrefix
 from edi.domain.enums import EdiTraceEventType
 from edi.domain.exceptions import EdiError
 from edi.domain.routing.enums import EdiDirection
-from edi.domain.transaction.enums import MessageStatus, OutboundPayloadFormat
+from edi.domain.transaction.enums import (
+    MessageStatus,
+    OutboundPayloadFormat,
+    ReplayCheckpoint,
+    ReplayMode,
+)
 from edi.domain.transaction.events import (
     DeliverRequestedEvent,
     DeliveryFailed,
@@ -159,48 +164,21 @@ class EdiRecordBase(TracedAggregateRoot):
         self.error_details = None
         self._append_trace(EdiTraceEventType.TRANSFORMATION_SUCCESSFUL)
 
-    def mark_replay_triggered(self, actor: str) -> None:
-        self._append_trace(EdiTraceEventType.REPLAY_TRIGGERED, actor=actor)
-
-    def record_modified_and_replayed(
+    def record_replay_requested(
         self,
         *,
-        new_trace_id: str,
-        event_type: EdiTraceEventType,
+        checkpoint: ReplayCheckpoint,
+        mode: ReplayMode,
         actor: str,
+        new_trace_id: str | None = None,
     ) -> None:
-        """Record an audit trace event on the original stage record when modified and replayed."""
-        self._append_trace(event_type.value, actor=actor, new_trace_id=new_trace_id)
-
-    def record_created_from_modification(
-        self,
-        *,
-        parent_trace_id: str,
-        original_trace_id: str,
-        actor: str,
-    ) -> None:
-        """Record an audit trace event on a newly cloned stage record created via modification."""
+        """Record a parent-side REPLAY_REQUESTED audit event with structured metadata."""
         self._append_trace(
-            EdiTraceEventType.CREATED_FROM_MODIFICATION.value,
+            EdiTraceEventType.REPLAY_REQUESTED,
             actor=actor,
-            parent_trace_id=parent_trace_id,
-            original_trace_id=original_trace_id,
-        )
-
-    def record_bulk_replay_transform(self, *, actor: str) -> None:
-        """Record a bulk transform replay audit trace event on this aggregate."""
-        self._append_trace(
-            EdiTraceEventType.REPLAY_TRANSFORM.value,
-            actor=actor,
-            replay_type="transform",
-        )
-
-    def record_bulk_replay_deliver(self, *, actor: str) -> None:
-        """Record a bulk delivery replay audit trace event on this aggregate."""
-        self._append_trace(
-            EdiTraceEventType.REPLAY_DELIVER.value,
-            actor=actor,
-            replay_type="deliver",
+            checkpoint=checkpoint.value,
+            mode=mode.value,
+            new_trace_id=new_trace_id,
         )
 
     def record_received(self, *, actor: str = "SYSTEM", **metadata: str | None) -> None:

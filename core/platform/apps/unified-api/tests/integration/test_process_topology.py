@@ -1,42 +1,41 @@
+"""Process topology isolation smoke tests proving ECS container startup without `.env` or SQS vars."""
+
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
+import pytest
 import requests
 
+from unified_api.registry import discover_api_module_entry_points
 
-def test_api_starts_and_serves_health_without_sqs_vars():
-    """
-    [Local Dev Parity] Process Topology Smoke Test
+pytestmark = pytest.mark.integration
 
-    This test proves that the unified-api container can successfully boot and serve
-    traffic using ONLY the environment variables actually injected into the ECS task.
 
-    Historically, the local monolithic `.env` file masked process topology bugs
-    (like `get_settings()` requiring SQS queues in the API container). Because the
-    local `.env` had every variable, it passed locally but crashed in ECS.
-
-    We use `subprocess` to guarantee a clean environment unpolluted by Pytest's
-    own imports or the developer's monolithic `.env`.
-    """
-    # 1. Start with an explicit allowlist of safe system variables, ignoring inherited .env
+def _boot_and_assert_health(
+    *,
+    enabled_apps: str,
+    port: int,
+    tmp_path: Path,
+) -> None:
     allowed_keys = {"PATH", "PYTHONPATH", "LANG", "LC_ALL", "PYTEST_CURRENT_TEST"}
     env = {k: v for k, v in os.environ.items() if k in allowed_keys}
 
-    # 2. Inject ONLY the strict subset required by the unified-api process
+    env["SOOPA_ENV_FILE"] = "/dev/null"
+    env["ENABLED_APPS"] = enabled_apps
     env["DATABASE_URL"] = "postgresql+asyncpg://postgres:password@localhost/test"
     env["IDENTITY_DEFAULT_USER_PASSWORD"] = "dummy_password"  # noqa: S105 - Dummy password for integration test isolation
     env["PUBLIC_BASE_URL"] = "http://localhost:8000"
     env["CORS_ALLOWED_ORIGINS"] = '["http://localhost:3000"]'
-    env["AS2_BASE_DOMAIN"] = "as2.localhost"
-
-    # Optional OTel suppression to keep logs clean during test
     env["OTEL_ENABLED"] = "false"
 
-    # 3. Boot the server in an isolated process
-    process = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "unified_api.main:app", "--port", "8085"],
+    process = subprocess.Popen(  # noqa: S603 - Controlled uvicorn launch in isolated temp workspace
+        [sys.executable, "-m", "uvicorn", "unified_api.main:app", "--port", str(port)],
+        cwd=str(tmp_path),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -44,30 +43,45 @@ def test_api_starts_and_serves_health_without_sqs_vars():
     )
 
     healthy = False
+    stderr_out = ""
     try:
-        # 4. Wait for uvicorn to boot (simulate the ALB health check)
-        max_retries = 60
-        for _ in range(max_retries):
+        for _ in range(60):
+            if process.poll() is not None:
+                break
             try:
-                if process.poll() is not None:
-                    break
-                resp = requests.get("http://localhost:8085/health", timeout=1)
-                # Catch the exact Starlette route ordering bug we fixed
+                resp = requests.get(f"http://localhost:{port}/health", timeout=1)
                 if resp.status_code == 200:
                     healthy = True
                     break
             except requests.RequestException:
                 time.sleep(0.5)
 
-        _stdout_out, _stderr_out = process.communicate() if process.poll() is not None else ("", "")
-        assert healthy, f"API failed to start: {_stderr_out}"
+        if not healthy:
+            _, stderr_out = process.communicate() if process.poll() is not None else ("", "")
+        assert healthy, (
+            f"unified-api failed cleanly under ENABLED_APPS={enabled_apps}: {stderr_out}"
+        )
     finally:
-        # 5. Cleanup
         process.terminate()
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
+        if not healthy and not stderr_out:
+            _, stderr_out = process.communicate()
 
-        if not healthy:
-            _stdout_out, _stderr_out = process.communicate()
+
+_TOPOLOGY_PROFILES: list[tuple[str, int]] = [
+    ("platform", 18085),
+    *((name, 18086 + idx) for idx, name in enumerate(sorted(discover_api_module_entry_points()))),
+]
+
+
+@pytest.mark.parametrize(("enabled_apps", "port"), _TOPOLOGY_PROFILES)
+def test_api_starts_and_serves_health_isolated_without_dotenv_or_sqs_vars(
+    enabled_apps: str,
+    port: int,
+    tmp_path: Path,
+) -> None:
+    """Proves `unified-api` boots without `.env`, SQS vars, or optional plugins installed."""
+    _boot_and_assert_health(enabled_apps=enabled_apps, port=port, tmp_path=tmp_path)
